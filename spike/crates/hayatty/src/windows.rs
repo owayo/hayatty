@@ -13,6 +13,7 @@ use std::{
     process::ExitCode,
     ptr::{null, null_mut},
     sync::Arc,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows_sys::{
@@ -1131,10 +1132,8 @@ fn key(hwnd: HWND, k: u16) -> bool {
                     return Some(Action::None);
                 }
                 if ctrl || shift || alt {
-                    a.write(format!(
-                        "\x1b[1;{}{code}",
-                        1 + shift as u8 + 2 * alt as u8 + 4 * ctrl as u8
-                    ));
+                    let modifier = b'1' + shift as u8 + 2 * alt as u8 + 4 * ctrl as u8;
+                    a.write([27, b'[', b'1', b';', modifier, code as u8]);
                 } else {
                     a.arrow(code);
                 }
@@ -1145,10 +1144,10 @@ fn key(hwnd: HWND, k: u16) -> bool {
             VK_NEXT => a.write(b"\x1b[6~"),
             VK_TAB if shift => a.write(b"\x1b[Z"),
             VK_F1..=VK_F4 => a.write([27, b'O', b'P' + (k - VK_F1) as u8]),
-            VK_F5..=VK_F12 => a.write(format!(
-                "\x1b[{}~",
-                [15, 17, 18, 19, 20, 21, 23, 24][(k - VK_F5) as usize]
-            )),
+            VK_F5..=VK_F12 => {
+                let n = [15, 17, 18, 19, 20, 21, 23, 24][(k - VK_F5) as usize];
+                a.write([27, b'[', b'0' + n / 10, b'0' + n % 10, b'~']);
+            }
             _ => return None,
         }
         Some(Action::None)
@@ -1456,17 +1455,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             WM_CHAR => {
                 state(|s| {
-                    let next = w as u16;
-                    if (0xd800..=0xdbff).contains(&next) {
-                        s.surrogate = Some(next);
-                        return;
+                    let mut buf = [0; 8];
+                    let bytes = char_input(&mut s.surrogate, w as u16, &mut buf);
+                    if !bytes.is_empty() {
+                        s.app.write(bytes);
                     }
-                    let prev = s.surrogate.take();
-                    let chars = prev.into_iter().chain(Some(next));
-                    let text = char::decode_utf16(chars)
-                        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-                        .collect::<String>();
-                    s.app.write(text);
                 });
             }
             DATA => {
@@ -1486,6 +1479,47 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         0
     }
 }
+
+// WM_CHAR は UTF-16 を 1 単位ずつ渡す。分割されたペアと、対応する下位
+// サロゲートが来なかった場合の置換文字を、同じバッファに収める。
+fn char_input<'a>(pending: &mut Option<u16>, next: u16, buf: &'a mut [u8; 8]) -> &'a [u8] {
+    let prev = pending.take();
+    let current = if (0xd800..=0xdbff).contains(&next) {
+        *pending = Some(next);
+        None
+    } else {
+        Some(next)
+    };
+    let mut used = 0;
+    for c in char::decode_utf16(prev.into_iter().chain(current)) {
+        used += c
+            .unwrap_or(char::REPLACEMENT_CHARACTER)
+            .encode_utf8(&mut buf[used..])
+            .len();
+    }
+    &buf[..used]
+}
+
+fn next_message(msg: &mut MSG, last_paint: Instant) -> bool {
+    // 通知を再投稿し続けると GetMessageW はキー入力や描画まで進めない。
+    // 出力を処理した直後だけ、次の DATA より先にシステムのメッセージを 1 件受ける。
+    // SAFETY: msg はこのスレッドの MSG。フィルタ指定時にも WM_QUIT は返り得る。
+    unsafe {
+        if msg.message == DATA {
+            // 毎回画面全体を描かず、通常のキューに空きがあればすぐ描けるようにする。
+            let first = if last_paint.elapsed() < Duration::from_millis(8) {
+                WM_PAINT + 1
+            } else {
+                0
+            };
+            if PeekMessageW(msg, null_mut(), first, WM_USER - 1, PM_REMOVE) != 0 {
+                return msg.message != WM_QUIT;
+            }
+        }
+        GetMessageW(msg, null_mut(), 0, 0) > 0
+    }
+}
+
 pub fn run(launch: Launch) -> ExitCode {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
@@ -1582,7 +1616,8 @@ pub fn run(launch: Launch) -> ExitCode {
         ShowWindow(hwnd, SW_SHOW);
         drop(lock);
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        let mut last_paint = Instant::now();
+        while next_message(&mut msg, last_paint) {
             if msg.hwnd == hwnd
                 && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
                 && key(hwnd, msg.wParam as u16)
@@ -1592,6 +1627,9 @@ pub fn run(launch: Launch) -> ExitCode {
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            if msg.hwnd == hwnd && msg.message == WM_PAINT {
+                last_paint = Instant::now();
+            }
         }
         if let Some(Err(err)) = with_app(|app| crate::session::save(app)) {
             error(&err.to_string());
@@ -1651,6 +1689,50 @@ pub fn fonts(target: FontTarget) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn char_input_combines_surrogates_and_preserves_text_after_invalid_pairs() {
+        let mut pending = None;
+        let mut buf = [0; 8];
+        for (word, text) in [
+            (0x61, "a"),
+            (0x65e5, "日"),
+            (0xd83d, ""),
+            (0xde00, "😀"),
+            (0xdc00, "�"),
+            (0xd800, ""),
+            (0x672c, "�本"),
+            (0xd800, ""),
+            (0xd83d, "�"),
+            (0xde00, "😀"),
+        ] {
+            assert_eq!(char_input(&mut pending, word, &mut buf), text.as_bytes());
+        }
+    }
+
+    #[test]
+    fn output_notifications_yield_to_queued_characters_and_quit() {
+        // テスト専用スレッドのメッセージキューだけを使う。
+        std::thread::spawn(|| {
+            let mut msg = MSG::default();
+            // SAFETY: NULL はこのスレッド宛て。メッセージにポインタは含めない。
+            unsafe {
+                PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+                for message in [DATA, DATA, WM_CHAR] {
+                    assert_ne!(PostMessageW(null_mut(), message, 0, 0), 0);
+                }
+            }
+            for expected in [DATA, WM_CHAR, DATA] {
+                assert!(next_message(&mut msg, Instant::now()));
+                assert_eq!(msg.message, expected);
+            }
+            unsafe { PostQuitMessage(0) };
+            assert!(!next_message(&mut msg, Instant::now()));
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn resizes_all_edges_and_corners_without_stealing_title_buttons() {
         for dpi in [1.0, 1.25, 1.5, 2.0, 3.0] {

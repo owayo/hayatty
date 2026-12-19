@@ -2,7 +2,7 @@
 use crate::{
     app::App,
     blocks::{self, Part},
-    shell::{Input, Launch},
+    shell::{Input, Launch, PtyBytes},
 };
 
 #[derive(Default)]
@@ -92,8 +92,7 @@ pub fn execute(app: &mut App, event: &[u8; 4], args: Arguments) -> Result<Reply,
                 text.push('\r');
             }
             shell
-                .input
-                .send(Input::Write(text.into_bytes()))
+                .send(Input::Write(PtyBytes::Owned(text.into_bytes())))
                 .map_err(|_| "コマンドを送信できません。")?;
             Ok(Reply::Id(target.id))
         }
@@ -140,11 +139,10 @@ mod tests {
     fn sends_commands_and_reads_only_the_addressed_tabs_output() {
         use crate::shell::{Output, Shell};
         use std::sync::mpsc;
-        let mut app = App::new(640, 480, Arc::new(|| {}), Launch::shell());
-        app.add();
+        let mut app = crate::app::tests::app();
         let (input, commands) = mpsc::channel();
         let (events, output) = mpsc::channel();
-        app.spaces[0].tabs[0].shell = Some(Shell { input, output });
+        app.spaces[0].tabs[0].shell = Some(Shell::mock(input, output));
         let target = || Arguments {
             tab: Some(1),
             workspace: Some(1),
@@ -162,10 +160,10 @@ mod tests {
             Ok(Reply::Id(1))
         );
         assert!(
-            matches!(commands.try_recv(), Ok(Input::Write(bytes)) if bytes == "echo 日本語\r".as_bytes())
+            matches!(commands.try_recv(), Ok(Input::Write(bytes)) if bytes.as_slice() == "echo 日本語\r".as_bytes())
         );
-        events.send(Output::Data(
-            "\x1b]133;A\x07$ \x1b]133;B\x07echo 日本語\r\n\x1b]133;C\x07日本語\r\n\x1b]133;D;0\x07".as_bytes().to_vec()
+        events.send(Output::from_bytes(
+            "\x1b]133;A\x07$ \x1b]133;B\x07echo 日本語\r\n\x1b]133;C\x07日本語\r\n\x1b]133;D;0\x07".as_bytes()
         )).unwrap();
         assert_eq!(
             execute(&mut app, b"Read", target()),

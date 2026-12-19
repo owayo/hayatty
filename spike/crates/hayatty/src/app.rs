@@ -1,4 +1,4 @@
-use crate::shell::{Input, Launch, Output, Shell, Wake};
+use crate::shell::{Input, Launch, Output, PtyBytes, Shell, Wake};
 mod mcp_panel;
 pub use crate::{blocks::Part, preferences::confirm_close};
 use crate::{
@@ -16,6 +16,43 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::{Duration, Instant};
+
+// 通常の通知では、前面と背面全体にそれぞれ一枠ずつ割り当てる。
+// 受信した塊を最後まで処理してから、次を読むか決める。
+struct OutputBudget {
+    timer: Option<(Instant, Duration)>,
+    bytes_left: usize,
+    events_left: usize,
+}
+
+impl OutputBudget {
+    const EVENTS: usize = 32;
+    const BYTES: usize = 128 * 1024;
+
+    fn new(slice: Option<Duration>) -> Self {
+        Self {
+            timer: slice.map(|limit| (Instant::now(), limit)),
+            bytes_left: Self::BYTES,
+            events_left: Self::EVENTS,
+        }
+    }
+
+    fn spend(&mut self, bytes: usize) {
+        let Some((start, limit)) = self.timer else {
+            return;
+        };
+        self.bytes_left = self.bytes_left.saturating_sub(bytes);
+        self.events_left -= 1;
+        if self.bytes_left == 0 || start.elapsed() >= limit {
+            self.events_left = 0;
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.events_left == 0
+    }
+}
 
 #[derive(Default)]
 struct TabUpdate {
@@ -78,11 +115,11 @@ impl Tab {
     }
     pub fn send(&self, input: Input) {
         if let Some(shell) = &self.shell {
-            let _ = shell.input.send(input);
+            let _ = shell.send(input);
         }
     }
 
-    fn update(&mut self, active: bool, limit: usize) -> TabUpdate {
+    fn update(&mut self, active: bool, limit: usize, budget: &mut OutputBudget) -> TabUpdate {
         let mut update = TabUpdate::default();
         if let Some(share) = &mut self.share {
             update.repaint = share.changed();
@@ -104,10 +141,11 @@ impl Tab {
                 break;
             };
             received += 1;
-            match event {
+            let bytes = match event {
                 Output::Data(bytes) => {
                     update.repaint |= active || !self.unread;
-                    self.term.feed(&bytes);
+                    let bytes = bytes.as_slice();
+                    self.term.feed(bytes);
                     let (cwd, generation) = self.term.shell_directory();
                     if self.generation != generation {
                         self.generation = generation;
@@ -125,21 +163,27 @@ impl Tab {
                     }
                     if self.term.has_replies() {
                         let reply = self.term.take_replies();
-                        self.send(Input::Write(reply));
+                        self.send(Input::Write(PtyBytes::Owned(reply)));
                     }
                     if !active {
                         self.unread = true;
                     }
+                    bytes.len()
                 }
                 Output::End(status) => {
                     update.repaint |= active || self.share.is_some();
                     self.share = None;
                     self.status = Some(status);
                     self.shell = None;
+                    0
                 }
+            };
+            budget.spend(bytes);
+            if budget.exhausted() {
+                break;
             }
         }
-        update.full_batch = received == limit && self.shell.is_some();
+        update.full_batch = (received == limit || budget.exhausted()) && self.shell.is_some();
         if received > 0
             && let Some(top) = self.history.rows.first()
         {
@@ -185,11 +229,13 @@ impl Tab {
         }
     }
 
-    fn latest(&mut self) {
-        if !self.history.rows.is_empty() {
-            self.history = ViewRows::new();
-            self.term.history_mut().drop_cache();
+    fn latest(&mut self) -> bool {
+        if self.history.rows.is_empty() {
+            return false;
         }
+        self.history = ViewRows::new();
+        self.term.history_mut().drop_cache();
+        true
     }
 
     fn scroll(&mut self, delta: i32) {
@@ -453,6 +499,7 @@ pub struct App {
     next_id: usize,
     wake: Wake,
     wake_pending: Arc<AtomicBool>,
+    background_cursor: usize,
     wheel_remainder: f64,
     wheel_sidebar: bool,
     pinned: Option<PinnedOutput>,
@@ -516,6 +563,7 @@ impl App {
             next_id: 1,
             wake,
             wake_pending,
+            background_cursor: 0,
             wheel_remainder: 0.0,
             wheel_sidebar: false,
             pinned: None,
@@ -727,12 +775,12 @@ impl App {
                 .and_then(|w| w.tabs.iter().find(|t| t.id == tab))
             && previous.term.modes().focus_events
         {
-            previous.send(Input::Write(b"\x1b[O".to_vec()));
+            previous.send(Input::Write(PtyBytes::copy(b"\x1b[O")));
         }
         self.focus_target = next;
         if next.is_some() && self.tab().term.modes().focus_events {
             // 通常のキー入力と違い、履歴の読み取り位置や選択範囲を変えない。
-            self.tab().send(Input::Write(b"\x1b[I".to_vec()));
+            self.tab().send(Input::Write(PtyBytes::copy(b"\x1b[I")));
         }
     }
     fn reveal_tab(&mut self) {
@@ -823,34 +871,63 @@ impl App {
         self.resize(self.width, self.height);
     }
     pub fn handle_wake(&mut self) -> bool {
-        // キューを読む前に解除し、処理中に届いた出力にも次の通知を保証する。
-        self.wake_pending.swap(false, Ordering::Acquire);
-        let count = self.spaces.iter().map(|ws| ws.tabs.len()).sum::<usize>();
-        let limit = (Self::BATCH / count.saturating_sub(1).max(1)).max(1);
-        self.drain_output(limit)
+        self.drain_output(Some(Duration::from_millis(2)))
     }
-    const BATCH: usize = 32;
     pub fn sync_output(&mut self) {
         // 外部コマンドは非表示のタブも参照する。予約済みの UI 通知は消費しない。
-        self.drain_output(Self::BATCH);
+        self.drain_output(None);
     }
-    fn drain_output(&mut self, limit: usize) -> bool {
-        let foreground = self.tab_mut().update(true, Self::BATCH);
+    fn drain_output(&mut self, slice: Option<Duration>) -> bool {
+        if slice.is_some() {
+            // キューを読む前に解除し、処理中に届いた出力にも次の通知を保証する。
+            self.wake_pending.swap(false, Ordering::Acquire);
+        }
+        let foreground =
+            self.tab_mut()
+                .update(true, OutputBudget::EVENTS, &mut OutputBudget::new(slice));
         let mut repaint = foreground.repaint;
         let mut more = foreground.full_batch;
-        // アクティブな端末を先に処理し、残りの端末で一巡分の処理量を分ける。
-        for (i, ws) in self.spaces.iter_mut().enumerate() {
-            for (j, t) in ws.tabs.iter_mut().enumerate() {
-                if i == self.current && j == ws.active {
+        let count = self.spaces.iter().map(|ws| ws.tabs.len()).sum::<usize>();
+        let active = self.spaces[..self.current]
+            .iter()
+            .map(|ws| ws.tabs.len())
+            .sum::<usize>()
+            + self.workspace().active;
+        let limit = if slice.is_some() {
+            (OutputBudget::EVENTS / (count - 1).max(1)).max(1)
+        } else {
+            OutputBudget::EVENTS
+        };
+        // 背面全体の枠を使い切ったら、次の通知で未処理のタブから再開する。
+        // 前回からタブが減っている場合も、現在の順序で一巡する。
+        let start = self.background_cursor % count;
+        let mut budget = OutputBudget::new(slice);
+        'scan: for range in [start..count, 0..start] {
+            for (index, t) in self
+                .spaces
+                .iter_mut()
+                .flat_map(|ws| &mut ws.tabs)
+                .enumerate()
+                .take(range.end)
+                .skip(range.start)
+            {
+                if index == active {
                     continue;
                 }
-                let background = t.update(false, limit);
+                if budget.exhausted() {
+                    self.background_cursor = index;
+                    more = true;
+                    break 'scan;
+                }
+                let background = t.update(false, limit, &mut budget);
                 repaint |= background.repaint;
                 more |= background.full_batch;
             }
         }
         repaint |= self.refresh_git(foreground.prompt);
-        self.refresh_pinned();
+        if foreground.repaint || slice.is_none() {
+            self.refresh_pinned();
+        }
         if more {
             (self.wake)();
         }
@@ -905,15 +982,17 @@ impl App {
             }
             return;
         }
-        self.write_terminal(data.as_ref().to_vec());
+        self.write_terminal(PtyBytes::copy(data.as_ref()));
     }
-    fn write_terminal(&mut self, bytes: Vec<u8>) {
+    fn write_terminal(&mut self, bytes: PtyBytes) {
         let tab = self.tab_mut();
         tab.selected = None;
-        tab.latest();
+        let moved = tab.latest();
         tab.send(Input::Write(bytes));
         self.selection = None;
-        self.refresh_pinned();
+        if moved {
+            self.refresh_pinned();
+        }
     }
     pub fn paste(&mut self, text: &str) {
         if self.mcp_panel.is_some() {
@@ -963,15 +1042,16 @@ impl App {
         if bracketed {
             bytes.extend_from_slice(b"\x1b[201~");
         }
-        self.write_terminal(bytes);
+        self.write_terminal(PtyBytes::Owned(bytes));
     }
     pub fn arrow(&mut self, code: char) {
         let prefix = if self.tab().term.modes().app_cursor_keys {
-            'O'
+            b'O'
         } else {
-            '['
+            b'['
         };
-        self.write(format!("\x1b{prefix}{code}"));
+        debug_assert!(code.is_ascii());
+        self.write([27, prefix, code as u8]);
     }
     pub fn wheel(&mut self, sidebar: bool, lines: f64) -> bool {
         if !lines.is_finite() || lines == 0.0 {
@@ -2058,7 +2138,7 @@ pub(crate) mod tests {
         let listen = |tab: &mut Tab| {
             let (input, keys) = std::sync::mpsc::channel();
             let (_, output) = std::sync::mpsc::channel();
-            tab.shell = Some(Shell { input, output });
+            tab.shell = Some(Shell::mock(input, output));
             keys
         };
         let main = listen(a.tab_mut());
@@ -2076,7 +2156,7 @@ pub(crate) mod tests {
             let Input::Write(bytes) = keys.try_recv().unwrap() else {
                 panic!()
             };
-            assert_eq!(bytes, expected);
+            assert_eq!(bytes.as_slice(), expected);
             assert!(keys.try_recv().is_err());
         };
         report(&main, b"\x1b[O");
@@ -2099,13 +2179,13 @@ pub(crate) mod tests {
         let mut a = app();
         let (tx, output) = std::sync::mpsc::channel();
         let (input, _) = std::sync::mpsc::channel();
-        a.tab_mut().shell = Some(Shell { input, output });
+        a.tab_mut().shell = Some(Shell::mock(input, output));
         a.tab_mut()
             .term
             .feed(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07first\r\n");
         a.toggle_filter();
         a.select_tab(0);
-        tx.send(Output::Data(b"last\r\n\x1b]133;D;0\x07other".to_vec()))
+        tx.send(Output::from_bytes(b"last\r\n\x1b]133;D;0\x07other"))
             .unwrap();
         a.handle_wake();
         let f = a.workspace().tabs[1].filter.as_ref().unwrap();
@@ -2132,11 +2212,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn typing_returns_to_live_output_and_sends_cursor_keys_without_a_heap_buffer() {
+        let mut a = app();
+        let (input, keys) = std::sync::mpsc::channel();
+        let (_, output) = std::sync::mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        a.tab_mut().term.feed(&b"row\r\n".repeat(50));
+        a.scroll(false, 1);
+        assert!(!a.tab().history.rows.is_empty());
+        a.write("日本");
+        assert!(a.tab().history.rows.is_empty());
+        a.arrow('C');
+        a.tab_mut().term.feed(b"\x1b[?1h");
+        a.arrow('A');
+        for expected in ["日本", "\x1b[C", "\x1bOA"] {
+            let Input::Write(bytes) = keys.try_recv().unwrap() else {
+                panic!()
+            };
+            assert!(matches!(bytes, PtyBytes::Inline { .. }));
+            assert_eq!(bytes.as_slice(), expected.as_bytes());
+        }
+    }
+
+    #[test]
     fn paste_normalizes_newlines_once_and_never_injects_an_end_marker() {
         let mut a = app();
         let (input, keys) = std::sync::mpsc::channel();
         let (_, output) = std::sync::mpsc::channel();
-        a.tab_mut().shell = Some(Shell { input, output });
+        a.tab_mut().shell = Some(Shell::mock(input, output));
         for bracketed in [false, true] {
             if bracketed {
                 a.tab_mut().term.feed(b"\x1b[?2004h");
@@ -2147,9 +2250,12 @@ pub(crate) mod tests {
             };
             let body = "日\r本\r語\r\r[201~tail";
             if bracketed {
-                assert_eq!(bytes, format!("\x1b[200~{body}\x1b[201~").as_bytes());
+                assert_eq!(
+                    bytes.as_slice(),
+                    format!("\x1b[200~{body}\x1b[201~").as_bytes()
+                );
             } else {
-                assert_eq!(bytes, body.as_bytes());
+                assert_eq!(bytes.as_slice(), body.as_bytes());
             }
             assert!(keys.try_recv().is_err());
         }
@@ -2218,8 +2324,8 @@ pub(crate) mod tests {
         assert_eq!(a.tab().history.row_text(0), "line 8");
         let (tx, output) = std::sync::mpsc::channel();
         let (input, _) = std::sync::mpsc::channel();
-        a.tab_mut().shell = Some(Shell { input, output });
-        tx.send(Output::Data(b"line 12\r\nline 13\r\n".to_vec()))
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        tx.send(Output::from_bytes(b"line 12\r\nline 13\r\n"))
             .unwrap();
         a.handle_wake();
         assert_eq!(a.tab().history.rows.len(), 3);
@@ -2233,7 +2339,7 @@ pub(crate) mod tests {
         assert_eq!(a.tab().history.text.capacity(), 0);
         assert_ne!(a.hit(x, y), Target::Latest);
         a.scroll(false, 2);
-        tx.send(Output::Data(b"\x1b[?1049h".to_vec())).unwrap();
+        tx.send(Output::from_bytes(b"\x1b[?1049h")).unwrap();
         a.handle_wake();
         assert!(a.tab().history.rows.is_empty());
     }
@@ -2271,9 +2377,79 @@ pub(crate) mod tests {
                 && old.cell_start < new.cell_start + u32::from(new.cells)
         );
     }
+    fn connect_output(tab: &mut Tab) -> std::sync::mpsc::Sender<Output> {
+        let (tx, output) = std::sync::mpsc::channel();
+        let (input, _) = std::sync::mpsc::channel();
+        tab.shell = Some(Shell::mock(input, output));
+        tx
+    }
+
+    #[test]
+    fn heavy_output_yields_at_a_chunk_boundary_and_preserves_queued_exit() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        let other = connect_output(&mut a.spaces[1].tabs[0]);
+        for n in 0..9 {
+            let mut chunk = vec![0x7f; 16384];
+            chunk[0] = b'a' + n;
+            tx.send(Output::Data(PtyBytes::Owned(chunk))).unwrap();
+        }
+        tx.send(Output::End("done".into())).unwrap();
+        other.send(Output::from_bytes(b"other")).unwrap();
+        assert!(a.drain_output(Some(Duration::MAX)));
+        assert_eq!(a.tab().term.row_text(0), "abcdefgh");
+        assert!(a.tab().status.is_none());
+        assert_eq!(a.spaces[1].tabs[0].term.row_text(0), "other");
+        assert!(a.wake_pending.load(Ordering::Acquire));
+        assert!(a.drain_output(Some(Duration::MAX)));
+        assert_eq!(a.tab().term.row_text(0), "abcdefghi");
+        assert_eq!(a.tab().status.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn expired_slices_always_advance_foreground_and_rotate_across_workspaces() {
+        let mut a = app();
+        let left = connect_output(&mut a.spaces[0].tabs[0]);
+        let right = connect_output(&mut a.spaces[1].tabs[0]);
+        let active = connect_output(a.tab_mut());
+        for tx in [active, left, right] {
+            for c in b"abc" {
+                tx.send(Output::from_bytes(&[*c])).unwrap();
+            }
+        }
+        for (fg, left, right) in [("a", "a", ""), ("ab", "a", "a"), ("abc", "ab", "a")] {
+            assert!(a.drain_output(Some(Duration::ZERO)));
+            assert_eq!(a.tab().term.row_text(0), fg);
+            assert_eq!(a.spaces[0].tabs[0].term.row_text(0), left);
+            assert_eq!(a.spaces[1].tabs[0].term.row_text(0), right);
+            assert!(a.wake_pending.load(Ordering::Acquire));
+        }
+        // 次の候補を含むワークスペースがなくなっても残りの出力を回収する。
+        a.spaces.pop();
+        a.drain_output(Some(Duration::ZERO));
+        assert_eq!(a.spaces[0].tabs[0].term.row_text(0), "abc");
+    }
+
+    #[test]
+    fn external_reads_have_a_full_queue_per_tab_and_keep_the_ui_wake() {
+        let mut a = app();
+        for tab in a.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
+            let tx = connect_output(tab);
+            for _ in 0..32 {
+                tx.send(Output::from_bytes(b"x")).unwrap();
+            }
+        }
+        (a.wake)();
+        a.sync_output();
+        for tab in a.spaces.iter().flat_map(|ws| &ws.tabs) {
+            assert_eq!(tab.term.row_text(0), "x".repeat(32));
+        }
+        assert!(a.wake_pending.load(Ordering::Acquire));
+    }
+
     #[test]
     fn output_bursts_share_one_wake_and_finish_without_repainting_unread_tabs() {
-        use std::sync::{atomic::AtomicUsize, mpsc};
+        use std::sync::atomic::AtomicUsize;
         let count = Arc::new(AtomicUsize::new(0));
         let calls = count.clone();
         let mut a = app_with_wake(Arc::new(move || {
@@ -2281,27 +2457,21 @@ pub(crate) mod tests {
         }));
         // Git の結果通知は PTY の通知回数に含めない。
         a.changes = Tracker::new(Arc::new(|| {}));
-        let connect = |tab: &mut Tab| {
-            let (tx, output) = mpsc::channel();
-            let (input, _) = mpsc::channel();
-            tab.shell = Some(Shell { input, output });
-            tx
-        };
-        let bg = connect(&mut a.spaces[0].tabs[0]);
-        let fg = connect(a.tab_mut());
+        let bg = connect_output(&mut a.spaces[0].tabs[0]);
+        let fg = connect_output(a.tab_mut());
         for _ in 0..31 {
-            bg.send(Output::Data(vec![b'x'])).unwrap();
+            bg.send(Output::from_bytes(b"x")).unwrap();
             (a.wake)();
         }
-        fg.send(Output::Data(b"input".to_vec())).unwrap();
+        fg.send(Output::from_bytes(b"input")).unwrap();
         (a.wake)();
         assert_eq!(count.load(Ordering::Relaxed), 1);
-        assert!(a.handle_wake());
+        assert!(a.drain_output(Some(Duration::MAX)));
         assert_eq!(a.tab().term.row_text(0), "input");
         assert!(a.spaces[0].tabs[0].unread);
         assert_eq!(a.spaces[0].tabs[0].term.row_text(0), "x".repeat(16));
         assert_eq!(count.load(Ordering::Relaxed), 2);
-        assert!(!a.handle_wake());
+        assert!(!a.drain_output(Some(Duration::MAX)));
         assert_eq!(a.spaces[0].tabs[0].term.row_text(0), "x".repeat(31));
         fg.send(Output::End("Exit 0".into())).unwrap();
         (a.wake)();

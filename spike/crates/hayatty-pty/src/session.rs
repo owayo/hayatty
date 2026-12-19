@@ -77,6 +77,7 @@ pub struct SessionOptions<'a> {
     /// 1 回の読み取りに使うバッファの大きさ。
     pub read_buffer: usize,
     /// 読むスレッドから受け取り側への待ち行列に、何個までためるか。あふれる間、読むスレッドは待つ。
+    /// 出力を直接受け取る OutputSink を渡した場合は使わない。
     pub queue_chunks: usize,
     pub command_line: &'a str,
     pub cwd: Option<&'a Path>,
@@ -381,7 +382,13 @@ impl Session {
             options.flags,
             options.pipe_buffer,
         )?;
-        let (tx, events) = sync_channel(options.queue_chunks.max(1));
+        // 直接受け取る場合にキューへ送るのは、最後の Eof か Failed の 1 件だけ。
+        let slots = if sink.is_some() {
+            1
+        } else {
+            options.queue_chunks.max(1)
+        };
+        let (tx, events) = sync_channel(slots);
         let read_buffer = options.read_buffer;
         let output = ends.output;
         let output_pipe_buffers = pipe_buffer_sizes(&output);

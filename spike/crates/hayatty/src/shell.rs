@@ -8,13 +8,60 @@ use std::{
 };
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+// 1 キーの入力やエコーはキューの要素に直接収める。
+// 貼り付けや端末の応答で既に確保した Vec はそのまま渡す。
+const INLINE: usize = 15;
+pub enum PtyBytes {
+    Inline { len: u8, bytes: [u8; INLINE] },
+    Owned(Vec<u8>),
+}
+impl PtyBytes {
+    pub fn copy(data: &[u8]) -> Self {
+        if data.len() > INLINE {
+            return Self::Owned(data.to_vec());
+        }
+        let mut bytes = [0; INLINE];
+        bytes[..data.len()].copy_from_slice(data);
+        Self::Inline {
+            len: data.len() as u8,
+            bytes,
+        }
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => &bytes[..*len as usize],
+            Self::Owned(data) => data,
+        }
+    }
+}
+
 pub enum Input {
-    Write(Vec<u8>),
+    Write(PtyBytes),
     Resize(u16, u16),
+    #[cfg(windows)]
+    Close,
 }
 pub enum Output {
-    Data(Vec<u8>),
+    Data(PtyBytes),
     End(String),
+}
+impl Output {
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self::Data(PtyBytes::copy(bytes))
+    }
+}
+
+#[test]
+fn small_packets_fit_the_existing_queues_and_preserve_arbitrary_bytes() {
+    assert!(size_of::<Input>() <= 24);
+    assert!(size_of::<Output>() <= 32);
+    let data: Vec<u8> = (0..=255).rev().collect();
+    for n in 0..=data.len() {
+        let bytes = PtyBytes::copy(&data[..n]);
+        assert_eq!(bytes.as_slice(), &data[..n]);
+        assert_eq!(matches!(bytes, PtyBytes::Inline { .. }), n <= 15);
+    }
 }
 
 #[derive(Clone)]
@@ -132,38 +179,127 @@ impl Sink {
 }
 
 pub struct Shell {
-    pub input: Sender<Input>,
+    input: Sender<Input>,
+    #[cfg(windows)]
+    ready: Option<InputEvent>,
     pub output: Receiver<Output>,
 }
 impl Shell {
+    #[cfg(test)]
+    pub fn mock(input: Sender<Input>, output: Receiver<Output>) -> Self {
+        Self {
+            input,
+            output,
+            #[cfg(windows)]
+            ready: None,
+        }
+    }
+
+    pub fn send(&self, command: Input) -> io::Result<()> {
+        self.input
+            .send(command)
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        #[cfg(windows)]
+        if let Some(ready) = &self.ready {
+            ready.signal()?;
+        }
+        Ok(())
+    }
+
     pub fn open(launch: Launch, cols: u16, rows: u16, wake: Wake) -> Self {
         let (input, commands) = mpsc::channel();
         let (tx, output) = mpsc::sync_channel(32);
         let sink = Sink { output: tx, wake };
+        #[cfg(windows)]
+        let event = InputEvent::new();
+        #[cfg(windows)]
+        let ready = event.as_ref().ok().cloned();
         std::thread::spawn(move || {
-            if let Err(err) = run(launch, cols, rows, commands, sink.clone()) {
+            #[cfg(windows)]
+            let result = event
+                .and_then(|event| run_conpty(launch, cols, rows, commands, sink.clone(), event));
+            #[cfg(target_os = "macos")]
+            let result = run_pty(launch, cols, rows, commands, sink.clone());
+            if let Err(err) = result {
                 sink.send(Output::End(err.to_string()));
             }
         });
-        Self { input, output }
+        Self {
+            input,
+            output,
+            #[cfg(windows)]
+            ready,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Shell {
+    fn drop(&mut self) {
+        // タブを閉じたときも、子プロセスと入力を待っているスレッドを起こす。
+        if self.ready.is_some() {
+            let _ = self.send(Input::Close);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct InputEvent(Arc<hayatty_pty::OwnedHandle>);
+
+#[cfg(windows)]
+impl InputEvent {
+    fn new() -> io::Result<Self> {
+        use std::ptr::null;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        // SAFETY: 名前なしで継承しない自動リセットイベント。所有権を一度だけ移す。
+        let event =
+            unsafe { hayatty_pty::OwnedHandle::from_raw(CreateEventW(null(), 0, 0, null())) };
+        Ok(Self(Arc::new(event.ok_or_else(io::Error::last_os_error)?)))
+    }
+
+    fn signal(&self) -> io::Result<()> {
+        use windows_sys::Win32::System::Threading::SetEvent;
+        // SAFETY: 呼び出し中は Arc がイベントを保持する。
+        if unsafe { SetEvent(self.0.as_raw()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn wait_for_input(&self, child: &hayatty_pty::OwnedHandle) -> io::Result<bool> {
+        use windows_sys::Win32::{
+            Foundation::{WAIT_FAILED, WAIT_OBJECT_0},
+            System::Threading::{INFINITE, WaitForMultipleObjects},
+        };
+        // 同時に通知されたら、終了した子プロセスに入力を書き込まないよう終了を優先する。
+        let handles = [child.as_raw(), self.0.as_raw()];
+        // SAFETY: 子プロセスとイベントを借用し、どちらも待ち終わるまで閉じない。
+        match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) } {
+            WAIT_OBJECT_0 => Ok(false),
+            n if n == WAIT_OBJECT_0 + 1 => Ok(true),
+            WAIT_FAILED => Err(io::Error::last_os_error()),
+            _ => Err(io::Error::other("Unexpected process wait result")),
+        }
     }
 }
 
 #[cfg(windows)]
 impl hayatty_pty::OutputSink for Sink {
     fn data(&mut self, _: i64, bytes: &[u8]) {
-        self.send(Output::Data(bytes.to_vec()));
+        self.send(Output::from_bytes(bytes));
     }
     fn end(self: Box<Self>, _: i64) {}
 }
 
 #[cfg(windows)]
-fn run(
+fn run_conpty(
     launch: Launch,
     cols: u16,
     rows: u16,
     commands: Receiver<Input>,
     sink: Sink,
+    ready: InputEvent,
 ) -> io::Result<()> {
     use hayatty_pty::{Backend, EnvPlan, Session, SessionOptions, command_line};
     use std::time::Duration;
@@ -190,28 +326,28 @@ fn run(
     options.cols = cols;
     options.rows = rows;
     let session = Session::start_with_sink(&options, Some(Box::new(sink.clone())))?;
-    loop {
-        match commands.recv_timeout(Duration::from_millis(250)) {
-            Ok(Input::Write(bytes)) => session.write(&bytes)?,
-            Ok(Input::Resize(w, h)) => session.resize(w, h)?,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Some(code) = session.child().wait(0)? {
-                    // Closing ConPTY drains the reader before publishing the exit code.
-                    let result = session.finish(Duration::from_secs(1))?;
-                    sink.send(Output::End(
-                        result.read_error.unwrap_or_else(|| format!("Exit {code}")),
-                    ));
-                    break;
-                }
+    while ready.wait_for_input(session.child().handle())? {
+        // 自動リセットイベントでは複数の送信が一つの通知にまとまる。
+        for input in commands.try_iter() {
+            match input {
+                Input::Write(bytes) => session.write(bytes.as_slice())?,
+                Input::Resize(w, h) => session.resize(w, h)?,
+                Input::Close => return Ok(()),
             }
         }
     }
+    // Closing ConPTY drains the reader before publishing the exit code.
+    let result = session.finish(Duration::from_secs(1))?;
+    let status = result.read_error.unwrap_or_else(|| match result.exit_code {
+        Some(code) => format!("Exit {code}"),
+        None => "Exited".into(),
+    });
+    sink.send(Output::End(status));
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn run(
+fn run_pty(
     launch: Launch,
     cols: u16,
     rows: u16,
@@ -285,7 +421,7 @@ fn run(
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if !sink.send(Output::Data(buf[..n].to_vec())) {
+                    if !sink.send(Output::from_bytes(&buf[..n])) {
                         break;
                     }
                 }
@@ -298,7 +434,7 @@ fn run(
     while let Ok(input) = commands.recv() {
         match input {
             Input::Write(bytes) => {
-                if master.write_all(&bytes).is_err() {
+                if master.write_all(bytes.as_slice()).is_err() {
                     break;
                 }
             }
@@ -322,6 +458,41 @@ fn run(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn input_event_merges_writes_wakes_on_close_and_prefers_child_exit() {
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::WaitForSingleObject,
+        };
+
+        let ready = InputEvent::new().unwrap();
+        let (input, commands) = mpsc::channel();
+        let (_, output) = mpsc::channel();
+        let shell = Shell {
+            input,
+            output,
+            ready: Some(ready.clone()),
+        };
+        // SAFETY: ready がハンドルを所有している。テストでは通知を待たずに判定する。
+        let poll = || unsafe { WaitForSingleObject(ready.0.as_raw(), 0) };
+        assert_eq!(poll(), WAIT_TIMEOUT);
+        shell.send(Input::Resize(80, 25)).unwrap();
+        shell.send(Input::Write(PtyBytes::copy(b"x"))).unwrap();
+        assert_eq!(poll(), WAIT_OBJECT_0);
+        assert_eq!(poll(), WAIT_TIMEOUT);
+        assert!(matches!(commands.try_recv(), Ok(Input::Resize(80, 25))));
+        assert!(matches!(commands.try_recv(), Ok(Input::Write(_))));
+        drop(shell);
+        assert_eq!(poll(), WAIT_OBJECT_0);
+        assert!(matches!(commands.try_recv(), Ok(Input::Close)));
+
+        let exited = InputEvent::new().unwrap();
+        exited.signal().unwrap();
+        ready.signal().unwrap();
+        assert!(!ready.wait_for_input(&exited.0).unwrap());
+        assert!(ready.wait_for_input(&exited.0).unwrap());
+    }
 
     #[test]
     fn powershell_accepts_predictions_by_step_or_in_full() {
@@ -371,7 +542,7 @@ mod tests {
         let wait_for = |needle: &str| {
             let mut raw = Vec::new();
             while let Ok(Output::Data(bytes)) = rx.recv_timeout(Duration::from_secs(5)) {
-                raw.extend(bytes);
+                raw.extend_from_slice(bytes.as_slice());
                 let text = String::from_utf8_lossy(&raw);
                 if text.contains("NO_PREDICTIONS") {
                     return false;
@@ -426,12 +597,11 @@ mod tests {
         let mut raw = Vec::new();
         let mut sent = false;
         while let Ok(Output::Data(bytes)) = shell.output.recv_timeout(Duration::from_secs(8)) {
-            raw.extend(bytes);
+            raw.extend_from_slice(bytes.as_slice());
             let text = String::from_utf8_lossy(&raw);
             if !sent && (text.contains("133;B") || text.contains("> ")) {
                 shell
-                    .input
-                    .send(Input::Write(b"echo hello123\r".to_vec()))
+                    .send(Input::Write(PtyBytes::copy(b"echo hello123\r")))
                     .unwrap();
                 sent = true;
             }
@@ -472,7 +642,7 @@ mod tests {
         let shell = Shell::open(launch, 120, 26, Arc::new(|| {}));
         let mut term = hayatty_vt::Terminal::new(120, 26, Default::default());
         while let Ok(Output::Data(bytes)) = shell.output.recv_timeout(Duration::from_secs(10)) {
-            term.feed(&bytes);
+            term.feed(bytes.as_slice());
             if term.shell_directory().1 != 0 {
                 break;
             }
@@ -516,7 +686,7 @@ mod tests {
         let mut raw = Vec::new();
         let result = loop {
             match shell.output.recv_timeout(Duration::from_secs(10)).unwrap() {
-                Output::Data(bytes) => raw.extend(bytes),
+                Output::Data(bytes) => raw.extend_from_slice(bytes.as_slice()),
                 Output::End(status) => break status,
             }
         };
