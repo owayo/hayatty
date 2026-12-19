@@ -177,8 +177,11 @@ fn edit(change: impl FnOnce(&mut DocumentMut)) -> io::Result<()> {
     fs::write(&temp, doc.to_string())?;
     fs::rename(temp, dir.join("config.toml"))
 }
-pub fn load_theme() -> Appearance {
-    let doc = config().unwrap_or_default();
+/// 起動や設定画面の表示ごとに一度だけ読み、その操作が終わったら破棄する。
+pub fn snapshot() -> DocumentMut {
+    config().unwrap_or_default()
+}
+pub fn load_theme(doc: &DocumentMut) -> Appearance {
     let text = |k: &str| doc.get(k).and_then(Item::as_str).unwrap_or("");
     Appearance::decode(&format!(
         "{} {} {} {}",
@@ -192,6 +195,9 @@ pub fn save_theme(theme: Appearance) -> io::Result<()> {
     edit(|doc| write_theme(doc, theme))
 }
 pub fn read(key: Setting) -> bool {
+    read_from(&snapshot(), key)
+}
+pub fn read_from(doc: &DocumentMut, key: Setting) -> bool {
     #[cfg(windows)]
     if key == Setting::Batch {
         return crate::associations::enabled();
@@ -201,7 +207,7 @@ pub fn read(key: Setting) -> bool {
         return crate::associations::folder_menu_enabled();
     }
     key_name(key)
-        .and_then(|name| config().ok()?.get(name)?.as_bool())
+        .and_then(|name| doc.get(name)?.as_bool())
         .unwrap_or_else(|| initial(key))
 }
 pub fn save(key: Setting, on: bool) -> io::Result<()> {
@@ -353,8 +359,8 @@ impl Fonts {
         Self::from_config(&DocumentMut::new())
     }
 
-    pub fn load() -> Self {
-        let mut fonts = Self::from_config(&config().unwrap_or_default());
+    pub fn load(doc: &DocumentMut) -> Self {
+        let mut fonts = Self::from_config(doc);
         // 他の OS で保存した名前も設定ファイルに残し、この起動時だけ既定に戻す。
         for name in [&mut fonts.japanese, &mut fonts.latin] {
             if name

@@ -25,7 +25,12 @@ use objc2_foundation::{
     NSCharacterSet, NSData, NSDictionary, NSNotification, NSNumber, NSObject, NSObjectProtocol,
     NSPoint, NSRange, NSRect, NSScriptCommand, NSSet, NSSize, NSString, ns_string,
 };
-use std::{cell::RefCell, process::ExitCode, sync::Arc};
+use std::{
+    cell::{OnceCell, RefCell},
+    process::ExitCode,
+    rc::Rc,
+    sync::Arc,
+};
 
 define_class!(
     #[unsafe(super(NSScriptCommand))]
@@ -155,14 +160,42 @@ pub fn fonts(target: FontTarget) -> Vec<String> {
         .map(|i| fonts.objectAtIndex(i).to_string())
         .collect()
 }
-struct AppKitSurface<'a> {
-    settings: &'a crate::preferences::Fonts,
+type Attributes = Retained<NSDictionary<NSString, AnyObject>>;
+
+struct FontSet {
+    names: [String; 3],
+    sizes: [i32; 2],
     fonts: [Retained<NSFont>; 8],
     japanese: Option<[Retained<NSFont>; 2]>,
     terminal_offsets: [f64; 4],
+    measures: [OnceCell<Attributes>; 8],
 }
-impl<'a> AppKitSurface<'a> {
-    fn new(ui: &'a crate::preferences::Fonts) -> Self {
+
+impl FontSet {
+    // 画面ごとに書体やベースラインを求め直さず、設定が変わったら一式を置き換える。
+    fn current(ui: &crate::preferences::Fonts) -> Rc<Self> {
+        thread_local! {
+            static CURRENT: RefCell<Option<Rc<FontSet>>> = const { RefCell::new(None) };
+        }
+        let names = [
+            ui.family.as_str(),
+            ui.name(FontTarget::Latin),
+            ui.name(FontTarget::Japanese),
+        ];
+        let sizes = [ui.size, ui.terminal_size];
+        CURRENT.with(|slot| {
+            if let Some(set) = slot.borrow().as_ref()
+                && set.sizes == sizes
+                && set.names == names
+            {
+                return set.clone();
+            }
+            let next = Rc::new(Self::new(ui, names.map(str::to_owned), sizes));
+            slot.replace(Some(next.clone()));
+            next
+        })
+    }
+    fn new(ui: &crate::preferences::Fonts, names: [String; 3], sizes: [i32; 2]) -> Self {
         let name = &ui.family;
         let size = ui.size as f64;
         let make = |name: &str, size| {
@@ -192,7 +225,9 @@ impl<'a> AppKitSurface<'a> {
         });
         let [normal, bold] = latin;
         Self {
-            settings: ui,
+            names,
+            sizes,
+            measures: Default::default(),
             japanese,
             terminal_offsets,
             fonts: [
@@ -205,6 +240,23 @@ impl<'a> AppKitSurface<'a> {
                 normal,
                 bold,
             ],
+        }
+    }
+}
+struct AppKitSurface<'a> {
+    settings: &'a crate::preferences::Fonts,
+    set: Rc<FontSet>,
+    // 描画中にだけ保持し、出力の色数に比例して増やさない。
+    last_attributes: Option<(usize, u32, Attributes)>,
+    ascii: [OnceCell<Retained<NSString>>; 95],
+}
+impl<'a> AppKitSurface<'a> {
+    fn new(settings: &'a crate::preferences::Fonts) -> Self {
+        Self {
+            settings,
+            set: FontSet::current(settings),
+            last_attributes: None,
+            ascii: std::array::from_fn(|_| OnceCell::new()),
         }
     }
 }
@@ -246,16 +298,16 @@ impl Canvas for AppKitSurface<'_> {
     }
     fn text_width(&self, font: Font, text: &str) -> i32 {
         // SAFETY: NSFontAttributeName is paired with an NSFont, as in text().
-        unsafe {
-            let attrs = NSDictionary::<NSString, AnyObject>::from_slices(
+        let attrs = self.set.measures[font as usize].get_or_init(|| unsafe {
+            NSDictionary::<NSString, AnyObject>::from_slices(
                 &[NSFontAttributeName],
-                &[&self.fonts[font as usize]],
-            );
-            NSString::from_str(text)
-                .sizeWithAttributes(Some(&attrs))
-                .width
-                .ceil() as i32
-        }
+                &[&self.set.fonts[font as usize]],
+            )
+        });
+        // SAFETY: measures contains only the NSFont dictionary created above.
+        unsafe { NSString::from_str(text).sizeWithAttributes(Some(attrs)) }
+            .width
+            .ceil() as i32
     }
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, col: u32) {
         rgb(col).setFill();
@@ -267,21 +319,22 @@ impl Canvas for AppKitSurface<'_> {
         .fill();
     }
     fn text(&mut self, x: i32, y: i32, font: Font, col: u32, text: &str) {
-        let ink = rgb(col);
-        let mut face = &self.fonts[font as usize];
+        let mut index = font as usize;
+        let mut face = &self.set.fonts[index];
         let mut top = f64::from(y + 1);
         if matches!(font, Font::Mono | Font::Bold)
             && let Some(ch) = text.chars().next()
         {
             let mut slot = font as usize - Font::Mono as usize;
-            if let Some(japanese) = &self.japanese
+            if let Some(japanese) = &self.set.japanese
                 && (0x2e80..0x1f000).contains(&(ch as u32))
                 && !crate::symbol_fonts::private_use(ch)
             {
                 face = &japanese[slot];
+                index = self.set.fonts.len() + slot;
                 slot += 2;
             }
-            top = f64::from(y) + self.terminal_offsets[slot];
+            top = f64::from(y) + self.set.terminal_offsets[slot];
             let separator = matches!(text, "\u{e0b0}" | "\u{e0b2}");
             if let Some(symbol) = self.settings.symbols.for_char(ch, face, separator) {
                 let width =
@@ -289,7 +342,7 @@ impl Canvas for AppKitSurface<'_> {
                 return crate::symbol_fonts::draw(
                     text,
                     symbol,
-                    &ink,
+                    &rgb(col),
                     face.pointSize(),
                     rect(x, y, width, self.settings.line_height()),
                 );
@@ -305,20 +358,36 @@ impl Canvas for AppKitSurface<'_> {
                 path.lineToPoint(NSPoint::new(tip, y + height / 2.0));
                 path.lineToPoint(NSPoint::new(base, y + height));
                 path.closePath();
-                ink.setFill();
+                rgb(col).setFill();
                 path.fill();
                 return;
             }
         }
-        // SAFETY: AppKit expects the font and foreground color keys to point at these concrete classes.
-        unsafe {
-            let attrs = NSDictionary::<NSString, AnyObject>::from_slices(
-                &[NSFontAttributeName, NSForegroundColorAttributeName],
-                &[face, &ink],
-            );
-            NSString::from_str(text)
-                .drawAtPoint_withAttributes(NSPoint::new(x as f64, top), Some(&attrs));
-        }
+        let attrs = match &self.last_attributes {
+            Some((i, color, attrs)) if *i == index && *color == col => attrs,
+            _ => {
+                // SAFETY: the attribute keys are paired with NSFont and NSColor.
+                let attrs = unsafe {
+                    NSDictionary::<NSString, AnyObject>::from_slices(
+                        &[NSFontAttributeName, NSForegroundColorAttributeName],
+                        &[face, &rgb(col)],
+                    )
+                };
+                &self.last_attributes.insert((index, col, attrs)).2
+            }
+        };
+        let other;
+        let string = match text.as_bytes() {
+            [byte @ b' '..=b'~'] => {
+                self.ascii[usize::from(*byte - b' ')].get_or_init(|| NSString::from_str(text))
+            }
+            _ => {
+                other = NSString::from_str(text);
+                &other
+            }
+        };
+        // SAFETY: the retained dictionary above holds the font and color for this run.
+        unsafe { string.drawAtPoint_withAttributes(NSPoint::new(x as f64, top), Some(attrs)) };
     }
 }
 
@@ -364,8 +433,9 @@ fn open_forwarded_directory(dir: std::path::PathBuf) -> bool {
 fn wake() {
     DispatchQueue::main().exec_async(|| {
         VIEW.with(|slot| {
-            if let Some(view) = slot.borrow().as_ref() {
-                view.ivars().borrow_mut().update();
+            if let Some(view) = slot.borrow().as_ref()
+                && view.ivars().borrow_mut().handle_wake()
+            {
                 view.setNeedsDisplay(true);
             }
         });
@@ -389,6 +459,17 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn became_key(&self, _note: &NSNotification) {
             crate::window_launch::became_key();
+            if let Ok(mut app) = self.ivars().try_borrow_mut() {
+                app.set_focused(true);
+                self.setNeedsDisplay(true);
+            }
+        }
+        #[unsafe(method(windowDidResignKey:))]
+        fn resigned_key(&self, _note: &NSNotification) {
+            if let Ok(mut app) = self.ivars().try_borrow_mut() {
+                app.set_focused(false);
+                self.setNeedsDisplay(true);
+            }
         }
         #[unsafe(method(windowShouldClose:))]
         fn should_close(&self,_window:&NSWindow)->bool{
@@ -461,8 +542,14 @@ define_class!(
             let mut app=self.ivars().borrow_mut();
             let side=self.coords(event).0<app.left();
             let dy=event.scrollingDeltaY();
-            if dy!=0.0{app.scroll(side,dy.signum() as i32*if event.hasPreciseScrollingDeltas(){1}else{3});}
-            self.setNeedsDisplay(true);
+            let lines = if event.hasPreciseScrollingDeltas() {
+                dy / f64::from(if side { ITEM } else { app.font.line_height() })
+            } else {
+                dy * if side { 1.0 } else { 3.0 }
+            };
+            if app.wheel(side, lines) {
+                self.setNeedsDisplay(true);
+            }
         }
         #[unsafe(method(keyDown:))]
         fn key(&self,event:&NSEvent){
@@ -720,6 +807,14 @@ impl View {
             });
         } else if ctrl && event.keyCode() == 48 {
             a.cycle(shift);
+        } else if shift
+            && !ctrl
+            && !option
+            && matches!(event.keyCode(), 116 | 121)
+            && !a.tab().term.alternate_screen()
+        {
+            let page = a.size().1 as i32;
+            a.scroll(false, if event.keyCode() == 116 { page } else { -page });
         } else if ctrl && let Some(i) = key.parse::<usize>().ok().filter(|i| (1..=9).contains(i)) {
             a.select_tab(i - 1);
         } else {

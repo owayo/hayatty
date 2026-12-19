@@ -94,6 +94,10 @@ Drag to select terminal text. Releasing the mouse copies the selection by defaul
 
 In PowerShell and zsh, right-click a command or its output, or use **⋮** on the right. Copy the command, output, both, prompt or working directory.
 
+When the prompt scrolls above the window during long output, **出力をコピー** (Copy output), **フィルタ** (Filter) and **⋮** stay at the top. These controls act on the entire command output visible at the top of the terminal, even when you scroll back to an earlier command. Narrow windows use shorter labels (**出力** and **絞込**). Open **⋮** for actions that do not fit.
+
+New output leaves your reading position in the history intact. Use `Shift+Page Up` and `Shift+Page Down` to move by page and **最新へ** at the bottom to jump to the latest output.
+
 By default, copying a command with or without its output adds the last prompt symbol (`>`, `$`, `%` or `#`) once before the command. For example, `PS C:\work> git status` becomes `> git status`. If the symbol is unclear, Hayatty uses `>` for PowerShell and `$` for Unix shells. Turn off **コマンドのコピー時にプロンプト記号を付ける** in Settings to copy commands for execution. Copying output or a text selection preserves the original text.
 
 The bottom bar acts on the selected or latest block. Type in Filter (フィルタ) to keep matching lines. **Aa** toggles case sensitivity and 除外 excludes matches. Use 結果をコピー to copy all matching lines and Esc to restore the terminal. Shell integration leaves your startup files intact.

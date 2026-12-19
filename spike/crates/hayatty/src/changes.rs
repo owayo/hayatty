@@ -158,11 +158,12 @@ impl Tracker {
             value: None,
         }
     }
-    pub fn switch(&mut self, path: &Path, diff: bool, refresh: bool) {
+    pub fn switch(&mut self, path: &Path, diff: bool, refresh: bool) -> bool {
         let changed = self
             .current
             .as_ref()
             .is_none_or(|r| r.path != path || r.diff != diff);
+        let mut repaint = changed && self.value.is_some();
         if changed || refresh {
             if changed {
                 self.value = None;
@@ -175,10 +176,12 @@ impl Tracker {
             self.current = Some(request);
         }
         for (request, value) in self.rx.try_iter() {
-            if Some(&request) == self.current.as_ref() {
+            if Some(&request) == self.current.as_ref() && self.value != value {
                 self.value = value;
+                repaint = true;
             }
         }
+        repaint
     }
 }
 #[cfg(test)]

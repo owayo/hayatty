@@ -9,6 +9,30 @@ mod common;
 use common::Rng;
 use hayatty_vt::{HistoryConfig, Terminal, TextPos};
 
+#[test]
+fn copy_decompresses_each_block_once_even_without_a_cache() {
+    let cfg = HistoryConfig {
+        block_bytes: 512,
+        keep_raw: 0,
+        cache_blocks: 0,
+        ..HistoryConfig::default()
+    };
+    let mut t = Terminal::new(12, 4, cfg);
+    let lines: Vec<_> = (0..200)
+        .map(|i| format!("行{i} e\u{301} 日本語の折り返し"))
+        .collect();
+    t.feed(lines.join("\r\n").as_bytes());
+    let before = *t.history().stats();
+    assert!(before.compressed_blocks > 1);
+    let text = t.extract_text(TextPos { line: 0, cell: 2 }, TextPos { line: 199, cell: 5 });
+    let expected = lines.join("\n");
+    assert_eq!(text, &expected["行".len()..expected.rfind(" e").unwrap()]);
+    assert_eq!(
+        t.history().stats().unpacked - before.unpacked,
+        before.compressed_blocks
+    );
+}
+
 /// 論理行の全体を取り出す。
 fn whole_line(t: &mut Terminal, line: u64) -> String {
     t.extract_text(

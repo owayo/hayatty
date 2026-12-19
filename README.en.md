@@ -29,7 +29,7 @@ Hayatty combines **hayate** (疾風, a swift wind) with **tty**, a term for a te
 ## Features
 
 - **Workspaces** group tabs by project. Give each workspace a name and an emoji.
-- **Copy and filter** commands and output. Copying a wrapped line preserves the original text.
+- **Copy and filter** commands and output. The controls stay at the top while you scroll through long output. Copying a wrapped line preserves the original text.
 - **Git status** shows the active tab’s repository and branch at the bottom and the number of added and deleted lines at the top.
 
 ## Requirements

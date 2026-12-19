@@ -1677,6 +1677,34 @@ impl History {
         }
     }
 
+    /// 範囲をブロック単位で借りる。展開キャッシュが無効でも各ブロックを一度だけ読む。
+    pub(crate) fn for_each_line(
+        &mut self,
+        range: std::ops::Range<u64>,
+        mut visit: impl FnMut(LineView<'_>),
+    ) {
+        let mut id = range.start.max(self.first_id());
+        while id < range.end {
+            let fetched;
+            let (block, start) = match self.locate(id) {
+                Some(Loc::Active(index)) => (&self.active, index),
+                Some(Loc::Slot(slot, index)) => {
+                    let Some(data) = self.fetch(slot) else { break };
+                    fetched = data;
+                    (fetched.as_ref(), index)
+                }
+                None => break,
+            };
+            for i in start..block.lines.len() {
+                visit(block.line(i));
+                id += 1;
+                if id == range.end {
+                    return;
+                }
+            }
+        }
+    }
+
     /// 論理行の文字列を写して返す。
     pub fn line_text(&mut self, id: u64) -> Option<String> {
         self.with_line(id, |l| l.text.to_string())

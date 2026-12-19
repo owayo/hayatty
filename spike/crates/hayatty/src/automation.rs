@@ -31,7 +31,7 @@ fn launch(path: Option<String>) -> Result<Launch, &'static str> {
 }
 
 pub fn execute(app: &mut App, event: &[u8; 4], args: Arguments) -> Result<Reply, &'static str> {
-    app.update();
+    app.sync_output();
     let ws = match args.workspace {
         None => app.current,
         Some(id) => app
@@ -75,8 +75,9 @@ pub fn execute(app: &mut App, event: &[u8; 4], args: Arguments) -> Result<Reply,
         }
         b"SelT" => {
             args.tab.ok_or("タブの ID を指定してください。")?;
+            // 指定したワークスペースの直前のタブにはフォーカスを移さない。
+            app.spaces[ws].active = tab;
             app.select(ws);
-            app.select_tab(tab);
             Ok(Reply::Id(app.tab().id))
         }
         b"Exec" => {

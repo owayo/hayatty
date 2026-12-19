@@ -182,16 +182,30 @@ impl Drop for EmojiRenderer {
         }
     }
 }
+
+#[derive(Default)]
+struct RenderResources {
+    emoji: EmojiRenderer,
+    fonts: Option<GdiFonts>,
+}
+struct GdiFonts {
+    dpi: f32,
+    sizes: [i32; 2],
+    names: [String; 3],
+    fonts: [HFONT; 10],
+    symbol: Option<HFONT>,
+    terminal_metrics: [Option<FontMetrics>; 4],
+}
+
 struct Surface<'a> {
     drew_emoji: bool,
     emoji_renderer: &'a mut EmojiRenderer,
     dc: HDC,
     dpi: f32,
-    fonts: [HFONT; 10],
-    symbol: Option<HFONT>,
+    fonts: &'a mut [HFONT; 10],
+    symbol: &'a mut Option<HFONT>,
     cell: (i32, i32),
-    // 英数・和文の標準と太字。描画中に使った書体だけ基準位置を求める。
-    terminal_metrics: [Option<FontMetrics>; 4],
+    terminal_metrics: &'a mut [Option<FontMetrics>; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -340,10 +354,41 @@ impl<'a> Surface<'a> {
         dc: HDC,
         dpi: f32,
         ui: &crate::preferences::Fonts,
-        emoji_renderer: &'a mut EmojiRenderer,
+        resources: &'a mut RenderResources,
     ) -> Self {
-        let name = &ui.family;
-        let size = ui.size;
+        let names = [
+            ui.family.as_str(),
+            ui.name(FontTarget::Latin),
+            ui.name(FontTarget::Japanese),
+        ];
+        let sizes = [ui.size, ui.terminal_size];
+        // 前の描画の DC は既に復元されている。倍率や設定が変わったら一組ごと差し替える。
+        if resources
+            .fonts
+            .as_ref()
+            .is_some_and(|set| set.dpi != dpi || set.sizes != sizes || set.names != names)
+        {
+            resources.fonts = None;
+        }
+        let set = resources
+            .fonts
+            .get_or_insert_with(|| GdiFonts::new(dpi, names, sizes));
+        Self {
+            dc,
+            dpi,
+            emoji_renderer: &mut resources.emoji,
+            drew_emoji: false,
+            symbol: &mut set.symbol,
+            cell: (ui.cell_width(), ui.line_height()),
+            terminal_metrics: &mut set.terminal_metrics,
+            fonts: &mut set.fonts,
+        }
+    }
+}
+impl GdiFonts {
+    fn new(dpi: f32, names: [&str; 3], sizes: [i32; 2]) -> Self {
+        let [name, terminal, japanese] = names;
+        let [size, terminal_size] = sizes;
         let make_font = |size: i32, weight, name: &str, quality| unsafe {
             CreateFontW(
                 -(size as f32 * dpi).round() as i32,
@@ -369,15 +414,11 @@ impl<'a> Surface<'a> {
         } else {
             name
         };
-        let terminal = ui.name(FontTarget::Latin);
-        let japanese = ui.name(FontTarget::Japanese);
         Self {
-            dc,
             dpi,
-            emoji_renderer,
-            drew_emoji: false,
+            sizes,
+            names: names.map(str::to_owned),
             symbol: None,
-            cell: (ui.cell_width(), ui.line_height()),
             terminal_metrics: [None; 4],
             fonts: [
                 font(size, 400, name),
@@ -386,10 +427,10 @@ impl<'a> Surface<'a> {
                 make_font(size, 400, status_face, CLEARTYPE_NATURAL_QUALITY),
                 font(20, 400, "Segoe UI Emoji"),
                 font(17, 400, "Consolas"),
-                font(ui.terminal_size, 400, terminal),
-                font(ui.terminal_size, 700, terminal),
-                font(ui.terminal_size, 400, japanese),
-                font(ui.terminal_size, 700, japanese),
+                font(terminal_size, 400, terminal),
+                font(terminal_size, 700, terminal),
+                font(terminal_size, 400, japanese),
+                font(terminal_size, 700, japanese),
             ],
         }
     }
@@ -400,6 +441,11 @@ impl Drop for Surface<'_> {
         if !self.drew_emoji && self.emoji_renderer.0.get().is_some() {
             *self.emoji_renderer = EmojiRenderer::default();
         }
+    }
+}
+impl Drop for GdiFonts {
+    fn drop(&mut self) {
+        // 描画のたびに RestoreDC した後でのみ解放する。
         for f in self.fonts.into_iter().chain(self.symbol) {
             unsafe {
                 DeleteObject(f);
@@ -714,7 +760,7 @@ impl Canvas for Surface<'_> {
 
 struct State {
     app: App,
-    emoji_renderer: EmojiRenderer,
+    resources: RenderResources,
     surrogate: Option<u16>,
 }
 thread_local! {static STATE:RefCell<Option<State>>=const{RefCell::new(None)};}
@@ -726,7 +772,7 @@ fn state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     state(|s| f(&mut s.app))
 }
-fn paint(hwnd: HWND, app: &App, emoji_renderer: &mut EmojiRenderer) {
+fn paint(hwnd: HWND, app: &App, resources: &mut RenderResources) {
     // SAFETY: paired DC and bitmap lifetimes. The old objects are restored before disposal.
     unsafe {
         let mut ps = PAINTSTRUCT::default();
@@ -738,7 +784,7 @@ fn paint(hwnd: HWND, app: &App, emoji_renderer: &mut EmojiRenderer) {
         let old = SelectObject(dc, bitmap);
         let saved = SaveDC(dc);
         SetBkMode(dc, TRANSPARENT as i32);
-        let mut canvas = Surface::new(dc, scale(hwnd), &app.font, emoji_renderer);
+        let mut canvas = Surface::new(dc, scale(hwnd), &app.font, resources);
         paint::draw(app, &mut canvas);
         RestoreDC(dc, saved);
         BitBlt(dst, 0, 0, bounds.right, bounds.bottom, dc, 0, 0, SRCCOPY);
@@ -972,7 +1018,7 @@ fn key(hwnd: HWND, k: u16) -> bool {
             VK_W if ctrl && shift => return Some(a.close(a.workspace().active)),
             VK_TAB if ctrl => a.cycle(shift),
             VK_1..=VK_9 if ctrl && alt => a.select((k - VK_1) as usize),
-            VK_PRIOR | VK_NEXT if shift => a.scroll(
+            VK_PRIOR | VK_NEXT if shift && !a.tab().term.alternate_screen() => a.scroll(
                 false,
                 a.size().1 as i32 * if k == VK_PRIOR { 1 } else { -1 },
             ),
@@ -1195,7 +1241,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             WM_ERASEBKGND => return 1,
             WM_PAINT => {
-                if state(|s| paint(hwnd, &s.app, &mut s.emoji_renderer)).is_some() {
+                if state(|s| paint(hwnd, &s.app, &mut s.resources)).is_some() {
                     return 0;
                 }
                 return DefWindowProcW(hwnd, msg, w, l);
@@ -1294,19 +1340,23 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 };
                 ScreenToClient(hwnd, &mut pt);
                 let delta = (w >> 16) as i16 as i32;
-                with_app(|a| {
-                    a.scroll(
-                        (pt.x as f32) < a.left() as f32 * scale(hwnd),
-                        delta.signum() * 3,
+                if with_app(|a| {
+                    let side = (pt.x as f32) < a.left() as f32 * scale(hwnd);
+                    a.wheel(
+                        side,
+                        f64::from(delta) * if side { 1.0 } else { 3.0 } / 120.0,
                     )
-                });
+                }) != Some(true)
+                {
+                    return 0;
+                }
             }
             WM_IME_STARTCOMPOSITION => {
                 ime(hwnd);
                 return DefWindowProcW(hwnd, msg, w, l);
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
-                with_app(|a| a.focused = msg == WM_SETFOCUS);
+                with_app(|a| a.set_focused(msg == WM_SETFOCUS));
             }
             WM_CHAR => {
                 state(|s| {
@@ -1324,7 +1374,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 });
             }
             DATA => {
-                with_app(App::update);
+                match with_app(App::handle_wake) {
+                    Some(false) => return 0,
+                    Some(true) => {}
+                    None => {
+                        // ネストしたウィンドウ処理で、予約済みの通知を失わない。
+                        PostMessageW(hwnd, DATA, 0, 0);
+                        return 0;
+                    }
+                }
             }
             _ => return DefWindowProcW(hwnd, msg, w, l),
         }
@@ -1422,7 +1480,7 @@ pub fn run(launch: Launch) -> ExitCode {
             *s.borrow_mut() = Some(State {
                 app,
                 surrogate: None,
-                emoji_renderer: EmojiRenderer::default(),
+                resources: RenderResources::default(),
             })
         });
         ShowWindow(hwnd, SW_SHOW);
@@ -1548,7 +1606,7 @@ mod tests {
             assert!(!bits.is_null());
             let old = SelectObject(dc, bitmap);
             SetBkMode(dc, TRANSPARENT as i32);
-            let mut renderer = EmojiRenderer::default();
+            let mut renderer = RenderResources::default();
             for size in [10, 13, 14, 19, 24] {
                 fonts.terminal_size = size;
                 for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
@@ -1610,7 +1668,7 @@ mod tests {
                 for force_consolas in [false, true] {
                     let saved = SaveDC(dc);
                     SetBkMode(dc, TRANSPARENT as i32);
-                    let mut renderer = EmojiRenderer::default();
+                    let mut renderer = RenderResources::default();
                     let mut c = Surface::new(dc, scale, &fonts, &mut renderer);
                     if force_consolas {
                         let f = &mut c.fonts[Font::Mono as usize];
@@ -1663,6 +1721,31 @@ mod tests {
     }
 
     #[test]
+    fn window_fonts_survive_a_frame_and_reset_on_scale_or_setting_changes() {
+        let mut fonts = crate::preferences::Fonts::defaults();
+        let mut renderer = RenderResources::default();
+        // 書体の取得だけを試し、描画や DC への選択は行わない。
+        let mut frame = |dpi, ui: &crate::preferences::Fonts| {
+            let surface = Surface::new(null_mut(), dpi, ui, &mut renderer);
+            assert!(surface.fonts.iter().all(|f| !f.is_null()));
+            let reused = surface.terminal_metrics[0].is_some();
+            surface.terminal_metrics[0] = Some(FontMetrics {
+                center_y_twice: 10,
+                advance: 6,
+            });
+            reused
+        };
+        assert!(!frame(1.0, &fonts));
+        assert!(frame(1.0, &fonts));
+        assert!(!frame(1.25, &fonts));
+        assert!(frame(1.25, &fonts));
+        fonts.terminal_size += 1;
+        assert!(!frame(1.25, &fonts));
+        fonts.family = "Consolas".into();
+        assert!(!frame(1.25, &fonts));
+    }
+
+    #[test]
     fn picker_draws_offscreen_and_releases_the_renderer_when_hidden() {
         let _graphics = GdiPlus::start().unwrap();
         let app = App::empty(640, 400, Arc::new(|| {}));
@@ -1673,7 +1756,7 @@ mod tests {
             let dc = CreateCompatibleDC(display);
             let bitmap = CreateCompatibleBitmap(display, 640, 400);
             let old = SelectObject(dc, bitmap);
-            let mut renderer = EmojiRenderer::default();
+            let mut renderer = RenderResources::default();
             {
                 let saved = SaveDC(dc);
                 SetBkMode(dc, TRANSPARENT as i32);
@@ -1681,9 +1764,9 @@ mod tests {
                 picker.draw(&mut c, app.colors(), 640, 400, None, "");
                 RestoreDC(dc, saved);
             }
-            assert!(renderer.0.get().is_some());
+            assert!(renderer.emoji.0.get().is_some());
             drop(Surface::new(dc, 1.0, &app.font, &mut renderer));
-            assert!(renderer.0.get().is_none());
+            assert!(renderer.emoji.0.get().is_none());
             SelectObject(dc, old);
             DeleteObject(bitmap);
             DeleteDC(dc);
@@ -1701,7 +1784,7 @@ mod tests {
             let bitmap = CreateCompatibleBitmap(display, 80, 80);
             let old = SelectObject(dc, bitmap);
             for scale in [1.0, 1.25, 2.0] {
-                let mut renderer = EmojiRenderer::default();
+                let mut renderer = RenderResources::default();
                 let mut c = Surface::new(dc, scale, &app.font, &mut renderer);
                 c.rect(0, 0, 36, 36, 0, 0x101010);
                 c.emoji(4, 4, 0xffffff, 0x303030, "🚀");
@@ -1736,7 +1819,7 @@ mod tests {
             let bitmap = CreateCompatibleBitmap(display, 96, 96);
             let old = SelectObject(dc, bitmap);
             for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0] {
-                let mut renderer = EmojiRenderer::default();
+                let mut renderer = RenderResources::default();
                 let mut c = Surface::new(dc, scale, &app.font, &mut renderer);
                 for ui in &crate::theme::THEMES {
                     let size = UiIcon::App.size();
@@ -1766,7 +1849,7 @@ mod tests {
             let bitmap = CreateCompatibleBitmap(display, 280, 140);
             let old = SelectObject(dc, bitmap);
             for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
-                let mut renderer = EmojiRenderer::default();
+                let mut renderer = RenderResources::default();
                 let mut c = Surface::new(dc, scale, &app.font, &mut renderer);
                 for ui in &crate::theme::THEMES {
                     for frame in [ui.accent, ui.muted, ui.border] {
@@ -1847,7 +1930,7 @@ mod tests {
             let bitmap = CreateCompatibleBitmap(display, 1280, 80);
             let old = SelectObject(dc, bitmap);
             SetBkMode(dc, TRANSPARENT as i32);
-            let mut renderer = EmojiRenderer::default();
+            let mut renderer = RenderResources::default();
             for family in ["BIZ UDゴシック", "Yu Gothic UI", "Meiryo"] {
                 if !installed(family) {
                     continue;
@@ -1895,7 +1978,7 @@ mod tests {
             let old = SelectObject(dc, bitmap);
             for scale in [1.0, 1.25, 1.5, 2.0] {
                 let saved = SaveDC(dc);
-                let mut renderer = EmojiRenderer::default();
+                let mut renderer = RenderResources::default();
                 let mut c = Surface::new(dc, scale, &app.font, &mut renderer);
                 app.maximized = false;
                 paint::titlebar(&app, &mut c);

@@ -1955,18 +1955,53 @@ impl Terminal {
     /// 履歴と画面にまたがる範囲も、同じ規則で取り出す。
     pub fn extract_text(&mut self, start: TextPos, end: TextPos) -> String {
         let mut out = String::new();
-        let first = self.hist.first_id();
-        let last = self.end_line_id();
-        let mut id = start.line.max(first);
-        while id <= end.line && id < last {
+        let first = start.line.max(self.hist.first_id());
+        let screen = self.first_screen_line_id();
+        let mut append = |id: u64, text: &str, ascii: bool, continued: bool| {
+            if id > first && !continued {
+                out.push('\n');
+            }
             let from = if id == start.line { start.cell } else { 0 };
             let to = if id == end.line { end.cell } else { u32::MAX };
-            if let Some(text) = self.logical_line_text(id) {
-                let ascii = text.is_ascii();
-                out.push_str(wrap::slice_by_cells(&text, ascii, from, to));
+            if from == 0 && to == u32::MAX {
+                out.push_str(text);
+            } else {
+                out.push_str(wrap::slice_by_cells(text, ascii, from, to));
             }
-            if id < end.line && id + 1 < last && !self.line_continues_previous(id + 1) {
-                out.push('\n');
+        };
+        // 画面へ続く行は下でつなげてからセル範囲を切り出す。
+        self.hist
+            .for_each_line(first..screen.min(end.line.saturating_add(1)), |line| {
+                append(
+                    line.id,
+                    line.text,
+                    line.is_ascii(),
+                    line.continues_previous(),
+                );
+            });
+        if end.line < screen || end.line < first {
+            return out;
+        }
+        let mut id = screen;
+        let mut line = String::new();
+        if first <= screen && !self.alt_active && self.hist.open_line_id().is_some() {
+            self.hist.with_line(screen, |l| line.push_str(l.text));
+        }
+        for row in 0..self.rows {
+            let p = self.phys(row);
+            if id >= first {
+                self.append_row_text(p, &mut line);
+            }
+            if self.meta[p].is_wrapped() && row + 1 < self.rows {
+                continue;
+            }
+            if id >= first {
+                let continued = id == screen && id > first && self.line_continues_previous(id);
+                append(id, &line, line.is_ascii(), continued);
+                line.clear();
+            }
+            if id == end.line {
+                break;
             }
             id += 1;
         }

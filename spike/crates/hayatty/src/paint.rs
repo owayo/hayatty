@@ -439,13 +439,15 @@ fn terminal(app: &App, c: &mut impl Canvas) {
     let (w, left) = (app.width, app.left());
     let tab = app.tab();
     let t = &tab.term;
-    let (_, rows) = app.size();
+    let rows = t.rows();
     let x0 = left + PAD;
     let selection = app.range();
+    let mut previous = None;
     for row in 0..rows {
         let y = TOP + row as i32 * app.font.line_height();
         let mut row_bg = ui.base;
-        if let Some(b) = app.block_at(row) {
+        let block = app.block_at(row);
+        if let Some(b) = block {
             let selected = Some(b.prompt) == tab.selected;
             let ink = if b.status.is_some_and(|s| s != 0) {
                 ui.negative
@@ -466,9 +468,7 @@ fn terminal(app: &App, c: &mut impl Canvas) {
                 );
             }
             c.rect(left + 6, y, 2, app.font.line_height(), 1, ink);
-            if matches!(app.hover,Target::More(r) if r==row)
-                || (row == 0 || app.block_at(row - 1).is_none_or(|p| p.prompt != b.prompt))
-            {
+            if matches!(app.hover,Target::More(r) if r==row) || previous != Some(b.prompt) {
                 for d in [-4, 0, 4] {
                     c.rect(
                         w - 12,
@@ -481,52 +481,14 @@ fn terminal(app: &App, c: &mut impl Canvas) {
                 }
             }
         }
+        previous = block.map(|b| b.prompt);
         let selected =
             |col| selection.is_some_and(|(start, end)| (row, col) >= start && (row, col) < end);
-        if row < tab.history.rows.len() {
-            let mut col = 0;
-            for ch in tab.history.row_text(row).chars() {
-                let n = hayatty_vt::width::char_width(ch) as usize;
-                let x = x0 + col as i32 * app.font.cell_width();
-                if selected(col) {
-                    c.rect(
-                        x,
-                        y,
-                        n as i32 * app.font.cell_width(),
-                        app.font.line_height(),
-                        0,
-                        ui.selection,
-                    );
-                }
-                let bg = if selected(col) { ui.selection } else { row_bg };
-                terminal_text(
-                    app,
-                    c,
-                    x,
-                    y,
-                    Font::Mono,
-                    (ui.fg, bg),
-                    ch.encode_utf8(&mut [0; 4]),
-                );
-                col += n;
-            }
-            continue;
-        }
-        let r = row - tab.history.rows.len();
-        for (col, cell) in t.row_cells(r).iter().copied().enumerate() {
-            if cell.0 == 0 && !selected(col) {
-                continue;
-            }
-            if cell.kind() == WidthKind::WideRight {
-                continue;
-            }
-            let x = x0 + col as i32 * app.font.cell_width();
-            let width = if cell.kind() == WidthKind::WideLeft {
-                app.font.cell_width() * 2
-            } else {
-                app.font.cell_width()
-            };
-            let s = t.style_of(cell);
+        let cw = app.font.cell_width();
+        let lh = app.font.line_height();
+        let mut paint_cell = |col: usize, cells: usize, s: hayatty_vt::Style, text: &str| {
+            let x = x0 + col as i32 * cw;
+            let width = cells as i32 * cw;
             let (mut fg, mut bg) = (color(s.fg, ui.fg), color(s.bg, ui.base));
             if s.attrs & attr::REVERSE != 0 {
                 std::mem::swap(&mut fg, &mut bg);
@@ -535,36 +497,82 @@ fn terminal(app: &App, c: &mut impl Canvas) {
                 bg = ui.selection;
             }
             if bg != ui.base {
-                c.rect(x, y, width, app.font.line_height(), 0, bg);
+                c.rect(x, y, width, lh, 0, bg);
             } else {
                 bg = row_bg;
             }
             if s.attrs & attr::HIDDEN != 0 {
-                continue;
+                return;
             }
             if s.attrs & attr::DIM != 0 {
                 fg = crate::theme::mix(fg, bg, 50);
             }
-            let font = if s.attrs & attr::BOLD != 0 {
-                Font::Bold
-            } else {
-                Font::Mono
-            };
-            if cell.is_cluster() {
-                terminal_text(app, c, x, y, font, (fg, bg), &t.cell_text(r, col));
-            } else if cell.codepoint() != 0 {
-                let ch = char::from_u32(cell.codepoint()).unwrap_or(char::REPLACEMENT_CHARACTER);
-                terminal_text(app, c, x, y, font, (fg, bg), ch.encode_utf8(&mut [0; 4]));
+            if !matches!(text, "" | " ") {
+                let font = if s.attrs & attr::BOLD != 0 {
+                    Font::Bold
+                } else {
+                    Font::Mono
+                };
+                terminal_text(app, c, x, y, font, (fg, bg), text);
             }
             if s.attrs & attr::UNDERLINE != 0 {
-                c.rect(x, y + app.font.line_height() - 3, width, 1, 0, fg);
+                c.rect(x, y + lh - 3, width, 1, 0, color(s.ul, fg));
             }
             if s.attrs & attr::STRIKE != 0 {
-                c.rect(x, y + app.font.line_height() / 2, width, 1, 0, fg);
+                c.rect(x, y + lh / 2, width, 1, 0, fg);
+            }
+        };
+        if row < tab.history.rows.len() {
+            let mut col = 0;
+            let text = tab.history.row_text(row);
+            let mut chars = text.char_indices().peekable();
+            for span in tab.history.row_spans(row) {
+                let end = col + usize::from(span.cells);
+                while col < end {
+                    let Some((start, ch)) = chars.next() else {
+                        break;
+                    };
+                    let cells = usize::from(hayatty_vt::width::char_width(ch));
+                    // 文字幅が 0 の結合文字は直前のセルと一緒に描く。
+                    while chars
+                        .next_if(|&(_, c)| hayatty_vt::width::char_width(c) == 0)
+                        .is_some()
+                    {}
+                    let stop = chars.peek().map_or(text.len(), |&(i, _)| i);
+                    paint_cell(col, cells, span.style, &text[start..stop]);
+                    col += cells;
+                }
+            }
+            continue;
+        }
+        let r = row - tab.history.rows.len();
+        let cells = t.row_cells(r);
+        let end = if selection.is_some() {
+            cells.len()
+        } else {
+            usize::from(t.row_meta(r).hw).min(cells.len())
+        };
+        for (col, cell) in cells[..end].iter().copied().enumerate() {
+            if (cell.0 == 0 && !selected(col)) || cell.kind() == WidthKind::WideRight {
+                continue;
+            }
+            let width = if cell.kind() == WidthKind::WideLeft {
+                2
+            } else {
+                1
+            };
+            let style = t.style_of(cell);
+            if cell.is_cluster() {
+                paint_cell(col, width, style, &t.cell_text(r, col));
+            } else if cell.codepoint() != 0 {
+                let ch = char::from_u32(cell.codepoint()).unwrap_or(char::REPLACEMENT_CHARACTER);
+                paint_cell(col, width, style, ch.encode_utf8(&mut [0; 4]));
+            } else {
+                paint_cell(col, width, style, "");
             }
         }
     }
-    if t.modes().cursor_visible && tab.offset == 0 && tab.shell.is_some() {
+    if t.modes().cursor_visible && tab.history.rows.is_empty() && tab.shell.is_some() {
         let (x, y) = app.cursor();
         if app.focused {
             c.rect(x, y + 1, 2, app.font.line_height() - 2, 0, ui.accent);
@@ -642,8 +650,7 @@ fn status_bar(app: &App, c: &mut impl Canvas) {
             (format!("{cols} × {rows}"), ui.muted),
             ("UTF-8".into(), ui.muted),
         ];
-        let scroll = (tab.offset > 0).then(|| (format!("↑ {}", tab.offset), ui.accent));
-        for (text, ink) in info.into_iter().chain(scroll) {
+        for (text, ink) in info {
             let width = c.text_width(Font::Status, &text);
             if right - x < reserve + width {
                 break;
@@ -653,7 +660,9 @@ fn status_bar(app: &App, c: &mut impl Canvas) {
             right -= 24;
         }
     }
-    if let Some(repo) = repo {
+    if let Some(repo) = repo
+        && right - x >= 62
+    {
         let end = right - if actions { 0 } else { 102 };
         // Two 16px icons, 6px before each name, 18px between groups.
         let available = (end - x - 62).max(0);
@@ -675,7 +684,10 @@ fn status_bar(app: &App, c: &mut impl Canvas) {
         } else {
             "直近のコマンド"
         };
-        if !app.filtering() && right - x >= c.text_width(Font::Status, label) {
+        if !app.filtering()
+            && app.block().is_some()
+            && right - x >= c.text_width(Font::Status, label)
+        {
             c.text(x, text_top, Font::Status, ui.muted, label);
         }
     } else {
@@ -727,15 +739,42 @@ pub(crate) fn titlebar(app: &App, c: &mut impl Canvas) {
         c.rect(x + 49 + d, y - 2, 4, 5, 2, ui.fg);
     }
     c.title_text(x + 73, Font::Body, app.font.size, ui.fg, "設定");
+    let mut pinned_end = PINNED_X;
+    if let Some(name) = app.pinned_name() {
+        let mut left = right;
+        for (x, width, label, target) in app.pinned_actions() {
+            left = left.min(x);
+            pinned_end = pinned_end.max(x + width);
+            let hover = app.hover == target;
+            let ink = if hover { ui.fg } else { ui.accent };
+            c.rect(x, 5, width, 30, 6, if hover { ui.line } else { ui.hover });
+            if target == Target::PinnedMenu {
+                for dy in [-5, 0, 5] {
+                    c.rect(x + width / 2 - 2, BAR / 2 + dy - 2, 4, 4, 2, ink);
+                }
+            } else {
+                let center = x + (width - c.text_width(Font::Status, label)) / 2;
+                c.title_text(center, Font::Status, app.font.size, ink, label);
+            }
+        }
+        let name = fit_label(c, name, left - PINNED_X - 24);
+        if !name.is_empty() {
+            let start = left - c.text_width(Font::Status, &name) - 14;
+            c.rect(start - 9, 13, 2, 14, 1, ui.guide);
+            c.title_text(start, Font::Status, app.font.size, ui.fg, &name);
+        }
+    }
     if let Some(stats) = app.changes.value.as_ref().and_then(|r| r.changes) {
         let a = format!("+{}", stats.added);
         let d = format!("−{}", stats.removed);
         let added_width = c.text_width(Font::Status, &a);
         let start = right - 32 - added_width - c.text_width(Font::Status, &d);
-        c.rect(start - 8, 6, right - 4 - start, 27, 6, ui.hover);
-        let y = (BAR - app.font.size - 4) / 2;
-        c.text(start, y, Font::Status, ui.positive, &a);
-        c.text(start + added_width + 10, y, Font::Status, ui.negative, &d);
+        if start - 8 > pinned_end {
+            c.rect(start - 8, 6, right - 4 - start, 27, 6, ui.hover);
+            let y = (BAR - app.font.size - 4) / 2;
+            c.text(start, y, Font::Status, ui.positive, &a);
+            c.text(start + added_width + 10, y, Font::Status, ui.negative, &d);
+        }
     }
     #[cfg(windows)]
     for (i, target) in [Target::Minimize, Target::Maximize, Target::Quit]
@@ -1153,13 +1192,7 @@ fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
         ui.muted,
         &format!("{} / {} 行    Esc で戻る", f.matched, f.total),
     );
-    for (i, line) in f
-        .rows
-        .iter()
-        .skip(f.offset)
-        .take(app.filter_rows())
-        .enumerate()
-    {
+    for (i, line) in f.visible_rows(app.filter_rows()).enumerate() {
         terminal_line(
             app,
             c,
