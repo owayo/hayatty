@@ -1,0 +1,588 @@
+use crate::theme::Appearance;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+use toml_edit::{DocumentMut, Item, value};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Setting {
+    SingleWindow,
+    MatchFolder,
+    Restore,
+    Confirm,
+    Sidebar,
+    Git,
+    Case,
+    CopyOnSelect,
+    CopyPrompt,
+    #[cfg(windows)]
+    Batch,
+    #[cfg(windows)]
+    FolderMenu,
+}
+pub const SETTINGS: &[(Setting, &str)] = &[
+    (Setting::SingleWindow, "シングルウィンドウモード"),
+    (Setting::MatchFolder, "先頭タブと同じフォルダならタブで開く"),
+    (Setting::Restore, "起動時に前回のワークスペースを復元"),
+    (Setting::Confirm, "ワークスペースを閉じる前に確認"),
+    (Setting::Sidebar, "起動時にサイドバーを表示"),
+    (Setting::Git, "タイトルバーに Git の追加・削除行数を表示"),
+    (Setting::Case, "フィルタで大文字と小文字を区別"),
+    (Setting::CopyOnSelect, "選択した文字を自動でコピー"),
+    (
+        Setting::CopyPrompt,
+        "コマンドのコピー時にプロンプト記号を付ける",
+    ),
+    #[cfg(windows)]
+    (Setting::Batch, ".bat と .cmd を Hayatty で開く"),
+    #[cfg(windows)]
+    (Setting::FolderMenu, "右クリックに「Hayatty で開く」を追加"),
+];
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum Page {
+    #[default]
+    General,
+    Appearance,
+    Fonts,
+    Controls,
+    #[cfg(windows)]
+    Windows,
+}
+pub const PAGES: &[(Page, &str)] = &[
+    (Page::General, "一般"),
+    (Page::Appearance, "外観"),
+    (Page::Fonts, "フォント"),
+    (Page::Controls, "操作"),
+    #[cfg(windows)]
+    (Page::Windows, "Windows 連携"),
+];
+impl Setting {
+    pub fn page(self) -> Page {
+        match self {
+            Self::SingleWindow | Self::MatchFolder | Self::Restore | Self::Confirm => Page::General,
+            Self::Sidebar | Self::Git => Page::Appearance,
+            Self::Case | Self::CopyOnSelect | Self::CopyPrompt => Page::Controls,
+            #[cfg(windows)]
+            Self::Batch | Self::FolderMenu => Page::Windows,
+        }
+    }
+}
+fn legacy_dir() -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let base = std::env::home_dir().map(|p| p.join("Library/Application Support"));
+    Ok(base
+        .ok_or_else(|| io::Error::other("設定フォルダがありません"))?
+        .join("Hayatty"))
+}
+
+pub fn settings_dir() -> io::Result<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::home_dir().map(|h| h.join(".config")))
+        .ok_or_else(|| io::Error::other("設定フォルダがありません"))?;
+    Ok(base.join("hayatty"))
+}
+
+fn key_name(key: Setting) -> Option<&'static str> {
+    Some(match key {
+        Setting::SingleWindow => "single-window",
+        Setting::MatchFolder => "match-first-tab-folder",
+        Setting::Restore => "restore-workspaces",
+        Setting::Confirm => "confirm-workspace-close",
+        Setting::Sidebar => "show-sidebar",
+        Setting::Git => "show-git-diff",
+        Setting::Case => "case-sensitive",
+        Setting::CopyOnSelect => "copy-on-select",
+        Setting::CopyPrompt => "copy-prompt-symbol",
+        #[cfg(windows)]
+        Setting::Batch | Setting::FolderMenu => return None,
+    })
+}
+fn initial(key: Setting) -> bool {
+    !matches!(key, Setting::Case | Setting::MatchFolder | Setting::Restore)
+}
+const COLORS: [&str; 3] = ["custom-background", "custom-foreground", "custom-accent"];
+fn write_theme(doc: &mut DocumentMut, theme: Appearance) {
+    doc["theme"] = value(theme.selected.id);
+    if let Some(custom) = theme.custom {
+        for (key, color) in COLORS.into_iter().zip(custom.components()) {
+            doc[key] = value(format!("#{color:06X}"));
+        }
+    }
+}
+const DEFAULT_UI_SIZE: i64 = 14;
+const DEFAULT_TERMINAL_SIZE: i64 = 13;
+const UI_RANGE: std::ops::RangeInclusive<i64> = 12..=18;
+const TERMINAL_RANGE: std::ops::RangeInclusive<i64> = 10..=24;
+
+fn migrate(old: &Path) -> DocumentMut {
+    let mut doc = DocumentMut::new();
+    for &(key, _) in SETTINGS {
+        if let Some(name) = key_name(key) {
+            let on = fs::read_to_string(old.join(name))
+                .ok()
+                .and_then(|s| s.trim().parse::<bool>().ok())
+                .unwrap_or_else(|| initial(key));
+            doc[name] = value(on);
+        }
+    }
+    let font = fs::read_to_string(old.join("ui-font")).unwrap_or_default();
+    let mut lines = font.lines();
+    doc["ui-font"] = value(lines.next().unwrap_or(DEFAULT_FONT));
+    doc["ui-font-size"] = value(
+        lines
+            .next()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(DEFAULT_UI_SIZE)
+            .clamp(*UI_RANGE.start(), *UI_RANGE.end()),
+    );
+    doc["terminal-font-size"] = value(DEFAULT_TERMINAL_SIZE);
+    let theme = fs::read_to_string(old.join("ui-theme")).unwrap_or_default();
+    write_theme(&mut doc, Appearance::decode(&theme));
+    doc
+}
+
+fn config() -> io::Result<DocumentMut> {
+    let dir = settings_dir()?;
+    let file = dir.join("config.toml");
+    match fs::read_to_string(&file) {
+        Ok(text) => text
+            .parse()
+            .map_err(|_| io::Error::other("config.toml の書式を確認してください。")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let doc = migrate(&legacy_dir()?);
+            if !cfg!(test) {
+                fs::create_dir_all(dir)?;
+                use std::io::Write;
+                match fs::File::create_new(file) {
+                    Ok(mut file) => file.write_all(doc.to_string().as_bytes())?,
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return config(),
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(doc)
+        }
+        Err(e) => Err(e),
+    }
+}
+fn edit(change: impl FnOnce(&mut DocumentMut)) -> io::Result<()> {
+    let mut doc = config()?;
+    change(&mut doc);
+    let dir = settings_dir()?;
+    let temp = dir.join(format!("config.{}.tmp", std::process::id()));
+    fs::write(&temp, doc.to_string())?;
+    fs::rename(temp, dir.join("config.toml"))
+}
+pub fn load_theme() -> Appearance {
+    let doc = config().unwrap_or_default();
+    let text = |k: &str| doc.get(k).and_then(Item::as_str).unwrap_or("");
+    Appearance::decode(&format!(
+        "{} {} {} {}",
+        text("theme"),
+        text(COLORS[0]),
+        text(COLORS[1]),
+        text(COLORS[2])
+    ))
+}
+pub fn save_theme(theme: Appearance) -> io::Result<()> {
+    edit(|doc| write_theme(doc, theme))
+}
+pub fn read(key: Setting) -> bool {
+    #[cfg(windows)]
+    if key == Setting::Batch {
+        return crate::associations::enabled();
+    }
+    #[cfg(windows)]
+    if key == Setting::FolderMenu {
+        return crate::associations::folder_menu_enabled();
+    }
+    key_name(key)
+        .and_then(|name| config().ok()?.get(name)?.as_bool())
+        .unwrap_or_else(|| initial(key))
+}
+pub fn save(key: Setting, on: bool) -> io::Result<()> {
+    #[cfg(windows)]
+    if key == Setting::FolderMenu {
+        return crate::associations::set_folder_menu(on);
+    }
+    let name = key_name(key).ok_or_else(|| io::Error::other("Windows の設定です。"))?;
+    edit(|doc| doc[name] = value(on))
+}
+pub fn confirm_close() -> bool {
+    read(Setting::Confirm)
+}
+
+pub const DEFAULT_FONT: &str = if cfg!(windows) {
+    "Yu Gothic UI"
+} else {
+    "システム標準"
+};
+pub const FONT_ROWS: usize = 7;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontTarget {
+    Ui,
+    Japanese,
+    Latin,
+}
+impl FontTarget {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Ui => "ui-font",
+            Self::Japanese => "terminal-font-japanese",
+            Self::Latin => "terminal-font-latin",
+        }
+    }
+    pub fn default_name(self) -> &'static str {
+        match self {
+            Self::Ui => DEFAULT_FONT,
+            Self::Japanese => crate::platform::terminal_faces().1,
+            Self::Latin => crate::platform::terminal_faces().0,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ui => "UI 書体",
+            Self::Japanese => "日本語",
+            Self::Latin => "英数字",
+        }
+    }
+}
+
+pub struct FontMenu {
+    pub target: FontTarget,
+    pub list: Vec<String>,
+    pub query: String,
+    pub results: Vec<usize>,
+    pub first: usize,
+    pub active: usize,
+}
+
+impl FontMenu {
+    fn new(target: FontTarget, mut list: Vec<String>, selected: &str) -> Self {
+        let default = target.default_name();
+        list.retain(|s| {
+            !s.is_empty()
+                && !s.starts_with(['@', '.'])
+                && s != default
+                && !(default == "BIZ UDGothic" && s == "BIZ UDゴシック")
+        });
+        list.sort_unstable();
+        list.dedup();
+        list.insert(0, default.into());
+        let active = list.iter().position(|f| f == selected).unwrap_or(0);
+        Self {
+            target,
+            query: String::new(),
+            results: (0..list.len()).collect(),
+            first: active.min(list.len().saturating_sub(FONT_ROWS)),
+            active,
+            list,
+        }
+    }
+    pub fn input(&mut self, text: &str) {
+        if matches!(text, "\x08" | "\x7f") {
+            self.query.pop();
+        } else {
+            self.query.extend(
+                text.chars()
+                    .filter(|c| !c.is_control())
+                    .take(64usize.saturating_sub(self.query.chars().count())),
+            );
+        }
+        let query = self.query.trim().as_bytes();
+        let matches = |s: &str| {
+            query.is_empty()
+                || s.as_bytes()
+                    .windows(query.len())
+                    .any(|w| w.eq_ignore_ascii_case(query))
+        };
+        self.results.clear();
+        self.results
+            .extend(self.list.iter().enumerate().filter_map(|(i, s)| {
+                (matches(s) || (s == "BIZ UDGothic" && matches("BIZ UDゴシック"))).then_some(i)
+            }));
+        self.first = 0;
+        self.active = 0;
+    }
+    pub fn step(&mut self, delta: isize) {
+        self.active = self
+            .active
+            .saturating_add_signed(delta)
+            .min(self.results.len().saturating_sub(1));
+        self.first = self
+            .first
+            .min(self.active)
+            .max((self.active + 1).saturating_sub(FONT_ROWS));
+    }
+}
+
+fn font_from_config(doc: &DocumentMut, target: FontTarget) -> Option<String> {
+    doc.get(target.key())
+        .and_then(Item::as_str)
+        .filter(|name| {
+            !name.trim().is_empty() && name.len() < 256 && !name.contains(char::is_control)
+        })
+        .map(str::to_owned)
+}
+
+fn reset_terminal_fonts(doc: &mut DocumentMut) {
+    doc.remove(FontTarget::Japanese.key());
+    doc.remove(FontTarget::Latin.key());
+    doc["terminal-font-size"] = value(DEFAULT_TERMINAL_SIZE);
+}
+
+pub struct Fonts {
+    #[cfg(target_os = "macos")]
+    pub symbols: crate::symbol_fonts::SymbolFonts,
+    #[cfg(target_os = "macos")]
+    measured_width: std::cell::Cell<Option<(i32, i32)>>,
+    pub family: String,
+    pub size: i32,
+    pub terminal_size: i32,
+    japanese: Option<String>,
+    latin: Option<String>,
+    pub menu: Option<Box<FontMenu>>,
+}
+impl Fonts {
+    #[cfg(test)]
+    pub fn defaults() -> Self {
+        Self::from_config(&DocumentMut::new())
+    }
+
+    pub fn load() -> Self {
+        let mut fonts = Self::from_config(&config().unwrap_or_default());
+        // 他の OS で保存した名前も設定ファイルに残し、この起動時だけ既定に戻す。
+        for name in [&mut fonts.japanese, &mut fonts.latin] {
+            if name
+                .as_deref()
+                .is_some_and(|s| !crate::platform::installed(s))
+            {
+                *name = None;
+            }
+        }
+        fonts
+    }
+    fn from_config(doc: &DocumentMut) -> Self {
+        let family = font_from_config(doc, FontTarget::Ui).unwrap_or_else(|| DEFAULT_FONT.into());
+        let size = doc
+            .get("ui-font-size")
+            .and_then(Item::as_integer)
+            .unwrap_or(DEFAULT_UI_SIZE)
+            .clamp(*UI_RANGE.start(), *UI_RANGE.end()) as i32;
+        let terminal_size =
+            doc.get("terminal-font-size")
+                .and_then(Item::as_integer)
+                .unwrap_or(DEFAULT_TERMINAL_SIZE)
+                .clamp(*TERMINAL_RANGE.start(), *TERMINAL_RANGE.end()) as i32;
+        Self {
+            #[cfg(target_os = "macos")]
+            symbols: crate::symbol_fonts::SymbolFonts::from_config(doc),
+            #[cfg(target_os = "macos")]
+            measured_width: std::cell::Cell::new(None),
+            family,
+            size,
+            terminal_size,
+            japanese: font_from_config(doc, FontTarget::Japanese),
+            latin: font_from_config(doc, FontTarget::Latin),
+            menu: None,
+        }
+    }
+    pub fn cell_width(&self) -> i32 {
+        let default = (self.terminal_size * 3 + 2) / 5;
+        #[cfg(target_os = "macos")]
+        {
+            if let Some((size, width)) = self.measured_width.get()
+                && size == self.terminal_size
+            {
+                return width;
+            }
+            let width = crate::platform::terminal_cell_width(
+                self.name(FontTarget::Latin),
+                self.terminal_size,
+            )
+            .unwrap_or(default);
+            self.measured_width.set(Some((self.terminal_size, width)));
+            width
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            default
+        }
+    }
+    pub fn line_height(&self) -> i32 {
+        // 全角を正方形にし、点字の 2 列 × 4 行も縦横を同じ間隔にする。
+        self.cell_width() * 2
+    }
+    pub fn change_terminal_size(&mut self, delta: i32) -> io::Result<()> {
+        let size = i64::from(self.terminal_size + delta)
+            .clamp(*TERMINAL_RANGE.start(), *TERMINAL_RANGE.end());
+        edit(|doc| doc["terminal-font-size"] = value(size))?;
+        self.terminal_size = size as i32;
+        Ok(())
+    }
+    pub fn name(&self, target: FontTarget) -> &str {
+        match target {
+            FontTarget::Ui => &self.family,
+            FontTarget::Japanese => self
+                .japanese
+                .as_deref()
+                .unwrap_or_else(|| target.default_name()),
+            FontTarget::Latin => self
+                .latin
+                .as_deref()
+                .unwrap_or_else(|| target.default_name()),
+        }
+    }
+    pub fn open(&mut self, target: FontTarget) {
+        self.menu = Some(Box::new(FontMenu::new(
+            target,
+            crate::platform::fonts(target),
+            self.name(target),
+        )));
+    }
+    pub fn choose(&mut self, index: usize) -> io::Result<()> {
+        let Some(menu) = self.menu.take() else {
+            return Ok(());
+        };
+        let Some(family) = menu.list.get(index) else {
+            return Ok(());
+        };
+        let target = menu.target;
+        edit(|doc| {
+            if index == 0 {
+                doc.remove(target.key());
+            } else {
+                doc[target.key()] = value(family);
+            }
+        })?;
+        match target {
+            FontTarget::Ui => self.family.clone_from(family),
+            FontTarget::Japanese => self.japanese = (index != 0).then(|| family.clone()),
+            FontTarget::Latin => {
+                self.latin = (index != 0).then(|| family.clone());
+                #[cfg(target_os = "macos")]
+                self.measured_width.set(None);
+            }
+        }
+        Ok(())
+    }
+    pub fn reset_terminal(&mut self) -> io::Result<()> {
+        edit(reset_terminal_fonts)?;
+        self.japanese = None;
+        self.latin = None;
+        self.terminal_size = DEFAULT_TERMINAL_SIZE as i32;
+        #[cfg(target_os = "macos")]
+        self.measured_width.set(None);
+        Ok(())
+    }
+    pub fn change_ui_size(&mut self, delta: i32) -> io::Result<()> {
+        let size = i64::from(self.size + delta).clamp(*UI_RANGE.start(), *UI_RANGE.end());
+        edit(|doc| doc["ui-font-size"] = value(size))?;
+        self.size = size as i32;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_fonts_and_reset_leave_ui_and_other_preferences_alone() {
+        let mut doc: DocumentMut = r#"
+ui-font = "Custom UI"
+ui-font-size = 17
+terminal-font-japanese = "Japanese"
+terminal-font-latin = "Latin"
+terminal-font-size = 21
+theme = "blue"
+"#
+        .parse()
+        .unwrap();
+        let fonts = Fonts::from_config(&doc);
+        assert_eq!(fonts.name(FontTarget::Japanese), "Japanese");
+        assert_eq!(fonts.name(FontTarget::Latin), "Latin");
+        reset_terminal_fonts(&mut doc);
+        let fonts = Fonts::from_config(&doc);
+        assert_eq!((fonts.size, fonts.terminal_size), (17, 13));
+        assert_eq!(fonts.name(FontTarget::Ui), "Custom UI");
+        assert_eq!(doc["theme"].as_str(), Some("blue"));
+        for target in [FontTarget::Japanese, FontTarget::Latin] {
+            assert!(!doc.contains_key(target.key()));
+            assert_eq!(fonts.name(target), target.default_name());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let expected = if crate::platform::installed("FiraCode-Regular") {
+                "FiraCode-Regular"
+            } else {
+                "Menlo"
+            };
+            assert_eq!(Fonts::defaults().name(FontTarget::Latin), expected);
+            assert_eq!(fonts.name(FontTarget::Latin), expected);
+        }
+    }
+
+    #[test]
+    fn font_search_preserves_indices_and_handles_japanese_and_empty_results() {
+        let names = ["@Vertical", "Test Mono", "書体Ａ", "Test Mono", "書体Ｂ"];
+        let mut menu = FontMenu::new(FontTarget::Ui, names.map(String::from).into(), "書体Ａ");
+        assert_eq!(menu.list.len(), 4);
+        assert_eq!(menu.list[menu.active], "書体Ａ");
+        menu.input("mONO");
+        assert_eq!(menu.results, [1]);
+        menu.input("x");
+        menu.step(1);
+        assert!(menu.results.is_empty());
+        for _ in 0..5 {
+            menu.input("\x08");
+        }
+        menu.input("書体");
+        menu.step(1);
+        assert_eq!(menu.list[menu.results[menu.active]], "書体Ｂ");
+        menu.step(-1);
+        assert_eq!(menu.list[menu.results[menu.active]], "書体Ａ");
+    }
+
+    #[test]
+    fn font_sizes_have_independent_defaults_and_limits() {
+        let sizes = |s: &str| {
+            let fonts = Fonts::from_config(&s.parse().unwrap());
+            (fonts.size, fonts.terminal_size)
+        };
+        assert_eq!(sizes(""), (14, 13));
+        assert_eq!(sizes("ui-font-size = 16"), (16, 13));
+        assert_eq!(sizes("terminal-font-size = 19"), (14, 19));
+        assert_eq!(
+            sizes("ui-font-size = -1\nterminal-font-size = 1000"),
+            (12, 24)
+        );
+        assert_eq!(sizes("ui-font-size = 90\nterminal-font-size = 0"), (18, 10));
+    }
+
+    #[test]
+    fn migration_keeps_custom_ui_size_and_adds_terminal_default() {
+        let dir = std::env::temp_dir().join(format!("hayatty-legacy-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("ui-font");
+        fs::write(&file, "Test Font\n15").unwrap();
+        let doc = migrate(&dir);
+        assert_eq!(doc["copy-on-select"].as_bool(), Some(true));
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert_eq!(doc["ui-font"].as_str(), Some("Test Font"));
+        assert_eq!(doc["ui-font-size"].as_integer(), Some(15));
+        assert_eq!(doc["terminal-font-size"].as_integer(), Some(13));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_settings_only_include_supported_controls() {
+        assert_eq!(PAGES.len(), 4);
+        assert!(SETTINGS.iter().all(|(key, _)| key_name(*key).is_some()));
+    }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "hayatty-icons"
+description = "アプリアイコンを README、Windows、macOS 用に書き出す"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# 通常のビルドとインストールには書き出し用のライブラリを含めない。
+[[bin]]
+name = "hayatty-icons"
+required-features = ["export"]
+
+[features]
+export = ["dep:image", "dep:icns", "dep:resvg"]
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "ico"], optional = true }
+icns = { version = "0.5.0", default-features = false, features = ["pngio"], optional = true }
+resvg = { version = "0.51.0", default-features = false, optional = true }

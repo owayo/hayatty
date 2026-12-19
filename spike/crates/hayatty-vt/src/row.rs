@@ -1,0 +1,147 @@
+//! 画面の 1 行ごとに持つ情報。
+
+use crate::cell::{Cell, WidthKind};
+
+/// 行のうち、文字列として取り出すセルの数を返す。
+///
+/// 折り返して次の行へ続く行は、右端まで取る（全角文字が入り切らずに空けた 1 セルは除く）。
+/// そうでない行は、最後に書かれたセルまでを取り、右側の何も書かれていないセルは捨てる。
+/// 画面からのコピーと、履歴への移動の両方がこの関数を使うので、両者の結果は一致する。
+pub fn row_take_len(cells: &[Cell], meta: &RowMeta) -> usize {
+    let cols = cells.len();
+    if meta.is_wrapped() {
+        if cells.last().is_some_and(|c| c.kind() == WidthKind::WrapPad) {
+            cols - 1
+        } else {
+            cols
+        }
+    } else {
+        let mut n = usize::from(meta.hw).min(cols);
+        while n > 0 && cells[n - 1].is_unwritten() {
+            n -= 1;
+        }
+        n
+    }
+}
+
+/// 行の印。
+pub mod row_flag {
+    /// 自動折り返しで次の行へ続いている（ソフトラップ）。
+    ///
+    /// 折り返しを実行したときに付く。消すのは [`super::RowMeta::cut_wrap`] と、文字を書く経路が使う
+    /// [`super::RowMeta::cut_wrap_written`] だけである。
+    pub const WRAPPED: u16 = 1 << 0;
+    /// 全角文字が右端に入り切らず、最後の 1 セルを空けて折り返した。
+    ///
+    /// この印があれば、`WRAPPED` もある。右端のセルは、詰め物（`WidthKind::WrapPad`）である。
+    pub const WIDE_PAD: u16 = 1 << 1;
+    /// 前回の描画から変更があった。
+    pub const DIRTY: u16 = 1 << 2;
+    /// 全角文字を書いたことがある。上書きのときに、片割れの後始末が要る。
+    pub const HAS_WIDE: u16 = 1 << 3;
+    /// ASCII 以外の文字を書いたことがある。立っていなければ、行は ASCII だけでできている。
+    pub const NON_ASCII: u16 = 1 << 4;
+    /// 書記素クラスタの表を持っている。
+    pub const HAS_EXTRA: u16 = 1 << 5;
+
+    /// 行を消去しても残す印は無い。消去のときは全部を落とす。
+    pub const CONTENT: u16 = WRAPPED | WIDE_PAD | HAS_WIDE | NON_ASCII | HAS_EXTRA;
+}
+
+/// 行ごとの情報（6 バイト）。
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct RowMeta {
+    /// 中身のあるセルの上限。ここから右は、必ず `Cell::EMPTY` である。
+    pub hw: u16,
+    /// この行が出力されたときの画面の幅。まだ書かれていなければ 0。
+    pub out_width: u16,
+    /// `row_flag` の印。
+    pub flags: u16,
+}
+
+impl RowMeta {
+    #[inline]
+    pub fn is_wrapped(&self) -> bool {
+        self.flags & row_flag::WRAPPED != 0
+    }
+
+    #[inline]
+    pub fn has_wide_pad(&self) -> bool {
+        self.flags & row_flag::WIDE_PAD != 0
+    }
+
+    #[inline]
+    pub fn is_dirty(&self) -> bool {
+        self.flags & row_flag::DIRTY != 0
+    }
+
+    /// この行と、次の行のつながりを切る。
+    ///
+    /// 「次の行へ続く印」（`WRAPPED`）は、右端まで書いた続きが次の行にあることを表す。印は、
+    /// 折り返しを実行したときに付く。次のどちらかが起きたら、この関数で消す。印を消す所は、
+    /// ここだけである。
+    ///
+    /// - 右端のセルの中身が置き換わった。文字の上書き、行末までの消去、文字の挿入と削除、
+    ///   右端にあった全角文字の右半分が空になった場合である
+    /// - 行の並びが変わって、下の行が別の行になった。スクロール領域の中だけのスクロールと、
+    ///   行の挿入と削除で起きる
+    ///
+    /// 消した後で実際に折り返せば、印はまた付く。カーソルの移動だけでは、消さない。
+    ///
+    /// `last` は、この行の右端のセルである。全角文字が入り切らずに空けたセル（詰め物）が残って
+    /// いれば、ふつうの空のセルに戻す。詰め物は、次の行へ続く行の右端にだけ置く。
+    ///
+    /// 右端のセルを書き換えない操作（消去、文字の挿入と削除、行の並びの変更）が使う。文字を書く
+    /// 経路は、[`Self::cut_wrap_written`] を使う。
+    #[inline(always)]
+    pub(crate) fn cut_wrap(&mut self, last: &mut Cell) {
+        if self.flags & (row_flag::WRAPPED | row_flag::WIDE_PAD) != 0 {
+            self.cut_wrap_slow(last);
+        }
+    }
+
+    /// 印の付いた行は少ないので、判定だけを呼び出し元に残す。
+    #[cold]
+    #[inline(never)]
+    fn cut_wrap_slow(&mut self, last: &mut Cell) {
+        if last.kind() == WidthKind::WrapPad {
+            *last = Cell::blank(last.style());
+        }
+        self.flags &= !(row_flag::WRAPPED | row_flag::WIDE_PAD);
+    }
+
+    /// 右端のセルを書き換えた直後に、この行と次の行のつながりを切る。
+    ///
+    /// 決まりは [`Self::cut_wrap`] と同じである。違いは、右端のセルを見ないことである。呼び出し元が
+    /// 右端のセルを書き換えた後なので、そこに詰め物は残っていない。2 つの印を落とすだけで済む。
+    ///
+    /// 文字を書く経路（`print_ascii`、`print_three_byte_run`、`print_char`）のためにある。この経路に
+    /// 印の判定と関数の呼び出しを置くと、呼び出しをまたいで保つ値が増え、文字を 1 つずつ書く
+    /// ループのレジスタの割り当てまで変わる（日本語の入力で 3〜5% 遅くなった）。印を落とすのは、
+    /// 行の情報への AND 1 回で、判定も呼び出しも要らない。
+    ///
+    /// 右端のセルを書き換えていない所から呼んではいけない。詰め物が、印の無い行に残る。
+    #[inline(always)]
+    pub(crate) fn cut_wrap_written(&mut self) {
+        self.flags &= !(row_flag::WRAPPED | row_flag::WIDE_PAD);
+    }
+}
+
+/// 行ごとの追加の表。結合文字を含むセルの文字列を置く。ほとんどの行は持たない。
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct RowExtra {
+    pub clusters: Vec<String>,
+}
+
+impl RowExtra {
+    /// 1 セルに結び付ける文字列の長さの上限（バイト）。結合文字を際限なく重ねる入力への備え。
+    pub const MAX_CLUSTER_BYTES: usize = 64;
+
+    #[inline]
+    pub fn cluster(&self, index: u32) -> &str {
+        self.clusters
+            .get(index as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+}

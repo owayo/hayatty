@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  MISE_DISABLE_TOOLS: "github:owayo/depup"
+
+jobs:
+  quality:
+    name: Check and test (Apple silicon)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          minimum_release_age: 14d
+          cache: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: spike
+      - run: make setup
+      - run: make ci
+
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    steps:
+      - name: Keep LF line endings
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Provide unzip for mise on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:GITHUB_WORKSPACE\.github\mise-windows"
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          minimum_release_age: 14d
+          cache: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: spike
+          key: ${{ matrix.target }}
+      - name: Add the Rust target
+        run: rustup target add ${{ matrix.target }}
+      - name: Lint (Windows)
+        if: runner.os == 'Windows'
+        working-directory: spike
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test (Windows)
+        if: runner.os == 'Windows'
+        working-directory: spike
+        run: cargo test --locked --workspace
+      - name: Build the desktop app and verification tools
+        working-directory: spike
+        run: cargo build --release --locked --workspace --target ${{ matrix.target }}
+      - name: Install and verify the app (Windows)
+        if: runner.os == 'Windows'
+        env:
+          INSTALL_DIR: ${{ runner.temp }}/Hayatty App
+        run: .\install.bat
+      - name: Install and verify the app (Apple silicon)
+        if: runner.os == 'macOS'
+        env:
+          INSTALL_DIR: ${{ runner.temp }}/Hayatty App
+        run: ./install.sh
+      - name: Recheck and remove the installed app
+        env:
+          INSTALL_DIR: ${{ runner.temp }}/Hayatty App
+        run: make verify-install uninstall

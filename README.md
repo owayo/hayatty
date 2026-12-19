@@ -1,1 +1,82 @@
-# Hayatty
+<p align="center">
+  <img src="docs/images/app.png" width="128" alt="Hayatty">
+</p>
+
+<h1 align="center">Hayatty (疾風)</h1>
+
+<p align="center">
+  軽さと速さを追求する Windows・macOS 向けターミナル。Rust で自作した端末コアと、複数のコーディングエージェントを使い分けるワークスペースを搭載
+</p>
+
+<!-- standard:badges:start -->
+<h3 align="center">対応プラットフォーム</h3>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/macOS-000000?logo=apple&amp;logoColor=white" alt="macOS">
+  <img src="https://img.shields.io/badge/Windows-0078D6" alt="Windows">
+</p>
+
+<p align="center">
+  <a href="README.en.md">English</a> |
+  <a href="README.md">日本語</a>
+</p>
+<!-- standard:badges:end -->
+
+---
+
+Hayattyの名前は、**疾風（はやて）** と端末を表す **tty** に由来します。複数のシェルで大量のログを扱っていても、文字入力やタブの切り替えが軽快なターミナルを目指しています。
+
+## 機能
+
+- **ワークスペース**でプロジェクトごとにタブをまとめ、名前や絵文字で見分けられます。
+- **コピーとフィルタ**で、実行したコマンドや必要な出力だけを取り出せます。画面の折り返しはコピー時に改行になりません。
+- **Git の状態**をタブごとに確認できます。下部にリポジトリとブランチ、上部に追加・削除行数が表示されます。
+
+## 動作環境
+
+- Windows 11（x64）
+- macOS 14 以降（Apple Silicon 搭載 Mac）
+
+## インストール
+
+[GitHub Releases](https://github.com/owayo/hayatty/releases/latest) の **Assets** から、お使いの OS に合うインストーラーをダウンロードします。
+
+| OS | ファイル | インストールと起動 |
+|---|---|---|
+| Windows | `hayatty-windows-x64-setup.exe` | インストーラーを実行し、スタートメニューから「Hayatty」を開きます。 |
+| macOS | `hayatty-macos-arm64.pkg` | パッケージを開いて画面の案内に従い、「アプリケーション」から「Hayatty」を開きます。 |
+
+## 使い方
+
+左の「新規ワークスペース」で作業場所を作り、タブ列の「＋」でシェルを追加します。名前をダブルクリックすると、名前やワークスペースの絵文字を変更できます。絵文字は「うれしなき」「いいね」「deploy」などで検索できます。
+
+端末の文字をドラッグすると、マウスを離したときにコピーされます。PowerShell と zsh では、実行結果を右クリックしてコマンドだけ、出力だけ、またはその両方をコピーできます。
+
+PowerShell や zsh で `git st` と入力し、`git status --short` が候補に出たら、`Tab` で残りをすべて入力できます。`→` なら1回目で `git status` まで、2回目で `--short` まで入ります。実行するには `Enter` を押します。
+
+### ショートカットキー
+
+| 操作 | Windows | macOS |
+|---|---|---|
+| 補完候補をすべて受け入れる | `Tab` | `Tab` |
+| 次の単語またはパスの一区切りを受け入れる | `→` | `→` |
+| ワークスペースを追加 | `Ctrl+Shift+N` | `⌘N` |
+| 新しいウィンドウ（シングルウィンドウモードではワークスペース） | — | `⇧⌘N` |
+| ワークスペースを選択 | `Ctrl+Alt+1…9` | `⌘1…9` |
+| 前後のワークスペース | `Ctrl+Alt+[` / `Ctrl+Alt+]` | `⌃⌘[` / `⌃⌘]` |
+| ワークスペースを閉じる | `Ctrl+Shift+Alt+W` | `⇧⌘W` |
+| タブを追加、閉じる | `Ctrl+Shift+T` / `Ctrl+Shift+W` | `⌘T` / `⌘W` |
+| タブを選択 | `Ctrl+1…9` | `⌃1…9` |
+| 次、前のタブ | `Ctrl+Tab` / `Ctrl+Shift+Tab` | `⌃Tab` / `⌃⇧Tab` |
+| サイドバーを切り替え | `Ctrl+Shift+B` | `⌘B` |
+| 設定 | `Ctrl+Shift+,` | `⌘,` |
+| コピー、貼り付け | `Ctrl+Shift+C` / `Ctrl+Shift+V` | `⌘C` / `⌘V` |
+| 出力をコピー | `Ctrl+Alt+Shift+C` | `⌥⇧⌘C` |
+| 出力をフィルタ | `Alt+Shift+F` | `⌥⇧F` |
+| 前後のコマンド | `Ctrl+Shift+↑` / `Ctrl+Shift+↓` | `⌘↑` / `⌘↓` |
+
+タイトルバー左側の「設定」でテーマ、フォント、自動コピー、起動時の復元を変更できます。詳しい操作や Windows の右クリックメニュー、Mac の AppleScript については[操作ガイド](docs/usage.md)をご覧ください。
+
+## ライセンス
+
+[MIT ライセンス](LICENSE)で配布しています。アイコンと絵文字辞書の利用条件も同じファイルに記載しています。

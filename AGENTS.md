@@ -1,0 +1,13 @@
+# Hayatty
+
+- The Rust workspace under `spike/` contains the native Hayatty desktop app, custom terminal core and verification tools. Start the app with `make run` or run the headless checks with `make run ARGS=--check`.
+- Run `make help` at the repository root for development commands. Tool versions are pinned in the root `mise.toml`.
+- Run `make setup` before the first build and `make ci` before submitting changes. Windows x64 and Apple silicon are the CI targets.
+- Whenever you run depup, inventory all dependency manifests with `git ls-files --cached --others --exclude-standard`. Include each nested manifest directory in the root `.depup` using forward slashes, even for standalone samples and Cargo workspace members. Compare that inventory with the directories and files reported by `mise exec -- depup --include-pinned --dry-run --verbose`. Check manifests without dependencies separately, since depup omits them from its package summary. Run the GitHub Actions check separately at the root.
+- Use `make test-install` to exercise the installer in a temporary directory. `install.bat`, `install.sh` and `make install` install the desktop app and run its synthetic checks. Use `make verify-install` to check the installed copy. Windows uses NSIS for the default per-user installation. Set a temporary `INSTALL_DIR` for tests that should leave the Start menu and desktop alone.
+- `make installer` builds local packages. Test the manual Release workflow with `dry_run` enabled.
+- After replacing the source PNGs in `assets/icons/`, run `make icons` and commit the updated ICO, ICNS and `docs/images/app.png` together.
+- Keep terminal recordings and screen dumps outside the repository. They can contain private output. Use synthetic data for tests.
+- Keep Hayatty's memory footprint low. Avoid increasing idle memory when adding features. Load optional resources on demand, render only visible items, bound caches and release temporary data when the feature closes. Reuse system fonts and shared resources across tabs. Review allocation and lifetime changes even when measurements are out of scope.
+- Keep performance measurements separate from setup, tests and CI. Use an idle machine for comparisons.
+- Keep the default Japanese `README.md` and English `README.en.md` in sync. Record design decisions in `docs/design/12-decisions.md`.

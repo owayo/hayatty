@@ -1,0 +1,2153 @@
+//! 端末の本体。画面（固定幅のセルの配列）と履歴を持ち、パーサからの操作を受ける。
+//!
+//! 画面の行は、番号の輪で並びを持つ。スクロールでは番号を回すだけで、セルは動かさない。
+//! 行ごとに、ソフトラップの印、全角文字が入り切らなかった印、出力されたときの幅、変更の印を持つ。
+//!
+//! 画面は 2 枚ある。ふだん使う主画面と、エディタやページャが使う代替画面である。表示していない
+//! ほうの中身は [`OffScreen`] に置き、切り替えるときに入れ替える。履歴へ行を送るのは、主画面だけである。
+
+use crate::audit::{AuditRecord, Unhandled};
+use crate::bulk;
+use crate::cell::{Cell, WidthKind};
+use crate::history::{History, HistoryConfig, OpenLine};
+use crate::parser::{Parser, ParserExt};
+use crate::row::{RowExtra, RowMeta, row_flag, row_take_len};
+use crate::style::{Color, Style, StyleTable};
+use crate::width::char_width;
+use crate::wrap;
+
+/// 画面の大きさの範囲。
+pub const MIN_COLS: usize = 2;
+pub const MAX_COLS: usize = 4096;
+pub const MAX_ROWS: usize = 4096;
+
+/// スタイルの表がこの件数を超えたら、画面で使っているものだけを残して詰め直す。
+const STYLE_COMPACT_MIN: usize = 1024;
+
+/// 直近に使ったスタイルを覚えておく数。色を頻繁に切り替える出力で、表を引く回数を減らす。
+const STYLE_CACHE: usize = 32;
+
+/// スタイルから、書き込みに使う雛形と消去に使うセルを引くための覚え書き。
+#[derive(Clone, Copy)]
+struct StyleCacheEntry {
+    style: Style,
+    tmpl: u64,
+    erase: Cell,
+    valid: bool,
+}
+
+impl StyleCacheEntry {
+    const EMPTY: StyleCacheEntry = StyleCacheEntry {
+        style: Style {
+            fg: Color::DEFAULT,
+            bg: Color::DEFAULT,
+            ul: Color::DEFAULT,
+            attrs: 0,
+            link: 0,
+        },
+        tmpl: 0,
+        erase: Cell::EMPTY,
+        valid: false,
+    };
+
+    /// スタイルを置く場所を決める。
+    #[inline]
+    fn slot(style: &Style) -> usize {
+        let a = (u64::from(style.fg.0) << 32) | u64::from(style.bg.0);
+        let b =
+            (u64::from(style.ul.0) << 32) | (u64::from(style.attrs) << 16) | u64::from(style.link);
+        let h = (a ^ b.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (h >> (64 - STYLE_CACHE.trailing_zeros())) as usize
+    }
+}
+
+/// 行を消すときに「短い行」として扱うセル数。
+const SHORT_ROW: usize = 16;
+
+/// 選択やコピーで使う位置。論理行の通し番号と、行の中のセルの位置。幅を変えても指す先は変わらない。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TextPos {
+    pub line: u64,
+    pub cell: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SavedCursor {
+    row: usize,
+    col: usize,
+    pending_wrap: bool,
+    style: Style,
+}
+
+/// 表示していないほうの画面の中身。大きさは、表示しているほうと同じに保つ。
+struct OffScreen {
+    cells: Vec<Cell>,
+    meta: Vec<RowMeta>,
+    extras: Vec<Option<Box<RowExtra>>>,
+    map: Vec<u16>,
+    top: usize,
+}
+
+impl OffScreen {
+    fn blank(cols: usize, rows: usize) -> Self {
+        OffScreen {
+            cells: vec![Cell::EMPTY; cols * rows],
+            meta: vec![RowMeta::default(); rows],
+            extras: (0..rows).map(|_| None).collect(),
+            map: (0..rows as u16).collect(),
+            top: 0,
+        }
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        self.cells.capacity() * std::mem::size_of::<Cell>()
+            + self.meta.capacity() * std::mem::size_of::<RowMeta>()
+            + self.extras.capacity() * std::mem::size_of::<Option<Box<RowExtra>>>()
+            + self.map.capacity() * std::mem::size_of::<u16>()
+    }
+}
+
+/// 件数の記録。試験と計測で使う。
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Counters {
+    /// 最後まで読めた OSC の数。
+    pub osc_accepted: u64,
+    /// 長さの上限を超えて捨てた OSC の数。
+    pub osc_dropped: u64,
+    /// スタイルの表を詰め直した回数。
+    pub style_compactions: u64,
+    /// ためておける量を超えたので捨てた応答の数。
+    pub replies_dropped: u64,
+    /// ためておける件数を超えたので捨てた、シーケンスの扱いの記録の数。0 でなければ、
+    /// [`Terminal::take_audit`] で取り出した記録は、全部ではない。
+    pub audit_dropped: u64,
+}
+
+/// 入力と描画の側が見るモード。コアは、状態を持つだけである。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Modes {
+    /// カーソルを表示する（DECTCEM、`?25`）。
+    pub cursor_visible: bool,
+    /// 矢印キーを、アプリケーション用の符号で送る（DECCKM、`?1`）。
+    pub app_cursor_keys: bool,
+    /// テンキーを、アプリケーション用の符号で送る（DECKPAM と DECKPNM）。
+    pub app_keypad: bool,
+    /// 貼り付けを、前後の印で囲んで送る（`?2004`）。
+    pub bracketed_paste: bool,
+    /// フォーカスの出入りを報告する（`?1004`）。
+    pub focus_events: bool,
+    /// 同期出力の途中である（`?2026`）。描画の側は、解除されるまで表示を更新しない。
+    pub sync_output: bool,
+}
+
+impl Default for Modes {
+    fn default() -> Self {
+        Modes {
+            cursor_visible: true,
+            app_cursor_keys: false,
+            app_keypad: false,
+            bracketed_paste: false,
+            focus_events: false,
+            sync_output: false,
+        }
+    }
+}
+
+/// 応答を作るときに使う値。色とセルの大きさは、描画の側が決めて渡す。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplyConfig {
+    /// 文字、背景、カーソルの色（赤、緑、青）。
+    pub foreground: (u8, u8, u8),
+    pub background: (u8, u8, u8),
+    pub cursor: (u8, u8, u8),
+    /// 暗い配色か。
+    pub dark: bool,
+    /// セル 1 つの大きさ（ピクセル）。
+    pub cell_width_px: u16,
+    pub cell_height_px: u16,
+}
+
+impl Default for ReplyConfig {
+    fn default() -> Self {
+        ReplyConfig {
+            foreground: (0xD0, 0xD0, 0xD0),
+            background: (0x1E, 0x1E, 0x1E),
+            cursor: (0xD0, 0xD0, 0xD0),
+            dark: true,
+            cell_width_px: 8,
+            cell_height_px: 16,
+        }
+    }
+}
+
+pub struct Terminal {
+    pub(crate) cols: usize,
+    pub(crate) rows: usize,
+    /// 行 × 列のセル。行は物理的な並びで、表示の順は `map` と `top` で決まる。
+    pub(crate) cells: Vec<Cell>,
+    pub(crate) meta: Vec<RowMeta>,
+    pub(crate) extras: Vec<Option<Box<RowExtra>>>,
+    /// 番号の輪。表示上の r 行目は、物理的な `map[(top + r) % rows]` 行目にある。
+    pub(crate) map: Vec<u16>,
+    pub(crate) top: usize,
+
+    pub(crate) row: usize,
+    pub(crate) col: usize,
+    /// カーソルのある行の物理的な番号。行を動かしたら必ず更新する。
+    pub(crate) cur_phys: usize,
+    /// 右端に書いた直後で、次の文字で折り返す状態か。
+    pub(crate) pending_wrap: bool,
+    pub(crate) autowrap: bool,
+    /// LF で行頭へも戻るモード（LNM）。
+    pub(crate) newline_mode: bool,
+    /// スクロール領域（表示上の行、両端を含む）。
+    pub(crate) region_top: usize,
+    pub(crate) region_bot: usize,
+
+    pub(crate) styles: StyleTable,
+    pub(crate) cur_style: Style,
+    /// `cur_style` を変えた後、`tmpl` と `erase_cell` をまだ作り直していない。
+    pub(crate) style_dirty: bool,
+    /// いまのスタイルの番号を入れた、セルの雛形。
+    pub(crate) tmpl: u64,
+    /// 消去に使うセル。背景色だけを引き継ぐ。
+    pub(crate) erase_cell: Cell,
+    style_limit: usize,
+    style_cache: [StyleCacheEntry; STYLE_CACHE],
+    /// 主画面で保存したカーソル。代替画面のぶんは、`saved_alt` にある。
+    saved: SavedCursor,
+
+    pub(crate) parser: Parser,
+    pub(crate) hist: History,
+    hist_on: bool,
+    /// 画面の行の並びが変わった回数。描画側は、これが変わったら全体を描き直す。
+    pub(crate) scrolled: u64,
+    pub(crate) counters: Counters,
+
+    pub(crate) modes: Modes,
+    pub(crate) reply_config: ReplyConfig,
+    /// 端末への問い合わせに対する応答。解釈した順にたまる。
+    pub(crate) replies: Vec<u8>,
+    /// 実行しなかったシーケンスの件数。
+    pub(crate) unhandled: Unhandled,
+    pub(crate) commands: crate::commands::Commands,
+    /// 実行したものを含む、全部のシーケンスの記録を残すか。
+    pub(crate) audit_on: bool,
+    pub(crate) audit: Vec<AuditRecord>,
+
+    // ここから下は、この試作に後から足した状態である。文字を書く経路が触る欄の並びを変えない
+    // ように、末尾に置いてある。
+    /// 表示していないほうの画面。代替画面を初めて使うときに作る。
+    off: Option<Box<OffScreen>>,
+    /// 代替画面を表示しているか。
+    pub(crate) alt_active: bool,
+    /// 代替画面で保存したカーソル。
+    saved_alt: SavedCursor,
+    /// パーサの状態のうち、めったに使わないもの。
+    pub(crate) pext: ParserExt,
+    /// 最後に書いた文字。REP（直前の文字の繰り返し）が使う。結合文字は入らない（基底の 1 文字だけ）。
+    ///
+    /// 文字を書く経路が、連なり 1 つにつき 1 回だけ書き込む。カーソルを動かしても、画面を消しても
+    /// 変わらない。忘れるのは、端末を初期状態に戻したとき（RIS）だけである。
+    pub(crate) last_printed: Option<char>,
+}
+
+impl Terminal {
+    pub fn new(cols: usize, rows: usize, history: HistoryConfig) -> Self {
+        let cols = cols.clamp(MIN_COLS, MAX_COLS);
+        let rows = rows.clamp(1, MAX_ROWS);
+        let hist = History::new(history);
+        Terminal {
+            cols,
+            rows,
+            cells: vec![Cell::EMPTY; cols * rows],
+            meta: vec![RowMeta::default(); rows],
+            extras: (0..rows).map(|_| None).collect(),
+            map: (0..rows as u16).collect(),
+            top: 0,
+            row: 0,
+            col: 0,
+            cur_phys: 0,
+            pending_wrap: false,
+            autowrap: true,
+            newline_mode: false,
+            region_top: 0,
+            region_bot: rows - 1,
+            styles: StyleTable::new(),
+            cur_style: Style::default(),
+            style_dirty: false,
+            tmpl: 0,
+            erase_cell: Cell::EMPTY,
+            style_limit: STYLE_COMPACT_MIN,
+            style_cache: [StyleCacheEntry::EMPTY; STYLE_CACHE],
+            saved: SavedCursor::default(),
+            parser: Parser::new(),
+            hist_on: hist.enabled(),
+            hist,
+            scrolled: 0,
+            counters: Counters::default(),
+            modes: Modes::default(),
+            reply_config: ReplyConfig::default(),
+            replies: Vec::new(),
+            unhandled: Unhandled::default(),
+            commands: Default::default(),
+            audit_on: false,
+            audit: Vec::new(),
+            off: None,
+            alt_active: false,
+            saved_alt: SavedCursor::default(),
+            pext: ParserExt::new(),
+            last_printed: None,
+        }
+    }
+
+    // ----- 参照 -----
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// カーソルの位置（行、列）。
+    pub fn cursor(&self) -> (usize, usize) {
+        (self.row, self.col)
+    }
+
+    pub fn pending_wrap(&self) -> bool {
+        self.pending_wrap
+    }
+
+    pub fn history(&self) -> &History {
+        &self.hist
+    }
+
+    pub fn history_mut(&mut self) -> &mut History {
+        &mut self.hist
+    }
+
+    pub fn counters(&self) -> &Counters {
+        &self.counters
+    }
+
+    /// 入力と描画の側が見るモード。
+    pub fn modes(&self) -> &Modes {
+        &self.modes
+    }
+
+    /// いまの表示属性。次に書く文字に付く。
+    pub fn current_style(&self) -> Style {
+        self.cur_style
+    }
+
+    /// 行末で折り返すモード（DECAWM）か。
+    pub fn autowrap(&self) -> bool {
+        self.autowrap
+    }
+
+    /// 代替画面を表示しているか。
+    pub fn alternate_screen(&self) -> bool {
+        self.alt_active
+    }
+
+    /// スクロール領域（表示上の行、両端を含む）。
+    pub fn scroll_region(&self) -> (usize, usize) {
+        (self.region_top, self.region_bot)
+    }
+
+    // ----- 応答 -----
+
+    /// 応答を作るときに使う値を決める。
+    pub fn set_reply_config(&mut self, config: ReplyConfig) {
+        self.reply_config = config;
+    }
+
+    pub fn reply_config(&self) -> &ReplyConfig {
+        &self.reply_config
+    }
+
+    /// 応答がたまっているか。
+    pub fn has_replies(&self) -> bool {
+        !self.replies.is_empty()
+    }
+
+    /// たまっている応答を取り出す。呼び出し側は、これを PTY へ書く。
+    ///
+    /// 応答は、問い合わせを解釈した順に並ぶ。[`Self::feed`] を呼ぶたびに取り出すこと。
+    /// 取り出さずにためておける量には上限があり、超えたぶんは捨てる（[`Counters::replies_dropped`]）。
+    pub fn take_replies(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.replies)
+    }
+
+    // ----- 扱いの記録 -----
+
+    /// 実行しなかったシーケンスの件数。
+    pub fn unhandled(&self) -> &Unhandled {
+        &self.unhandled
+    }
+
+    /// 件数を 0 に戻す。
+    pub fn clear_unhandled(&mut self) {
+        self.unhandled.clear();
+    }
+
+    /// 実行したものを含む、全部のシーケンスの記録を残すかを決める。
+    ///
+    /// 記録は [`Self::take_audit`] で取り出す。ためておける件数には上限があるので
+    /// （[`crate::audit::MAX_AUDIT_RECORDS`]）、こまめに取り出すこと。上限を超えたぶんは捨てて、
+    /// 捨てた数を [`Counters::audit_dropped`] に数える。速さを測るときは、切っておく。
+    pub fn set_audit(&mut self, on: bool) {
+        self.audit_on = on;
+        if !on {
+            self.audit = Vec::new();
+        }
+    }
+
+    /// たまっている記録を取り出す。解釈した順に並ぶ。
+    pub fn take_audit(&mut self) -> Vec<AuditRecord> {
+        std::mem::take(&mut self.audit)
+    }
+
+    /// たまっている記録を、`out` の末尾へ移す。確保を繰り返さずに済む。
+    pub fn drain_audit_into(&mut self, out: &mut Vec<AuditRecord>) {
+        out.append(&mut self.audit);
+    }
+
+    pub fn style_count(&self) -> usize {
+        self.styles.len()
+    }
+
+    /// 画面の行の並びが変わった回数。
+    pub fn scroll_generation(&self) -> u64 {
+        self.scrolled
+    }
+
+    /// 画面（セル、行の情報、スタイルの表）のために確保しているバイト数。
+    pub fn screen_allocated_bytes(&self) -> usize {
+        self.cells.capacity() * std::mem::size_of::<Cell>()
+            + self.meta.capacity() * std::mem::size_of::<RowMeta>()
+            + self.extras.capacity() * std::mem::size_of::<Option<Box<RowExtra>>>()
+            + self.map.capacity() * std::mem::size_of::<u16>()
+            + self.styles.allocated_bytes()
+            + self.off.as_ref().map_or(0, |o| o.allocated_bytes())
+    }
+
+    #[inline]
+    fn slot(&self, row: usize) -> usize {
+        let i = self.top + row;
+        if i >= self.rows { i - self.rows } else { i }
+    }
+
+    /// 表示上の行の、物理的な番号。
+    #[inline]
+    pub(crate) fn phys(&self, row: usize) -> usize {
+        usize::from(self.map[self.slot(row)])
+    }
+
+    /// 表示上の行のセル。
+    pub fn row_cells(&self, row: usize) -> &[Cell] {
+        let p = self.phys(row);
+        &self.cells[p * self.cols..(p + 1) * self.cols]
+    }
+
+    /// 表示上の行の情報。
+    pub fn row_meta(&self, row: usize) -> RowMeta {
+        self.meta[self.phys(row)]
+    }
+
+    /// セルのスタイル。
+    pub fn style_of(&self, cell: Cell) -> Style {
+        self.styles.get(cell.style())
+    }
+
+    /// 画面のセルが番号で指す、スタイルの表。
+    pub fn styles(&self) -> &StyleTable {
+        &self.styles
+    }
+
+    /// セルの文字列。何も書かれていないセル、全角の右半分、詰め物は空文字列になる。
+    pub fn cell_text(&self, row: usize, col: usize) -> String {
+        let p = self.phys(row);
+        let c = self.cells[p * self.cols + col];
+        let mut s = String::new();
+        if c.is_cluster() {
+            if let Some(e) = &self.extras[p] {
+                s.push_str(e.cluster(c.codepoint()));
+            }
+        } else if c.codepoint() != 0 {
+            s.push(char::from_u32(c.codepoint()).unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+        s
+    }
+
+    /// 表示上の行の文字列。行末の何も書かれていないセルは含めない。
+    pub fn row_text(&self, row: usize) -> String {
+        let mut out = String::new();
+        self.append_row_text(self.phys(row), &mut out);
+        out
+    }
+
+    /// 変更の印が付いた行の一覧を返し、印を消す。
+    pub fn take_dirty_rows(&mut self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for r in 0..self.rows {
+            let p = self.phys(r);
+            if self.meta[p].is_dirty() {
+                self.meta[p].flags &= !row_flag::DIRTY;
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    // ----- スタイル -----
+
+    /// `cur_style` から、書き込みに使う雛形と消去に使うセルを作り直す。
+    #[inline(never)]
+    pub(crate) fn sync_style(&mut self) {
+        self.style_dirty = false;
+        let slot = StyleCacheEntry::slot(&self.cur_style);
+        let hit = self.style_cache[slot];
+        if hit.valid && hit.style == self.cur_style {
+            self.tmpl = hit.tmpl;
+            self.erase_cell = hit.erase;
+            return;
+        }
+        if self.styles.len() > self.style_limit {
+            self.compact_styles();
+        }
+        let id = self.styles.intern(self.cur_style);
+        self.tmpl = u64::from(id) << Cell::STYLE_SHIFT;
+        self.erase_cell = if self.cur_style.bg == Color::DEFAULT {
+            Cell::EMPTY
+        } else {
+            let bg = Style {
+                bg: self.cur_style.bg,
+                ..Style::default()
+            };
+            Cell::blank(self.styles.intern(bg))
+        };
+        self.style_cache[slot] = StyleCacheEntry {
+            style: self.cur_style,
+            tmpl: self.tmpl,
+            erase: self.erase_cell,
+            valid: true,
+        };
+    }
+
+    /// スタイルの表を、画面のセルが使っているものだけにする。
+    ///
+    /// 履歴はブロックごとに自分の表を持つので、画面の表は画面のセルだけを見ればよい。
+    /// 処理量は画面の大きさに比例する。
+    fn compact_styles(&mut self) {
+        let cols = self.cols;
+        let mut live = vec![false; self.styles.len()];
+        // 表示していないほうの画面も、同じ表を指している。
+        let mark = |cells: &[Cell], meta: &[RowMeta], live: &mut [bool]| {
+            for (p, m) in meta.iter().enumerate() {
+                let hw = usize::from(m.hw);
+                for c in &cells[p * cols..p * cols + hw] {
+                    live[c.style() as usize] = true;
+                }
+            }
+        };
+        mark(&self.cells, &self.meta, &mut live);
+        if let Some(off) = &self.off {
+            mark(&off.cells, &off.meta, &mut live);
+        }
+        let remap = self.styles.compact(&live);
+        let apply = |cells: &mut [Cell], meta: &[RowMeta]| {
+            for (p, m) in meta.iter().enumerate() {
+                let hw = usize::from(m.hw);
+                for c in &mut cells[p * cols..p * cols + hw] {
+                    let old = c.style();
+                    if old != 0 {
+                        *c = c.with_style(remap[old as usize]);
+                    }
+                }
+            }
+        };
+        apply(&mut self.cells, &self.meta);
+        if let Some(off) = &mut self.off {
+            apply(&mut off.cells, &off.meta);
+        }
+        self.hist.invalidate_style_ids();
+        // 番号を振り直したので、番号を覚えているものは全部捨てる。
+        self.style_cache = [StyleCacheEntry::EMPTY; STYLE_CACHE];
+        self.style_limit = (self.styles.len() * 2).max(STYLE_COMPACT_MIN);
+        self.counters.style_compactions += 1;
+    }
+
+    // ----- 文字の書き込み -----
+
+    /// 表示できる ASCII の連なりを、まとめて画面へ書く。
+    ///
+    /// 出力のほとんどが通る。呼び出し元（`feed`）がどれだけ大きくなっても、必ずその中に展開させる。
+    /// 展開されるかどうかをコンパイラに任せると、関係のない所を変えただけで、速さが数 % 変わる。
+    #[inline(always)]
+    pub(crate) fn print_ascii(&mut self, mut s: &[u8]) {
+        // REP のために、最後に書く文字を覚える。連なりの最後の 1 バイトだけで足りる。
+        // 書き込みは、連なり 1 つにつき 1 回である。
+        if let Some(&last) = s.last() {
+            self.last_printed = Some(char::from(last));
+        }
+        if self.style_dirty {
+            self.sync_style();
+        }
+        let cols = self.cols;
+        let tmpl = self.tmpl;
+        while !s.is_empty() {
+            if self.pending_wrap {
+                self.wrap_to_next_row();
+            }
+            let col = self.col;
+            let n = s.len().min(cols - col);
+            let end = col + n;
+            let phys = self.cur_phys;
+            let base = phys * cols;
+            let meta = &mut self.meta[phys];
+            if meta.flags & row_flag::HAS_WIDE != 0 {
+                fix_wide(&mut self.cells[base..base + cols], meta, col, end);
+            }
+            bulk::write_ascii(&mut self.cells[base + col..base + end], &s[..n], tmpl);
+            meta.hw = meta.hw.max(end as u16);
+            meta.out_width = cols as u16;
+            meta.flags |= row_flag::DIRTY;
+            s = &s[n..];
+            if end == cols {
+                // 右端のセルを書いた。この行から次の行へ続いていたなら、そのつながりは切れる。
+                // このまま続けて書けば、折り返すときに印がまた付く。右端のセルは、いま書いた
+                // 文字なので、詰め物は残っていない。印を落とすだけでよい。
+                debug_assert!(self.cells[base + cols - 1].kind() != WidthKind::WrapPad);
+                meta.cut_wrap_written();
+                self.col = cols - 1;
+                if self.autowrap {
+                    self.pending_wrap = true;
+                } else if let Some(&last) = s.last() {
+                    // 折り返さないモードでは、残りの文字は最終桁に重ねて書かれる。
+                    self.cells[base + cols - 1] = Cell(tmpl | u64::from(last));
+                    s = &[];
+                }
+            } else {
+                self.col = end;
+            }
+        }
+    }
+
+    /// ASCII 以外の 1 文字を書く。
+    pub(crate) fn print_char(&mut self, c: char) {
+        let w = usize::from(char_width(c));
+        if w == 0 {
+            // C1 制御文字は捨てる。それ以外の幅 0 の文字は、直前のセルに結び付ける。
+            if (c as u32) >= 0xA0 {
+                self.attach_zero_width(c);
+            }
+            return;
+        }
+        // REP のために、最後に書いた文字を覚える。幅 0 の文字は、上で戻っているので入らない。
+        self.last_printed = Some(c);
+        if self.style_dirty {
+            self.sync_style();
+        }
+        if self.pending_wrap {
+            self.wrap_to_next_row();
+        }
+        let cols = self.cols;
+        let tmpl = self.tmpl;
+        if w == 2 && self.col + 1 >= cols {
+            if self.autowrap {
+                // 全角文字が右端に入り切らない。最後の 1 セルを空けて、次の行へ送る。
+                let phys = self.cur_phys;
+                let base = phys * cols;
+                let col = self.col;
+                // 次の行へ進めるか。スクロール領域の外の最下行では、同じ行の先頭へ戻るだけになる。
+                let moves = self.row == self.region_bot || self.row + 1 < self.rows;
+                let meta = &mut self.meta[phys];
+                if meta.flags & row_flag::HAS_WIDE != 0 {
+                    fix_wide(&mut self.cells[base..base + cols], meta, col, cols);
+                }
+                // カーソルは右端のセルにある（`col + 1 == cols`）。そのセルは、すぐ下で、詰め物か
+                // 空のセルに書き換える。前のつながりは、ここで切れる。
+                debug_assert_eq!(col + 1, cols);
+                meta.cut_wrap_written();
+                meta.hw = cols as u16;
+                meta.out_width = cols as u16;
+                meta.flags |= row_flag::DIRTY;
+                if moves {
+                    // 詰め物を置く。次の行へ続く印は、すぐ下の `wrap_to_next_row` が付ける。
+                    self.cells[base + col] = Cell(tmpl | Cell::WRAP_PAD);
+                    meta.flags |= row_flag::WIDE_PAD | row_flag::HAS_WIDE;
+                } else {
+                    // 続く先の行が無い。詰め物は、次の行へ続く行にだけ置くので、空のセルにする。
+                    self.cells[base + col] = Cell(tmpl & Cell::STYLE_MASK);
+                }
+                self.wrap_to_next_row();
+            } else {
+                self.col = cols - 2;
+            }
+        }
+        let phys = self.cur_phys;
+        let base = phys * cols;
+        let col = self.col;
+        let end = col + w;
+        let meta = &mut self.meta[phys];
+        if meta.flags & row_flag::HAS_WIDE != 0 {
+            fix_wide(&mut self.cells[base..base + cols], meta, col, end);
+        }
+        if w == 2 {
+            self.cells[base + col] = Cell(tmpl | Cell::WIDE_LEFT | u64::from(c as u32));
+            self.cells[base + col + 1] = Cell(tmpl | Cell::WIDE_RIGHT);
+            meta.flags |= row_flag::HAS_WIDE;
+        } else {
+            self.cells[base + col] = Cell(tmpl | u64::from(c as u32));
+        }
+        meta.hw = meta.hw.max(end as u16);
+        meta.out_width = cols as u16;
+        meta.flags |= row_flag::DIRTY | row_flag::NON_ASCII;
+        if end >= cols {
+            // 右端のセルを書いた（全角文字の右半分が入った場合を含む）。詰め物は残っていない。
+            debug_assert!(self.cells[base + cols - 1].kind() != WidthKind::WrapPad);
+            meta.cut_wrap_written();
+            self.col = cols - 1;
+            self.pending_wrap = self.autowrap;
+        } else {
+            self.col = end;
+        }
+    }
+
+    /// 幅 0 の文字（結合文字、異体字セレクタ、ZWJ など）を、直前に書いたセルへ結び付ける。
+    fn attach_zero_width(&mut self, c: char) {
+        let cols = self.cols;
+        let phys = self.cur_phys;
+        let base = phys * cols;
+        let mut col = if self.pending_wrap {
+            self.col
+        } else if self.col == 0 {
+            // 行頭には、結び付ける相手がいない。
+            return;
+        } else {
+            self.col - 1
+        };
+        if self.cells[base + col].kind() == WidthKind::WideRight && col > 0 {
+            col -= 1;
+        }
+        let cell = self.cells[base + col];
+        if cell.is_unwritten() || cell.kind() == WidthKind::WrapPad {
+            return;
+        }
+        let extra = self.extras[phys].get_or_insert_with(Default::default);
+        if cell.is_cluster() {
+            if let Some(s) = extra.clusters.get_mut(cell.codepoint() as usize)
+                && s.len() + c.len_utf8() <= RowExtra::MAX_CLUSTER_BYTES
+            {
+                s.push(c);
+            }
+        } else {
+            let mut s = String::with_capacity(8);
+            s.push(char::from_u32(cell.codepoint()).unwrap_or(char::REPLACEMENT_CHARACTER));
+            s.push(c);
+            let index = extra.clusters.len() as u32;
+            extra.clusters.push(s);
+            self.cells[base + col] = cell.with_cluster(index);
+        }
+        self.meta[phys].flags |= row_flag::DIRTY | row_flag::HAS_EXTRA | row_flag::NON_ASCII;
+        if self.extras[phys]
+            .as_ref()
+            .is_some_and(|e| e.clusters.len() > 2 * cols)
+        {
+            self.compact_row_clusters(phys);
+        }
+    }
+
+    /// 行のクラスタの表から、どのセルも指していないものを取り除く。
+    fn compact_row_clusters(&mut self, phys: usize) {
+        let cols = self.cols;
+        let Some(old) = self.extras[phys].take() else {
+            return;
+        };
+        let mut fresh = RowExtra::default();
+        for c in &mut self.cells[phys * cols..(phys + 1) * cols] {
+            if c.is_cluster() {
+                let s = old.cluster(c.codepoint()).to_string();
+                *c = c.with_cluster(fresh.clusters.len() as u32);
+                fresh.clusters.push(s);
+            }
+        }
+        if fresh.clusters.is_empty() {
+            self.meta[phys].flags &= !row_flag::HAS_EXTRA;
+        } else {
+            self.extras[phys] = Some(Box::new(fresh));
+        }
+    }
+
+    /// 右端で保留していた折り返しを実行する。いまの行にソフトラップの印を付け、次の行の先頭へ移る。
+    ///
+    /// 次の行へ進めないとき（スクロール領域の外の最下行）は、同じ行の先頭へ戻るだけで、印は付けない。
+    #[inline]
+    fn wrap_to_next_row(&mut self) {
+        self.pending_wrap = false;
+        self.col = 0;
+        if self.row == self.region_bot {
+            self.meta[self.cur_phys].flags |= row_flag::WRAPPED;
+            if self.region_top == 0 && self.row + 1 == self.rows {
+                self.scroll_one_full();
+            } else {
+                // いま付けた印は、スクロールの後も、動いた行に残す。
+                self.scroll_region_up(1, true);
+            }
+        } else if self.row + 1 < self.rows {
+            self.meta[self.cur_phys].flags |= row_flag::WRAPPED;
+            self.row += 1;
+            self.cur_phys = self.phys(self.row);
+        }
+    }
+
+    /// 画面の行 `row` と、その下の行のつながりを切る。行の並びが変わって、下の行が別の行に
+    /// なるときに呼ぶ。
+    fn cut_wrap_below(&mut self, row: usize) {
+        let p = self.phys(row);
+        let cols = self.cols;
+        self.meta[p].cut_wrap(&mut self.cells[p * cols + cols - 1]);
+    }
+
+    // ----- カーソルと制御文字 -----
+
+    /// 1 行下へ。スクロール領域の下端なら、領域を 1 行スクロールする。
+    ///
+    /// 折り返しの保留は、解除する（xterm と同じ）。カーソルを上下に動かす操作は、行が変わらなかった
+    /// ときも含めて、保留を解除する。行に付いた「次の行へ続く印」は、変えない。
+    #[inline(always)]
+    pub(crate) fn index_down(&mut self) {
+        // 行頭への復帰（CR）の直後に呼ばれることが多い。同じ欄への書き込みが続くように、先頭に置く。
+        self.pending_wrap = false;
+        if self.row == self.region_bot {
+            if self.region_top == 0 && self.row + 1 == self.rows {
+                self.scroll_one_full();
+            } else {
+                self.scroll_up(1);
+            }
+        } else if self.row + 1 < self.rows {
+            self.row += 1;
+            self.cur_phys = self.phys(self.row);
+        }
+    }
+
+    /// 1 行上へ。スクロール領域の上端なら、領域を逆向きに 1 行スクロールする。
+    /// 折り返しの保留は、解除する。
+    pub(crate) fn reverse_index(&mut self) {
+        self.pending_wrap = false;
+        if self.row == self.region_top {
+            self.scroll_down(1);
+        } else if self.row > 0 {
+            self.row -= 1;
+            self.cur_phys = self.phys(self.row);
+        }
+    }
+
+    /// LF、VT、FF。1 行下へ移る。改行モード（LNM）が有効なら、行頭へも戻る。
+    ///
+    /// 折り返しの保留は、[`Self::index_down`] が解除する。右端まで書いてから LF だけを受けた
+    /// ときは、次の文字は、下の行の右端のセルに入る（もう一度折り返すことはしない）。
+    #[inline(always)]
+    pub(crate) fn linefeed(&mut self) {
+        self.index_down();
+        if self.newline_mode {
+            self.col = 0;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn carriage_return(&mut self) {
+        self.col = 0;
+        self.pending_wrap = false;
+    }
+
+    pub(crate) fn backspace(&mut self) {
+        if self.col > 0 {
+            self.col -= 1;
+            self.pending_wrap = false;
+        }
+    }
+
+    /// 次のタブ位置（8 桁ごと）へ進む。セルは書かない。
+    pub(crate) fn tab(&mut self) {
+        self.col = ((self.col / 8 + 1) * 8).min(self.cols - 1);
+    }
+
+    pub(crate) fn cursor_to(&mut self, row: usize, col: usize) {
+        self.row = row.min(self.rows - 1);
+        self.col = col.min(self.cols - 1);
+        self.cur_phys = self.phys(self.row);
+        self.pending_wrap = false;
+    }
+
+    pub(crate) fn cursor_up(&mut self, n: usize) {
+        let limit = if self.row >= self.region_top {
+            self.region_top
+        } else {
+            0
+        };
+        self.cursor_to(self.row.saturating_sub(n).max(limit), self.col);
+    }
+
+    pub(crate) fn cursor_down(&mut self, n: usize) {
+        let limit = if self.row <= self.region_bot {
+            self.region_bot
+        } else {
+            self.rows - 1
+        };
+        self.cursor_to(self.row.saturating_add(n).min(limit), self.col);
+    }
+
+    pub(crate) fn cursor_right(&mut self, n: usize) {
+        self.cursor_to(self.row, self.col.saturating_add(n));
+    }
+
+    pub(crate) fn cursor_left(&mut self, n: usize) {
+        self.cursor_to(self.row, self.col.saturating_sub(n));
+    }
+
+    /// 次のタブ位置へ、`n` 回進む（CHT）。
+    pub(crate) fn tab_forward(&mut self, n: usize) {
+        for _ in 0..n.min(self.cols) {
+            self.tab();
+        }
+    }
+
+    /// 前のタブ位置へ、`n` 回戻る（CBT）。
+    pub(crate) fn tab_backward(&mut self, n: usize) {
+        for _ in 0..n.min(self.cols) {
+            if self.col == 0 {
+                break;
+            }
+            self.col = (self.col - 1) / 8 * 8;
+        }
+        self.pending_wrap = false;
+    }
+
+    /// カーソルを保存する。保存先は、主画面と代替画面で別になっている。
+    pub(crate) fn save_cursor(&mut self) {
+        let saved = SavedCursor {
+            row: self.row,
+            col: self.col,
+            pending_wrap: self.pending_wrap,
+            style: self.cur_style,
+        };
+        if self.alt_active {
+            self.saved_alt = saved;
+        } else {
+            self.saved = saved;
+        }
+    }
+
+    /// カーソルを復元する（DECRC）。位置は、いまの画面の大きさに収める。
+    ///
+    /// 折り返しの保留は、保存したときに保留していて、復元した位置がいまの画面の右端にあり、自動
+    /// 折り返しが有効なときにだけ戻す。保存した後に画面を広げた場合は、復元した位置が行の途中に
+    /// なる。そこで保留を戻すと、行の途中で折り返してしまう。
+    pub(crate) fn restore_cursor(&mut self) {
+        let s = if self.alt_active {
+            self.saved_alt
+        } else {
+            self.saved
+        };
+        self.cursor_to(s.row, s.col);
+        self.pending_wrap = s.pending_wrap && self.autowrap && self.col + 1 == self.cols;
+        self.cur_style = s.style;
+        self.style_dirty = true;
+    }
+
+    // ----- 代替画面 -----
+
+    /// 表示している画面と、していない画面を入れ替える。カーソルは動かさない。
+    fn swap_screens(&mut self) {
+        let (cols, rows) = (self.cols, self.rows);
+        let off = self
+            .off
+            .get_or_insert_with(|| Box::new(OffScreen::blank(cols, rows)));
+        std::mem::swap(&mut self.cells, &mut off.cells);
+        std::mem::swap(&mut self.meta, &mut off.meta);
+        std::mem::swap(&mut self.extras, &mut off.extras);
+        std::mem::swap(&mut self.map, &mut off.map);
+        std::mem::swap(&mut self.top, &mut off.top);
+        self.cur_phys = self.phys(self.row);
+        for m in &mut self.meta {
+            m.flags |= row_flag::DIRTY;
+        }
+        self.scrolled += 1;
+    }
+
+    /// 代替画面へ切り替える。すでに代替画面なら、何もしない。
+    ///
+    /// 切り替えたときは、折り返しの保留を解除する。保留は、書いた行の右端にいることを表す。
+    /// 切り替えた先の画面の行とは、関係が無い。
+    pub(crate) fn enter_alt_screen(&mut self) {
+        if !self.alt_active {
+            self.swap_screens();
+            self.alt_active = true;
+            self.pending_wrap = false;
+            // 代替画面の行は、履歴へ送らない。
+            self.hist_on = false;
+        }
+    }
+
+    /// 主画面へ戻る。すでに主画面なら、何もしない。切り替えたときは、折り返しの保留を解除する。
+    pub(crate) fn leave_alt_screen(&mut self) {
+        if self.alt_active {
+            self.swap_screens();
+            self.alt_active = false;
+            self.pending_wrap = false;
+            self.hist_on = self.hist.enabled();
+        }
+    }
+
+    /// スクロール領域を決める（DECSTBM）。引数は 1 始まりで、両端を含む。返り値は、決めたか。
+    ///
+    /// 下端は、画面の行数に収める。上端が下端より上にあるときだけ、領域を変えて、カーソルを
+    /// 左上へ移す。上下が逆か同じになる指定は、何もしない。いまの領域もカーソルも変えない
+    /// （xterm と同じ）。全画面に戻してしまうと、アプリが決めた領域が、誤った指定 1 つで失われる。
+    pub(crate) fn set_scroll_region(&mut self, top: usize, bottom: usize) -> bool {
+        let bottom = bottom.min(self.rows);
+        if top < 1 || top >= bottom {
+            return false;
+        }
+        self.region_top = top - 1;
+        self.region_bot = bottom - 1;
+        self.cursor_to(0, 0);
+        true
+    }
+
+    /// 端末を初期状態に戻す（RIS）。主画面へ戻り、画面と履歴を消し、モードを初期値にする。
+    ///
+    /// 履歴も消すのは、xterm、alacritty_terminal、libghostty-vt に合わせたものである。
+    pub(crate) fn full_reset(&mut self) {
+        self.commands = Default::default();
+        self.leave_alt_screen();
+        self.off = None;
+        self.hist.clear();
+        self.cur_style = Style::default();
+        self.sync_style();
+        for p in 0..self.rows {
+            self.reset_row(p);
+        }
+        self.autowrap = true;
+        self.newline_mode = false;
+        self.region_top = 0;
+        self.region_bot = self.rows - 1;
+        self.saved = SavedCursor::default();
+        self.saved_alt = SavedCursor::default();
+        self.modes = Modes::default();
+        // 直前に書いた文字も忘れる。初期化の後の REP は、何も書かない。
+        self.last_printed = None;
+        self.cursor_to(0, 0);
+        self.scrolled += 1;
+    }
+
+    // ----- スクロール -----
+
+    /// 画面の全体を 1 行スクロールする。最もよく通る経路なので、単独の小さな処理にしてある。
+    ///
+    /// カーソルが最下行にあり、スクロール領域が画面の全体であること。
+    #[inline(always)]
+    fn scroll_one_full(&mut self) {
+        if self.style_dirty {
+            self.sync_style();
+        }
+        let cols = self.cols;
+        let p = usize::from(self.map[self.top]);
+        if self.hist_on {
+            let extra = if self.meta[p].flags & row_flag::HAS_EXTRA != 0 {
+                self.extras[p].as_deref()
+            } else {
+                None
+            };
+            self.hist.push_row(
+                &self.cells[p * cols..(p + 1) * cols],
+                self.meta[p],
+                extra,
+                &self.styles,
+            );
+        }
+        self.reset_row(p);
+        // 輪の先頭を 1 つ進める。いま空けた行が、最下行になる。
+        self.top += 1;
+        if self.top == self.rows {
+            self.top = 0;
+        }
+        self.cur_phys = p;
+        self.scrolled += 1;
+    }
+
+    /// スクロール領域を上へ `n` 行スクロールする。領域が画面の上端から始まるなら、出た行を履歴へ送る。
+    pub(crate) fn scroll_up(&mut self, n: usize) {
+        self.scroll_region_up(n, false);
+    }
+
+    /// [`Self::scroll_up`] の本体。`wrapping` は、折り返しの実行に伴うスクロールのときに真にする。
+    ///
+    /// 領域の中の行は、一緒に動く。動かない行との境目では、行どうしのつながりが切れるので、
+    /// 次の行へ続く印を消す。
+    ///
+    /// - 領域のすぐ上の行。続きだった行（領域の先頭の行）は、領域から出ていく
+    /// - 領域の下端の行。続きだった行（領域のすぐ下の行）は、動かない。ただし、折り返しの実行に
+    ///   伴うスクロールでは、下端の行の印はいま付けたもので、続きはこれから書く。消さない
+    ///
+    /// 画面の全体のスクロールには、境目が無い。上端から出た行は履歴へ移り、画面の先頭の行と
+    /// 並んだままである。
+    fn scroll_region_up(&mut self, n: usize, wrapping: bool) {
+        if self.style_dirty {
+            self.sync_style();
+        }
+        let (top, bot) = (self.region_top, self.region_bot);
+        let n = n.min(bot - top + 1);
+        if n == 0 {
+            return;
+        }
+        let cols = self.cols;
+        let full = top == 0 && bot == self.rows - 1;
+        if !full {
+            if top > 0 {
+                self.cut_wrap_below(top - 1);
+            }
+            if !wrapping && bot + 1 < self.rows {
+                self.cut_wrap_below(bot);
+            }
+        }
+        for _ in 0..n {
+            let p = self.phys(top);
+            if top == 0 && self.hist_on {
+                self.hist.push_row(
+                    &self.cells[p * cols..(p + 1) * cols],
+                    self.meta[p],
+                    self.extras[p].as_deref(),
+                    &self.styles,
+                );
+            }
+            self.reset_row(p);
+            if full {
+                // 画面全体のスクロールは、輪の先頭を 1 つ進めるだけで済む。
+                self.top += 1;
+                if self.top == self.rows {
+                    self.top = 0;
+                }
+            } else {
+                // 領域の中だけ、番号を 1 つずつ上へ詰める。
+                for r in top..bot {
+                    let v = self.map[self.slot(r + 1)];
+                    let s = self.slot(r);
+                    self.map[s] = v;
+                }
+                let s = self.slot(bot);
+                self.map[s] = p as u16;
+            }
+        }
+        self.cur_phys = self.phys(self.row);
+        self.scrolled += n as u64;
+    }
+
+    /// スクロール領域を下へ `n` 行スクロールする。下端から出た行は捨てる。
+    ///
+    /// 動かない行や、捨てた行との境目では、行どうしのつながりが切れるので、次の行へ続く印を消す。
+    ///
+    /// - 領域のすぐ上の行。続きだった行（領域の先頭の行）は、下へ動く。領域が画面の上端から
+    ///   始まるなら、履歴の最後の行が、これに当たる
+    /// - 動いた後に領域の下端に来る行。続きだった行は、下端から出て捨てられる
+    pub(crate) fn scroll_down(&mut self, n: usize) {
+        if self.style_dirty {
+            self.sync_style();
+        }
+        let (top, bot) = (self.region_top, self.region_bot);
+        let n = n.min(bot - top + 1);
+        if n == 0 {
+            return;
+        }
+        if top > 0 {
+            self.cut_wrap_below(top - 1);
+        } else if self.hist_on {
+            // 履歴に、続きが画面に残っている行があれば、そこで終わらせる。
+            self.hist.end_open_line();
+        }
+        if n <= bot - top {
+            self.cut_wrap_below(bot - n);
+        }
+        for _ in 0..n {
+            let p = self.phys(bot);
+            self.reset_row(p);
+            let mut r = bot;
+            while r > top {
+                let v = self.map[self.slot(r - 1)];
+                let s = self.slot(r);
+                self.map[s] = v;
+                r -= 1;
+            }
+            let s = self.slot(top);
+            self.map[s] = p as u16;
+        }
+        self.cur_phys = self.phys(self.row);
+        self.scrolled += n as u64;
+    }
+
+    /// 物理的な 1 行を、何も書かれていない状態に戻す。
+    ///
+    /// 書かれた範囲（`hw` まで）だけを消すので、短い行のスクロールは短い時間で済む。
+    #[inline]
+    fn reset_row(&mut self, phys: usize) {
+        let cols = self.cols;
+        let base = phys * cols;
+        if self.meta[phys].flags & row_flag::HAS_EXTRA != 0 {
+            self.drop_row_extra(phys);
+        }
+        let meta = &mut self.meta[phys];
+        if self.erase_cell == Cell::EMPTY {
+            let hw = usize::from(meta.hw);
+            if hw <= SHORT_ROW && cols >= SHORT_ROW {
+                // 短い行は、決まった長さを消す。長さが決まっていると、関数を呼ばずに済む。
+                // `hw` より右はもともと空なので、余分に消しても結果は変わらない。
+                self.cells[base..base + SHORT_ROW].fill(Cell::EMPTY);
+            } else {
+                self.cells[base..base + hw].fill(Cell::EMPTY);
+            }
+            *meta = RowMeta {
+                hw: 0,
+                out_width: 0,
+                flags: row_flag::DIRTY,
+            };
+        } else {
+            // 背景色つきの消去。行の全体をその色で埋める。
+            self.cells[base..base + cols].fill(self.erase_cell);
+            *meta = RowMeta {
+                hw: cols as u16,
+                out_width: 0,
+                flags: row_flag::DIRTY,
+            };
+        }
+    }
+
+    /// 行のクラスタの表を捨てる。めったに通らないので、よく通る経路から切り離してある。
+    #[cold]
+    #[inline(never)]
+    fn drop_row_extra(&mut self, phys: usize) {
+        self.extras[phys] = None;
+    }
+
+    // ----- 消去 -----
+
+    /// 物理的な行の `[from, to)` を消去する。
+    fn erase_range(&mut self, phys: usize, from: usize, to: usize) {
+        if self.style_dirty {
+            self.sync_style();
+        }
+        let cols = self.cols;
+        let to = to.min(cols);
+        if from >= to {
+            return;
+        }
+        if from == 0 && to == cols {
+            self.reset_row(phys);
+            return;
+        }
+        let base = phys * cols;
+        let meta = &mut self.meta[phys];
+        if meta.flags & row_flag::HAS_WIDE != 0 {
+            fix_wide(&mut self.cells[base..base + cols], meta, from, to);
+        }
+        let hw = usize::from(meta.hw);
+        if self.erase_cell == Cell::EMPTY {
+            // `hw` より右は、もともと空である。
+            if from < hw {
+                self.cells[base + from..base + to.min(hw)].fill(Cell::EMPTY);
+                if to >= hw {
+                    meta.hw = from as u16;
+                }
+            }
+        } else {
+            self.cells[base + from..base + to].fill(self.erase_cell);
+            meta.hw = meta.hw.max(to as u16);
+        }
+        meta.flags |= row_flag::DIRTY;
+        if to == cols {
+            // 行末まで消した。右端のセルの中身が変わったので、次の行へ続く印も消す。
+            meta.cut_wrap(&mut self.cells[base + cols - 1]);
+        }
+    }
+
+    /// EL。0: カーソルから行末、1: 行頭からカーソル、2: 行の全体。
+    ///
+    /// 行と画面の消去（EL、ED、ECH）は、折り返しの保留を解除する（xterm と同じ）。消去の後に
+    /// 書く文字は、カーソルのあるセルに入る。
+    pub(crate) fn erase_line(&mut self, mode: u16) {
+        let phys = self.cur_phys;
+        match mode {
+            0 => self.erase_range(phys, self.col, self.cols),
+            1 => self.erase_range(phys, 0, self.col + 1),
+            2 => self.erase_range(phys, 0, self.cols),
+            _ => return,
+        }
+        self.pending_wrap = false;
+    }
+
+    /// ED。0: カーソルから画面の終わり、1: 画面の先頭からカーソル、2: 画面の全体、3: 履歴。
+    ///
+    /// 画面を消すもの（0〜2）は、折り返しの保留を解除する。履歴だけを消すもの（3）は、画面にも
+    /// カーソルにも触らない。
+    pub(crate) fn erase_display(&mut self, mode: u16) {
+        match mode {
+            0 => {
+                self.erase_range(self.cur_phys, self.col, self.cols);
+                for r in self.row + 1..self.rows {
+                    self.erase_range(self.phys(r), 0, self.cols);
+                }
+            }
+            1 => {
+                for r in 0..self.row {
+                    self.erase_range(self.phys(r), 0, self.cols);
+                }
+                self.erase_range(self.cur_phys, 0, self.col + 1);
+            }
+            2 => {
+                for r in 0..self.rows {
+                    self.erase_range(self.phys(r), 0, self.cols);
+                }
+            }
+            3 => {
+                self.hist.clear();
+                return;
+            }
+            _ => return,
+        }
+        self.pending_wrap = false;
+    }
+
+    /// ECH。カーソルから `n` セルを消去する。折り返しの保留は、解除する。
+    pub(crate) fn erase_chars(&mut self, n: usize) {
+        self.erase_range(self.cur_phys, self.col, self.col.saturating_add(n));
+        self.pending_wrap = false;
+    }
+
+    // ----- 挿入と削除 -----
+
+    /// IL。カーソルのある行に、空の行を `n` 行入れる。下の行は下へずれ、スクロール領域の下端から
+    /// 出たぶんは捨てる。カーソルがスクロール領域の外にあれば、何もしない。
+    pub(crate) fn insert_lines(&mut self, n: usize) {
+        if self.row < self.region_top || self.row > self.region_bot {
+            return;
+        }
+        let top = self.region_top;
+        self.region_top = self.row;
+        self.scroll_down(n);
+        self.region_top = top;
+        self.col = 0;
+        self.pending_wrap = false;
+    }
+
+    /// DL。カーソルのある行から `n` 行を消す。下の行は上へ詰まり、スクロール領域の下端に空の行が入る。
+    ///
+    /// カーソルが画面の先頭の行にあるときは、スクロールと同じ扱いになり、消した行は履歴へ移る。
+    pub(crate) fn delete_lines(&mut self, n: usize) {
+        if self.row < self.region_top || self.row > self.region_bot {
+            return;
+        }
+        let top = self.region_top;
+        self.region_top = self.row;
+        self.scroll_up(n);
+        self.region_top = top;
+        self.col = 0;
+        self.pending_wrap = false;
+    }
+
+    /// ICH。カーソルの位置に、空のセルを `n` 個入れる。右のセルは右へずれ、右端から出たぶんは捨てる。
+    pub(crate) fn insert_chars(&mut self, n: usize) {
+        if self.style_dirty {
+            self.sync_style();
+        }
+        let cols = self.cols;
+        let col = self.col;
+        let n = n.min(cols - col);
+        let phys = self.cur_phys;
+        let base = phys * cols;
+        let erase = self.erase_cell;
+        let meta = &mut self.meta[phys];
+        let hw = usize::from(meta.hw);
+        self.pending_wrap = false;
+        if col >= hw && erase == Cell::EMPTY {
+            // カーソルより右には何も無い。
+            return;
+        }
+        let row = &mut self.cells[base..base + cols];
+        if meta.flags & row_flag::HAS_WIDE != 0 {
+            // カーソルが全角文字の右半分にあれば、その文字は 2 つに割れる。両方を空にする。
+            fix_wide(row, meta, col, col);
+        }
+        row.copy_within(col..cols - n, col + n);
+        row[col..col + n].fill(erase);
+        // 右端で、全角文字の左半分だけが残ることがある。
+        let last = row[cols - 1];
+        if last.kind() == WidthKind::WideLeft {
+            row[cols - 1] = Cell::blank(last.style());
+        }
+        // 右端のセルには、左にあったセルが入った。右端にあった詰め物は、押し出されて無くなった。
+        // 次の行とのつながりは切れる。
+        meta.cut_wrap(&mut row[cols - 1]);
+        meta.flags |= row_flag::DIRTY;
+        let mut new_hw = if hw > col { (hw + n).min(cols) } else { hw };
+        if erase != Cell::EMPTY {
+            new_hw = new_hw.max(col + n);
+        }
+        meta.hw = new_hw as u16;
+    }
+
+    /// DCH。カーソルの位置から、セルを `n` 個消す。右のセルは左へ詰まり、右端に空のセルが入る。
+    pub(crate) fn delete_chars(&mut self, n: usize) {
+        if self.style_dirty {
+            self.sync_style();
+        }
+        let cols = self.cols;
+        let col = self.col;
+        let n = n.min(cols - col);
+        let phys = self.cur_phys;
+        let base = phys * cols;
+        let erase = self.erase_cell;
+        let meta = &mut self.meta[phys];
+        let hw = usize::from(meta.hw);
+        self.pending_wrap = false;
+        if col >= hw && erase == Cell::EMPTY {
+            // カーソルより右には何も無い。右端のセルも変わらない。
+            return;
+        }
+        let row = &mut self.cells[base..base + cols];
+        // 右端に空のセルが入るので、次の行とのつながりは切れる。右端の詰め物は、左へずれる前に、
+        // 空のセルに戻す。
+        meta.cut_wrap(&mut row[cols - 1]);
+        if meta.flags & row_flag::HAS_WIDE != 0 {
+            // 消す範囲の両端で割れる全角文字の、残る半分を空にする。
+            fix_wide(row, meta, col, col + n);
+        }
+        row.copy_within(col + n..cols, col);
+        row[cols - n..].fill(erase);
+        meta.flags |= row_flag::DIRTY;
+        meta.hw = if erase != Cell::EMPTY {
+            cols as u16
+        } else {
+            hw.saturating_sub(n).max(col) as u16
+        };
+    }
+
+    /// REP。直前に書いた文字を、`n` 回繰り返して書く。
+    ///
+    /// 直前の文字は、文字を書く経路が覚えている（[`Self::last_printed`]）。画面のセルからは読まない。
+    /// カーソルを動かしても、画面を消しても、覚えている文字は変わらない（xterm、alacritty_terminal、
+    /// libghostty-vt と同じ）。まだ何も書いていないか、端末を初期化した後なら、何もしない。
+    ///
+    /// 繰り返すのは、基底の 1 文字である。その文字に結び付いた結合文字は、繰り返さない。
+    pub(crate) fn repeat_previous(&mut self, n: usize) {
+        let Some(c) = self.last_printed else {
+            return;
+        };
+        if c.is_ascii() {
+            // ASCII の文字は、まとめ書きの経路で書いたものである。同じ文字を並べた連なりにして、
+            // 同じ経路へ渡す。1 文字ずつ渡した場合と、結果は同じである。
+            let run = [c as u8; 64];
+            let mut left = n;
+            while left > 0 {
+                let take = left.min(run.len());
+                self.print_ascii(&run[..take]);
+                left -= take;
+            }
+        } else {
+            for _ in 0..n {
+                self.print_char(c);
+            }
+        }
+    }
+
+    // ----- 幅と行数の変更 -----
+
+    /// 画面の大きさを変える。
+    ///
+    /// 折り返し直すのは画面のセルだけで、履歴には触らない（続きが画面に残っている「開いた行」
+    /// だけは、いったん画面側へ戻してつなげる）。処理量は、画面の大きさと、開いた行の長さで決まる。
+    /// 行数を増やしても、履歴から行を引き戻すことはしない。
+    ///
+    /// 代替画面を表示しているときは、代替画面を折り返さずに作り直す（はみ出たぶんは捨てる）。
+    /// 主画面は、表示していなくても、同じように折り返し直す。
+    pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
+        let new_cols = new_cols.clamp(MIN_COLS, MAX_COLS);
+        let new_rows = new_rows.clamp(1, MAX_ROWS);
+        if new_cols == self.cols && new_rows == self.rows {
+            return;
+        }
+        if !self.alt_active {
+            self.resize_primary(new_cols, new_rows);
+            // 表示していない代替画面は、中身を残さない。
+            if self.off.is_some() {
+                self.off = Some(Box::new(OffScreen::blank(new_cols, new_rows)));
+            }
+            return;
+        }
+
+        // 1. 代替画面を、新しい大きさで作り直す。
+        let (alt, alt_cursor) = self.alt_resized(new_cols, new_rows);
+        // 2. 主画面へ戻して、折り返し直す。カーソルの位置には、主画面で保存した位置を使う。
+        //    代替画面から戻るときに、その位置へ戻るからである。
+        self.leave_alt_screen();
+        let s = self.saved;
+        self.row = s.row.min(self.rows - 1);
+        self.col = s.col.min(self.cols - 1);
+        self.pending_wrap = s.pending_wrap;
+        self.cur_phys = self.phys(self.row);
+        self.resize_primary(new_cols, new_rows);
+        self.saved.row = self.row;
+        self.saved.col = self.col;
+        self.saved.pending_wrap = self.pending_wrap;
+        // 3. 代替画面へ戻る。
+        self.off = Some(Box::new(alt));
+        self.enter_alt_screen();
+        self.row = alt_cursor.0;
+        self.col = alt_cursor.1;
+        self.pending_wrap = alt_cursor.2;
+        self.cur_phys = self.phys(self.row);
+    }
+
+    /// いまの画面（代替画面）を、折り返さずに新しい大きさへ移したものを作る。
+    ///
+    /// 左上を基準に、収まるぶんだけを移す。行数が減ってカーソルがはみ出すときは、カーソルの行が
+    /// 最下行に来るように、上の行を捨てる。返り値は、新しい画面と、カーソル（行、列、折り返しの保留）。
+    fn alt_resized(
+        &mut self,
+        new_cols: usize,
+        new_rows: usize,
+    ) -> (OffScreen, (usize, usize, bool)) {
+        let old_cols = self.cols;
+        let shift = (self.row + 1).saturating_sub(new_rows);
+        let mut out = OffScreen::blank(new_cols, new_rows);
+        let keep = old_cols.min(new_cols);
+        for r in 0..new_rows.min(self.rows - shift) {
+            let p = self.phys(r + shift);
+            let src = &self.cells[p * old_cols..p * old_cols + keep];
+            let dst = &mut out.cells[r * new_cols..r * new_cols + keep];
+            dst.copy_from_slice(src);
+            let mut meta = self.meta[p];
+            meta.hw = meta.hw.min(keep as u16);
+            meta.flags |= row_flag::DIRTY;
+            if new_cols != old_cols {
+                // 右端が変わったので、次の行へ続く印は意味を持たなくなる。
+                meta.flags &= !(row_flag::WRAPPED | row_flag::WIDE_PAD);
+                if let Some(last) = dst.last_mut() {
+                    match last.kind() {
+                        // 右半分が切り落とされた全角文字と、右端でなくなった詰め物は、空のセルにする。
+                        WidthKind::WideLeft if keep == new_cols => {
+                            *last = Cell::blank(last.style());
+                        }
+                        WidthKind::WrapPad => *last = Cell::blank(last.style()),
+                        _ => {}
+                    }
+                }
+            }
+            out.meta[r] = meta;
+            out.extras[r] = self.extras[p].take();
+        }
+        let row = (self.row - shift).min(new_rows - 1);
+        let col = self.col.min(new_cols - 1);
+        let pending = self.pending_wrap && new_cols == old_cols;
+        (out, (row, col, pending))
+    }
+
+    /// 主画面の大きさを変える。画面のセルを、新しい幅で折り返し直す。
+    fn resize_primary(&mut self, new_cols: usize, new_rows: usize) {
+        let old_cols = self.cols;
+
+        // 1. 画面の中身を、論理行の並びとして集める。
+        //
+        // 結合文字つきのセルの文字列は、セルとは別に持つ（`clusters`）。値は、セルの並びでの位置と
+        // 文字列で、位置の小さい順に並ぶ。セルの番号の欄（21 ビット）には、番号を入れない。画面の
+        // 全体では、結合文字つきのセルが 2,097,152 個を超えることがあり、番号が欄からあふれて、
+        // 隣の欄（幅の種別、スタイル）を壊す。セルには、結合文字つきの印だけを残す。
+        let mut flat: Vec<Cell> = Vec::with_capacity(self.rows * old_cols + 64);
+        let mut clusters: Vec<(usize, String)> = Vec::new();
+        let mut line_ends: Vec<(usize, u16)> = Vec::with_capacity(self.rows + 1);
+        let mut line_start = 0usize;
+        let mut line_width: Option<u16> = None;
+
+        if let Some(open) = self.hist.take_open_line() {
+            self.cells_from_open_line(&open, &mut flat, &mut clusters);
+            line_width = Some(open.out_width);
+        }
+
+        // 中身のある最後の行まで。カーソルのある行は必ず含める。
+        let mut last = self.row;
+        for r in (self.row + 1..self.rows).rev() {
+            let p = self.phys(r);
+            let m = self.meta[p];
+            if m.is_wrapped() || row_take_len(&self.cells[p * old_cols..(p + 1) * old_cols], &m) > 0
+            {
+                last = r;
+                break;
+            }
+        }
+
+        let mut cursor_line = 0usize;
+        let mut cursor_off = 0usize;
+        for r in 0..=last {
+            let p = self.phys(r);
+            let m = self.meta[p];
+            let row = &self.cells[p * old_cols..(p + 1) * old_cols];
+            let n = row_take_len(row, &m);
+            if line_width.is_none() {
+                line_width = Some(if m.out_width == 0 {
+                    old_cols as u16
+                } else {
+                    m.out_width
+                });
+            }
+            if r == self.row {
+                cursor_line = line_ends.len();
+                cursor_off = flat.len() - line_start + self.col + usize::from(self.pending_wrap);
+            }
+            for &c in &row[..n] {
+                if c.kind() == WidthKind::WrapPad {
+                    continue;
+                }
+                if c.is_cluster() {
+                    let s = self.extras[p]
+                        .as_ref()
+                        .map_or("", |e| e.cluster(c.codepoint()));
+                    clusters.push((flat.len(), s.to_string()));
+                    flat.push(c.with_cluster(0));
+                } else {
+                    flat.push(c);
+                }
+            }
+            if !m.is_wrapped() {
+                line_ends.push((flat.len(), line_width.take().unwrap_or(old_cols as u16)));
+                line_start = flat.len();
+            }
+        }
+        if let Some(w) = line_width {
+            // 最後の行が次へ続く印を持ったまま終わっている。
+            line_ends.push((flat.len(), w));
+        }
+
+        // 2. 新しい幅で並べ直す。
+        let mut out = Reflow::new(new_cols);
+        let mut cursor = (0usize, 0usize, false);
+        let mut start = 0usize;
+        // 次に使う、結合文字つきのセルの文字列。セルを前から順に見るので、文字列も前から順に使う。
+        let mut next_cluster = 0usize;
+        for (li, &(end, out_width)) in line_ends.iter().enumerate() {
+            let cells = &flat[start..end];
+            out.begin_row(out_width);
+            let mut cursor_found = false;
+            let mut k = 0usize;
+            while k < cells.len() {
+                let c = cells[k];
+                let text = if c.is_cluster() {
+                    // 位置が合うものを取り出す。位置で照らすので、途中のセルを読み飛ばしても、
+                    // 文字列が別のセルへずれることは無い。
+                    let at = start + k;
+                    while clusters.get(next_cluster).is_some_and(|(i, _)| *i < at) {
+                        next_cluster += 1;
+                    }
+                    match clusters.get_mut(next_cluster) {
+                        Some((i, s)) if *i == at => {
+                            next_cluster += 1;
+                            Some(std::mem::take(s))
+                        }
+                        _ => {
+                            debug_assert!(false, "結合文字つきのセルに、文字列が無い");
+                            Some(String::new())
+                        }
+                    }
+                } else {
+                    None
+                };
+                let w = match c.kind() {
+                    WidthKind::WideLeft => 2,
+                    // 相手のいない右半分は捨てる。
+                    WidthKind::WideRight => {
+                        k += 1;
+                        continue;
+                    }
+                    _ => 1,
+                };
+                if out.col + w > new_cols {
+                    out.wrap_row(c, out_width);
+                }
+                if li == cursor_line
+                    && !cursor_found
+                    && (k == cursor_off || (w == 2 && k + 1 == cursor_off))
+                {
+                    cursor = (out.row_index(), out.col, false);
+                    cursor_found = true;
+                }
+                out.put(c, w, text);
+                k += if w == 2
+                    && cells
+                        .get(k + 1)
+                        .is_some_and(|n| n.kind() == WidthKind::WideRight)
+                {
+                    2
+                } else {
+                    1
+                };
+            }
+            if li == cursor_line && !cursor_found {
+                // カーソルが行の中身より右にある。
+                let beyond = cursor_off.saturating_sub(cells.len());
+                cursor = if beyond == 0 && out.col == new_cols {
+                    (out.row_index(), new_cols - 1, true)
+                } else {
+                    (out.row_index(), (out.col + beyond).min(new_cols - 1), false)
+                };
+            }
+            start = end;
+        }
+
+        // 3. 上にはみ出たぶんを履歴へ送り、残りを画面に置く。
+        let total = out.meta.len();
+        let overflow = total.saturating_sub(new_rows);
+        if self.hist_on {
+            for r in 0..overflow {
+                self.hist.push_row(
+                    &out.cells[r * new_cols..(r + 1) * new_cols],
+                    out.meta[r],
+                    out.extras[r].as_deref(),
+                    &self.styles,
+                );
+            }
+        }
+        self.cols = new_cols;
+        self.rows = new_rows;
+        self.cells = vec![Cell::EMPTY; new_cols * new_rows];
+        self.meta = vec![
+            RowMeta {
+                hw: 0,
+                out_width: 0,
+                flags: row_flag::DIRTY
+            };
+            new_rows
+        ];
+        self.extras = (0..new_rows).map(|_| None).collect();
+        for r in overflow..total {
+            let dst = r - overflow;
+            self.cells[dst * new_cols..(dst + 1) * new_cols]
+                .copy_from_slice(&out.cells[r * new_cols..(r + 1) * new_cols]);
+            self.meta[dst] = out.meta[r];
+            self.meta[dst].flags |= row_flag::DIRTY;
+            self.extras[dst] = out.extras[r].take();
+        }
+        self.map = (0..new_rows as u16).collect();
+        self.top = 0;
+        self.region_top = 0;
+        self.region_bot = new_rows - 1;
+        self.row = cursor.0.saturating_sub(overflow).min(new_rows - 1);
+        self.col = cursor.1.min(new_cols - 1);
+        self.pending_wrap = cursor.2 && self.autowrap;
+        self.cur_phys = self.row;
+        for s in [&mut self.saved, &mut self.saved_alt] {
+            s.row = s.row.min(new_rows - 1);
+            s.col = s.col.min(new_cols - 1);
+        }
+        self.scrolled += 1;
+    }
+
+    /// 履歴から取り出した開いた行を、セルの並びに戻す。
+    ///
+    /// 結合文字つきのセルの文字列は、セルの並びでの位置と一緒に `clusters` へ足す（位置の小さい順）。
+    fn cells_from_open_line(
+        &mut self,
+        open: &OpenLine,
+        flat: &mut Vec<Cell>,
+        clusters: &mut Vec<(usize, String)>,
+    ) {
+        let mut spans = open.spans.iter();
+        let mut span_left = 0u32;
+        let mut style_id = 0u32;
+        for ch in open.text.chars() {
+            let w = u32::from(char_width(ch));
+            if w == 0 {
+                // 直前のセルに結び付ける。
+                let Some(i) = flat.iter().rposition(|c| c.kind() != WidthKind::WideRight) else {
+                    continue;
+                };
+                let cell = flat[i];
+                if cell.is_cluster() {
+                    // 直前のセルの文字列は、最後に足したものである。
+                    if let Some((at, s)) = clusters.last_mut()
+                        && *at == i
+                    {
+                        s.push(ch);
+                    }
+                } else {
+                    let mut s = String::new();
+                    s.push(char::from_u32(cell.codepoint()).unwrap_or(char::REPLACEMENT_CHARACTER));
+                    s.push(ch);
+                    flat[i] = cell.with_cluster(0);
+                    clusters.push((i, s));
+                }
+                continue;
+            }
+            if span_left == 0 {
+                match spans.next() {
+                    Some(&(style, len)) => {
+                        style_id = self.styles.intern(style);
+                        span_left = u32::from(len);
+                    }
+                    None => {
+                        // 区間が尽きた後は、既定のスタイルが続く。
+                        style_id = 0;
+                        span_left = u32::MAX;
+                    }
+                }
+            }
+            span_left = span_left.saturating_sub(w);
+            let style = u64::from(style_id) << Cell::STYLE_SHIFT;
+            if w == 2 {
+                flat.push(Cell(style | Cell::WIDE_LEFT | u64::from(ch as u32)));
+                flat.push(Cell(style | Cell::WIDE_RIGHT));
+            } else {
+                flat.push(Cell(style | u64::from(ch as u32)));
+            }
+        }
+    }
+
+    // ----- 文字列の取り出し -----
+
+    /// 物理的な行の文字列を `out` に足す。取り出す範囲は `row_take_len` に従う。
+    fn append_row_text(&self, phys: usize, out: &mut String) {
+        let cols = self.cols;
+        let row = &self.cells[phys * cols..(phys + 1) * cols];
+        let n = row_take_len(row, &self.meta[phys]);
+        for &c in &row[..n] {
+            match c.kind() {
+                WidthKind::WideRight | WidthKind::WrapPad => continue,
+                _ => {}
+            }
+            if c.is_cluster() {
+                let s = self.extras[phys]
+                    .as_ref()
+                    .map_or("", |e| e.cluster(c.codepoint()));
+                out.push_str(if s.is_empty() { " " } else { s });
+            } else if c.codepoint() == 0 {
+                // 間にある、何も書かれていないセルは空白として取り出す。
+                out.push(' ');
+            } else {
+                out.push(char::from_u32(c.codepoint()).unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
+        }
+    }
+
+    /// 画面の先頭の行が属する論理行の番号。
+    ///
+    /// 主画面を表示しているときは、履歴に開いた行（続きが画面に残っている行）があれば、その番号に
+    /// なる。画面の先頭の行は、その行の続きだからである。
+    ///
+    /// 代替画面を表示しているときは、履歴の最後の行の、次の番号になる。代替画面の行は、主画面の
+    /// 履歴とつながっていない。履歴に開いた行があっても、その続きは、表示していない主画面にある。
+    /// 代替画面の行の番号は、表示している間だけ意味を持つ。主画面へ戻れば、同じ番号は、主画面の
+    /// 行を指す。
+    pub fn first_screen_line_id(&self) -> u64 {
+        if self.alt_active {
+            return self.hist.next_id();
+        }
+        self.hist
+            .open_line_id()
+            .unwrap_or_else(|| self.hist.next_id())
+    }
+
+    /// 履歴の開いた行のうち、画面の先頭の行へ続いているセルの数。
+    ///
+    /// 代替画面を表示しているときは、0 である。開いた行の続きは、表示していない主画面にある。
+    fn open_cells_before_screen(&self) -> u32 {
+        if self.alt_active {
+            0
+        } else {
+            self.hist.open_cells()
+        }
+    }
+
+    /// 画面の行が属する論理行の番号。
+    pub fn line_id_of_row(&self, row: usize) -> u64 {
+        let mut id = self.first_screen_line_id();
+        for r in 0..row.min(self.rows) {
+            if !self.meta[self.phys(r)].is_wrapped() {
+                id += 1;
+            }
+        }
+        id
+    }
+
+    /// 画面の最後の行が属する論理行の、次の番号。
+    pub fn end_line_id(&self) -> u64 {
+        self.line_id_of_row(self.rows - 1) + 1
+    }
+
+    /// 画面の位置（行、列）を、論理行の中の位置に直す。
+    pub fn text_pos_of(&self, row: usize, col: usize) -> TextPos {
+        let row = row.min(self.rows - 1);
+        let cols = self.cols;
+        let mut id = self.first_screen_line_id();
+        let mut cell = self.open_cells_before_screen();
+        for r in 0..row {
+            let p = self.phys(r);
+            let m = self.meta[p];
+            if m.is_wrapped() {
+                cell += row_take_len(&self.cells[p * cols..(p + 1) * cols], &m) as u32;
+            } else {
+                id += 1;
+                cell = 0;
+            }
+        }
+        TextPos {
+            line: id,
+            cell: cell + col as u32,
+        }
+    }
+
+    /// 論理行の全体の文字列。履歴にある行も、画面にある行も、両方にまたがる行も同じように返す。
+    ///
+    /// 代替画面を表示しているときは、履歴の行と、代替画面の行を、別々の行として返す。履歴の
+    /// 開いた行は、履歴へ移ったぶんだけを返す（続きは、表示していない主画面にある）。
+    pub fn logical_line_text(&mut self, id: u64) -> Option<String> {
+        let first_screen = self.first_screen_line_id();
+        if id < first_screen {
+            return self.hist.line_text(id);
+        }
+        let mut out = String::new();
+        if !self.alt_active && id == first_screen && self.hist.open_line_id().is_some() {
+            // 履歴に移ったぶんの後ろに、画面に残っているぶんをつなげる。
+            out = self.hist.line_text(id)?;
+        }
+        let mut cur = first_screen;
+        let mut found = false;
+        for r in 0..self.rows {
+            let p = self.phys(r);
+            if cur == id {
+                found = true;
+                self.append_row_text(p, &mut out);
+            }
+            if !self.meta[p].is_wrapped() {
+                if cur == id {
+                    break;
+                }
+                cur += 1;
+            }
+        }
+        found.then_some(out)
+    }
+
+    /// 論理行が、前の論理行の続き（長すぎて区切った行）か。
+    fn line_continues_previous(&mut self, id: u64) -> bool {
+        if id < self.hist.next_id() {
+            self.hist
+                .with_line(id, |l| l.continues_previous())
+                .unwrap_or(false)
+        } else {
+            // 履歴の次の番号の行は、主画面の先頭の行である。代替画面の行は、履歴の続きではない。
+            !self.alt_active && id == self.hist.next_id() && self.hist.next_line_continues()
+        }
+    }
+
+    /// `start` から `end`（`end` は含まない）までの文字列を取り出す。
+    ///
+    /// ソフトラップでつながった行は、改行を入れずにつなげる。論理行の境目にだけ改行を入れる。
+    /// 履歴と画面にまたがる範囲も、同じ規則で取り出す。
+    pub fn extract_text(&mut self, start: TextPos, end: TextPos) -> String {
+        let mut out = String::new();
+        let first = self.hist.first_id();
+        let last = self.end_line_id();
+        let mut id = start.line.max(first);
+        while id <= end.line && id < last {
+            let from = if id == start.line { start.cell } else { 0 };
+            let to = if id == end.line { end.cell } else { u32::MAX };
+            if let Some(text) = self.logical_line_text(id) {
+                let ascii = text.is_ascii();
+                out.push_str(wrap::slice_by_cells(&text, ascii, from, to));
+            }
+            if id < end.line && id + 1 < last && !self.line_continues_previous(id + 1) {
+                out.push('\n');
+            }
+            id += 1;
+        }
+        out
+    }
+
+    // ----- 試験用 -----
+
+    /// 画面と履歴の全部を、比較できる文字列にして返す。試験で、2 つの端末の状態が同じかを確かめる。
+    pub fn debug_dump(&mut self) -> String {
+        use std::fmt::Write as _;
+        let mut s = String::new();
+        let _ = writeln!(
+            s,
+            "size={}x{} cursor=({},{}) pending={} autowrap={} lnm={} region={}..={} alt={} modes={:?} sgr={:?} last={:?}",
+            self.cols,
+            self.rows,
+            self.row,
+            self.col,
+            self.pending_wrap,
+            self.autowrap,
+            self.newline_mode,
+            self.region_top,
+            self.region_bot,
+            self.alt_active,
+            self.modes,
+            self.cur_style,
+            self.last_printed,
+        );
+        for r in 0..self.rows {
+            let p = self.phys(r);
+            let m = self.meta[p];
+            let _ = write!(
+                s,
+                "row {r}: wrapped={} pad={} out_width={} |",
+                m.is_wrapped(),
+                m.has_wide_pad(),
+                m.out_width
+            );
+            let mut last_style: Option<Style> = None;
+            for col in 0..self.cols {
+                let c = self.cells[p * self.cols + col];
+                if c == Cell::EMPTY {
+                    s.push('\u{2400}');
+                    last_style = None;
+                    continue;
+                }
+                let st = self.styles.get(c.style());
+                if last_style != Some(st) {
+                    let _ = write!(
+                        s,
+                        "<{:x},{:x},{:x},{:x}>",
+                        st.fg.0, st.bg.0, st.ul.0, st.attrs
+                    );
+                    last_style = Some(st);
+                }
+                match c.kind() {
+                    WidthKind::WideRight => s.push('\u{21E5}'),
+                    WidthKind::WrapPad => s.push('\u{21B5}'),
+                    _ if c.is_unwritten() => s.push('\u{2423}'),
+                    _ => s.push_str(&self.cell_text(r, col)),
+                }
+            }
+            s.push_str("|\n");
+        }
+        let _ = writeln!(
+            s,
+            "history first={} next={} open={:?} open_cells={}",
+            self.hist.first_id(),
+            self.hist.next_id(),
+            self.hist.open_line_id(),
+            self.hist.open_cells()
+        );
+        for id in self.hist.first_id()..self.hist.next_id() {
+            let line = self.hist.with_line(id, |l| {
+                format!(
+                    "line {id}: out_width={} flags={:#x} |{}| {:?}",
+                    l.out_width,
+                    l.flags,
+                    l.text,
+                    l.resolved_spans()
+                        .iter()
+                        .map(|(st, n)| format!(
+                            "{:x},{:x},{:x},{:x}*{n}",
+                            st.fg.0, st.bg.0, st.ul.0, st.attrs
+                        ))
+                        .collect::<Vec<_>>()
+                )
+            });
+            let _ = writeln!(s, "{}", line.unwrap_or_default());
+        }
+        s
+    }
+}
+
+/// `[start, end)` を上書きする前に、範囲の端で切れる全角文字の残り半分を空にする。
+///
+/// 空にしたのが右端のセルなら、行の右端の中身が変わったことになる。次の行とのつながりを切る。
+/// 右端のセルは、いま空にした全角文字の右半分で、詰め物ではない。印を落とすだけでよい。
+#[inline]
+fn fix_wide(row: &mut [Cell], meta: &mut RowMeta, start: usize, end: usize) {
+    if start > 0 && start < row.len() && row[start].kind() == WidthKind::WideRight {
+        row[start - 1] = Cell::blank(row[start - 1].style());
+    }
+    if end > 0 && end < row.len() && row[end].kind() == WidthKind::WideRight {
+        row[end] = Cell::blank(row[end].style());
+        if end + 1 == row.len() {
+            meta.cut_wrap_written();
+        }
+    }
+}
+
+/// 折り返し直しの出力先。行を 1 つずつ作る。
+struct Reflow {
+    cols: usize,
+    cells: Vec<Cell>,
+    meta: Vec<RowMeta>,
+    extras: Vec<Option<Box<RowExtra>>>,
+    col: usize,
+}
+
+impl Reflow {
+    fn new(cols: usize) -> Self {
+        Reflow {
+            cols,
+            cells: Vec::new(),
+            meta: Vec::new(),
+            extras: Vec::new(),
+            col: 0,
+        }
+    }
+
+    fn row_index(&self) -> usize {
+        self.meta.len() - 1
+    }
+
+    fn begin_row(&mut self, out_width: u16) {
+        self.cells.resize(self.cells.len() + self.cols, Cell::EMPTY);
+        self.meta.push(RowMeta {
+            hw: 0,
+            out_width,
+            flags: 0,
+        });
+        self.extras.push(None);
+        self.col = 0;
+    }
+
+    /// いまの行を「次へ続く」として閉じ、次の行を始める。`next` は、入り切らなかったセル。
+    fn wrap_row(&mut self, next: Cell, out_width: u16) {
+        let r = self.row_index();
+        if self.col < self.cols {
+            // 全角文字が入り切らない。最後の 1 セルを詰め物にする。
+            self.cells[r * self.cols + self.col] =
+                Cell((next.0 & Cell::STYLE_MASK) | Cell::WRAP_PAD);
+            self.meta[r].hw = self.cols as u16;
+            self.meta[r].flags |= row_flag::WIDE_PAD | row_flag::HAS_WIDE;
+        }
+        self.meta[r].flags |= row_flag::WRAPPED;
+        self.begin_row(out_width);
+    }
+
+    /// セルを 1 つ置く。`text` は、結合文字つきのセルの文字列。
+    fn put(&mut self, cell: Cell, width: usize, text: Option<String>) {
+        let r = self.row_index();
+        let base = r * self.cols + self.col;
+        let meta = &mut self.meta[r];
+        let mut cell = cell;
+        if let Some(s) = text {
+            let extra = self.extras[r].get_or_insert_with(Default::default);
+            cell = cell.with_cluster(extra.clusters.len() as u32);
+            extra.clusters.push(s);
+            meta.flags |= row_flag::HAS_EXTRA | row_flag::NON_ASCII;
+        } else if cell.codepoint() >= 0x80 {
+            meta.flags |= row_flag::NON_ASCII;
+        }
+        self.cells[base] = cell;
+        if width == 2 {
+            self.cells[base + 1] = Cell((cell.0 & Cell::STYLE_MASK) | Cell::WIDE_RIGHT);
+            meta.flags |= row_flag::HAS_WIDE | row_flag::NON_ASCII;
+        }
+        self.col += width;
+        meta.hw = self.col as u16;
+    }
+}

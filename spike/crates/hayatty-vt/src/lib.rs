@@ -1,0 +1,36 @@
+//! hayatty の端末コアの試作。
+//!
+//! PTY から届くバイト列を解釈し、画面と履歴を保つ。OS には依存せず、スレッドも作らない。
+//! 技術検証（M0 の項目 2 と 3）のための試作で、対応するシーケンスは計測に要る範囲に限っている。
+//!
+//! | 名前 | 内容 |
+//! |---|---|
+//! | [`Terminal`] | パーサと画面と履歴をまとめたもの。[`Terminal::feed`] にバイト列を渡し、[`Terminal::take_replies`] で応答を取り出す |
+//! | [`audit`] | 制御シーケンスを、どう扱ったかの記録 |
+//! | [`history::History`] | 論理行をブロックにまとめて圧縮する履歴 |
+//! | [`wrap`] | 論理行を、表示のときの幅で折り返す |
+//! | [`scan`] | 制御バイトまでの長さを SIMD で数える |
+//! | [`bulk`] | ASCII の連なりとセルの列を、まとめて変換する |
+
+pub mod audit;
+pub mod bulk;
+pub mod cell;
+mod commands;
+mod convert;
+pub mod history;
+mod parser;
+pub mod row;
+pub mod scan;
+pub mod style;
+mod term;
+pub mod width;
+pub mod wrap;
+
+pub use audit::{AuditRecord, Outcome, SeqKey, SeqKind, Unhandled};
+pub use cell::{Cell, WidthKind};
+pub use commands::CommandBlock;
+pub use history::{Convert, History, HistoryConfig, ViewPos, ViewRows};
+pub use parser::{OSC_MAX_BYTES, REPLY_BUFFER_MAX};
+pub use row::{RowMeta, row_flag};
+pub use style::{Color, Style};
+pub use term::{Counters, MAX_COLS, MAX_ROWS, MIN_COLS, Modes, ReplyConfig, Terminal, TextPos};

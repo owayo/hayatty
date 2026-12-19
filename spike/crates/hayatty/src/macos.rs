@@ -1,0 +1,864 @@
+use crate::automation::{self, Arguments, Reply};
+use crate::{
+    app::*,
+    paint::{self, Canvas, Font, UiIcon},
+    preferences::FontTarget,
+    shell::Launch,
+};
+use dispatch2::DispatchQueue;
+use objc2::{
+    ClassType, DefinedClass, MainThreadOnly, define_class, msg_send,
+    rc::{Retained, autoreleasepool},
+    runtime::{AnyObject, ProtocolObject, Sel},
+    sel,
+};
+use objc2_app_kit::{
+    NSAlert, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSBackingStoreType, NSBezierPath, NSColor, NSCompositingOperation, NSEvent,
+    NSEventModifierFlags as Mods, NSFont, NSFontAttributeName, NSFontCharacterSetAttribute,
+    NSFontDescriptor, NSFontManager, NSFontTraitMask, NSForegroundColorAttributeName, NSImage,
+    NSLayoutManager, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSStringDrawing,
+    NSTextInputClient, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask as Mask,
+};
+use objc2_foundation::{
+    MainThreadMarker, NSAppleEventDescriptor as Descriptor, NSArray, NSAttributedString,
+    NSCharacterSet, NSData, NSDictionary, NSNotification, NSNumber, NSObject, NSObjectProtocol,
+    NSPoint, NSRange, NSRect, NSScriptCommand, NSSet, NSSize, NSString, ns_string,
+};
+use std::{cell::RefCell, process::ExitCode, sync::Arc};
+
+define_class!(
+    #[unsafe(super(NSScriptCommand))]
+    #[name = "HayattyScriptCommand"]
+    struct HayattyScriptCommand;
+
+    impl HayattyScriptCommand {
+        #[unsafe(method_id(performDefaultImplementation))]
+        fn perform(&self) -> Option<Retained<NSObject>> {
+            let result = VIEW.with(|slot| {
+                let slot = slot.borrow();
+                let view = slot.as_ref().ok_or("Hayatty is not ready.")?;
+                let event = self.appleEvent().ok_or("Missing Apple event.")?;
+                apple_reply(view, &event)
+            });
+            match result {
+                Ok(reply) => Some(reply),
+                Err(message) => {
+                    self.setScriptErrorNumber(-1708);
+                    self.setScriptErrorString(Some(&NSString::from_str(message)));
+                    None
+                }
+            }
+        }
+    }
+);
+
+fn apple_reply(view: &View, event: &Descriptor) -> Result<Retained<NSObject>, &'static str> {
+    let code = event.eventID().to_be_bytes();
+    let param = |key| event.paramDescriptorForKeyword(u32::from_be_bytes(key));
+    let id = |key| param(key).map(|value| value.int32Value() as usize);
+    let text = |key| {
+        param(key)
+            .and_then(|value| value.stringValue())
+            .map(|s| s.to_string())
+    };
+    let args = Arguments {
+        workspace: id(if &code == b"SelW" { *b"----" } else { *b"Wsid" }),
+        tab: id(if &code == b"SelT" { *b"----" } else { *b"Tbid" }),
+        path: text(*b"Wdir"),
+        script: text(*b"----"),
+    };
+    let mut app = view
+        .ivars()
+        .try_borrow_mut()
+        .map_err(|_| "Hayatty is busy.")?;
+    let result = automation::execute(&mut app, &code, args)?;
+    drop(app);
+    view.setNeedsDisplay(true);
+    Ok(match result {
+        Reply::Id(id) => NSNumber::new_usize(id).into_super().into_super(),
+        Reply::Ids(ids) => {
+            let ids: Vec<_> = ids.into_iter().map(NSNumber::new_usize).collect();
+            NSArray::from_retained_slice(&ids).into_super()
+        }
+        Reply::Text(s) => NSString::from_str(&s).into_super(),
+    })
+}
+
+fn rect(x: i32, y: i32, w: i32, h: i32) -> NSRect {
+    NSRect::new(
+        NSPoint::new(x as f64, y as f64),
+        NSSize::new(w as f64, h as f64),
+    )
+}
+fn rgb(col: u32) -> Retained<NSColor> {
+    let ch = |shift: u32| ((col >> shift) & 255) as f64 / 255.0;
+    NSColor::colorWithSRGBRed_green_blue_alpha(ch(16), ch(8), ch(0), 1.0)
+}
+pub fn terminal_faces() -> (&'static str, &'static str) {
+    static LATIN: std::sync::LazyLock<&str> = std::sync::LazyLock::new(|| {
+        if installed("FiraCode-Regular") {
+            "FiraCode-Regular"
+        } else {
+            "Menlo"
+        }
+    });
+    (*LATIN, crate::preferences::DEFAULT_FONT)
+}
+pub fn installed(name: &str) -> bool {
+    NSFont::fontWithName_size(&NSString::from_str(name), 13.0).is_some()
+}
+pub fn terminal_cell_width(name: &str, size: i32) -> Option<i32> {
+    let face = NSFont::fontWithName_size(&NSString::from_str(name), f64::from(size))?;
+    // SAFETY: the font attribute holds an NSFont.
+    let width = unsafe {
+        let attrs =
+            NSDictionary::<NSString, AnyObject>::from_slices(&[NSFontAttributeName], &[&face]);
+        ns_string!("0").sizeWithAttributes(Some(&attrs)).width
+    };
+    Some((width.round() as i32).max(1))
+}
+pub fn fonts(target: FontTarget) -> Vec<String> {
+    if target == FontTarget::Japanese {
+        // SAFETY: NSFontCharacterSetAttribute の値は NSCharacterSet。
+        // フォント本体をすべて開かず、かなと漢字を持つ書体の記述子だけを求める。
+        return unsafe {
+            let chars = NSCharacterSet::characterSetWithCharactersInString(ns_string!("あア水"));
+            let attrs = NSDictionary::<NSString, AnyObject>::from_slices(
+                &[NSFontCharacterSetAttribute],
+                &[&chars],
+            );
+            let descriptor = NSFontDescriptor::fontDescriptorWithFontAttributes(Some(&attrs));
+            let keys = NSSet::setWithObject(NSFontCharacterSetAttribute);
+            let matches = descriptor.matchingFontDescriptorsWithMandatoryKeys(Some(&keys));
+            (0..matches.count())
+                .filter_map(|i| {
+                    matches
+                        .objectAtIndex(i)
+                        .postscriptName()
+                        .map(|s| s.to_string())
+                })
+                .collect()
+        };
+    }
+    let manager = NSFontManager::sharedFontManager(MainThreadMarker::new().unwrap());
+    let fonts = if target == FontTarget::Latin {
+        let Some(list) = manager.availableFontNamesWithTraits(NSFontTraitMask::FixedPitchFontMask)
+        else {
+            return vec![];
+        };
+        list
+    } else {
+        manager.availableFonts()
+    };
+    (0..fonts.count())
+        .map(|i| fonts.objectAtIndex(i).to_string())
+        .collect()
+}
+struct AppKitSurface<'a> {
+    settings: &'a crate::preferences::Fonts,
+    fonts: [Retained<NSFont>; 8],
+    japanese: Option<[Retained<NSFont>; 2]>,
+    terminal_offsets: [f64; 4],
+}
+impl<'a> AppKitSurface<'a> {
+    fn new(ui: &'a crate::preferences::Fonts) -> Self {
+        let name = &ui.family;
+        let size = ui.size as f64;
+        let make = |name: &str, size| {
+            if name == crate::preferences::DEFAULT_FONT {
+                return NSFont::systemFontOfSize(size);
+            }
+            NSFont::fontWithName_size(&NSString::from_str(name), size)
+                .unwrap_or_else(|| NSFont::systemFontOfSize(size))
+        };
+        let terminal = |name: &str| {
+            let normal = make(name, f64::from(ui.terminal_size));
+            let manager = NSFontManager::sharedFontManager(MainThreadMarker::new().unwrap());
+            let bold = manager.convertFont_toHaveTrait(&normal, NSFontTraitMask::BoldFontMask);
+            [normal, bold]
+        };
+        let latin = terminal(ui.name(FontTarget::Latin));
+        let japanese = ui.name(FontTarget::Japanese);
+        let japanese = (japanese != crate::preferences::DEFAULT_FONT).then(|| terminal(japanese));
+        let jp = japanese.as_ref().unwrap_or(&latin);
+        // NSString draws from the top of its own line box. Align its baseline to the grid.
+        thread_local! { static LAYOUT: Retained<NSLayoutManager> = NSLayoutManager::new(); }
+        let baseline =
+            (f64::from(ui.line_height()) + latin[0].ascender() + latin[0].descender()) / 2.0;
+        let terminal_offsets = LAYOUT.with(|layout| {
+            [&latin[0], &latin[1], &jp[0], &jp[1]]
+                .map(|font| baseline - layout.defaultBaselineOffsetForFont(font))
+        });
+        let [normal, bold] = latin;
+        Self {
+            settings: ui,
+            japanese,
+            terminal_offsets,
+            fonts: [
+                make(name, size),
+                make(name, size + 2.0),
+                make(name, (size - 2.0).max(11.0)),
+                make(name, size),
+                make("Apple Color Emoji", 19.0),
+                make("Menlo", 16.0),
+                normal,
+                bold,
+            ],
+        }
+    }
+}
+impl Canvas for AppKitSurface<'_> {
+    fn ui_icon(&mut self, x: i32, y: i32, kind: UiIcon, light: bool) {
+        fn load(bytes: &[u8]) -> Option<Retained<NSImage>> {
+            use objc2::AnyThread;
+            NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes))
+        }
+        thread_local! {
+            static APP: Option<Retained<NSImage>> = load(include_bytes!("../../../../assets/icons/titlebar.png"));
+            static REPO: Option<Retained<NSImage>> = load(include_bytes!("../../../../assets/icons/octicons/repo.png"));
+            static BRANCH: Option<Retained<NSImage>> = load(include_bytes!("../../../../assets/icons/octicons/git-branch.png"));
+            static LIGHT_REPO: Option<Retained<NSImage>> = load(include_bytes!("../../../../assets/icons/octicons/repo-light.png"));
+            static LIGHT_BRANCH: Option<Retained<NSImage>> = load(include_bytes!("../../../../assets/icons/octicons/git-branch-light.png"));
+        }
+        let image = match (kind, light) {
+            (UiIcon::App, _) => &APP,
+            (UiIcon::Repo, false) => &REPO,
+            (UiIcon::Branch, false) => &BRANCH,
+            (UiIcon::Repo, true) => &LIGHT_REPO,
+            (UiIcon::Branch, true) => &LIGHT_BRANCH,
+        };
+        image.with(|image| {
+            if let Some(image) = image {
+                // The view draws with a flipped coordinate system. Use the full Retina image.
+                unsafe {
+                    image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                        rect(x, y, kind.size(), kind.size()),
+                        NSRect::default(),
+                        NSCompositingOperation::SourceOver,
+                        1.0,
+                        true,
+                        None,
+                    );
+                }
+            }
+        });
+    }
+    fn text_width(&self, font: Font, text: &str) -> i32 {
+        // SAFETY: NSFontAttributeName is paired with an NSFont, as in text().
+        unsafe {
+            let attrs = NSDictionary::<NSString, AnyObject>::from_slices(
+                &[NSFontAttributeName],
+                &[&self.fonts[font as usize]],
+            );
+            NSString::from_str(text)
+                .sizeWithAttributes(Some(&attrs))
+                .width
+                .ceil() as i32
+        }
+    }
+    fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, col: u32) {
+        rgb(col).setFill();
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+            rect(x, y, w, h),
+            r as f64,
+            r as f64,
+        )
+        .fill();
+    }
+    fn text(&mut self, x: i32, y: i32, font: Font, col: u32, text: &str) {
+        let ink = rgb(col);
+        let mut face = &self.fonts[font as usize];
+        let mut top = f64::from(y + 1);
+        if matches!(font, Font::Mono | Font::Bold)
+            && let Some(ch) = text.chars().next()
+        {
+            let mut slot = font as usize - Font::Mono as usize;
+            if let Some(japanese) = &self.japanese
+                && (0x2e80..0x1f000).contains(&(ch as u32))
+                && !crate::symbol_fonts::private_use(ch)
+            {
+                face = &japanese[slot];
+                slot += 2;
+            }
+            top = f64::from(y) + self.terminal_offsets[slot];
+            let separator = matches!(text, "\u{e0b0}" | "\u{e0b2}");
+            if let Some(symbol) = self.settings.symbols.for_char(ch, face, separator) {
+                let width =
+                    self.settings.cell_width() * i32::from(hayatty_vt::width::char_width(ch));
+                return crate::symbol_fonts::draw(
+                    text,
+                    symbol,
+                    &ink,
+                    face.pointSize(),
+                    rect(x, y, width, self.settings.line_height()),
+                );
+            }
+            if separator {
+                let x = f64::from(x);
+                let end = x + f64::from(self.settings.cell_width());
+                let (base, tip) = if ch == '\u{e0b0}' { (x, end) } else { (end, x) };
+                let y = f64::from(y);
+                let height = f64::from(self.settings.line_height());
+                let path = NSBezierPath::bezierPath();
+                path.moveToPoint(NSPoint::new(base, y));
+                path.lineToPoint(NSPoint::new(tip, y + height / 2.0));
+                path.lineToPoint(NSPoint::new(base, y + height));
+                path.closePath();
+                ink.setFill();
+                path.fill();
+                return;
+            }
+        }
+        // SAFETY: AppKit expects the font and foreground color keys to point at these concrete classes.
+        unsafe {
+            let attrs = NSDictionary::<NSString, AnyObject>::from_slices(
+                &[NSFontAttributeName, NSForegroundColorAttributeName],
+                &[face, &ink],
+            );
+            NSString::from_str(text)
+                .drawAtPoint_withAttributes(NSPoint::new(x as f64, top), Some(&attrs));
+        }
+    }
+}
+
+fn text_of(value: &AnyObject) -> String {
+    if let Some(attr) = value.downcast_ref::<NSAttributedString>() {
+        attr.string().to_string()
+    } else {
+        value
+            .downcast_ref::<NSString>()
+            .map(|s| s.to_string())
+            .unwrap_or_default()
+    }
+}
+fn prompt(mtm: MainThreadMarker, message: &str, yes: &str) -> bool {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(message));
+    alert.addButtonWithTitle(ns_string!("キャンセル"));
+    alert.addButtonWithTitle(&NSString::from_str(yes));
+    alert.runModal() == 1001
+}
+
+thread_local! {static VIEW:RefCell<Option<Retained<View>>>=const{RefCell::new(None)};}
+fn open_forwarded_directory(dir: std::path::PathBuf) -> bool {
+    VIEW.with_borrow(|slot| {
+        let Some(view) = slot else { return false };
+        let Ok(launch) = Launch::directory(dir) else {
+            return false;
+        };
+        let Ok(mut app) = view.ivars().try_borrow_mut() else {
+            return false;
+        };
+        app.reopen(launch);
+        drop(app);
+        view.setNeedsDisplay(true);
+        let sender = NSApplication::sharedApplication(view.mtm());
+        view.show_window(&sender);
+        #[allow(deprecated)]
+        sender.activateIgnoringOtherApps(true);
+        true
+    })
+}
+
+fn wake() {
+    DispatchQueue::main().exec_async(|| {
+        VIEW.with(|slot| {
+            if let Some(view) = slot.borrow().as_ref() {
+                view.ivars().borrow_mut().update();
+                view.setNeedsDisplay(true);
+            }
+        });
+    });
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = RefCell<App>]
+    struct View;
+    unsafe impl NSObjectProtocol for View {}
+    unsafe impl NSApplicationDelegate for View {
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn reopen(&self, sender: &NSApplication, _visible: bool) -> bool {
+            self.show_window(sender);
+            false
+        }
+    }
+    unsafe impl NSWindowDelegate for View {
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn became_key(&self, _note: &NSNotification) {
+            crate::window_launch::became_key();
+        }
+        #[unsafe(method(windowShouldClose:))]
+        fn should_close(&self,_window:&NSWindow)->bool{
+            !confirm_close() || prompt(self.mtm(),"すべてのワークスペースと実行中のプロセスを終了しますか？","終了")
+        }
+        #[unsafe(method(windowWillClose:))]
+        fn will_close(&self,_note:&NSNotification){NSApplication::sharedApplication(self.mtm()).stop(None);}
+    }
+    impl View {
+        #[unsafe(method(isFlipped))]
+        fn flipped(&self)->bool{true}
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts(&self)->bool{true}
+        #[unsafe(method(drawRect:))]
+        fn draw(&self,_dirty:NSRect){
+            let size=self.bounds().size;
+            let mut app=self.ivars().borrow_mut();
+            let (w,h)=(size.width as i32,size.height as i32);
+            if (w,h)!=(app.width,app.height){app.resize(w,h);}
+            paint::draw(&app,&mut AppKitSurface::new(&app.font));
+        }
+        #[unsafe(method(mouseDown:))]
+        fn click(&self,event:&NSEvent){
+            let (x,y)=self.coords(event);
+            let target=self.ivars().borrow().hit(x,y);
+            if event.clickCount()==2 && self.ivars().borrow_mut().begin_rename(target){
+                self.setNeedsDisplay(true);
+                return;
+            }
+            if self.ivars().borrow().hit(x,y)==Target::Caption{
+                if let Some(window)=self.window(){
+                    if event.clickCount()==2{window.zoom(None);}else{window.performWindowDragWithEvent(event);}
+                }
+                return;
+            }
+            let action=self.ivars().borrow_mut().click(x,y);
+            self.act(action);
+        }
+        #[unsafe(method(rightMouseDown:))]
+        fn context(&self,event:&NSEvent){
+            let (x,y)=self.coords(event);
+            self.ivars().borrow_mut().context(x,y);
+            self.setNeedsDisplay(true);
+        }
+        #[unsafe(method(mouseDragged:))]
+        fn drag(&self,event:&NSEvent){
+            let (x,y)=self.coords(event);
+            self.ivars().borrow_mut().drag(x,y);
+            self.setNeedsDisplay(true);
+        }
+        #[unsafe(method(mouseUp:))]
+        fn release_selection(&self,_event:&NSEvent){
+            let text = {
+                let mut app = self.ivars().borrow_mut();
+                app.finish_selection().then(|| app.copy())
+            };
+            if let Some(text) = text {
+                self.copy(text);
+            }
+        }
+        #[unsafe(method(mouseMoved:))]
+        fn hover(&self,event:&NSEvent){
+            let (x,y)=self.coords(event);
+            let mut app=self.ivars().borrow_mut();
+            let target=app.hit(x,y);
+            if target!=app.hover{app.hover=target; self.setNeedsDisplay(true);}
+        }
+        #[unsafe(method(scrollWheel:))]
+        fn scroll(&self,event:&NSEvent){
+            let mut app=self.ivars().borrow_mut();
+            let side=self.coords(event).0<app.left();
+            let dy=event.scrollingDeltaY();
+            if dy!=0.0{app.scroll(side,dy.signum() as i32*if event.hasPreciseScrollingDeltas(){1}else{3});}
+            self.setNeedsDisplay(true);
+        }
+        #[unsafe(method(keyDown:))]
+        fn key(&self,event:&NSEvent){
+            if !self.shortcut(event) {self.interpretKeyEvents(&NSArray::from_slice(&[event]));}
+            self.setNeedsDisplay(true);
+        }
+        #[unsafe(method(performKeyEquivalent:))]
+        fn equivalent(&self,event:&NSEvent)->bool{
+            event.modifierFlags().contains(Mods::Command) && self.shortcut(event)
+        }
+    }
+    unsafe impl NSTextInputClient for View {
+        #[unsafe(method(insertText:replacementRange:))]
+        unsafe fn insert(&self,string:&AnyObject,_range:NSRange){
+            let mut app=self.ivars().borrow_mut();
+            app.marked.clear();
+            app.write(text_of(string));
+            self.setNeedsDisplay(true);
+        }
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        unsafe fn mark(&self,string:&AnyObject,_selection:NSRange,_range:NSRange){
+            self.ivars().borrow_mut().marked=text_of(string);
+            self.setNeedsDisplay(true);
+        }
+        #[unsafe(method(unmarkText))]
+        fn unmark(&self){self.ivars().borrow_mut().marked.clear();self.setNeedsDisplay(true);}
+        #[unsafe(method(hasMarkedText))]
+        fn marked(&self)->bool{!self.ivars().borrow().marked.is_empty()}
+        #[unsafe(method(markedRange))]
+        fn marked_range(&self)->NSRange{
+            let n=self.ivars().borrow().marked.encode_utf16().count();
+            NSRange::new(if n==0{isize::MAX as usize}else{0},n)
+        }
+        #[unsafe(method(selectedRange))]
+        fn selection(&self)->NSRange{NSRange::new(self.ivars().borrow().marked.encode_utf16().count(),0)}
+        #[unsafe(method_id(validAttributesForMarkedText))]
+        fn attributes(&self)->Retained<NSArray<NSString>>{NSArray::new()}
+        #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
+        unsafe fn substring(&self,_range:NSRange,_actual:*mut NSRange)->Option<Retained<NSAttributedString>>{None}
+        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
+        unsafe fn candidate(&self,_range:NSRange,_actual:*mut NSRange)->NSRect{
+            let app=self.ivars().borrow();
+            let (x,y)=app.cursor();
+            let r=self.convertRect_toView(rect(x,y,app.font.cell_width(),app.font.line_height()),None);
+            self.window().map_or(r,|window|window.convertRectToScreen(r))
+        }
+        #[unsafe(method(characterIndexForPoint:))]
+        fn index(&self,_point:NSPoint)->usize{isize::MAX as usize}
+        #[unsafe(method(doCommandBySelector:))]
+        unsafe fn command(&self,_selector:Sel){}
+    }
+);
+impl View {
+    fn show_window(&self, sender: &NSApplication) {
+        if let Some(window) = self.window() {
+            if sender.isHidden() {
+                sender.unhide(None);
+            }
+            if window.isMiniaturized() {
+                window.deminiaturize(None);
+            }
+            window.makeKeyAndOrderFront(None);
+        }
+    }
+    fn coords(&self, e: &NSEvent) -> (i32, i32) {
+        let pos = self.convertPoint_fromView(e.locationInWindow(), None);
+        (pos.x as i32, pos.y as i32)
+    }
+    fn act(&self, action: Action) {
+        match action {
+            Action::CloseWorkspace(i) => {
+                let msg = self.ivars().borrow().question(i);
+                if (!confirm_close() || prompt(self.mtm(), &msg, "閉じる"))
+                    && self.ivars().borrow_mut().remove_space(i)
+                {
+                    NSApplication::sharedApplication(self.mtm()).stop(None);
+                }
+            }
+            Action::Settings => self.ivars().borrow_mut().open_settings(),
+            Action::Copy(part) => self.copy(self.ivars().borrow_mut().copy_part(part)),
+            Action::None => {}
+        }
+        self.setNeedsDisplay(true);
+    }
+    fn copy(&self, text: String) {
+        if !text.is_empty() {
+            let p = NSPasteboard::generalPasteboard();
+            p.clearContents();
+            p.setString_forType(&NSString::from_str(&text), unsafe {
+                NSPasteboardTypeString
+            });
+        }
+    }
+    fn shortcut(&self, event: &NSEvent) -> bool {
+        let m = event.modifierFlags();
+        let (cmd, ctrl, shift) = (
+            m.contains(Mods::Command),
+            m.contains(Mods::Control),
+            m.contains(Mods::Shift),
+        );
+        let key = event
+            .charactersIgnoringModifiers()
+            .map(|s| s.to_string().to_ascii_lowercase())
+            .unwrap_or_default();
+        let mut a = self.ivars().borrow_mut();
+        let mut action = Action::None;
+        let option = m.contains(Mods::Option);
+        if event.keyCode() == 53 && a.marked.is_empty() && a.escape() {
+        } else if a.rename.is_some() {
+            if !a.marked.is_empty() {
+                return false;
+            }
+            if cmd {
+                match key.as_str() {
+                    "a" => a.rename.as_mut().unwrap().selected = true,
+                    "c" => self.copy(a.copy()),
+                    "v" => {
+                        if let Some(s) = NSPasteboard::generalPasteboard()
+                            .stringForType(unsafe { NSPasteboardTypeString })
+                        {
+                            a.paste(&s.to_string());
+                        }
+                    }
+                    _ => return false,
+                }
+            } else {
+                if let Some(edit) = a.rename.as_mut()
+                    && let Some(p) = edit.picker.as_mut()
+                {
+                    match event.keyCode() {
+                        36 | 76 => edit.pick(None),
+                        48 => p.category(shift),
+                        123 => p.step(-1, 0),
+                        124 => p.step(1, 0),
+                        126 => p.step(0, -1),
+                        125 => p.step(0, 1),
+                        116 => p.page(true),
+                        121 => p.page(false),
+                        51 | 117 => p.input("\x08"),
+                        _ => return false,
+                    }
+                    a.hover = Target::None;
+                    self.setNeedsDisplay(true);
+                    return true;
+                }
+                match event.keyCode() {
+                    36 | 76 => a.finish_rename(true),
+                    48 => a.rename.as_mut().unwrap().switch(),
+                    51 | 117 => a.write(b"\x08"),
+                    _ => return false,
+                }
+            }
+        } else if a.font.menu.is_some() && !(cmd && key == ",") {
+            if !a.marked.is_empty() {
+                return false;
+            }
+            if cmd && key == "v" {
+                if let Some(s) = NSPasteboard::generalPasteboard()
+                    .stringForType(unsafe { NSPasteboardTypeString })
+                {
+                    a.paste(&s.to_string());
+                }
+            } else {
+                match event.keyCode() {
+                    36 | 76 => a.confirm_font(),
+                    126 => a.step_font(-1),
+                    125 => a.step_font(1),
+                    51 | 117 => a.write(b"\x08"),
+                    _ => return false,
+                }
+            }
+            self.setNeedsDisplay(true);
+        } else if a.settings && !(cmd && key == ",") {
+            if a.editor.is_none() {
+                return !cmd;
+            }
+            if cmd {
+                match key.as_str() {
+                    "a" => a.edit_color(crate::palette::Control::Hex, 0),
+                    "c" => self.copy(a.copy()),
+                    "v" => {
+                        if let Some(s) = NSPasteboard::generalPasteboard()
+                            .stringForType(unsafe { NSPasteboardTypeString })
+                        {
+                            a.paste(&s.to_string());
+                        }
+                    }
+                    _ => return false,
+                }
+            } else {
+                match event.keyCode() {
+                    36 | 76 => a.edit_color(crate::palette::Control::Apply, 0),
+                    48 => a.next_color_field(shift),
+                    51 | 117 => a.write(b"\x08"),
+                    _ => a.write(key),
+                }
+            }
+            self.setNeedsDisplay(true);
+        } else if option && shift && event.keyCode() == 3 {
+            a.toggle_filter();
+        } else if cmd && matches!(event.keyCode(), 125 | 126) && !a.tab().term.alternate_screen() {
+            a.block_step(event.keyCode() == 126);
+        } else if cmd {
+            match key.as_str() {
+                "n" if shift => {
+                    let dir = a.tab().dir.clone();
+                    if crate::preferences::read(crate::preferences::Setting::SingleWindow) {
+                        let mut launch = Launch::shell();
+                        launch.dir = dir;
+                        a.new_space(launch);
+                    } else if let Err(err) = spawn_window(dir) {
+                        a.message = Some(err.to_string());
+                    }
+                }
+                "n" => a.new_space(Launch::shell()),
+                "t" => a.add(),
+                "w" if shift => action = Action::CloseWorkspace(a.current),
+                "w" => {
+                    let i = a.workspace().active;
+                    action = a.close(i);
+                }
+                "b" => a.toggle(),
+                "," => action = Action::Settings,
+                "f" => a.toggle_filter(),
+                "c" if option && shift => action = Action::Copy(Part::Output),
+                "c" => self.copy(a.copy()),
+                "v" => {
+                    if let Some(s) = NSPasteboard::generalPasteboard()
+                        .stringForType(unsafe { NSPasteboardTypeString })
+                    {
+                        a.paste(&s.to_string());
+                    }
+                }
+                "[" | "]" | "{" | "}" if ctrl => a.cycle_space(matches!(key.as_str(), "[" | "{")),
+                "[" | "]" | "{" | "}" if shift => a.cycle(matches!(key.as_str(), "[" | "{")),
+                _ => {
+                    if let Some(i) = key.parse::<usize>().ok().filter(|i| (1..=9).contains(i)) {
+                        a.select(i - 1);
+                    } else {
+                        return false;
+                    }
+                }
+            }
+        } else if !a.marked.is_empty() {
+            return false;
+        } else if a.filtering() && matches!(event.keyCode(), 115 | 116 | 119 | 121 | 123..=126) {
+            a.navigate(match event.keyCode() {
+                115 => 'H',
+                119 => 'F',
+                116 => 'P',
+                121 => 'N',
+                125 => 'B',
+                126 => 'A',
+                _ => ' ',
+            });
+        } else if ctrl && event.keyCode() == 48 {
+            a.cycle(shift);
+        } else if ctrl && let Some(i) = key.parse::<usize>().ok().filter(|i| (1..=9).contains(i)) {
+            a.select_tab(i - 1);
+        } else {
+            match event.keyCode() {
+                36 | 76 => a.write(b"\r"),
+                51 => a.write(b"\x7f"),
+                53 => a.write(b"\x1b"),
+                48 if shift => a.write(b"\x1b[Z"),
+                48 => a.write(b"\t"),
+                123 => a.arrow('D'),
+                124 => a.arrow('C'),
+                125 => a.arrow('B'),
+                126 => a.arrow('A'),
+                115 => a.arrow('H'),
+                119 => a.arrow('F'),
+                117 => a.write(b"\x1b[3~"),
+                116 => a.write(b"\x1b[5~"),
+                121 => a.write(b"\x1b[6~"),
+                _ if ctrl => {
+                    if let Some(text) = event.characters() {
+                        a.write(text.to_string());
+                    }
+                }
+                _ => return false,
+            }
+        }
+        drop(a);
+        self.act(action);
+        true
+    }
+}
+
+pub fn error(message: &str) {
+    eprintln!("{message}");
+}
+
+fn spawn_window(dir: std::path::PathBuf) -> std::io::Result<()> {
+    use objc2_foundation::{NSTask, NSURL};
+
+    let exe = NSURL::from_file_path(std::env::current_exe()?)
+        .ok_or_else(|| std::io::Error::other("アプリのパスを取得できません。"))?;
+    let cwd = NSURL::from_directory_path(dir)
+        .ok_or_else(|| std::io::Error::other("作業フォルダを開けません。"))?;
+    let task = NSTask::new();
+    task.setExecutableURL(Some(&exe));
+    task.setCurrentDirectoryURL(Some(&cwd));
+    task.setArguments(Some(&NSArray::from_slice(&[
+        ns_string!("--directory"),
+        ns_string!("."),
+    ])));
+    task.launchAndReturnError()
+        .map_err(|err| std::io::Error::other(err.to_string()))
+}
+
+pub fn run(launch: Launch) -> ExitCode {
+    let single = crate::preferences::read(crate::preferences::Setting::SingleWindow);
+    let _endpoint = match crate::window_launch::register_or_forward(
+        &launch.dir,
+        single,
+        open_forwarded_directory,
+    ) {
+        Ok(Some(endpoint)) => endpoint,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(err) => {
+            error(&format!("ウィンドウを開けません: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let mtm = MainThreadMarker::new().expect("AppKit needs the main thread");
+    autoreleasepool(|_| {
+        // Cocoa looks up the command class by its name in Hayatty.sdef.
+        HayattyScriptCommand::class();
+        let ns = NSApplication::sharedApplication(mtm);
+
+        ns.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        let menu = NSMenu::new(mtm);
+        let item = NSMenuItem::new(mtm);
+        let sub = NSMenu::new(mtm);
+        let quit = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                ns_string!("Hayatty を終了"),
+                Some(sel!(performClose:)),
+                ns_string!("q"),
+            )
+        };
+        sub.addItem(&quit);
+        item.setSubmenu(Some(&sub));
+        menu.addItem(&item);
+        ns.setMainMenu(Some(&menu));
+        let (width, height) = crate::session::window_size().unwrap_or((1080, 660));
+        let frame = rect(0, 0, width, height);
+        // SAFETY: the view and window are main-thread objects retained throughout the run loop.
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                frame,
+                Mask::Titled
+                    | Mask::Closable
+                    | Mask::Resizable
+                    | Mask::Miniaturizable
+                    | Mask::FullSizeContentView,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        unsafe {
+            window.setReleasedWhenClosed(false);
+        }
+        let view = View::alloc(mtm).set_ivars(RefCell::new(App::new(
+            width,
+            height,
+            Arc::new(wake),
+            launch,
+        )));
+        let view: Retained<View> = unsafe { msg_send![super(view), initWithFrame:frame] };
+        VIEW.with(|slot| *slot.borrow_mut() = Some(view.clone()));
+        window.setTitle(ns_string!("Hayatty"));
+        window.setTitlebarAppearsTransparent(true);
+        window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);
+        window.setContentMinSize(NSSize::new(580.0, 370.0));
+        window.setContentView(Some(&view));
+        window.setDelegate(Some(ProtocolObject::from_ref(&*view)));
+        ns.setDelegate(Some(ProtocolObject::from_ref(&*view)));
+        window.setAcceptsMouseMovedEvents(true);
+        window.center();
+        window.makeFirstResponder(Some(&view));
+        window.makeKeyAndOrderFront(None);
+        #[allow(deprecated)]
+        ns.activateIgnoringOtherApps(true);
+        ns.run();
+        let size = view.bounds().size;
+        crate::session::save_size(size.width.round() as i32, size.height.round() as i32);
+        if let Err(err) = crate::session::save(&view.ivars().borrow()) {
+            error(&err.to_string());
+        }
+        ns.setDelegate(None);
+        window.setDelegate(None);
+        VIEW.with(|slot| slot.borrow_mut().take());
+    });
+    ExitCode::SUCCESS
+}

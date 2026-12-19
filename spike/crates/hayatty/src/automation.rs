@@ -1,0 +1,240 @@
+//! AppleScript operations on the UI thread. IDs remain stable when tabs are closed.
+use crate::{
+    app::App,
+    blocks::{self, Part},
+    shell::{Input, Launch},
+};
+
+#[derive(Default)]
+pub struct Arguments {
+    pub workspace: Option<usize>,
+    pub tab: Option<usize>,
+    pub path: Option<String>,
+    pub script: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Reply {
+    Id(usize),
+    Ids(Vec<usize>),
+    Text(String),
+}
+
+fn launch(path: Option<String>) -> Result<Launch, &'static str> {
+    let Some(path) = path else {
+        return Ok(Launch::shell());
+    };
+    if !std::path::Path::new(&path).is_absolute() {
+        return Err("作業フォルダは絶対パスで指定してください。");
+    }
+    Launch::directory(path.into()).map_err(|_| "作業フォルダを開けません。")
+}
+
+pub fn execute(app: &mut App, event: &[u8; 4], args: Arguments) -> Result<Reply, &'static str> {
+    app.update();
+    let ws = match args.workspace {
+        None => app.current,
+        Some(id) => app
+            .spaces
+            .iter()
+            .position(|w| w.id == id)
+            .ok_or("ワークスペースがありません。")?,
+    };
+    let space = &app.spaces[ws];
+    let tab = match args.tab {
+        None => space.active,
+        Some(id) => space
+            .tabs
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or("タブがありません。")?,
+    };
+    match event {
+        b"LstW" => Ok(Reply::Ids(app.spaces.iter().map(|w| w.id).collect())),
+        b"LstT" => Ok(Reply::Ids(space.tabs.iter().map(|t| t.id).collect())),
+        b"CurW" => Ok(Reply::Id(app.workspace().id)),
+        b"CurT" => Ok(Reply::Id(space.tab().id)),
+        b"Path" => Ok(Reply::Text(
+            space.tabs[tab].dir.to_string_lossy().into_owned(),
+        )),
+        b"NewW" => {
+            app.new_space(launch(args.path)?);
+            Ok(Reply::Id(app.workspace().id))
+        }
+        b"NewT" => {
+            let shell = launch(args.path)?;
+            app.current = ws;
+            app.open(shell);
+            Ok(Reply::Id(app.tab().id))
+        }
+        b"SelW" => {
+            args.workspace
+                .ok_or("ワークスペースの ID を指定してください。")?;
+            app.select(ws);
+            Ok(Reply::Id(app.workspace().id))
+        }
+        b"SelT" => {
+            args.tab.ok_or("タブの ID を指定してください。")?;
+            app.select(ws);
+            app.select_tab(tab);
+            Ok(Reply::Id(app.tab().id))
+        }
+        b"Exec" => {
+            let command = args.script.ok_or("コマンドを指定してください。")?;
+            if command.is_empty() || command.contains(['\0', '\x1b']) {
+                return Err("空のコマンドや制御シーケンスは送信できません。");
+            }
+            let target = &space.tabs[tab];
+            let shell = target.shell.as_ref().ok_or("シェルは終了しています。")?;
+            let mut text = command.replace("\r\n", "\r").replace('\n', "\r");
+            if !text.ends_with('\r') {
+                text.push('\r');
+            }
+            shell
+                .input
+                .send(Input::Write(text.into_bytes()))
+                .map_err(|_| "コマンドを送信できません。")?;
+            Ok(Reply::Id(target.id))
+        }
+        b"Read" => {
+            let term = &mut app.spaces[ws].tabs[tab].term;
+            let text = term
+                .commands()
+                .back()
+                .cloned()
+                .map(|block| blocks::extract(term, &block, Part::Output))
+                .unwrap_or_default();
+            Ok(Reply::Text(text))
+        }
+        _ => Err("未対応の Apple イベントです。"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn dictionary_and_dispatch_cover_the_same_codes() {
+        let xml = include_str!("../../../../packaging/Hayatty.sdef");
+        let codes = [
+            "NewW", "NewT", "SelW", "SelT", "LstW", "LstT", "CurW", "CurT", "Exec", "Read", "Path",
+        ];
+        let commands: Vec<_> = xml.split("<command ").skip(1).collect();
+        assert_eq!(commands.len(), codes.len());
+        for code in codes {
+            let command = commands
+                .iter()
+                .find(|c| c.contains(&format!("code=\"Hyty{code}\"")))
+                .unwrap();
+            assert!(
+                command.contains("<cocoa class=\"HayattyScriptCommand\"/>"),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn sends_commands_and_reads_only_the_addressed_tabs_output() {
+        use crate::shell::{Output, Shell};
+        use std::sync::mpsc;
+        let mut app = App::new(640, 480, Arc::new(|| {}), Launch::shell());
+        app.add();
+        let (input, commands) = mpsc::channel();
+        let (events, output) = mpsc::channel();
+        app.spaces[0].tabs[0].shell = Some(Shell { input, output });
+        let target = || Arguments {
+            tab: Some(1),
+            workspace: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            execute(
+                &mut app,
+                b"Exec",
+                Arguments {
+                    script: Some("echo 日本語".into()),
+                    ..target()
+                }
+            ),
+            Ok(Reply::Id(1))
+        );
+        assert!(
+            matches!(commands.try_recv(), Ok(Input::Write(bytes)) if bytes == "echo 日本語\r".as_bytes())
+        );
+        events.send(Output::Data(
+            "\x1b]133;A\x07$ \x1b]133;B\x07echo 日本語\r\n\x1b]133;C\x07日本語\r\n\x1b]133;D;0\x07".as_bytes().to_vec()
+        )).unwrap();
+        assert_eq!(
+            execute(&mut app, b"Read", target()),
+            Ok(Reply::Text("日本語".into()))
+        );
+        assert_eq!(app.tab().id, 2);
+    }
+
+    #[test]
+    fn automation_selects_stable_ids_and_rejects_missing_targets() {
+        let mut app = App::new(640, 480, Arc::new(|| {}), Launch::shell());
+        let args = Arguments::default;
+        let root = std::env::temp_dir();
+        let folder = || Arguments {
+            path: Some(root.to_string_lossy().into_owned()),
+            ..args()
+        };
+        assert_eq!(execute(&mut app, b"NewW", folder()), Ok(Reply::Id(2)));
+        assert_eq!(execute(&mut app, b"NewT", folder()), Ok(Reply::Id(2)));
+        assert_eq!(
+            execute(&mut app, b"LstW", args()),
+            Ok(Reply::Ids(vec![1, 2]))
+        );
+        assert_eq!(
+            execute(&mut app, b"LstT", args()),
+            Ok(Reply::Ids(vec![1, 2]))
+        );
+        assert!(
+            execute(
+                &mut app,
+                b"NewT",
+                Arguments {
+                    path: Some("relative".into()),
+                    ..args()
+                }
+            )
+            .is_err()
+        );
+        app.close(1);
+        assert_eq!(execute(&mut app, b"NewT", folder()), Ok(Reply::Id(3)));
+        let target = |id| Arguments {
+            workspace: Some(2),
+            tab: Some(id),
+            ..args()
+        };
+        assert!(execute(&mut app, b"SelT", target(2)).is_err());
+        assert_eq!(execute(&mut app, b"CurT", args()), Ok(Reply::Id(3)));
+        assert_eq!(
+            execute(
+                &mut app,
+                b"SelW",
+                Arguments {
+                    workspace: Some(1),
+                    ..args()
+                }
+            ),
+            Ok(Reply::Id(1))
+        );
+        assert_eq!(execute(&mut app, b"SelT", target(1)), Ok(Reply::Id(1)));
+        assert_eq!(execute(&mut app, b"CurW", args()), Ok(Reply::Id(2)));
+        assert!(
+            execute(
+                &mut app,
+                b"Exec",
+                Arguments {
+                    script: Some("echo test".into()),
+                    ..target(99)
+                }
+            )
+            .is_err()
+        );
+    }
+}

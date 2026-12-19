@@ -1,0 +1,1262 @@
+use crate::{
+    app::*,
+    blocks::MENU,
+    palette,
+    preferences::{FONT_ROWS, PAGES, Page, SETTINGS, Setting},
+    theme::{SwitchColors, THEMES},
+};
+use hayatty_vt::{Color, WidthKind, style::attr};
+
+#[derive(Clone, Copy)]
+pub enum Font {
+    Body,
+    Strong,
+    Small,
+    Status,
+    Emoji,
+    UiMono,
+    Mono,
+    Bold,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UiIcon {
+    App,
+    Repo,
+    Branch,
+}
+impl UiIcon {
+    pub fn size(self) -> i32 {
+        if self == Self::App { 24 } else { 16 }
+    }
+}
+pub const SWITCH_WIDTH: i32 = 38;
+pub const SWITCH_HEIGHT: i32 = 20;
+pub const THUMB_SIZE: i32 = 14;
+
+pub trait Canvas {
+    fn theme_button(&mut self, x: i32, y: i32, width: i32, frame: u32, fill: u32) {
+        self.rect(x, y, width, 36, 7, frame);
+        self.rect(x + 1, y + 1, width - 2, 34, 6, fill);
+    }
+    fn setting_switch(&mut self, x: i32, y: i32, on: bool, colors: SwitchColors) {
+        let SwitchColors { track, thumb, .. } = colors;
+        let inset = (SWITCH_HEIGHT - THUMB_SIZE) / 2;
+        let offset = if on { SWITCH_WIDTH - SWITCH_HEIGHT } else { 0 };
+        self.rect(x, y, SWITCH_WIDTH, SWITCH_HEIGHT, SWITCH_HEIGHT / 2, track);
+        self.rect(
+            x + inset + offset,
+            y + inset,
+            THUMB_SIZE,
+            THUMB_SIZE,
+            THUMB_SIZE / 2,
+            thumb,
+        );
+    }
+    fn ui_icon(&mut self, x: i32, y: i32, kind: UiIcon, light: bool);
+    fn emoji(&mut self, x: i32, y: i32, ink: u32, background: u32, text: &str) {
+        self.emoji_at_size(x, y, None, ink, background, text);
+    }
+    fn emoji_at_size(
+        &mut self,
+        x: i32,
+        y: i32,
+        cell_size: Option<i32>,
+        ink: u32,
+        _background: u32,
+        text: &str,
+    ) {
+        self.text(
+            x,
+            y,
+            if cell_size.is_some() {
+                Font::Mono
+            } else {
+                Font::Emoji
+            },
+            ink,
+            text,
+        );
+    }
+    fn text_width(&self, font: Font, text: &str) -> i32;
+    fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32);
+    fn text(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str);
+    fn title_text(&mut self, x: i32, font: Font, size: i32, color: u32, text: &str) {
+        self.text(x, (BAR - size - 4) / 2, font, color, text);
+    }
+}
+
+const ANSI: [u32; 16] = [
+    0x262d38, 0xff737f, 0x80d9a4, 0xf3ce79, 0x79a9ff, 0xd7a3ff, 0x69dadd, 0xd1d9e2, 0x748092,
+    0xff96a0, 0xa4ebaf, 0xffde94, 0x99c5ff, 0xe5b6ff, 0x99f3ec, 0xffffff,
+];
+
+fn color(c: Color, default: u32) -> u32 {
+    if c == Color::DEFAULT {
+        return default;
+    }
+    if c.0 >> 24 == 2 {
+        return c.0 & 0xffffff;
+    }
+    let i = c.0 & 255;
+    if i < 16 {
+        return ANSI[i as usize];
+    }
+    if i >= 232 {
+        return (8 + (i - 232) * 10) * 0x010101;
+    }
+    let n = i - 16;
+    let component = |v: u32| if v == 0 { 0 } else { 55 + 40 * v };
+    component(n / 36) << 16 | component(n / 6 % 6) << 8 | component(n % 6)
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    let mut used = 0;
+    for (i, c) in s.char_indices() {
+        used += hayatty_vt::width::char_width(c) as usize;
+        if used > n {
+            return format!("{}…", &s[..i]);
+        }
+    }
+    s.to_owned()
+}
+
+pub fn draw(app: &App, c: &mut impl Canvas) {
+    let ui = app.colors();
+    let (w, h) = (app.width, app.height);
+    let left = app.left();
+    c.rect(0, 0, w, h, 0, ui.base);
+    if app.sidebar {
+        c.rect(0, 0, left, h, 0, ui.side);
+        c.rect(left - 1, 0, 1, h, 0, ui.line);
+        c.text(18, BAR + 14, Font::Body, ui.muted, "ワークスペース");
+        for (i, space) in app
+            .spaces
+            .iter()
+            .enumerate()
+            .skip(app.first)
+            .take(app.visible())
+        {
+            let y = LIST + ITEM * (i - app.first) as i32;
+            let active = i == app.current;
+            let hover = app.hover == Target::Workspace(i) || app.hover == Target::CloseWorkspace(i);
+            if active || hover {
+                c.rect(
+                    9,
+                    y,
+                    left - 18,
+                    52,
+                    8,
+                    if active { ui.active } else { ui.hover },
+                );
+            }
+            if active {
+                c.rect(10, y + 12, 3, 28, 2, ui.accent);
+            }
+            let ink = if active { ui.accent } else { ui.muted };
+            if !space.emoji.is_empty() {
+                let background = if active {
+                    ui.active
+                } else if hover {
+                    ui.hover
+                } else {
+                    ui.side
+                };
+                c.emoji(19, y + 14, ink, background, &space.emoji);
+            } else {
+                for (dx, dy) in [(0, 0), (8, 0), (0, 8), (8, 8)] {
+                    c.rect(23 + dx, y + 19 + dy, 6, 6, 1, ink);
+                }
+            }
+            let name = fit_name(c, &space.name(), left - 90);
+            c.text(48, y + 5, Font::Body, ui.fg, &name);
+            c.text(
+                48,
+                y + 28,
+                Font::Small,
+                ui.muted,
+                &truncate(&space.tab().folder, 20),
+            );
+            if hover || active {
+                c.text(
+                    left - 35,
+                    y + 14,
+                    Font::Strong,
+                    if app.hover == Target::CloseWorkspace(i) {
+                        ui.negative
+                    } else {
+                        ui.muted
+                    },
+                    "×",
+                );
+            } else if space.tabs.iter().any(|t| t.unread) {
+                c.rect(left - 32, y + 22, 7, 7, 4, ui.accent);
+            }
+        }
+        c.rect(13, h - 54, left - 26, 1, 0, ui.line);
+        if app.hover == Target::NewWorkspace {
+            c.rect(9, h - 48, left - 18, 41, 7, ui.hover);
+        }
+        c.rect(19, h - 29, 14, 2, 1, ui.accent);
+        c.rect(25, h - 35, 2, 14, 1, ui.accent);
+        c.text(44, h - 38, Font::Body, ui.fg, "新規ワークスペース");
+        if cfg!(target_os = "macos") {
+            c.text(left - 42, h - 36, Font::Small, ui.muted, "⌘N");
+        }
+    }
+    titlebar(app, c);
+    c.rect(left, BAR, w - left, 42, 0, ui.side);
+    c.rect(left, BAR + 41, w - left, 1, 0, ui.line);
+    let ws = app.workspace();
+    let width = app.tab_width();
+    let mut x = left + 4;
+    for (i, t) in ws
+        .tabs
+        .iter()
+        .enumerate()
+        .skip(ws.first)
+        .take(app.capacity())
+    {
+        let active = i == ws.active;
+        let hover = app.hover == Target::Tab(i) || app.hover == Target::Close(i);
+        if active || hover {
+            c.rect(
+                x,
+                BAR,
+                width,
+                41,
+                0,
+                if active { ui.base } else { ui.hover },
+            );
+        }
+        if active {
+            c.rect(x, BAR, width, 2, 0, ui.accent);
+        }
+        c.text(
+            x + 11,
+            BAR + 9,
+            Font::Strong,
+            if active { ui.accent } else { ui.muted },
+            ">_",
+        );
+        let name = fit_name(c, &t.display_name(), width - 74);
+        c.text(
+            x + 38,
+            BAR + 10,
+            Font::Body,
+            if active { ui.fg } else { ui.muted },
+            &name,
+        );
+        if hover || active {
+            c.text(
+                x + width - 25,
+                BAR + 9,
+                Font::Strong,
+                if app.hover == Target::Close(i) {
+                    ui.negative
+                } else {
+                    ui.muted
+                },
+                "×",
+            );
+        } else if t.unread {
+            c.rect(x + width - 22, BAR + 17, 7, 7, 4, ui.accent);
+        }
+        c.rect(x + width - 1, BAR + 10, 1, 21, 0, ui.line);
+        x += width;
+    }
+    if app.hover == Target::Add {
+        c.rect(x + 5, BAR + 5, 31, 31, 6, ui.line);
+    }
+    c.rect(x + 14, BAR + 20, 13, 1, 0, ui.fg);
+    c.rect(x + 20, BAR + 14, 1, 13, 0, ui.fg);
+    let tab = app.tab();
+    if let Some(f) = &tab.filter {
+        filtered(app, c, f);
+    } else {
+        terminal(app, c);
+    }
+    status_bar(app, c);
+    overlays(app, c);
+}
+fn fit_name(c: &impl Canvas, text: &str, width: i32) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    if c.text_width(Font::Body, text) <= width {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    for g in text.graphemes(true) {
+        if c.text_width(Font::Body, &format!("{out}{g}…")) > width {
+            break;
+        }
+        out.push_str(g);
+    }
+    out.push('…');
+    out
+}
+// U+2580..U+259F は比率と象限をセルの端から求める。隣の文字との間に余白を残さない。
+fn block_element(c: &mut impl Canvas, ch: char, x: i32, y: i32, w: i32, h: i32, ink: u32) {
+    let code = ch as i32;
+    let (mx, my) = ((w + 1) / 2, h / 2);
+    let mut fill = |dx, dy, width, height| c.rect(x + dx, y + dy, width, height, 0, ink);
+    match ch {
+        '▀' => fill(0, 0, w, my),
+        '▁'..='█' => {
+            let height = (h * (code - 0x2580) + 4) / 8;
+            fill(0, h - height, w, height);
+        }
+        '▉'..='▏' => fill(0, 0, (w * (0x2590 - code) + 4) / 8, h),
+        '▐' => fill(mx, 0, w - mx, h),
+        '░'..='▓' => {
+            let density = code - 0x2590;
+            let step = if density == 2 { 2 } else { 4 };
+            let run = if density == 2 { 1 } else { density };
+            for row in 0..h {
+                let mut col = (row % 2) * (step / 2) - step;
+                while col < w {
+                    let begin = col.max(0);
+                    let end = (col + run).min(w);
+                    if end > begin {
+                        fill(begin, row, end - begin, 1);
+                    }
+                    col += step;
+                }
+            }
+        }
+        '▔' => fill(0, 0, w, (h + 4) / 8),
+        '▕' => {
+            let width = w - (w * 7 + 4) / 8;
+            fill(w - width, 0, width, h);
+        }
+        '▖'..='▟' => {
+            // 左上、右上、左下、右下の順で下位ビットから割り当てる。
+            let mask = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14][(code - 0x2596) as usize];
+            for (bit, dx, dy, width, height) in [
+                (1, 0, 0, mx, my),
+                (2, mx, 0, w - mx, my),
+                (4, 0, my, mx, h - my),
+                (8, mx, my, w - mx, h - my),
+            ] {
+                if mask & bit != 0 {
+                    fill(dx, dy, width, height);
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+// 点字と罫線はフォントの余白が行の境目に出やすいのでセル全体を使う。
+fn terminal_text(
+    app: &App,
+    c: &mut impl Canvas,
+    x: i32,
+    y: i32,
+    font: Font,
+    colors: (u32, u32),
+    text: &str,
+) {
+    let (ink, background) = colors;
+    let (w, h) = (app.font.cell_width(), app.font.line_height());
+    let (mx, my) = (w / 2, h / 2);
+    match text {
+        "─" => c.rect(x, y + my, w, 1, 0, ink),
+        "│" => c.rect(x + mx, y, 1, h, 0, ink),
+        "┌" | "┐" | "└" | "┘" | "├" | "┤" | "┬" | "┴" | "┼" => {
+            let left = if matches!(text, "┌" | "└" | "├") {
+                mx
+            } else {
+                0
+            };
+            let right = if matches!(text, "┐" | "┘" | "┤") {
+                mx + 1
+            } else {
+                w
+            };
+            let top = if matches!(text, "┌" | "┐" | "┬") {
+                my
+            } else {
+                0
+            };
+            let bottom = if matches!(text, "└" | "┘" | "┴") {
+                my + 1
+            } else {
+                h
+            };
+            c.rect(x + left, y + my, right - left, 1, 0, ink);
+            c.rect(x + mx, y + top, 1, bottom - top, 0, ink);
+        }
+        _ => {
+            let Some(ch) = text.chars().next() else {
+                return;
+            };
+            if ('▀'..='▟').contains(&ch) && text.len() == 3 {
+                return block_element(c, ch, x, y, w, h, ink);
+            }
+            if matches!(ch,'\u{1f000}'..='\u{1faff}' | '\u{2300}'..='\u{27ff}')
+                && hayatty_vt::width::char_width(ch) == 2
+                && !text.contains('\u{fe0e}')
+            {
+                return c.emoji_at_size(x, y, Some(h), ink, background, text);
+            }
+            if !('\u{2800}'..='\u{28ff}').contains(&ch) || text.len() != 3 {
+                return c.text(x, y, font, ink, text);
+            }
+            // Unicode 点字は左列の上から 1,2,3,7、右列が 4,5,6,8。
+            let bits = ch as u32 - 0x2800;
+            let dot = (w / 4).max(1);
+            for (i, bit) in [1, 8, 2, 16, 4, 32, 64, 128].into_iter().enumerate() {
+                if bits & bit != 0 {
+                    let dx = ((i as i32 % 2 * 2 + 1) * w - 2 * dot) / 4;
+                    let dy = ((i as i32 / 2 * 2 + 1) * h - 4 * dot) / 8;
+                    c.rect(x + dx, y + dy, dot, dot, 0, ink);
+                }
+            }
+        }
+    }
+}
+
+// プレビュー、変換中の文字列、フィルタも端末と同じ書体と文字送りで描く。
+fn terminal_line(
+    app: &App,
+    c: &mut impl Canvas,
+    mut x: i32,
+    y: i32,
+    colors: (u32, u32),
+    text: &str,
+) -> i32 {
+    use unicode_segmentation::UnicodeSegmentation;
+    for cluster in text.graphemes(true) {
+        terminal_text(app, c, x, y, Font::Mono, colors, cluster);
+        if let Some(base) = cluster.chars().next() {
+            x += app.font.cell_width() * i32::from(hayatty_vt::width::char_width(base));
+        }
+    }
+    x
+}
+
+fn terminal(app: &App, c: &mut impl Canvas) {
+    let ui = app.colors();
+    let (w, left) = (app.width, app.left());
+    let tab = app.tab();
+    let t = &tab.term;
+    let (_, rows) = app.size();
+    let x0 = left + PAD;
+    let selection = app.range();
+    for row in 0..rows {
+        let y = TOP + row as i32 * app.font.line_height();
+        let mut row_bg = ui.base;
+        if let Some(b) = app.block_at(row) {
+            let selected = Some(b.prompt) == tab.selected;
+            let ink = if b.status.is_some_and(|s| s != 0) {
+                ui.negative
+            } else if selected {
+                ui.accent
+            } else {
+                ui.guide
+            };
+            if selected {
+                row_bg = ui.block;
+                c.rect(
+                    left + 3,
+                    y,
+                    w - left - 4,
+                    app.font.line_height(),
+                    0,
+                    ui.block,
+                );
+            }
+            c.rect(left + 6, y, 2, app.font.line_height(), 1, ink);
+            if matches!(app.hover,Target::More(r) if r==row)
+                || (row == 0 || app.block_at(row - 1).is_none_or(|p| p.prompt != b.prompt))
+            {
+                for d in [-4, 0, 4] {
+                    c.rect(
+                        w - 12,
+                        y + (app.font.line_height() - 3) / 2 + d,
+                        3,
+                        3,
+                        1,
+                        ui.muted,
+                    );
+                }
+            }
+        }
+        let selected =
+            |col| selection.is_some_and(|(start, end)| (row, col) >= start && (row, col) < end);
+        if row < tab.history.rows.len() {
+            let mut col = 0;
+            for ch in tab.history.row_text(row).chars() {
+                let n = hayatty_vt::width::char_width(ch) as usize;
+                let x = x0 + col as i32 * app.font.cell_width();
+                if selected(col) {
+                    c.rect(
+                        x,
+                        y,
+                        n as i32 * app.font.cell_width(),
+                        app.font.line_height(),
+                        0,
+                        ui.selection,
+                    );
+                }
+                let bg = if selected(col) { ui.selection } else { row_bg };
+                terminal_text(
+                    app,
+                    c,
+                    x,
+                    y,
+                    Font::Mono,
+                    (ui.fg, bg),
+                    ch.encode_utf8(&mut [0; 4]),
+                );
+                col += n;
+            }
+            continue;
+        }
+        let r = row - tab.history.rows.len();
+        for (col, cell) in t.row_cells(r).iter().copied().enumerate() {
+            if cell.0 == 0 && !selected(col) {
+                continue;
+            }
+            if cell.kind() == WidthKind::WideRight {
+                continue;
+            }
+            let x = x0 + col as i32 * app.font.cell_width();
+            let width = if cell.kind() == WidthKind::WideLeft {
+                app.font.cell_width() * 2
+            } else {
+                app.font.cell_width()
+            };
+            let s = t.style_of(cell);
+            let (mut fg, mut bg) = (color(s.fg, ui.fg), color(s.bg, ui.base));
+            if s.attrs & attr::REVERSE != 0 {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if selected(col) {
+                bg = ui.selection;
+            }
+            if bg != ui.base {
+                c.rect(x, y, width, app.font.line_height(), 0, bg);
+            } else {
+                bg = row_bg;
+            }
+            if s.attrs & attr::HIDDEN != 0 {
+                continue;
+            }
+            if s.attrs & attr::DIM != 0 {
+                fg = crate::theme::mix(fg, bg, 50);
+            }
+            let font = if s.attrs & attr::BOLD != 0 {
+                Font::Bold
+            } else {
+                Font::Mono
+            };
+            if cell.is_cluster() {
+                terminal_text(app, c, x, y, font, (fg, bg), &t.cell_text(r, col));
+            } else if cell.codepoint() != 0 {
+                let ch = char::from_u32(cell.codepoint()).unwrap_or(char::REPLACEMENT_CHARACTER);
+                terminal_text(app, c, x, y, font, (fg, bg), ch.encode_utf8(&mut [0; 4]));
+            }
+            if s.attrs & attr::UNDERLINE != 0 {
+                c.rect(x, y + app.font.line_height() - 3, width, 1, 0, fg);
+            }
+            if s.attrs & attr::STRIKE != 0 {
+                c.rect(x, y + app.font.line_height() / 2, width, 1, 0, fg);
+            }
+        }
+    }
+    if t.modes().cursor_visible && tab.offset == 0 && tab.shell.is_some() {
+        let (x, y) = app.cursor();
+        if app.focused {
+            c.rect(x, y + 1, 2, app.font.line_height() - 2, 0, ui.accent);
+        } else {
+            c.rect(
+                x,
+                y + app.font.line_height() - 2,
+                app.font.cell_width(),
+                2,
+                0,
+                ui.muted,
+            );
+        }
+        if !app.marked.is_empty() {
+            terminal_line(app, c, x + 2, y, (ui.accent, ui.base), &app.marked);
+        }
+    }
+}
+
+// Leave both ends visible so branches with the same prefix stay distinguishable.
+fn fit_label<'a>(c: &impl Canvas, text: &'a str, budget: i32) -> std::borrow::Cow<'a, str> {
+    let fits = |s: &str| c.text_width(Font::Status, s) <= budget;
+    if fits(text) {
+        return text.into();
+    }
+    if !fits("…") {
+        return "".into();
+    }
+    let mut low = 0;
+    let mut high = text.len();
+    let short = |n: usize| {
+        let head = text.floor_char_boundary(n.div_ceil(2));
+        let tail = text.ceil_char_boundary(text.len() - n / 2);
+        format!("{}…{}", &text[..head], &text[tail..])
+    };
+    while low + 1 < high {
+        let mid = (low + high) / 2;
+        if fits(&short(mid)) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    short(low).into()
+}
+
+fn status_bar(app: &App, c: &mut impl Canvas) {
+    let ui = app.colors();
+    let tab = app.tab();
+    let left = app.left();
+    let y = app.height - BOTTOM;
+    let text_top = y + (BOTTOM - app.font.size - 4) / 2;
+    let mut x = left + PAD;
+    let mut right = app.width - PAD;
+    let repo = app.changes.value.as_ref();
+    c.rect(left, y, app.width - left, BOTTOM, 0, ui.bar);
+    c.rect(left, y, app.width - left, 1, 0, ui.line);
+
+    let mut buttons = app.status_actions().peekable();
+    let actions = buttons.peek().is_some();
+    for (start, text, target) in buttons {
+        let color = if app.hover == target {
+            ui.fg
+        } else {
+            ui.accent
+        };
+        c.text(start + 9, text_top, Font::Status, color, text);
+        right = start - 6;
+    }
+    if !actions {
+        // Drop ancillary fields first when the window is narrow.
+        let (cols, rows) = app.size();
+        let reserve = if repo.is_some() { 282 } else { 96 };
+        let info = [
+            (format!("{cols} × {rows}"), ui.muted),
+            ("UTF-8".into(), ui.muted),
+        ];
+        let scroll = (tab.offset > 0).then(|| (format!("↑ {}", tab.offset), ui.accent));
+        for (text, ink) in info.into_iter().chain(scroll) {
+            let width = c.text_width(Font::Status, &text);
+            if right - x < reserve + width {
+                break;
+            }
+            right -= width;
+            c.text(right, text_top, Font::Status, ink, &text);
+            right -= 24;
+        }
+    }
+    if let Some(repo) = repo {
+        let end = right - if actions { 0 } else { 102 };
+        // Two 16px icons, 6px before each name, 18px between groups.
+        let available = (end - x - 62).max(0);
+        let branch_width = c.text_width(Font::Status, &repo.branch);
+        let name_limit = available - branch_width.min(available / 2);
+        let name = fit_label(c, &repo.name, name_limit);
+        let name_width = c.text_width(Font::Status, &name);
+        let branch = fit_label(c, &repo.branch, available - name_width);
+        c.ui_icon(x, y + 8, UiIcon::Repo, ui.light);
+        c.text(x + 22, text_top, Font::Status, ui.fg, &name);
+        x += 22 + name_width + 18;
+        c.ui_icon(x, y + 8, UiIcon::Branch, ui.light);
+        c.text(x + 22, text_top, Font::Status, ui.accent, &branch);
+        x += 22 + c.text_width(Font::Status, &branch) + 24;
+    }
+    if actions {
+        let label = if tab.selected.is_some() {
+            "選択したコマンド"
+        } else {
+            "直近のコマンド"
+        };
+        if !app.filtering() && right - x >= c.text_width(Font::Status, label) {
+            c.text(x, text_top, Font::Status, ui.muted, label);
+        }
+    } else {
+        let status = tab.status.as_deref().unwrap_or(&tab.title);
+        let label = fit_label(c, status, right - x - 15);
+        c.rect(
+            x,
+            y + 13,
+            7,
+            7,
+            4,
+            if tab.shell.is_some() {
+                ui.accent
+            } else {
+                ui.warning
+            },
+        );
+        c.text(x + 15, text_top, Font::Status, ui.muted, &label);
+    }
+}
+
+pub(crate) fn titlebar(app: &App, c: &mut impl Canvas) {
+    let ui = app.colors();
+    let w = app.width;
+    c.rect(0, 0, w, BAR, 0, ui.bar);
+    c.rect(0, BAR - 1, w, 1, 0, ui.line);
+    let x = TOGGLE_X;
+    c.ui_icon(
+        x - 31,
+        (BAR - UiIcon::App.size()) / 2,
+        UiIcon::App,
+        ui.light,
+    );
+    if app.hover == Target::Toggle {
+        c.rect(x, 5, 36, 30, 6, ui.line);
+    }
+    c.rect(x + 8, 12, 20, 16, 3, ui.muted);
+    c.rect(x + 9, 13, 18, 14, 2, ui.side);
+    c.rect(x + 14, 13, 1, 14, 0, ui.muted);
+    if app.sidebar {
+        c.rect(x + 10, 14, 3, 12, 1, ui.accent);
+    }
+    let right = w - CONTROLS;
+    if app.hover == Target::Settings || app.settings {
+        c.rect(x + 40, 5, 78, 30, 6, ui.line);
+    }
+    for (y, d) in [(14, 4), (20, 11), (26, 6)] {
+        c.rect(x + 49, y, 16, 1, 0, ui.muted);
+        c.rect(x + 49 + d, y - 2, 4, 5, 2, ui.fg);
+    }
+    c.title_text(x + 73, Font::Body, app.font.size, ui.fg, "設定");
+    if let Some(stats) = app.changes.value.as_ref().and_then(|r| r.changes) {
+        let a = format!("+{}", stats.added);
+        let d = format!("−{}", stats.removed);
+        let added_width = c.text_width(Font::Status, &a);
+        let start = right - 32 - added_width - c.text_width(Font::Status, &d);
+        c.rect(start - 8, 6, right - 4 - start, 27, 6, ui.hover);
+        let y = (BAR - app.font.size - 4) / 2;
+        c.text(start, y, Font::Status, ui.positive, &a);
+        c.text(start + added_width + 10, y, Font::Status, ui.negative, &d);
+    }
+    #[cfg(windows)]
+    for (i, target) in [Target::Minimize, Target::Maximize, Target::Quit]
+        .iter()
+        .enumerate()
+    {
+        let x = right + i as i32 * 46;
+        let bg = if app.hover == *target {
+            if i == 2 { 0xc42b38 } else { ui.line }
+        } else {
+            ui.bar
+        };
+        c.rect(x, 0, 46, BAR - 1, 0, bg);
+        match i {
+            0 => c.rect(x + 18, 20, 11, 1, 0, ui.fg),
+            1 => {
+                // A rounded GDI fill with a null pen loses its last pixel on two edges.
+                let mut outline = |left, top, size| {
+                    c.rect(left, top, size, size, 0, bg);
+                    c.rect(left, top, size, 1, 0, ui.fg);
+                    c.rect(left, top + size - 1, size, 1, 0, ui.fg);
+                    c.rect(left, top, 1, size, 0, ui.fg);
+                    c.rect(left + size - 1, top, 1, size, 0, ui.fg);
+                };
+                if app.maximized {
+                    outline(x + 20, 14, 9);
+                    outline(x + 17, 17, 9);
+                } else {
+                    outline(x + 18, 15, 11);
+                }
+            }
+            _ => c.title_text(
+                x + 18,
+                Font::Strong,
+                app.font.size + 2,
+                if app.hover == Target::Quit {
+                    0xffffff
+                } else {
+                    ui.fg
+                },
+                "×",
+            ),
+        }
+    }
+}
+fn overlays(app: &App, c: &mut impl Canvas) {
+    let ui = app.colors();
+    if let Some(edit) = &app.rename {
+        if let Some(picker) = &edit.picker {
+            let hover = match app.hover {
+                Target::Emoji(item) => Some(item),
+                _ => None,
+            };
+            picker.draw(c, ui, app.width, app.height, hover, &app.marked);
+        } else {
+            edit.draw(c, ui, app.width, app.height, &app.marked);
+        }
+        return;
+    }
+    if let Some((x, y)) = app.menu {
+        c.rect(x - 1, y - 1, 230, 204, 9, ui.border);
+        c.rect(x, y, 228, 202, 8, ui.panel);
+        for (i, (name, _)) in MENU.iter().enumerate() {
+            let y = y + 5 + 32 * i as i32;
+            if app.hover == Target::Menu(i) {
+                c.rect(x + 4, y, 220, 32, 5, ui.active);
+            }
+            c.text(
+                x + 15,
+                y + 5,
+                Font::Body,
+                if i == MENU.len() - 1 {
+                    ui.accent
+                } else {
+                    ui.fg
+                },
+                name,
+            );
+        }
+    }
+    if app.settings {
+        let (x, y) = app.settings_origin();
+        if let Some(editor) = &app.editor {
+            let hover = match app.hover {
+                Target::Palette(control) => Some(control),
+                _ => None,
+            };
+            palette::draw(c, x, y, editor, hover, app.message.as_deref());
+            return;
+        }
+        let h = app.settings_height();
+        c.rect(x - 1, y - 1, 504, h + 2, 13, ui.border);
+        let panel = ui.panel;
+        c.rect(x, y, 502, h, 12, panel);
+        c.text(x + 22, y + 16, Font::Strong, ui.fg, "設定");
+        c.text(x + 464, y + 14, Font::Strong, ui.muted, "×");
+        c.rect(x + 21, y + 49, 460, 40, 7, ui.side);
+        for (index, (page, label)) in PAGES.iter().enumerate() {
+            let px = x + 21 + PAGE_WIDTH * index as i32;
+            let selected = app.page == *page;
+            if selected || app.hover == Target::Page(*page) {
+                c.rect(
+                    px + 3,
+                    y + 52,
+                    PAGE_WIDTH - 6,
+                    34,
+                    5,
+                    if selected { ui.active } else { ui.hover },
+                );
+            }
+            let mut font = Font::Body;
+            if c.text_width(font, label) > PAGE_WIDTH - 9 {
+                font = Font::Small;
+            }
+            c.text(
+                px + (PAGE_WIDTH - c.text_width(font, label)) / 2,
+                y + 58,
+                font,
+                if selected { ui.accent } else { ui.muted },
+                label,
+            );
+        }
+        let text_y = (36 - app.font.size - 4) / 2;
+        if app.page == Page::Fonts && app.font.menu.is_none() {
+            for (target, dy, width) in FONT_FIELDS {
+                let top = y + dy;
+                c.text(x + 22, top + text_y, Font::Body, ui.fg, target.label());
+                let hover = app.hover == Target::Fonts(target);
+                c.rect(
+                    x + 100,
+                    top,
+                    width,
+                    36,
+                    6,
+                    if hover { ui.active } else { ui.line },
+                );
+                let name = app.font.name(target);
+                c.text(
+                    x + 111,
+                    top + text_y,
+                    Font::Body,
+                    ui.fg,
+                    &fit_name(c, name, width - 47),
+                );
+                c.text(
+                    x + 100 + width - 26,
+                    top + text_y,
+                    Font::Body,
+                    ui.muted,
+                    "▾",
+                );
+            }
+            let top = y + TERMINAL_FONT_Y;
+            c.rect(x + 22, top - 8, 454, 1, 0, ui.border);
+            c.text(x + 22, top + text_y, Font::Body, ui.fg, "端末のフォント");
+            let hover = app.hover == Target::ResetTerminalFonts;
+            c.rect(
+                x + 222,
+                top,
+                128,
+                36,
+                6,
+                if hover { ui.active } else { ui.line },
+            );
+            let reset = "既定に戻す";
+            let offset = (128 - c.text_width(Font::Body, reset)) / 2;
+            c.text(x + 222 + offset, top + text_y, Font::Body, ui.accent, reset);
+            for (dy, size) in [
+                (UI_FONT_Y, app.font.size),
+                (TERMINAL_FONT_Y, app.font.terminal_size),
+            ] {
+                let top = y + dy;
+                for (dx, t) in [(360, "−"), (440, "+")] {
+                    c.rect(x + dx, top, 36, 36, 6, ui.line);
+                    let offset = (36 - c.text_width(Font::Strong, t)) / 2;
+                    c.text(x + dx + offset, top + text_y - 1, Font::Strong, ui.fg, t);
+                }
+                let text = size.to_string();
+                let offset = (44 - c.text_width(Font::Body, &text)) / 2;
+                c.text(x + 396 + offset, top + text_y, Font::Body, ui.accent, &text);
+            }
+            c.rect(x + 22, y + 279, 454, 38, 6, ui.base);
+            let preview = "日本語 ABC 0123  1時間38分後";
+            let top = y + 279 + (38 - app.font.line_height()) / 2;
+            terminal_line(app, c, x + 34, top, (ui.fg, ui.base), preview);
+        }
+        if app.page == Page::Appearance {
+            c.text(x + 22, y + THEME_Y + text_y, Font::Body, ui.fg, "テーマ");
+            for (i, theme) in THEMES.iter().enumerate() {
+                let left = x + 100 + THEME_STEP * i as i32;
+                let top = y + THEME_Y;
+                let frame = if theme.id == ui.id {
+                    ui.accent
+                } else if app.hover == Target::Theme(i) {
+                    ui.muted
+                } else {
+                    ui.border
+                };
+                c.theme_button(left, top, THEME_BUTTON, frame, theme.side);
+                let offset = (THEME_BUTTON - c.text_width(Font::Body, theme.label)) / 2;
+                c.text(left + offset, top + 5, Font::Body, theme.fg, theme.label);
+                c.rect(left + 14, top + 29, THEME_BUTTON - 28, 2, 0, theme.accent);
+            }
+            let frame = if ui.id == "custom" {
+                ui.accent
+            } else if app.hover == Target::CustomTheme {
+                ui.muted
+            } else {
+                ui.border
+            };
+            c.theme_button(x + 396, y + THEME_Y, 84, frame, ui.side);
+            let offset = (84 - c.text_width(Font::Body, "カスタム")) / 2;
+            c.text(
+                x + 396 + offset,
+                y + THEME_Y + 8,
+                Font::Body,
+                ui.fg,
+                "カスタム",
+            );
+        }
+        let row = app.preference_height();
+        for (index, (i, label)) in app.page_settings().enumerate() {
+            let y = y + app.options_y() + row * index as i32;
+            let hovered = app.hover == Target::Preference(i);
+            let background = if hovered { ui.hover } else { panel };
+            if hovered {
+                c.rect(x + 10, y, 482, row, 6, background);
+            }
+
+            let on = app.options[i];
+            let hint = match SETTINGS[i].0 {
+                Setting::SingleWindow => Some("次の起動時は、既存のウィンドウに追加します。"),
+                Setting::MatchFolder => Some("シングルウィンドウモードでのみ有効です。"),
+                Setting::Restore => Some("名前とフォルダを復元し、コマンドは実行しません。"),
+                #[cfg(windows)]
+                Setting::FolderMenu => Some("フォルダ本体と空白部分の右クリックに表示します。"),
+                #[cfg(windows)]
+                Setting::Batch => Some("ダブルクリックで実行し、終了後も出力を残します。"),
+                Setting::Case => Some("コマンド出力のフィルタに適用します。"),
+                Setting::CopyOnSelect => Some("端末でドラッグしてマウスを離すとコピーします。"),
+                Setting::CopyPrompt => Some("シェルに合わせて > や $ を付けます。"),
+                _ => None,
+            };
+            c.text(
+                x + 22,
+                y + if hint.is_some() {
+                    1
+                } else {
+                    (row - app.font.size - 6) / 2
+                },
+                Font::Body,
+                ui.fg,
+                label,
+            );
+            if let Some(hint) = hint {
+                c.text(x + 22, y + 24, Font::Small, ui.muted, hint);
+            }
+            c.setting_switch(
+                x + 440,
+                y + (row - SWITCH_HEIGHT) / 2,
+                on,
+                ui.switch_colors(on, background),
+            );
+        }
+        c.text(
+            x + 22,
+            y + h - 28,
+            Font::Small,
+            ui.muted,
+            if app.font.menu.is_some() {
+                "↑ ↓ で選択　Enter で決定　Esc で戻る"
+            } else {
+                app.message
+                    .as_deref()
+                    .unwrap_or("変更は自動で保存されます。Esc で閉じる")
+            },
+        );
+        if let Some(menu) = &app.font.menu {
+            let first = menu.first;
+            let top = y + FONT_MENU_Y;
+            let height = FONT_MENU_ROW * FONT_ROWS as i32;
+            let field = y + UI_FONT_Y;
+            c.text(
+                x + 22,
+                field + text_y,
+                Font::Body,
+                ui.fg,
+                menu.target.label(),
+            );
+            c.rect(x + 100, field, 340, 34, 6, ui.base);
+            let input = format!("{}{}", menu.query, app.marked);
+            let mut shown = input.as_str();
+            while !shown.is_empty() && c.text_width(Font::Body, shown) > 314 {
+                shown = &shown[shown.ceil_char_boundary(1)..];
+            }
+            let caret = x + 110 + c.text_width(Font::Body, shown);
+            if shown.is_empty() {
+                c.text(
+                    x + 115,
+                    field + text_y - 1,
+                    Font::Body,
+                    ui.muted,
+                    "書体名で検索",
+                );
+            } else {
+                c.text(x + 110, field + text_y - 1, Font::Body, ui.fg, shown);
+            }
+            c.rect(caret, field + 7, 1, 20, 0, ui.accent);
+            c.text(x + 455, field + text_y - 1, Font::Body, ui.muted, "×");
+            if menu.results.is_empty() {
+                c.text(
+                    x + 31,
+                    top + 10,
+                    Font::Body,
+                    ui.muted,
+                    "該当する書体がありません",
+                );
+            }
+            for (j, &index) in menu.results.iter().enumerate().skip(first).take(FONT_ROWS) {
+                let family = &menu.list[index];
+                let row = top + FONT_MENU_ROW * (j - first) as i32;
+                if j == menu.active || app.hover == Target::Family(index) {
+                    c.rect(
+                        x + 22,
+                        row,
+                        447,
+                        FONT_MENU_ROW,
+                        4,
+                        if j == menu.active {
+                            ui.active
+                        } else {
+                            ui.hover
+                        },
+                    );
+                }
+                if index == 0 {
+                    c.text(x + 425, row + 4, Font::Small, ui.muted, "既定");
+                }
+                c.text(
+                    x + 31,
+                    row + (FONT_MENU_ROW - app.font.size - 4) / 2,
+                    Font::Body,
+                    if family == app.font.name(menu.target) {
+                        ui.accent
+                    } else {
+                        ui.fg
+                    },
+                    &fit_name(c, family, if index == 0 { 382 } else { 430 }),
+                );
+            }
+            if menu.results.len() > FONT_ROWS {
+                let thumb = (height * FONT_ROWS as i32 / menu.results.len() as i32).max(8);
+                let offset =
+                    first as i32 * (height - thumb) / (menu.results.len() - FONT_ROWS) as i32;
+                c.rect(x + 473, top + offset, 3, thumb, 2, ui.muted);
+            }
+        }
+    }
+}
+fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
+    let ui = app.colors();
+    let left = app.left();
+    let x = left + PAD;
+    let w = app.width;
+    let cols = app.size().0;
+    terminal_line(
+        app,
+        c,
+        x,
+        TOP,
+        (ui.accent, ui.base),
+        &truncate(&format!("> {}", f.command.replace('\n', " ")), cols - 4),
+    );
+    c.text(w - 34, TOP, Font::Strong, ui.fg, "×");
+    c.rect(x, TOP + 28, w - x - 128, 32, 6, ui.hover);
+    let limit = ((w - x - 148) / app.font.cell_width()).max(0) as usize;
+    let mut start = f.query.len();
+    let mut used = 0;
+    for (i, ch) in f.query.char_indices().rev() {
+        used += hayatty_vt::width::char_width(ch) as usize;
+        if used > limit {
+            break;
+        }
+        start = i;
+    }
+    let text = &f.query[start..];
+    if text.is_empty() && app.marked.is_empty() {
+        c.text(x + 14, TOP + 33, Font::Body, ui.muted, "出力をフィルタ");
+    }
+    let text_y = TOP + 28 + (32 - app.font.line_height()) / 2;
+    let cx = terminal_line(app, c, x + 9, text_y, (ui.fg, ui.hover), text);
+    c.rect(cx, TOP + 34, 2, 20, 1, ui.accent);
+    terminal_line(app, c, cx + 2, text_y, (ui.accent, ui.hover), &app.marked);
+    for (dx, label, on) in [(118, "Aa", f.case), (70, "除外", f.exclude)] {
+        c.rect(
+            w - dx,
+            TOP + 28,
+            42,
+            32,
+            6,
+            if on { ui.active } else { ui.side },
+        );
+        c.text(
+            w - dx + 6,
+            TOP + 33,
+            Font::Body,
+            if on { ui.accent } else { ui.muted },
+            label,
+        );
+    }
+    c.text(
+        x,
+        TOP + 69,
+        Font::Small,
+        ui.muted,
+        &format!("{} / {} 行    Esc で戻る", f.matched, f.total),
+    );
+    for (i, line) in f
+        .rows
+        .iter()
+        .skip(f.offset)
+        .take(app.filter_rows())
+        .enumerate()
+    {
+        terminal_line(
+            app,
+            c,
+            x,
+            TOP + 91 + i as i32 * app.font.line_height(),
+            (ui.fg, ui.base),
+            line,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct Cells(Vec<(i32, i32, i32, i32)>);
+    impl Canvas for Cells {
+        fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, _: i32, _: u32) {
+            self.0.push((x, y, w, h));
+        }
+        fn ui_icon(&mut self, _: i32, _: i32, _: UiIcon, _: bool) {
+            unreachable!()
+        }
+        fn text_width(&self, _: Font, _: &str) -> i32 {
+            unreachable!()
+        }
+        fn text(&mut self, _: i32, _: i32, _: Font, _: u32, _: &str) {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn block_elements_fill_the_expected_parts_of_each_cell() {
+        for w in 6..=14 {
+            let h = 2 * w;
+            let mask = |ch| {
+                let mut canvas = Cells::default();
+                block_element(&mut canvas, ch, 0, 0, w, h, 1);
+                let mut pixels = vec![false; (w * h) as usize];
+                for (x, y, width, height) in canvas.0 {
+                    assert!(x >= 0 && y >= 0 && x + width <= w && y + height <= h);
+                    for yy in y..y + height {
+                        for xx in x..x + width {
+                            pixels[(yy * w + xx) as usize] = true;
+                        }
+                    }
+                }
+                pixels
+            };
+            for ch in '▀'..='▟' {
+                assert!(mask(ch).contains(&true), "{ch}");
+            }
+            assert!(!mask('█').contains(&false));
+            for (a, b) in [
+                ('▀', '▄'),
+                ('▌', '▐'),
+                ('▛', '▗'),
+                ('▜', '▖'),
+                ('▙', '▝'),
+                ('▟', '▘'),
+                ('▚', '▞'),
+            ] {
+                assert!(mask(a).iter().zip(mask(b)).all(|(x, y)| *x != y), "{a} {b}");
+            }
+            let left = mask('▎');
+            for row in left.chunks(w as usize) {
+                assert_eq!(row, &left[..w as usize]);
+            }
+        }
+    }
+
+    #[test]
+    fn braille_and_box_drawing_use_the_terminal_grid() {
+        let mut app = App::empty(640, 400, Arc::new(|| {}));
+        for size in 10..=24 {
+            app.font.terminal_size = size;
+            let (w, h) = (app.font.cell_width(), app.font.line_height());
+            assert_eq!(h, 2 * w);
+            let mut c = Cells::default();
+            for (i, glyph) in ["┌", "─", "┐"].iter().enumerate() {
+                terminal_text(&app, &mut c, i as i32 * w, 0, Font::Mono, (0, 0), glyph);
+            }
+            assert_eq!(c.0[0].0 + c.0[0].2, c.0[2].0);
+            assert_eq!(c.0[2].0 + c.0[2].2, c.0[3].0);
+            assert_eq!(c.0[1].1 + c.0[1].3, h);
+            c.0.clear();
+            terminal_text(&app, &mut c, 0, 0, Font::Mono, (0, 0), "⣿");
+            assert_eq!(c.0.len(), 8);
+            for &(x, y, dx, dy) in &c.0 {
+                assert!(x >= 0 && y >= 0 && x + dx <= w && y + dy <= h);
+            }
+            let last = c.0[7];
+            c.0.clear();
+            terminal_text(&app, &mut c, 0, 0, Font::Mono, (0, 0), "⢀");
+            assert_eq!(c.0, [last]);
+        }
+    }
+}

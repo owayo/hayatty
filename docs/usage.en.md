@@ -1,0 +1,124 @@
+# Using Hayatty
+
+[README](../README.en.md) · [日本語](usage.md)
+
+## Workspaces and tabs
+
+Choose **Hayatty** from the Windows Start menu or open `Hayatty.app` on Mac. Use 新規ワークスペース in the sidebar to group sessions and **+** in the tab strip to add a shell. Each workspace remembers its selected tab. Closing a workspace or its last tab asks for confirmation by default.
+
+Double-click a workspace or tab name to rename it. In the workspace dialog, **絵文字を選択** opens an emoji-only grid. Click a category icon or press Tab to switch categories. Search by Japanese reading (`うれしなき`), synonym (`いいね`), English keyword (`deploy`) or shortcode (`:+1:`). Separate terms with spaces to narrow the results, as in `ねこ 顔`. Use the arrow keys to move and Enter to choose an emoji. You can also paste one directly. Choose **なし** to return to the default icon. Click **保存** to save.
+
+Drag an edge or corner to resize the window. Hayatty remembers the size on exit.
+
+The app icon, sidebar toggle and Settings (設定) sit at the top left of the title bar. In **General (一般)**, single-window mode is on by default. Launching Hayatty again on Windows or running the executable again on Mac adds a workspace. On Mac, run `~/Applications/Hayatty.app/Contents/MacOS/hayatty --directory "$PWD"` to open the current directory in the last active Hayatty window. Turning single-window mode off opens a separate window. On Mac, clicking the Dock icon brings the window with the selected tab to the front. Enable **先頭タブと同じフォルダならタブで開く** to add a tab when the requested directory matches a workspace’s first tab. The active workspace takes priority.
+
+Enable **起動時に前回のワークスペースを復元** to restore workspace and tab names, order, emoji, directories and selections. It starts off. Each restored tab starts a fresh shell. Hayatty saves neither commands nor output. A batch file opens separately.
+
+**Appearance (外観)** covers themes and the sidebar. **Controls (操作)** covers copying and filtering. **Windows 連携** only appears on Windows.
+
+## Fonts
+
+Open **Settings (設定) → Fonts (フォント)** to choose a UI font and size (default 14), separate Japanese and Latin terminal fonts, and a shared terminal size (default 13). Type part of a font name and click a result or use the arrow keys and Enter. The preview and the terminal update immediately.
+
+Windows prefers BIZ UDGothic for Japanese and Cascadia Mono for Latin letters and digits. The respective fallbacks are Yu Gothic and Consolas. On Mac, Japanese uses the system fallback. Latin text uses Fira Code Regular when installed and Menlo otherwise.
+
+**既定に戻す** resets both terminal fonts and the terminal size while preserving the UI settings. To reset a single font, choose the first entry marked **既定** in its list.
+
+## Configuration file
+
+Hayatty imports older settings on first use and writes `~/.config/hayatty/config.toml` on both systems. An absolute `XDG_CONFIG_HOME` overrides `~/.config`. The same folder holds `window-size.json` and, when enabled, `workspaces.json`. Explorer associations use the Windows registry.
+
+```toml
+ui-font-size = 14
+terminal-font-size = 13
+# Optional overrides. Omit these to use the defaults for each OS.
+# terminal-font-japanese = "BIZ UDGothic"
+# terminal-font-latin = "Cascadia Mono"
+single-window = true
+match-first-tab-folder = false
+restore-workspaces = false
+copy-on-select = true
+```
+
+On Mac, Hayatty looks up missing private-use symbols, such as the Apple and folder icons in shell prompts, in the order set by `terminal-symbol-fonts`. The defaults are Symbols Nerd Font Mono and MesloLGS NF when installed. To draw specific characters with a dedicated font, map a single code point or an inclusive range as shown below. Use fonts installed on your Mac and reopen the app after editing.
+
+```toml
+terminal-symbol-fonts = ["MesloLGS NF", "Symbols Nerd Font Mono"]
+terminal-font-codepoint-map = { "U+100000-U+100004" = "My Symbol Font" }
+```
+
+## Appearance
+
+Under **Theme (テーマ)**, choose Dark, Blue, Plum or Light. **Custom (カスタム)** lets you set the background, text and accent colors using swatches, RGB sliders or a six-digit hex value such as `#63E6CB`. The window previews changes immediately. Choose **Apply (適用)** to save, or press Esc to discard the preview. Switching to a preset keeps your custom colors for later.
+
+Themes change the interface and the terminal’s default background and text. Colors set explicitly by commands stay the same.
+
+The right side shows added and deleted lines for the repository in the active tab’s working directory. Counts compare tracked files with `HEAD`, including staged edits and excluding untracked files.
+
+The status bar shows the repository name and current branch for the active tab, even when Git line counts are off. With a detached `HEAD`, it shows the short commit ID. Both icons disappear outside a Git working tree. The status bar follows the UI font size. On Windows, it uses Segoe UI with the default settings and respects a custom UI font.
+
+## Inline suggestions
+
+When PowerShell or zsh suggests `git status --short` after you type `git st`, press `Tab` to fill in the whole command. Press `→` once for `git status` and again to add `--short`. Press `Enter` to run it.
+
+At the end of a line, `→` also accepts one directory at a time. For example, with `cd proj` typed and `cd projects/demo` suggested, the first press fills in `cd projects/`. Spaces inside quotes stay in the same word. Without a suggestion or in the middle of a line, `Tab` and `→` keep their usual completion and navigation functions.
+
+Windows uses PSReadLine with inline predictions. Older versions without prediction support keep their usual keys. On Mac, zsh uses zsh-turbo or zsh-autosuggestions if loaded. Otherwise, Hayatty suggests a matching command from the last 200 history entries. These bindings apply only to shell prompts in Hayatty.
+
+## Keyboard shortcuts
+
+| Action | Windows | macOS |
+|---|---|---|
+| Accept the whole suggestion | `Tab` | `Tab` |
+| Accept the next word or path segment | `→` | `→` |
+| New workspace | `Ctrl+Shift+N` | `⌘N` |
+| New window (workspace in single-window mode) | — | `⇧⌘N` |
+| Select workspace | `Ctrl+Alt+1…9` | `⌘1…9` |
+| Previous or next workspace | `Ctrl+Alt+[` / `Ctrl+Alt+]` | `⌃⌘[` / `⌃⌘]` |
+| Close workspace | `Ctrl+Shift+Alt+W` | `⇧⌘W` |
+| New or close tab | `Ctrl+Shift+T` / `Ctrl+Shift+W` | `⌘T` / `⌘W` |
+| Select tab | `Ctrl+1…9` | `⌃1…9` |
+| Next or previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` | `⌃Tab` / `⌃⇧Tab` |
+| Toggle sidebar | `Ctrl+Shift+B` | `⌘B` |
+| Settings | `Ctrl+Shift+,` | `⌘,` |
+| Copy or paste | `Ctrl+Shift+C` / `Ctrl+Shift+V` | `⌘C` / `⌘V` |
+| Copy output | `Ctrl+Alt+Shift+C` | `⌥⇧⌘C` |
+| Filter output | `Alt+Shift+F` | `⌥⇧F` |
+| Previous or next command | `Ctrl+Shift+↑` / `Ctrl+Shift+↓` | `⌘↑` / `⌘↓` |
+
+Workspace and tab shortcuts follow [cmux](https://cmux.com/docs/keyboard-shortcuts). Block actions follow [Warp](https://docs.warp.dev/terminal/blocks/block-actions/).
+
+## Copy commands and filter output
+
+Drag to select terminal text. Releasing the mouse copies the selection by default. Turn off **選択した文字を自動でコピー** in **Settings → Controls** to disable automatic copying. Manual copy is always available with `Ctrl+Shift+C` on Windows or `⌘C` on Mac.
+
+In PowerShell and zsh, right-click a command or its output, or use **⋮** on the right. Copy the command, output, both, prompt or working directory.
+
+By default, copying a command with or without its output adds the last prompt symbol (`>`, `$`, `%` or `#`) once before the command. For example, `PS C:\work> git status` becomes `> git status`. If the symbol is unclear, Hayatty uses `>` for PowerShell and `$` for Unix shells. Turn off **コマンドのコピー時にプロンプト記号を付ける** in Settings to copy commands for execution. Copying output or a text selection preserves the original text.
+
+The bottom bar acts on the selected or latest block. Type in Filter (フィルタ) to keep matching lines. **Aa** toggles case sensitivity and 除外 excludes matches. Use 結果をコピー to copy all matching lines and Esc to restore the terminal. Shell integration leaves your startup files intact.
+
+## AppleScript on macOS
+
+Install Hayatty.app and open it once. The [scripting dictionary](../packaging/Hayatty.sdef) lists the commands. Use `list workspaces` and `list tabs workspace ID w` to find IDs. Use `select workspace w` and `select tab t workspace ID w` to switch. Tab IDs are local to each workspace. `do script` returns immediately. With zsh integration, `read output` returns the latest command’s output as it arrives.
+
+```applescript
+tell application id "dev.owayo.hayatty"
+    set w to create workspace working folder "/tmp"
+    set t to create tab workspace ID w working folder "/tmp"
+    do script "pwd" workspace ID w tab ID t
+    repeat 100 times
+        delay 0.1
+        set outputText to read output workspace ID w tab ID t
+        if outputText is not "" then return outputText
+    end repeat
+end tell
+```
+
+## Open Hayatty from Windows File Explorer
+
+Right-click a folder or the empty space inside it and select **Hayatty で開く** to start PowerShell there. The installer registers the Windows 11 primary menu extension. Registering an [unsigned development package](https://learn.microsoft.com/en-us/windows/msix/package/unsigned-package) requires administrator approval. If the extension is unavailable, look under [Show more options](https://blogs.windows.com/blog/2021/07/19/extending-the-context-menu-and-share-dialog-in-windows-11/). From the command line, use `hayatty.exe --directory <folder>`.
+
+The installer selects **Add "Open in Hayatty" to Explorer** by default. You can change this in Settings (右クリックに「Hayatty で開く」を追加). Updates retain your choice.
+
+In Settings, enable **.bat と .cmd を Hayatty で開く** to run a file in its own folder by double-clicking it in Explorer. The window retains the output and exit code. Open only files you trust. This option starts off and can be disabled in the same place. It changes Explorer actions for the current user only. Your default Windows console host stays unchanged.

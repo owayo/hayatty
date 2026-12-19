@@ -1,0 +1,388 @@
+//! 端末が折り返した行を、改行を入れずに 1 行として取り出せること。
+//!
+//! cmux の Issue 3096 の場面（長い 1 行が数行に折り返され、コピーすると改行が入る）を、
+//! そのまま試験にしたもの。行が画面にある間、履歴へ移る途中、履歴へ移った後、
+//! 幅を変えた後のどこでも、同じ文字列が得られることを確かめる。
+
+mod common;
+
+use common::Rng;
+use hayatty_vt::{HistoryConfig, Terminal, TextPos};
+
+/// 論理行の全体を取り出す。
+fn whole_line(t: &mut Terminal, line: u64) -> String {
+    t.extract_text(
+        TextPos { line, cell: 0 },
+        TextPos {
+            line,
+            cell: u32::MAX,
+        },
+    )
+}
+
+fn long_command() -> String {
+    let mut s = String::from("curl -sS -H 'Accept: application/json'");
+    let mut i = 0;
+    while s.len() < 300 {
+        s.push_str(&format!(
+            " --data-urlencode 'field{i}=value with spaces {i}'"
+        ));
+        i += 1;
+    }
+    s
+}
+
+#[test]
+fn long_line_at_width_80_copies_as_a_single_line() {
+    let long = long_command();
+    assert!(long.len() > 240 && !long.contains('\n'));
+    let mut t = Terminal::new(80, 24, HistoryConfig::default());
+    t.feed(b"$ echo start\r\n");
+    t.feed(long.as_bytes());
+    t.feed(b"\r\n$ ");
+
+    // 1. まだ全部が画面にある。2 行目から折り返しが始まり、最後の行以外に印が付く。
+    let rows = long.len().div_ceil(80);
+    for r in 1..rows {
+        assert!(t.row_meta(r).is_wrapped(), "row {r}");
+    }
+    assert!(!t.row_meta(rows).is_wrapped());
+    let pos = t.text_pos_of(1, 0);
+    assert_eq!(pos, TextPos { line: 1, cell: 0 });
+    assert_eq!(t.text_pos_of(3, 5), TextPos { line: 1, cell: 165 });
+    let copied = whole_line(&mut t, pos.line);
+    assert_eq!(copied, long);
+    assert!(!copied.contains('\n'));
+
+    // 2. 行の前半だけが履歴へ移った状態。履歴の「開いた行」と、画面の続きを合わせて取り出す。
+    let (cursor_row, _) = t.cursor();
+    for _ in 0..(24 - 1 - cursor_row) + 3 {
+        t.feed(b"\r\n");
+    }
+    assert_eq!(t.history().open_line_id(), Some(1));
+    assert_eq!(t.history().open_cells(), 160);
+    assert_eq!(whole_line(&mut t, 1), long);
+
+    // 3. 全部が履歴へ移った後。
+    for _ in 0..10 {
+        t.feed(b"\r\n");
+    }
+    assert_eq!(t.history().open_line_id(), None);
+    assert!(t.history().next_id() > 1);
+    assert_eq!(whole_line(&mut t, 1), long);
+
+    // 4. 幅を変えた後。論理行の番号は変わらないので、同じ位置で取り出せる。
+    for (cols, rows) in [(53, 24), (120, 30), (20, 10), (80, 24)] {
+        t.resize(cols, rows);
+        assert_eq!(whole_line(&mut t, 1), long, "cols={cols}");
+    }
+}
+
+#[test]
+fn resizing_while_the_line_is_on_screen_keeps_it_joined() {
+    let long = long_command();
+    let mut t = Terminal::new(80, 24, HistoryConfig::default());
+    t.feed(b"$ echo start\r\n");
+    t.feed(long.as_bytes());
+    t.feed(b"\r\n$ ");
+    for (cols, rows) in [(40, 24), (100, 24), (33, 40), (200, 10), (80, 24)] {
+        t.resize(cols, rows);
+        // 何行に折り返されても、番号 1 の論理行は同じ内容である。
+        assert_eq!(whole_line(&mut t, 1), long, "cols={cols}");
+        assert_eq!(whole_line(&mut t, 0), "$ echo start", "cols={cols}");
+        assert_eq!(whole_line(&mut t, 2), "$ ", "cols={cols}");
+        // 画面の行は、新しい幅で折り返し直されている。
+        let (row, col) = t.cursor();
+        assert_eq!(t.row_text(row), "$ ");
+        assert_eq!(col, 2);
+    }
+}
+
+#[test]
+fn resizing_with_the_line_half_in_history_rejoins_it_at_a_row_boundary() {
+    let long = long_command();
+    for new_cols in [30usize, 47, 64, 100, 150, 300] {
+        let mut t = Terminal::new(80, 3, HistoryConfig::default());
+        t.feed(b"$ echo start\r\n");
+        t.feed(long.as_bytes());
+        // 画面は 3 行。長い行の先頭の 1 行は、もう履歴へ移っている。
+        assert_eq!(t.history().open_line_id(), Some(1));
+        assert_eq!(t.history().open_cells(), 80);
+        let before = whole_line(&mut t, 1);
+        assert_eq!(before, long);
+
+        t.resize(new_cols, 3);
+        assert_eq!(whole_line(&mut t, 1), long, "new_cols={new_cols}");
+        // 履歴へ移したぶんは、新しい幅のちょうど何行ぶんかになっている。
+        // 履歴の表示と画面の表示が、行の途中でずれない。
+        if t.history().open_line_id().is_some() {
+            assert_eq!(
+                t.history().open_cells() as usize % new_cols,
+                0,
+                "new_cols={new_cols}"
+            );
+        }
+        // 続けて出力しても、同じ論理行につながる。
+        t.feed(b" && echo done");
+        assert_eq!(whole_line(&mut t, 1), format!("{long} && echo done"));
+        t.feed(b"\r\nnext\r\n");
+        assert_eq!(whole_line(&mut t, 2), "next");
+        t.resize(80, 3);
+        assert_eq!(whole_line(&mut t, 1), format!("{long} && echo done"));
+    }
+}
+
+#[test]
+fn partial_ranges_and_multiple_lines() {
+    let long = long_command();
+    let mut t = Terminal::new(80, 24, HistoryConfig::default());
+    t.feed(b"first\r\n");
+    t.feed(long.as_bytes());
+    t.feed(b"\r\nlast line\r\n");
+
+    let check = |t: &mut Terminal| {
+        // 折り返しをまたぐ範囲。
+        let part = t.extract_text(
+            TextPos { line: 1, cell: 70 },
+            TextPos { line: 1, cell: 170 },
+        );
+        assert_eq!(part, &long[70..170]);
+        // 論理行の境目にだけ、改行が入る。
+        let all = t.extract_text(TextPos { line: 0, cell: 0 }, TextPos { line: 3, cell: 0 });
+        assert_eq!(all, format!("first\n{long}\nlast line\n"));
+        let mid = t.extract_text(TextPos { line: 0, cell: 2 }, TextPos { line: 2, cell: 4 });
+        assert_eq!(mid, format!("rst\n{long}\nlast"));
+    };
+    check(&mut t);
+    for _ in 0..40 {
+        t.feed(b"\r\n");
+    }
+    check(&mut t);
+    t.resize(47, 24);
+    check(&mut t);
+}
+
+#[test]
+fn japanese_line_with_wide_characters_at_the_edge_copies_without_gaps() {
+    // 幅 80 に、半角 1 文字 + 全角の並び。全角文字が右端に入り切らず、行ごとに 1 セル空く。
+    let long = format!("x{}", "日本語の長い行を折り返して表示する。".repeat(12));
+    let mut t = Terminal::new(80, 24, HistoryConfig::default());
+    t.feed(b"prompt\r\n");
+    t.feed(long.as_bytes());
+    t.feed(b"\r\n");
+    assert!(t.row_meta(1).has_wide_pad());
+
+    let check = |t: &mut Terminal| {
+        let copied = whole_line(t, 1);
+        assert_eq!(copied, long);
+        assert!(!copied.contains(' ') && !copied.contains('\n'));
+    };
+    check(&mut t);
+    // 画面にある間に幅を変える。空けた 1 セルは、折り返し直すと別の位置に移る。
+    t.resize(41, 24);
+    check(&mut t);
+    t.resize(80, 24);
+    check(&mut t);
+    assert!(t.row_meta(1).has_wide_pad());
+    for _ in 0..22 {
+        t.feed(b"\r\n");
+    }
+    assert_eq!(t.history().open_line_id(), Some(1));
+    check(&mut t); // 途中まで履歴
+    for _ in 0..10 {
+        t.feed(b"\r\n");
+    }
+    check(&mut t); // 全部が履歴
+    t.resize(41, 24);
+    check(&mut t);
+    t.resize(80, 24);
+    check(&mut t);
+}
+
+#[test]
+fn hard_newlines_are_kept_and_trailing_spaces_follow_the_cells() {
+    let mut t = Terminal::new(20, 6, HistoryConfig::default());
+    t.feed(b"abc  \r\ndef\x1b[5C\r\nghi");
+    let all = t.extract_text(
+        TextPos { line: 0, cell: 0 },
+        TextPos {
+            line: 2,
+            cell: u32::MAX,
+        },
+    );
+    // アプリが書いた行末の空白は残り、何も書かれていないセルは残らない。
+    assert_eq!(all, "abc  \ndef\nghi");
+}
+
+#[test]
+fn positions_stay_valid_for_random_content() {
+    // 乱数で作った行について、画面にある間に取り出した文字列と、
+    // 履歴へ移った後、幅を変えた後に取り出した文字列が一致する。
+    let mut rng = Rng::new(0x3096);
+    for round in 0..30 {
+        let cols = rng.range(20, 120);
+        let mut t = Terminal::new(cols, 20, HistoryConfig::default());
+        let mut expected = Vec::new();
+        for _ in 0..8 {
+            let chars = rng.below(cols * 3);
+            let text = common::random_text(&mut rng, chars, [100, 40][round % 2], round % 3 == 0);
+            t.feed(text.as_bytes());
+            t.feed(b"\r\n");
+            expected.push(text);
+        }
+        let check = |t: &mut Terminal, when: &str| {
+            for (i, want) in expected.iter().enumerate() {
+                assert_eq!(
+                    &whole_line(t, i as u64),
+                    want,
+                    "round={round} line={i} {when}"
+                );
+            }
+        };
+        check(&mut t, "画面");
+        t.resize(rng.range(10, 150), 20);
+        check(&mut t, "幅を変えた後");
+        for _ in 0..rng.range(1, 60) {
+            t.feed(b"\r\n");
+        }
+        check(&mut t, "スクロールの後");
+        t.resize(rng.range(10, 150), rng.range(5, 30));
+        check(&mut t, "もう一度幅を変えた後");
+    }
+}
+
+#[test]
+fn resizing_does_not_touch_closed_history() {
+    // 幅を変えても、閉じた論理行のデータは 1 バイトも変わらない。
+    // 履歴の最後の行が閉じている（続きが画面に残っていない）状態で確かめる。
+    let mut t = Terminal::new(
+        80,
+        24,
+        HistoryConfig {
+            block_bytes: 4096,
+            ..HistoryConfig::default()
+        },
+    );
+    let mut rng = Rng::new(0x5151);
+    for _ in 0..3000 {
+        let chars = rng.below(300);
+        t.feed(common::random_text(&mut rng, chars, 60, false).as_bytes());
+        t.feed(b"\r\n");
+    }
+    // 画面を空行で埋めて、開いた行が無い状態にする。
+    for _ in 0..24 {
+        t.feed(b"\r\n");
+    }
+    assert_eq!(t.history().open_line_id(), None);
+    let lines = t.history().line_count();
+    let before = t.history().debug_checksum();
+    for (cols, rows) in [(40, 24), (200, 24), (120, 30), (2, 24), (80, 24)] {
+        t.resize(cols, rows);
+        // 画面は空行だけなので、履歴へ送る行が無い。履歴は 1 バイトも変わらない。
+        assert_eq!(t.history().line_count(), lines, "cols={cols} rows={rows}");
+        assert_eq!(
+            t.history().debug_checksum(),
+            before,
+            "cols={cols} rows={rows}"
+        );
+    }
+    assert!(t.history().stats().compressed_blocks > 0);
+}
+
+#[test]
+fn the_alternate_screen_is_not_joined_to_the_open_line_of_the_history() {
+    // 主画面で、折り返した行の前半が履歴へ移り、後半が画面の先頭に残っている。
+    let mut t = Terminal::new(10, 3, HistoryConfig::default());
+    t.feed(b"0123456789WRAP\r\nb\r\nc");
+    assert_eq!(t.history().open_line_id(), Some(0));
+    assert_eq!(t.history().open_cells(), 10);
+    assert_eq!(t.first_screen_line_id(), 0);
+    assert_eq!(t.text_pos_of(0, 2), TextPos { line: 0, cell: 12 });
+    assert_eq!(whole_line(&mut t, 0), "0123456789WRAP");
+    let history_before = t.history().debug_checksum();
+
+    // 代替画面へ入って、先頭の 2 行に書く。
+    t.feed(b"\x1b[?1049h\x1b[Halt\r\nsecond");
+    assert!(t.alternate_screen());
+    // 代替画面の行は、履歴の最後の行の、次の番号から数える。履歴の開いた行とは、つながらない。
+    assert_eq!(t.history().next_id(), 1);
+    assert_eq!(t.first_screen_line_id(), 1);
+    assert_eq!(t.line_id_of_row(0), 1);
+    assert_eq!(t.line_id_of_row(1), 2);
+    assert_eq!(t.end_line_id(), 4);
+    // 行の中の位置に、履歴へ移ったセルの数（10）が足されない。
+    assert_eq!(t.text_pos_of(0, 2), TextPos { line: 1, cell: 2 });
+    assert_eq!(t.text_pos_of(1, 3), TextPos { line: 2, cell: 3 });
+    assert_eq!(t.logical_line_text(1).as_deref(), Some("alt"));
+    assert_eq!(t.logical_line_text(2).as_deref(), Some("second"));
+    // 履歴の行は、履歴へ移ったぶんだけを返す。主画面の続き（WRAP）も、代替画面の行も、混ざらない。
+    assert_eq!(t.logical_line_text(0).as_deref(), Some("0123456789"));
+    assert_eq!(whole_line(&mut t, 0), "0123456789");
+    assert_eq!(whole_line(&mut t, 1), "alt");
+    // 範囲の取り出しでも、履歴の行と代替画面の行の間には、改行が入る。
+    let all = t.extract_text(TextPos { line: 0, cell: 0 }, TextPos { line: 2, cell: 6 });
+    assert_eq!(all, "0123456789\nalt\nsecond");
+    let (from, to) = (t.text_pos_of(0, 0), t.text_pos_of(0, 3));
+    assert_eq!(t.extract_text(from, to), "alt");
+
+    // 代替画面で折り返した行は、代替画面の中でだけつながる。
+    t.feed(b"\x1b[2J\x1b[Habcdefghijklmn");
+    assert!(t.row_meta(0).is_wrapped());
+    assert_eq!(t.line_id_of_row(0), 1);
+    assert_eq!(t.line_id_of_row(1), 1);
+    assert_eq!(t.text_pos_of(1, 2), TextPos { line: 1, cell: 12 });
+    assert_eq!(whole_line(&mut t, 1), "abcdefghijklmn");
+
+    // 主画面の履歴は、そのままである。
+    assert_eq!(t.history().open_line_id(), Some(0));
+    assert_eq!(t.history().open_cells(), 10);
+    assert_eq!(t.history().debug_checksum(), history_before);
+
+    // 主画面へ戻ると、元どおりに、履歴の行と画面の先頭の行がつながる。
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(t.first_screen_line_id(), 0);
+    assert_eq!(t.text_pos_of(0, 2), TextPos { line: 0, cell: 12 });
+    assert_eq!(whole_line(&mut t, 0), "0123456789WRAP");
+    assert_eq!(whole_line(&mut t, 1), "b");
+    assert_eq!(t.history().debug_checksum(), history_before);
+}
+
+#[test]
+fn a_split_line_does_not_continue_into_the_alternate_screen() {
+    // 長すぎて区切った行の、区切りより後ろの全部が、主画面にある状態を作る。履歴の最後の行と、
+    // 画面の先頭の行は、番号は別でも、同じ行の続きである。
+    let mut t = Terminal::new(100, 2, HistoryConfig::default());
+    let long = "x".repeat(hayatty_vt::history::MAX_LINE_CELLS as usize + 250);
+    t.feed(long.as_bytes());
+    t.resize(100, 4);
+    assert_eq!(t.history().open_line_id(), None);
+    assert!(t.history().next_line_continues());
+    let first = t.first_screen_line_id();
+    assert_eq!(first, t.history().next_id());
+    let both = |t: &mut Terminal| {
+        t.extract_text(
+            TextPos {
+                line: first - 1,
+                cell: 0,
+            },
+            TextPos {
+                line: first,
+                cell: u32::MAX,
+            },
+        )
+    };
+    // 主画面では、2 つの行の間に改行が入らない。
+    assert_eq!(both(&mut t), long);
+
+    // 代替画面へ入る。代替画面の先頭の行は、同じ番号になるが、履歴の行の続きではない。
+    t.feed(b"\x1b[?1049h\x1b[Halt");
+    assert_eq!(t.first_screen_line_id(), first);
+    assert_eq!(whole_line(&mut t, first), "alt");
+    let text = both(&mut t);
+    assert!(text.ends_with("x\nalt"), "{:?}", &text[text.len() - 8..]);
+    assert_eq!(text.len(), long.len() - 334 + "\nalt".len());
+
+    // 主画面へ戻ると、また続きになる。
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(both(&mut t), long);
+}
