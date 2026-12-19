@@ -1,4 +1,4 @@
-//! アプリの PNG と Octicons の SVG から、README と各 OS 用のアイコンを書き出す。
+//! アプリの PNG と UI 用の SVG から、README と各 OS 用のアイコンを書き出す。
 
 use std::{error::Error, fs, path::Path};
 
@@ -65,13 +65,17 @@ fn titlebar_icon(dir: &Path) -> Result<()> {
 }
 
 fn status_icon(dir: &Path, name: &str, color: [u8; 3]) -> Result<()> {
-    use resvg::{tiny_skia, usvg};
     let source = name.trim_end_matches("-light");
     let svg = fs::read(dir.join(format!("{source}-16.svg")))?;
-    let tree = usvg::Tree::from_data(&svg, &usvg::Options::default(), &usvg::Resolvers::default())?;
+    svg_icon(dir, name, &svg, 16.0, color)
+}
+
+fn svg_icon(dir: &Path, name: &str, svg: &[u8], width: f32, color: [u8; 3]) -> Result<()> {
+    use resvg::{tiny_skia, usvg};
+    let tree = usvg::Tree::from_data(svg, &usvg::Options::default(), &usvg::Resolvers::default())?;
     ui_icon(dir, name, 16, |size| {
         let mut image = tiny_skia::Pixmap::new(size, size).unwrap();
-        let scale = size as f32 / 16.0;
+        let scale = size as f32 / width;
         let transform = tiny_skia::Transform::from_scale(scale, scale);
         resvg::render(&tree, transform, &mut image.as_mut());
         // Keep the antialiased coverage and supply straight RGB for PNG.
@@ -138,6 +142,9 @@ fn main() -> Result<()> {
     family.write(&mut icns)?;
     fs::write(dir.join("app.icns"), icns)?;
     titlebar_icon(&dir)?;
+    let mcp = fs::read(dir.join("mcp.svg"))?;
+    svg_icon(&dir, "mcp", &mcp, 180.0, [255; 3])?;
+    svg_icon(&dir, "mcp-light", &mcp, 180.0, [0; 3])?;
     let octicons = dir.join("octicons");
     status_icon(&octicons, "repo", [0x9e, 0xba, 0xe5])?;
     status_icon(&octicons, "git-branch", [0x63, 0xe6, 0xcb])?;

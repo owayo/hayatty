@@ -21,6 +21,7 @@ pub enum Font {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UiIcon {
     App,
+    Mcp,
     Repo,
     Branch,
 }
@@ -231,13 +232,31 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
         if active {
             c.rect(x, BAR, width, 2, 0, ui.accent);
         }
-        c.text(
-            x + 11,
-            BAR + 9,
-            Font::Strong,
-            if active { ui.accent } else { ui.muted },
-            ">_",
-        );
+        if let Some(share) = &t.share {
+            use crate::mcp::Phase;
+            let phase = share.phase();
+            if matches!(phase, Phase::Connected | Phase::Paused) {
+                c.ui_icon(x + 11, BAR + 12, UiIcon::Mcp, ui.light);
+            }
+            match phase {
+                Phase::Connected => c.rect(x + 28, BAR + 17, 7, 7, 4, ui.positive),
+                Phase::Paused => {
+                    c.rect(x + 29, BAR + 16, 2, 9, 1, ui.warning);
+                    c.rect(x + 33, BAR + 16, 2, 9, 1, ui.warning);
+                }
+                Phase::Waiting => c.text(x + 12, BAR + 9, Font::Strong, ui.warning, "…"),
+                Phase::Verify => c.text(x + 15, BAR + 9, Font::Strong, ui.warning, "?"),
+                Phase::Closed => {}
+            }
+        } else {
+            c.text(
+                x + 11,
+                BAR + 9,
+                Font::Strong,
+                if active { ui.accent } else { ui.muted },
+                ">_",
+            );
+        }
         let name = fit_name(c, &t.display_name(), width - 74);
         c.text(
             x + 38,
@@ -269,6 +288,15 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
     }
     c.rect(x + 14, BAR + 20, 13, 1, 0, ui.fg);
     c.rect(x + 20, BAR + 14, 1, 13, 0, ui.fg);
+    if matches!(app.hover, Target::Mcp(_)) || app.mcp_panel.is_some() {
+        c.rect(w - MCP_WIDTH, BAR + 5, MCP_WIDTH - 6, 31, 6, ui.hover);
+    }
+    let ink = if app.tab().share.is_some() {
+        ui.accent
+    } else {
+        ui.muted
+    };
+    c.text(w - MCP_WIDTH + 14, BAR + 10, Font::Strong, ink, "MCP");
     let tab = app.tab();
     if let Some(f) = &tab.filter {
         filtered(app, c, f);
@@ -277,6 +305,9 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
     }
     status_bar(app, c);
     overlays(app, c);
+    if let Some(panel) = &app.mcp_panel {
+        panel.draw(app, c);
+    }
 }
 fn fit_name(c: &impl Canvas, text: &str, width: i32) -> String {
     use unicode_segmentation::UnicodeSegmentation;

@@ -1,4 +1,5 @@
 use crate::shell::{Input, Launch, Output, Shell, Wake};
+mod mcp_panel;
 pub use crate::{blocks::Part, preferences::confirm_close};
 use crate::{
     blocks::{self, Filter, MENU},
@@ -9,6 +10,7 @@ use crate::{
 };
 use hayatty_vt::CommandBlock;
 use hayatty_vt::{HistoryConfig, Terminal, TextPos, ViewPos, ViewRows, wrap::Wrap};
+pub use mcp_panel::McpButton;
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -25,6 +27,7 @@ struct TabUpdate {
 pub const SIDEBAR: i32 = 228;
 pub const PAD: i32 = 18;
 pub const BAR: i32 = 40;
+pub const MCP_WIDTH: i32 = 66;
 pub const PINNED_X: i32 = TOGGLE_X + 132;
 pub const TOGGLE_X: i32 = if cfg!(windows) { 44 } else { 116 };
 pub const CONTROLS: i32 = if cfg!(windows) { 138 } else { 0 };
@@ -48,6 +51,7 @@ pub const PAGE_WIDTH: i32 = 460 / PAGES.len() as i32;
 
 pub struct Tab {
     pub id: usize,
+    pub share: Option<Box<crate::mcp::Share>>,
     pub custom_name: Option<String>,
     pub title: String,
     pub folder: String,
@@ -80,6 +84,13 @@ impl Tab {
 
     fn update(&mut self, active: bool, limit: usize) -> TabUpdate {
         let mut update = TabUpdate::default();
+        if let Some(share) = &mut self.share {
+            update.repaint = share.changed();
+            if share.phase() == crate::mcp::Phase::Closed {
+                self.share = None;
+                update.repaint = true;
+            }
+        }
         let streaming = self.filter.as_ref().is_some_and(|f| {
             self.term
                 .commands()
@@ -121,7 +132,8 @@ impl Tab {
                     }
                 }
                 Output::End(status) => {
-                    update.repaint |= active;
+                    update.repaint |= active || self.share.is_some();
+                    self.share = None;
                     self.status = Some(status);
                     self.shell = None;
                 }
@@ -291,6 +303,8 @@ impl Tab {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Target {
+    Mcp(usize),
+    McpButton(McpButton),
     NewWorkspace,
     Workspace(usize),
     CloseWorkspace(usize),
@@ -333,6 +347,7 @@ pub enum Target {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
+    CopyMcp(McpButton),
     Copy(Part),
     #[cfg(windows)]
     Associate(usize, bool),
@@ -372,6 +387,7 @@ struct PinnedOutput {
 }
 
 pub struct App {
+    pub mcp_panel: Option<Box<mcp_panel::Panel>>,
     pub transient: bool,
     pub changes: Tracker,
     pub show_git: bool,
@@ -436,6 +452,7 @@ impl App {
         });
         Self {
             transient: false,
+            mcp_panel: None,
             changes: Tracker::new(wake.clone()),
             show_git: read_from(&config, Setting::Git),
             case_sensitive: read_from(&config, Setting::Case),
@@ -527,11 +544,11 @@ impl App {
         )
     }
     pub fn tab_width(&self) -> i32 {
-        ((self.width - self.left() - 50) / self.workspace().tabs.len().max(1) as i32)
+        ((self.width - self.left() - 50 - MCP_WIDTH) / self.workspace().tabs.len().max(1) as i32)
             .clamp(125, 190)
     }
     pub fn capacity(&self) -> usize {
-        ((self.width - self.left() - 50) / self.tab_width()).max(1) as usize
+        ((self.width - self.left() - 50 - MCP_WIDTH) / self.tab_width()).max(1) as usize
     }
     pub fn new_space(&mut self, launch: Launch) {
         self.spaces.push(Workspace {
@@ -604,6 +621,7 @@ impl App {
         ws.next_tab += 1;
         ws.tabs.push(Tab {
             id,
+            share: None,
             custom_name: None,
             title,
             folder,
@@ -645,6 +663,7 @@ impl App {
             return;
         }
         ws.active = i;
+        self.mcp_panel = None;
         ws.tabs[i].unread = false;
         ws.tabs[i].refresh_filter();
         self.sync_focus();
@@ -806,6 +825,9 @@ impl App {
         repaint
     }
     pub fn write(&mut self, data: impl AsRef<[u8]>) {
+        if self.mcp_panel.is_some() {
+            return;
+        }
         if let Some(menu) = &mut self.font.menu {
             self.hover = Target::None;
             if let Ok(s) = std::str::from_utf8(data.as_ref()) {
@@ -862,6 +884,9 @@ impl App {
         self.refresh_pinned();
     }
     pub fn paste(&mut self, text: &str) {
+        if self.mcp_panel.is_some() {
+            return;
+        }
         if self.font.menu.is_some() {
             self.write(text);
             return;
@@ -934,6 +959,10 @@ impl App {
         true
     }
     pub fn scroll(&mut self, sidebar: bool, lines: i32) {
+        if let Some(panel) = &mut self.mcp_panel {
+            panel.scroll(lines);
+            return;
+        }
         if let Some(edit) = &mut self.rename {
             if let Some(p) = &mut edit.picker {
                 p.scroll(lines);
@@ -1100,6 +1129,9 @@ impl App {
             })
     }
     pub fn hit(&self, x: i32, y: i32) -> Target {
+        if let Some(panel) = &self.mcp_panel {
+            return panel.hit(self, x, y);
+        }
         if let Some(edit) = &self.rename {
             return edit
                 .picker
@@ -1253,6 +1285,9 @@ impl App {
                 }
                 return Target::Screen;
             }
+            if x >= self.width - MCP_WIDTH {
+                return Target::Mcp(self.workspace().active);
+            }
             let offset = x - self.left() - 4;
             if offset < 0 {
                 return Target::None;
@@ -1264,6 +1299,8 @@ impl App {
                 let i = ws.first + n as usize;
                 return if offset % self.tab_width() >= self.tab_width() - 32 {
                     Target::Close(i)
+                } else if offset % self.tab_width() < 36 && ws.tabs[i].share.is_some() {
+                    Target::Mcp(i)
                 } else {
                     Target::Tab(i)
                 };
@@ -1320,6 +1357,8 @@ impl App {
         match target {
             #[cfg(windows)]
             Target::Minimize | Target::Maximize | Target::Quit => return Action::Window(target),
+            Target::Mcp(i) => self.show_mcp(i),
+            Target::McpButton(button) => return self.mcp_action(button),
             Target::Filter => self.toggle_filter(),
             Target::Latest => {
                 self.tab_mut().latest();
@@ -1473,6 +1512,7 @@ impl App {
         }
     }
     pub fn open_settings(&mut self) {
+        self.mcp_panel = None;
         self.settings = !self.settings;
         self.editor = None;
         if self.font.menu.take().is_some() {
@@ -1644,7 +1684,7 @@ impl App {
             .find(|b| b.end.is_none_or(|e| start < e))
     }
     pub fn context(&mut self, x: i32, y: i32) {
-        if self.rename.is_some() {
+        if self.rename.is_some() || self.mcp_panel.is_some() {
             return;
         }
         if self.settings || self.tab().filter.is_some() || x < self.left() || y < TOP {
@@ -1701,6 +1741,10 @@ impl App {
         }
     }
     pub fn escape(&mut self) -> bool {
+        if self.mcp_panel.take().is_some() {
+            self.hover = Target::None;
+            return true;
+        }
         if let Some(edit) = &mut self.rename {
             if let Some(picker) = &mut edit.picker {
                 if picker.query.is_empty() {
@@ -1788,10 +1832,10 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn app() -> App {
+    pub(crate) fn app() -> App {
         app_with_wake(Arc::new(|| {}))
     }
     fn app_with_wake(wake: Wake) -> App {
@@ -1801,6 +1845,7 @@ mod tests {
         app.copy_prompt = true;
         let shell = |id| Tab {
             id,
+            share: None,
             custom_name: None,
             title: "test".into(),
             dir: PathBuf::new(),

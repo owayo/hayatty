@@ -268,6 +268,8 @@ impl Canvas for AppKitSurface<'_> {
         }
         thread_local! {
             static APP: Option<Retained<NSImage>> = load(include_bytes!("../../../../assets/icons/titlebar.png"));
+            static MCP: Option<Retained<NSImage>> = load(include_bytes!("../../../../assets/icons/mcp.png"));
+            static LIGHT_MCP: Option<Retained<NSImage>> = load(include_bytes!("../../../../assets/icons/mcp-light.png"));
             static REPO: Option<Retained<NSImage>> = load(include_bytes!("../../../../assets/icons/octicons/repo.png"));
             static BRANCH: Option<Retained<NSImage>> = load(include_bytes!("../../../../assets/icons/octicons/git-branch.png"));
             static LIGHT_REPO: Option<Retained<NSImage>> = load(include_bytes!("../../../../assets/icons/octicons/repo-light.png"));
@@ -275,6 +277,8 @@ impl Canvas for AppKitSurface<'_> {
         }
         let image = match (kind, light) {
             (UiIcon::App, _) => &APP,
+            (UiIcon::Mcp, false) => &MCP,
+            (UiIcon::Mcp, true) => &LIGHT_MCP,
             (UiIcon::Repo, false) => &REPO,
             (UiIcon::Branch, false) => &BRANCH,
             (UiIcon::Repo, true) => &LIGHT_REPO,
@@ -630,18 +634,25 @@ impl View {
             }
             Action::Settings => self.ivars().borrow_mut().open_settings(),
             Action::Copy(part) => self.copy(self.ivars().borrow_mut().copy_part(part)),
+            Action::CopyMcp(button) => {
+                let text = self.ivars().borrow().mcp_copy(button);
+                let ok = text.is_some_and(|value| Self::put_text(&value));
+                self.ivars().borrow_mut().mcp_copied(button, ok);
+            }
             Action::None => {}
         }
         self.setNeedsDisplay(true);
     }
     fn copy(&self, text: String) {
-        if !text.is_empty() {
-            let p = NSPasteboard::generalPasteboard();
-            p.clearContents();
-            p.setString_forType(&NSString::from_str(&text), unsafe {
-                NSPasteboardTypeString
-            });
+        Self::put_text(&text);
+    }
+    fn put_text(text: &str) -> bool {
+        if text.is_empty() {
+            return false;
         }
+        let p = NSPasteboard::generalPasteboard();
+        p.clearContents();
+        p.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString })
     }
     fn shortcut(&self, event: &NSEvent) -> bool {
         let m = event.modifierFlags();
@@ -658,6 +669,8 @@ impl View {
         let mut action = Action::None;
         let option = m.contains(Mods::Option);
         if event.keyCode() == 53 && a.marked.is_empty() && a.escape() {
+        } else if a.mcp_panel.is_some() {
+            return !cmd;
         } else if a.rename.is_some() {
             if !a.marked.is_empty() {
                 return false;

@@ -18,6 +18,8 @@ fn main() {
         println!("cargo:rerun-if-changed=app.rc");
         println!("cargo:rerun-if-changed=../../../assets/icons/app.ico");
         println!("cargo:rerun-if-changed=../../../assets/icons/titlebar.ico");
+        println!("cargo:rerun-if-changed=../../../assets/icons/mcp.ico");
+        println!("cargo:rerun-if-changed=../../../assets/icons/mcp-light.ico");
         println!("cargo:rerun-if-changed=../../../assets/icons/octicons");
         embed_resource::compile_for("app.rc", ["hayatty"], embed_resource::NONE)
             .manifest_required()

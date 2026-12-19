@@ -8,6 +8,7 @@ mod automation;
 mod blocks;
 mod changes;
 mod emoji;
+mod mcp;
 mod paint;
 mod palette;
 #[cfg(windows)]
@@ -91,6 +92,7 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [] => return platform::run(shell::Launch::shell()),
+        [flag] if flag == "--mcp" => return mcp::run(),
         [flag, path] if flag == "--directory" => match shell::Launch::directory(path.into()) {
             Ok(launch) => return platform::run(launch),
             Err(err) => {
@@ -139,6 +141,7 @@ fn main() -> ExitCode {
             #[cfg(windows)]
             println!("hayatty --batch <file.bat | file.cmd>");
             println!("hayatty --directory <folder>");
+            println!("hayatty --mcp  選択範囲を共有する MCP 中継を標準入出力で起動します。");
             return ExitCode::SUCCESS;
         }
         [flag] if flag == "--version" || flag == "-V" => {

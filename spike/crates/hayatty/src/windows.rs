@@ -532,6 +532,13 @@ impl Canvas for Surface<'_> {
     fn ui_icon(&mut self, x: i32, y: i32, kind: UiIcon, light: bool) {
         let id = match kind {
             UiIcon::App => 6,
+            UiIcon::Mcp => {
+                if light {
+                    8
+                } else {
+                    7
+                }
+            }
             UiIcon::Repo => {
                 if light {
                     4
@@ -795,35 +802,20 @@ fn paint(hwnd: HWND, app: &App, resources: &mut RenderResources) {
     }
 }
 fn clipboard(hwnd: HWND, copy: bool, part: Option<Part>) {
-    // SAFETY: the clipboard owns the buffer only after SetClipboardData succeeds.
+    if copy {
+        if let Some(text) = with_app(|a| match part {
+            Some(p) => a.copy_part(p),
+            None => a.copy(),
+        }) {
+            put_text(hwnd, &text);
+        }
+        return;
+    }
     unsafe {
         if OpenClipboard(hwnd) == 0 {
             return;
         }
-        if copy {
-            let text = with_app(|a| match part {
-                Some(p) => a.copy_part(p),
-                None => a.copy(),
-            })
-            .unwrap_or_default();
-            if !text.is_empty() {
-                let data = wide(&text.replace('\n', "\r\n"));
-                let mem = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
-                if !mem.is_null() {
-                    let p = GlobalLock(mem).cast::<u16>();
-                    if !p.is_null() {
-                        p.copy_from_nonoverlapping(data.as_ptr(), data.len());
-                        GlobalUnlock(mem);
-                    }
-                    if p.is_null()
-                        || EmptyClipboard() == 0
-                        || SetClipboardData(UNICODE_TEXT, mem).is_null()
-                    {
-                        GlobalFree(mem);
-                    }
-                }
-            }
-        } else {
+        {
             let mem = GetClipboardData(UNICODE_TEXT);
             if !mem.is_null() {
                 let p = GlobalLock(mem).cast::<u16>();
@@ -837,6 +829,37 @@ fn clipboard(hwnd: HWND, copy: bool, part: Option<Part>) {
             }
         }
         CloseClipboard();
+    }
+}
+
+fn put_text(hwnd: HWND, text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let data = wide(&text.replace('\n', "\r\n"));
+    // SAFETY: the clipboard owns the buffer only after SetClipboardData succeeds.
+    unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
+        if mem.is_null() {
+            return false;
+        }
+        let p = GlobalLock(mem).cast::<u16>();
+        if p.is_null() {
+            GlobalFree(mem);
+            return false;
+        }
+        p.copy_from_nonoverlapping(data.as_ptr(), data.len());
+        GlobalUnlock(mem);
+        if OpenClipboard(hwnd) == 0 {
+            GlobalFree(mem);
+            return false;
+        }
+        let ok = EmptyClipboard() != 0 && !SetClipboardData(UNICODE_TEXT, mem).is_null();
+        CloseClipboard();
+        if !ok {
+            GlobalFree(mem);
+        }
+        ok
     }
 }
 
@@ -860,6 +883,11 @@ fn act(hwnd: HWND, action: Action) {
                 }
             }
             Action::Copy(part) => clipboard(hwnd, true, Some(part)),
+            Action::CopyMcp(button) => {
+                let text = with_app(|a| a.mcp_copy(button)).flatten();
+                let ok = text.is_some_and(|value| put_text(hwnd, &value));
+                with_app(|a| a.mcp_copied(button, ok));
+            }
             Action::Settings => {
                 with_app(App::open_settings);
             }
@@ -918,6 +946,9 @@ fn key(hwnd: HWND, k: u16) -> bool {
         return false;
     }
     if k == VK_ESCAPE && with_app(App::escape) == Some(true) {
+        return true;
+    }
+    if with_app(|a| a.mcp_panel.is_some()) == Some(true) {
         return true;
     }
     if with_app(|a| a.rename.is_some()) == Some(true) {

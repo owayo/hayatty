@@ -102,6 +102,19 @@ By default, copying a command with or without its output adds the last prompt sy
 
 The bottom bar acts on the selected or latest block. Type in Filter (フィルタ) to keep matching lines. **Aa** toggles case sensitivity and 除外 excludes matches. Use 結果をコピー to copy all matching lines and Esc to restore the terminal. Shell integration leaves your startup files intact.
 
+## Share a selection over MCP
+
+Open **MCP** at the right of the tab bar. For initial setup, use **Codex 設定をコピー** for [Codex config.toml](https://developers.openai.com/codex/mcp/) or **Claude Code 設定をコピー** for [Claude Code .mcp.json](https://code.claude.com/docs/en/mcp). Add the Hayatty entry to your existing configuration. Copy it again if you move the app, as it includes the current executable path.
+
+1. Drag to select text in the regular terminal screen and open **MCP**. Scroll through the preview to check for passwords or other secrets. Both limits apply, 200 lines and 32 KiB.
+2. Click **共有を準備して宛先をコピー** and paste the target into your chat. Ask the AI to connect and show the matching code. The target contains the workspace and tab numbers, tool name and a per-share ID. It omits terminal output and the code.
+3. Within two minutes, compare the six digits returned by the AI with the code in Hayatty. Click **番号の一致を確認して許可** only if they match. Otherwise click **このタブを停止** to stop sharing.
+4. Ask the AI to read the selection, for example to investigate an error. Access lasts 15 minutes from approval. The selection is frozen when you open the panel. The client cannot read later output or execute commands.
+
+Click the MCP icon on a connected tab to copy the target again, pause, resume or stop. Choose **MCP** → **すべて停止** in any workspace to stop all shares. Esc closes the panel only. Stopping cannot retract data already sent.
+
+Sharing is off by default. If your AI client starts the bridge automatically, disable Hayatty in the client while you are not using it.
+
 ## AppleScript on macOS
 
 Install Hayatty.app and open it once. The [scripting dictionary](../packaging/Hayatty.sdef) lists the commands. Use `list workspaces` and `list tabs workspace ID w` to find IDs. Use `select workspace w` and `select tab t workspace ID w` to switch. Tab IDs are local to each workspace. `do script` returns immediately. With zsh integration, `read output` returns the latest command’s output as it arrives.

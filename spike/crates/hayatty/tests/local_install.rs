@@ -100,3 +100,32 @@ fn installs_updates_and_removes_only_the_managed_binary() {
     // Also catches leftover staging files and receipts.
     fs::remove_dir(root).unwrap();
 }
+
+#[test]
+fn mcp_flag_responds_over_stdio_without_a_window() {
+    use std::{io::Write, process::Stdio};
+
+    let mut child = Command::new(CLI)
+        .arg("--mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_shared_tabs","arguments":{}}}
+"#).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let lines: Vec<serde_json::Value> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "hayatty");
+    assert_eq!(lines[1]["result"]["tools"][0]["name"], "connect_tab");
+    assert_eq!(lines[2]["result"]["content"][0]["text"], r#"{"tabs":[]}"#);
+}

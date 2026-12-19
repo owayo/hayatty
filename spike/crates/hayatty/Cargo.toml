@@ -9,6 +9,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+getrandom = "0.4.4"
+interprocess = "2.4.11"
 hayatty-vt = { path = "../hayatty-vt" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -16,6 +18,7 @@ toml_edit = "0.25.21"
 unicode-segmentation = "1.14.0"
 
 [target.'cfg(windows)'.dependencies]
+widestring = "1.2"
 hayatty-pty = { path = "../hayatty-pty" }
 winreg = "0.56"
 windows-sys = { version = "0.101.0", features = [
