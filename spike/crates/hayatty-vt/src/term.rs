@@ -457,6 +457,11 @@ impl Terminal {
         self.meta[self.phys(row)]
     }
 
+    /// この行の結合文字の表。セルの描画に必要な間だけ借りる。
+    pub fn row_extra(&self, row: usize) -> Option<&RowExtra> {
+        self.extras[self.phys(row)].as_deref()
+    }
+
     /// セルのスタイル。
     pub fn style_of(&self, cell: Cell) -> Style {
         self.styles.get(cell.style())

@@ -1,5 +1,6 @@
 use crate::shell::{Input, Launch, Output, PtyBytes, Shell, Wake};
 mod mcp_panel;
+mod sync_output;
 pub use crate::{blocks::Part, preferences::confirm_close};
 use crate::{
     blocks::{self, Filter, MENU},
@@ -17,6 +18,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
+use sync_output::Presentation;
 
 // 通常の通知では、前面と背面全体にそれぞれ一枠ずつ割り当てる。
 // 受信した塊を最後まで処理してから、次を読むか決める。
@@ -119,7 +121,13 @@ impl Tab {
         }
     }
 
-    fn update(&mut self, active: bool, limit: usize, budget: &mut OutputBudget) -> TabUpdate {
+    fn update(
+        &mut self,
+        mut display: Option<&mut Presentation>,
+        limit: usize,
+        budget: &mut OutputBudget,
+    ) -> TabUpdate {
+        let active = display.is_some();
         let mut update = TabUpdate::default();
         if let Some(share) = &mut self.share {
             update.repaint = share.changed();
@@ -143,9 +151,13 @@ impl Tab {
             received += 1;
             let bytes = match event {
                 Output::Data(bytes) => {
-                    update.repaint |= active || !self.unread;
                     let bytes = bytes.as_slice();
-                    self.term.feed(bytes);
+                    if let Some(screen) = &mut display {
+                        update.repaint |= screen.feed(self, bytes);
+                    } else {
+                        update.repaint |= !self.unread;
+                        self.term.feed(bytes);
+                    }
                     let (cwd, generation) = self.term.shell_directory();
                     if self.generation != generation {
                         self.generation = generation;
@@ -172,6 +184,10 @@ impl Tab {
                 }
                 Output::End(status) => {
                     update.repaint |= active || self.share.is_some();
+                    if let Some(screen) = &mut display {
+                        screen.clear();
+                    }
+                    self.term.cancel_sync_output();
                     self.share = None;
                     self.status = Some(status);
                     self.shell = None;
@@ -500,6 +516,7 @@ pub struct App {
     wake: Wake,
     wake_pending: Arc<AtomicBool>,
     background_cursor: usize,
+    presentation: Presentation,
     wheel_remainder: f64,
     wheel_sidebar: bool,
     pinned: Option<PinnedOutput>,
@@ -564,6 +581,7 @@ impl App {
             wake,
             wake_pending,
             background_cursor: 0,
+            presentation: Presentation::default(),
             wheel_remainder: 0.0,
             wheel_sidebar: false,
             pinned: None,
@@ -617,7 +635,7 @@ impl App {
                 TOP + 32,
             );
         }
-        let (r, c) = self.tab().term.cursor();
+        let ((r, c), _) = self.display_cursor();
         (
             self.left() + PAD + c as i32 * self.font.cell_width(),
             TOP + r as i32 * self.font.line_height(),
@@ -743,6 +761,8 @@ impl App {
             return;
         }
         ws.active = i;
+        self.presentation.clear();
+        ws.tabs[i].term.cancel_sync_output();
         self.mcp_panel = None;
         ws.tabs[i].unread = false;
         ws.tabs[i].refresh_filter();
@@ -843,6 +863,8 @@ impl App {
         let visible = self.filter_rows();
         if (cols, rows) != (self.tab().term.cols(), self.tab().term.rows()) {
             self.pinned = None;
+            self.presentation.clear();
+            self.tab_mut().term.cancel_sync_output();
         }
         for tab in self.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
             let width_changed = cols != tab.term.cols();
@@ -882,10 +904,14 @@ impl App {
             // キューを読む前に解除し、処理中に届いた出力にも次の通知を保証する。
             self.wake_pending.swap(false, Ordering::Acquire);
         }
-        let foreground =
-            self.tab_mut()
-                .update(true, OutputBudget::EVENTS, &mut OutputBudget::new(slice));
-        let mut repaint = foreground.repaint;
+        let expired = self.presentation.held() && self.expire_frame(Instant::now());
+        let ws = &mut self.spaces[self.current];
+        let foreground = ws.tabs[ws.active].update(
+            Some(&mut self.presentation),
+            OutputBudget::EVENTS,
+            &mut OutputBudget::new(slice),
+        );
+        let mut repaint = expired || foreground.repaint;
         let mut more = foreground.full_batch;
         let count = self.spaces.iter().map(|ws| ws.tabs.len()).sum::<usize>();
         let active = self.spaces[..self.current]
@@ -919,13 +945,16 @@ impl App {
                     more = true;
                     break 'scan;
                 }
-                let background = t.update(false, limit, &mut budget);
+                let background = t.update(None, limit, &mut budget);
                 repaint |= background.repaint;
                 more |= background.full_batch;
             }
         }
         repaint |= self.refresh_git(foreground.prompt);
-        if foreground.repaint || slice.is_none() {
+        if self.presentation.held() && self.selection.is_some() {
+            repaint |= self.release_frame();
+        }
+        if !self.presentation.held() && (foreground.repaint || slice.is_none()) {
             self.refresh_pinned();
         }
         if more {
@@ -1108,6 +1137,7 @@ impl App {
                     .saturating_add_signed(-(lines as isize))
                     .min(f.row_count().saturating_sub(visible));
             } else {
+                self.release_frame();
                 self.tab_mut().scroll(lines);
                 self.refresh_pinned();
             }
@@ -1117,6 +1147,9 @@ impl App {
     // 先頭行がコマンド出力の途中なら、そのコマンドだけをタイトルバーに固定する。
     // 履歴を読むのは対象が変わったときだけ。引数や出力本文は保持しない。
     fn refresh_pinned(&mut self) {
+        if self.presentation.held() {
+            return;
+        }
         let tab = self.tab();
         let top = tab.pos((0, 0));
         let Some(block) = self
@@ -1540,6 +1573,7 @@ impl App {
             Target::Screen => {
                 let p = self.point(x, y);
                 let block = self.block_at(p.0).map(|b| b.prompt);
+                self.release_frame();
                 self.tab_mut().selected = block;
                 self.selection = Some((p, p));
                 self.selecting = true;
@@ -1765,36 +1799,29 @@ impl App {
         if tab.term.alternate_screen() {
             return None;
         }
-        let blocks = tab.term.commands();
         if let Some(pos) = tab.selected {
-            blocks
-                .binary_search_by_key(&pos, |b| b.prompt)
-                .ok()
-                .map(|i| &blocks[i])
+            self.command_at_prompt(pos)
+        } else if self.presentation.held() {
+            self.command_at_prompt(self.presentation.last_prompt()?)
         } else {
-            blocks.back()
+            tab.term.commands().back()
         }
     }
-    pub fn visible_blocks(&self) -> impl Iterator<Item = Option<&CommandBlock>> {
-        let tab = self.tab();
-        let hidden = tab.term.commands().is_empty() || tab.term.alternate_screen();
-        (0..tab.term.rows()).scan((tab.term.row_starts(), 0), move |(starts, expired), row| {
-            if hidden {
-                return Some(None);
-            }
-            let start = if row < tab.history.rows.len() {
-                tab.pos((row, 0))
-            } else {
-                starts.next()?
-            };
-            Some(tab.block_on_row(row, start, expired))
-        })
+    fn command_at_prompt(&self, pos: TextPos) -> Option<&CommandBlock> {
+        let blocks = self.tab().term.commands();
+        blocks
+            .binary_search_by_key(&pos, |b| b.prompt)
+            .ok()
+            .map(|i| &blocks[i])
     }
     pub fn block_at(&self, row: usize) -> Option<&CommandBlock> {
         let tab = self.tab();
         let blocks = tab.term.commands();
         if blocks.is_empty() || tab.term.alternate_screen() || row >= tab.term.rows() {
             return None;
+        }
+        if self.presentation.held() {
+            return self.command_at_prompt(self.presentation.prompt_at(row)?);
         }
         tab.block_on_row(row, tab.pos((row, 0)), &mut 0)
     }
@@ -1814,6 +1841,7 @@ impl App {
         }
     }
     pub fn block_step(&mut self, previous: bool) {
+        self.release_frame();
         if self.tab().term.alternate_screen() {
             return;
         }
@@ -1847,6 +1875,7 @@ impl App {
             return;
         }
         if let Some(b) = self.block().cloned() {
+            self.release_frame();
             let case = self.case_sensitive;
             let cols = self.size().0;
             let tab = self.tab_mut();
@@ -2377,7 +2406,7 @@ pub(crate) mod tests {
                 && old.cell_start < new.cell_start + u32::from(new.cells)
         );
     }
-    fn connect_output(tab: &mut Tab) -> std::sync::mpsc::Sender<Output> {
+    pub(crate) fn connect_output(tab: &mut Tab) -> std::sync::mpsc::Sender<Output> {
         let (tx, output) = std::sync::mpsc::channel();
         let (input, _) = std::sync::mpsc::channel();
         tab.shell = Some(Shell::mock(input, output));

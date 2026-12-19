@@ -5,7 +5,7 @@ use crate::{
     preferences::FontTarget,
     shell::Launch,
 };
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::{
     ClassType, DefinedClass, MainThreadOnly, define_class, msg_send,
     rc::{Retained, autoreleasepool},
@@ -533,14 +533,27 @@ fn open_forwarded_directory(dir: std::path::PathBuf) -> bool {
 }
 
 fn wake() {
-    DispatchQueue::main().exec_async(|| {
-        VIEW.with(|slot| {
-            if let Some(view) = slot.borrow().as_ref()
-                && view.ivars().borrow_mut().handle_wake()
-            {
-                view.setNeedsDisplay(true);
-            }
+    DispatchQueue::main().exec_async(|| process_output(false));
+}
+
+fn process_output(timer: bool) {
+    VIEW.with_borrow(|slot| {
+        let Some(view) = slot else { return };
+        let Ok(mut app) = view.ivars().try_borrow_mut() else {
+            DispatchQueue::main().exec_async(move || process_output(timer));
+            return;
+        };
+        let repaint = app.output_event(timer, |delay| {
+            DispatchTime::try_from(delay).is_ok_and(|when| {
+                DispatchQueue::main()
+                    .after(when, || process_output(true))
+                    .is_ok()
+            })
         });
+        drop(app);
+        if repaint {
+            view.setNeedsDisplay(true);
+        }
     });
 }
 

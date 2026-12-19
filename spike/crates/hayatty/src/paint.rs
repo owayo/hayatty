@@ -537,7 +537,7 @@ fn terminal(app: &App, c: &mut impl Canvas) {
     let ui = app.colors();
     let (w, left) = (app.width, app.left());
     let tab = app.tab();
-    let t = &tab.term;
+    let styles = app.display_styles();
     let x0 = left + PAD;
     let selection = app.range();
     let (cw, lh) = (app.font.cell_width(), app.font.line_height());
@@ -678,11 +678,11 @@ fn terminal(app: &App, c: &mut impl Canvas) {
             continue;
         }
         let r = row - tab.history.rows.len();
-        let cells = t.row_cells(r);
+        let (cells, used, extra) = app.display_row(r);
         let end = if selection.is_some() {
             cells.len()
         } else {
-            usize::from(t.row_meta(r).hw).min(cells.len())
+            used.min(cells.len())
         };
         for (col, cell) in cells[..end].iter().copied().enumerate() {
             if (cell.0 == 0 && !selected(col)) || cell.kind() == WidthKind::WideRight {
@@ -693,9 +693,13 @@ fn terminal(app: &App, c: &mut impl Canvas) {
             } else {
                 1
             };
-            let style = t.style_of(cell);
+            let style = styles
+                .get(cell.style() as usize)
+                .copied()
+                .unwrap_or_default();
             if cell.is_cluster() {
-                paint_cell(col, width, style, &t.cell_text(r, col));
+                let text = extra.map_or("", |e| e.cluster(cell.codepoint()));
+                paint_cell(col, width, style, text);
             } else if cell.codepoint() != 0 {
                 let ch = char::from_u32(cell.codepoint()).unwrap_or(char::REPLACEMENT_CHARACTER);
                 paint_cell(col, width, style, ch.encode_utf8(&mut [0; 4]));
@@ -705,7 +709,7 @@ fn terminal(app: &App, c: &mut impl Canvas) {
         }
         run.flush(&mut draw);
     }
-    if t.modes().cursor_visible && tab.history.rows.is_empty() && tab.shell.is_some() {
+    if app.display_cursor().1 && tab.history.rows.is_empty() && tab.shell.is_some() {
         let (x, y) = app.cursor();
         if app.focused {
             c.rect(x, y + 1, 2, app.font.line_height() - 2, 0, ui.accent);
@@ -1383,6 +1387,47 @@ mod tests {
             }
             true
         }
+    }
+
+    #[test]
+    fn redraw_during_sync_keeps_the_cursor_clusters_styles_and_input_method_together() {
+        let mut a = crate::app::tests::app();
+        let tab = &mut a.spaces[0].tabs[1];
+        let tx = crate::app::tests::connect_output(tab);
+        tab.term.feed("\x1b[31;44mred e\u{301}日\x1b[0m".as_bytes());
+        a.marked = "入力".into();
+        let draw = |a: &App| {
+            let mut c = Grid::default();
+            terminal(a, &mut c);
+            c
+        };
+        let before = draw(&a);
+        assert!(before.glyphs.iter().any(|g| g.4 == "e\u{301}"));
+        assert!(before.glyphs.iter().any(|g| g.4 == "入"));
+        let send = |a: &mut App, bytes: &[u8]| {
+            tx.send(crate::shell::Output::from_bytes(bytes)).unwrap();
+            a.output_event(false, |_| true);
+        };
+        send(&mut a, b"\x1b[?2026h\x1b[?1049h\x1b[?25l\x1b[32mnew");
+        assert!(a.tab().term.alternate_screen());
+        let held = draw(&a);
+        assert_eq!(held.glyphs, before.glyphs);
+        assert_eq!(held.rects, before.rects);
+        send(&mut a, b"\x1b[?2026l");
+        let after = draw(&a);
+        assert_eq!(
+            after
+                .glyphs
+                .iter()
+                .map(|g| g.4.as_str())
+                .collect::<String>(),
+            "new"
+        );
+        assert_ne!(after.rects, before.rects);
+        send(&mut a, b"\x1b[?2026h\x1b[?1049l\x1b[?25h");
+        assert_eq!(draw(&a).glyphs, after.glyphs);
+        send(&mut a, b"\x1b[?2026l");
+        assert_eq!(draw(&a).glyphs, before.glyphs);
     }
 
     #[test]

@@ -165,13 +165,78 @@ impl Parser {
     }
 }
 
+/// 同じ受信データで閉じる枠は、写しを作らずに処理できる。
+/// ESC は文字列や CSI の途中でも新しいシーケンスを開始する。確実に解除される
+/// RIS と DEC リセットだけを拾い、それ以外の解釈は通常のパーサに任せる。
+fn last_sync_end(mut bytes: &[u8]) -> Option<usize> {
+    while let Some(start) = bytes.iter().rposition(|&b| b == 0x1b) {
+        let seq = &bytes[start + 1..];
+        bytes = &bytes[..start];
+        if seq.starts_with(b"[?2026l") {
+            return Some(start + 8);
+        }
+        if seq.starts_with(b"c") {
+            return Some(start + 2);
+        }
+        let Some(params) = seq.strip_prefix(b"[?") else {
+            continue;
+        };
+        let Some(end) = params
+            .iter()
+            .position(|b| !b.is_ascii_digit() && *b != b';')
+        else {
+            continue;
+        };
+        if params[end] != b'l' {
+            continue;
+        }
+        // 複数モードの同時解除。パラメータが多すぎると CSI 全体が無効になる。
+        let mut modes = params[..end].split(|&b| b == b';');
+        if modes.clone().count() <= MAX_PARAMS && modes.any(|p| p == b"2026") {
+            return Some(start + 4 + end);
+        }
+    }
+    None
+}
+
 impl Terminal {
     /// PTY から届いたバイト列を処理する。どこで区切って渡してもよい。
-    pub fn feed(&mut self, mut input: &[u8]) {
+    pub fn feed(&mut self, input: &[u8]) {
+        self.parse_input::<false>(input);
+    }
+
+    /// 同期出力中なら最初の解除まで、それ以外は保留が必要な開始位置まで処理する。
+    /// 消費したバイト数を返す。残りを渡す前に表示中の画面を保存できる。
+    pub fn feed_display_segment(&mut self, input: &[u8]) -> usize {
+        let holding = self.modes.sync_output;
+        let used = self.parse_input::<true>(input);
+        if holding || !self.modes.sync_output {
+            return used;
+        }
+        let rest = &input[used..];
+        let Some(end) = last_sync_end(rest) else {
+            return used;
+        };
+        self.feed(&rest[..end]);
+        debug_assert!(!self.modes.sync_output);
+        used + end + self.parse_input::<true>(&rest[end..])
+    }
+
+    /// 描画側の待ち時間を過ぎた場合も、モードの問い合わせに解除済みと答える。
+    pub fn cancel_sync_output(&mut self) {
+        self.modes.sync_output = false;
+    }
+
+    fn parse_input<const STOP_AT_SYNC: bool>(&mut self, mut input: &[u8]) -> usize {
+        let initial_len = input.len();
+        let sync = self.modes.sync_output;
         while !input.is_empty() {
             if self.parser.state != State::Ground {
                 let used = self.advance_sequence(input);
                 input = &input[used..];
+                if STOP_AT_SYNC && self.modes.sync_output != sync {
+                    break;
+                }
                 continue;
             }
             if self.parser.utf8_need != 0 {
@@ -209,6 +274,9 @@ impl Terminal {
                             self.parser.state = State::Csi;
                             let used = self.advance_csi(&input[1..]);
                             input = &input[1 + used..];
+                            if STOP_AT_SYNC && self.modes.sync_output != sync {
+                                break;
+                            }
                         } else {
                             self.parser.state = State::Escape;
                         }
@@ -223,6 +291,7 @@ impl Terminal {
                 input = &input[1..];
             }
         }
+        initial_len - input.len()
     }
 
     /// C0 制御文字を実行する。

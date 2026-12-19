@@ -178,6 +178,11 @@ impl StyleTable {
         self.styles.len()
     }
 
+    /// セルが指す番号の順でスタイルを参照する。検索用のハッシュ表は含まない。
+    pub fn entries(&self) -> &[Style] {
+        &self.styles
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         false

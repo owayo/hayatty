@@ -405,3 +405,78 @@ fn the_audit_records_every_sequence_with_its_outcome() {
     t.feed(b"\x1b[1m\x1b[2J");
     assert!(t.take_audit().is_empty());
 }
+
+#[test]
+fn display_segment_skips_finished_frames_and_stops_before_partial_output() {
+    let mut t = term();
+    let input = b"a\x1b[?2026hb\x1b[?2026lc\x1b[?2026hd\x1b[?2026l\x1b[?25;2026htail";
+    assert_eq!(t.feed_display_segment(input), input.len() - 4);
+    assert_eq!(t.cursor(), (0, 4));
+    assert!(t.modes().sync_output);
+    let rest = b"tail\x1b[?2026h\x1b[?25;2026lmore";
+    assert_eq!(t.feed_display_segment(rest), rest.len() - 4);
+    assert_eq!(t.cursor(), (0, 8));
+    assert!(!t.modes().sync_output);
+    assert!(!t.modes().cursor_visible);
+    t.feed(b"\x1b[?2026h");
+    assert_eq!(t.feed_display_segment(b"\x1bcnext"), 2);
+    assert!(!t.modes().sync_output);
+    assert_eq!(t.cursor(), (0, 0));
+}
+
+#[test]
+fn display_segments_preserve_replies_and_text_at_every_byte_boundary() {
+    let mut data = "日\x1b[?2026h本語\x1b[6n\x1b[?2026$p\x1b[?2026l"
+        .as_bytes()
+        .to_vec();
+    data.extend_from_slice(b"\x1b[?2026;25hX\x1b[?2026h\x1b[?25;2026l\x1b[?2026$p\x1b[c");
+    data.extend_from_slice(b"\x1b[?2026h\x1b]2;cut\x1b[?2026l!\x1b[?2026h\x1bPq\x1b[?2026l");
+    data.extend_from_slice(b"\x1b[?2026h\x1b[23\x1b[?2026l\x1b[?2026h\x1b(\x1b[?2026l");
+    data.extend_from_slice(b"\x1b[?2026h\xe3\x81\x1b[?2026l\x1b[?2026\x18h\x1b[6n");
+    let mut expected = term();
+    expected.feed(&data);
+    assert!(!expected.modes().sync_output);
+    let replies = expected.take_replies();
+    for split in 0..=data.len() {
+        let mut t = term();
+        for mut chunk in [&data[..split], &data[split..]] {
+            while !chunk.is_empty() {
+                let used = t.feed_display_segment(chunk);
+                assert!(used > 0 && used <= chunk.len());
+                chunk = &chunk[used..];
+            }
+        }
+        assert_eq!(t.take_replies(), replies, "split {split}");
+        assert_eq!(t.cursor(), expected.cursor());
+        assert_eq!(t.modes(), expected.modes());
+        assert_eq!(t.row_cells(0), expected.row_cells(0));
+        assert_eq!(t.unhandled().count(SeqKey::osc(2), Outcome::Malformed), 1);
+    }
+}
+
+#[test]
+fn display_segment_requires_an_unambiguous_reset() {
+    let mut t = term();
+    let data = b"\x1b[?2026hold\x1bc\x1b[?2026hshow\x1b[?25;2026l\x1b[?2026hhide";
+    assert_eq!(t.feed_display_segment(data), data.len() - 4);
+    assert_eq!(t.row_text(0), "show");
+    assert!(t.modes().sync_output);
+    assert!(!t.modes().cursor_visible);
+
+    let too_many = format!("\x1b[?{}2026l", "1;".repeat(32));
+    for invalid in [
+        "\x1b[?1:2026l",
+        "\x1b[?12026l",
+        "\x1b[?2026;",
+        "\x1b[?2026$l",
+        "\x1b[?25;2026h",
+        "\x1b[?2026\x18l",
+        &too_many,
+    ] {
+        let mut t = term();
+        let seq = format!("\x1b[?2026htext{invalid}");
+        assert_eq!(t.feed_display_segment(seq.as_bytes()), 8, "{invalid:?}");
+        assert!(t.modes().sync_output);
+        assert_eq!(t.row_text(0), "");
+    }
+}

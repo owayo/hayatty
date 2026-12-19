@@ -100,6 +100,7 @@ fn forward_folder(class: &[u16], dir: &std::path::Path) -> bool {
 }
 
 const DATA: u32 = WM_APP + 1;
+const SYNC_TIMER: usize = 0x48594652;
 const UNICODE_TEXT: u32 = 13;
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -1462,13 +1463,25 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     }
                 });
             }
-            DATA => {
-                match with_app(App::handle_wake) {
+            DATA | WM_TIMER if msg == DATA || w == SYNC_TIMER => {
+                let timer = msg == WM_TIMER;
+                match with_app(|app| {
+                    if timer {
+                        KillTimer(hwnd, SYNC_TIMER);
+                    }
+                    app.output_event(timer, |delay| {
+                        let ms = delay.as_nanos().div_ceil(1_000_000) as u32;
+                        SetTimer(hwnd, SYNC_TIMER, ms, None) != 0
+                    })
+                }) {
                     Some(false) => return 0,
                     Some(true) => {}
                     None => {
                         // ネストしたウィンドウ処理で、予約済みの通知を失わない。
-                        PostMessageW(hwnd, DATA, 0, 0);
+                        // タイマーは KillTimer するまで再通知される。
+                        if !timer {
+                            PostMessageW(hwnd, DATA, 0, 0);
+                        }
                         return 0;
                     }
                 }
