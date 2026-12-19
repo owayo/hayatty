@@ -212,12 +212,11 @@ impl Tab {
                 self.scroll(0);
             }
         }
-        if streaming
-            && received > 0
+        if received > 0
             && let Some(f) = &mut self.filter
         {
-            f.pending = true;
-            if active {
+            f.pending |= streaming;
+            if f.pending && display.is_some_and(|screen| !screen.hidden) {
                 self.refresh_filter();
             }
         }
@@ -765,7 +764,9 @@ impl App {
         ws.tabs[i].term.cancel_sync_output();
         self.mcp_panel = None;
         ws.tabs[i].unread = false;
-        ws.tabs[i].refresh_filter();
+        if !self.presentation.hidden {
+            ws.tabs[i].refresh_filter();
+        }
         self.sync_focus();
         self.wheel_remainder = 0.0;
         self.reveal_tab();
@@ -779,7 +780,25 @@ impl App {
     }
     pub fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
+        self.changes.set_window_focus(focused);
         self.sync_focus();
+    }
+
+    pub fn change_visibility(&mut self, visible: bool) {
+        let hidden = !visible;
+        if self.presentation.hidden == hidden {
+            return;
+        }
+        self.presentation.hidden = hidden;
+        self.changes.set_window_visible(visible);
+        self.presentation.clear();
+        if !self.spaces.is_empty() {
+            self.tab_mut().term.cancel_sync_output();
+            if visible {
+                self.tab_mut().refresh_filter();
+                self.refresh_pinned();
+            }
+        }
     }
 
     fn sync_focus(&mut self) {
@@ -954,13 +973,13 @@ impl App {
         if self.presentation.held() && self.selection.is_some() {
             repaint |= self.release_frame();
         }
-        if !self.presentation.held() && (foreground.repaint || slice.is_none()) {
+        if foreground.repaint || slice.is_none() {
             self.refresh_pinned();
         }
         if more {
             (self.wake)();
         }
-        repaint
+        repaint && !self.presentation.hidden
     }
     pub fn write(&mut self, data: impl AsRef<[u8]>) {
         if self.mcp_panel.is_some() {
@@ -1147,7 +1166,7 @@ impl App {
     // 先頭行がコマンド出力の途中なら、そのコマンドだけをタイトルバーに固定する。
     // 履歴を読むのは対象が変わったときだけ。引数や出力本文は保持しない。
     fn refresh_pinned(&mut self) {
-        if self.presentation.held() {
+        if self.presentation.held() || self.presentation.hidden {
             return;
         }
         let tab = self.tab();
@@ -2201,6 +2220,59 @@ pub(crate) mod tests {
         a.tab_mut().term.feed(b"\x1b[?1004l");
         a.select_tab(0);
         assert!(main.try_recv().is_err());
+    }
+
+    #[test]
+    fn invisible_windows_answer_queries_without_display_work_and_restore_pinned_actions() {
+        let mut a = app();
+        let (tx, output) = std::sync::mpsc::channel();
+        let (input, keys) = std::sync::mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        a.tab_mut().term = Terminal::new(20, 3, Default::default());
+        tx.send(Output::from_bytes(b"\x1b[?2026h")).unwrap();
+        a.output_event(false, |_| true);
+        assert!(a.presentation.held());
+        a.change_visibility(false);
+        assert!(!a.presentation.held());
+        tx.send(Output::from_bytes(
+            b"\x1b[?2026h\x1b]133;A\x07$ \x1b]133;B\x07show\r\n\x1b]133;C\x07one\r\ntwo\r\nthree\r\nfour\x1b[6n"
+        )).unwrap();
+        assert!(!a.output_event(false, |_| panic!()));
+        assert!(!a.presentation.held());
+        assert!(!a.output_event(true, |_| panic!()));
+        assert_eq!(a.pinned_name(), None);
+        assert!(!a.tab().unread);
+        let Input::Write(reply) = keys.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(reply.as_slice(), b"\x1b[3;5R");
+        a.change_visibility(true);
+        assert!(!a.tab().term.modes().sync_output);
+        assert_eq!(a.pinned_name(), Some("show"));
+        assert_eq!(a.tab().term.row_text(2), "four");
+    }
+
+    #[test]
+    fn hidden_streaming_filter_catches_up_after_returning_from_the_alternate_screen() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        a.tab_mut()
+            .term
+            .feed(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07first\r\n");
+        a.toggle_filter();
+        a.change_visibility(false);
+        tx.send(Output::from_bytes(
+            b"last\r\n\x1b]133;D;0\x07\x1b[?1049hother",
+        ))
+        .unwrap();
+        assert!(!a.handle_wake());
+        assert!(a.tab().filter.as_ref().unwrap().pending);
+        a.change_visibility(true);
+        assert_eq!(a.copy(), "first");
+        tx.send(Output::from_bytes(b"\x1b[?1049l")).unwrap();
+        assert!(a.handle_wake());
+        assert!(!a.tab().filter.as_ref().unwrap().pending);
+        assert_eq!(a.copy(), "first\nlast");
     }
 
     #[test]

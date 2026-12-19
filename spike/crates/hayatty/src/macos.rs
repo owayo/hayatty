@@ -586,6 +586,23 @@ define_class!(
                 self.setNeedsDisplay(true);
             }
         }
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn occlusion_changed(&self, _note: &NSNotification) {
+            // ウィンドウ操作からの再入を避け、処理時点の表示状態を使う。
+            DispatchQueue::main().exec_async(|| {
+                VIEW.with_borrow(|slot| {
+                    let Some(view) = slot else { return };
+                    let Some(window) = view.window() else { return };
+                    let visible = window.occlusionState().contains(objc2_app_kit::NSWindowOcclusionState::Visible);
+                    if let Ok(mut app) = view.ivars().try_borrow_mut() {
+                        app.change_visibility(visible);
+                    }
+                    if visible {
+                        view.setNeedsDisplay(true);
+                    }
+                });
+            });
+        }
         #[unsafe(method(windowShouldClose:))]
         fn should_close(&self,_window:&NSWindow)->bool{
             !confirm_close() || prompt(self.mtm(),"すべてのワークスペースと実行中のプロセスを終了しますか？","終了")

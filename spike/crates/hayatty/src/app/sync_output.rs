@@ -92,6 +92,7 @@ impl Frame {
 pub(super) struct Presentation {
     frame: Option<Box<Frame>>,
     timer_armed: bool,
+    pub(super) hidden: bool,
 }
 
 impl Presentation {
@@ -112,6 +113,10 @@ impl Presentation {
     }
 
     pub(super) fn feed(&mut self, tab: &mut Tab, mut bytes: &[u8]) -> bool {
+        if self.hidden {
+            tab.term.feed(bytes);
+            return false;
+        }
         if !tab.history.rows.is_empty() || tab.filter.is_some() {
             self.clear();
             tab.term.feed(bytes);

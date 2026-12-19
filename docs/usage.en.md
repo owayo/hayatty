@@ -57,6 +57,8 @@ The right side shows added and deleted lines for the repository in the active ta
 
 The status bar shows the repository name and current branch for the active tab, even when Git line counts are off. With a detached `HEAD`, it shows the short commit ID. Both icons disappear outside a Git working tree. The status bar follows the UI font size. On Windows, it uses Segoe UI with the default settings and respects a custom UI font.
 
+Hayatty checks Git less often while you work in another window. Minimizing the window pauses periodic checks. Restoring it refreshes the Git status. Commands keep running and the terminal continues to receive their output while minimized.
+
 ## Inline suggestions
 
 When PowerShell or zsh suggests `git status --short` after you type `git st`, press `Tab` to fill in the whole command. Press `→` once for `git status` and again to add `--short`. Press `Enter` to run it.

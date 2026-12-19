@@ -1363,10 +1363,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 );
             }
             WM_SIZE => {
+                if w as u32 == SIZE_MINIMIZED {
+                    with_app(|a| a.change_visibility(false));
+                    return 0;
+                }
                 let (x, y) = position(hwnd, l);
                 with_app(|a| {
                     a.maximized = IsZoomed(hwnd) != 0;
                     a.resize(x, y);
+                    a.change_visibility(true);
                 });
             }
             WM_MOUSEMOVE => {
