@@ -46,6 +46,14 @@ Download the installer for your system from **Assets** on the [latest GitHub rel
 | Windows | `hayatty-windows-x64-setup.exe` | Run the installer, then open Hayatty from the Start menu. |
 | macOS | `hayatty-macos-arm64.pkg` | Open the package and follow the prompts, then launch Hayatty from Applications. |
 
+### macOS permissions
+
+Open **System Settings** → [**Privacy & Security**](https://support.apple.com/en-us/guide/mac-help/mchl211c911f/mac) and grant only the permissions you need.
+
+- To work with files in Desktop, Documents or Downloads, open **Files & Folders**, expand Hayatty and enable the folders you use.
+- Commands and coding agents may need **Full Disk Access** to read protected data such as Mail messages. To grant access, turn on Hayatty in the list, then quit and reopen it. If Hayatty isn't listed, click **+** to add `/Applications/Hayatty.app`.
+- To control Hayatty with AppleScript, open **Automation**, expand the app that runs the script and turn on Hayatty.
+
 ## Usage
 
 Choose **新規ワークスペース** in the sidebar, then use **＋** to add a shell. Double-click a workspace or tab name to rename it. You can also give a workspace an emoji. Try searching for `うれしなき`, `いいね` or `deploy`.
