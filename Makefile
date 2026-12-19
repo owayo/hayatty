@@ -11,7 +11,7 @@ INSTALL_DIR ?= $(LOCALAPPDATA)/Programs/Hayatty
 INSTALLER = $(RUN) powershell.exe -NoProfile -NonInteractive -File packaging/local-windows.ps1
 EXE := .exe
 else
-INSTALL_DIR ?= $(HOME)/Applications
+INSTALL_DIR ?= /Applications
 INSTALLER := bash packaging/local-macos.sh
 EXE :=
 endif
@@ -91,6 +91,6 @@ else
 	@awk -F ':.*## ' '/^[a-zA-Z0-9_-]+:.*## / { printf "  %-12s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 endif
 	@echo Tool versions are pinned in mise.toml. Run make setup first.
-	@echo Windows installs to LocalAppData/Programs/Hayatty. macOS installs to ~/Applications.
+	@echo Windows installs to LocalAppData/Programs/Hayatty. macOS installs to /Applications.
 	@echo Set INSTALL_DIR for an isolated install without a Start menu shortcut.
 	@echo Set DESKTOP_SHORTCUT=0 or 1 to override the Windows desktop shortcut preference.

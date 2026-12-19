@@ -18,9 +18,11 @@ Review [mise.toml](../mise.toml) and run `mise trust` from the repository root o
 | OS | Command | Local installation |
 |---|---|---|
 | Windows x64 (PowerShell) | `.\install.bat` | `%LOCALAPPDATA%\Programs\Hayatty\hayatty.exe` |
-| macOS (Apple silicon) | `./install.sh` | `$HOME/Applications/Hayatty.app` |
+| macOS (Apple silicon) | `./install.sh` | `/Applications/Hayatty.app` |
 
 Both scripts run `mise install` and `mise exec -- make install`. They build the app and run its installed `--check` command. Run the same command again to update. The scripts leave your PATH unchanged.
+
+On Mac, the default install stops the running app, replaces it, and opens the verified build. It also removes a verified copy from the old default location (`~/Applications`) after migration.
 
 Windows uses the same setup program as a release. Open Hayatty from the Start menu. The desktop shortcut is selected by default and the installer remembers your choice when updating. To omit it from a local build, run `mise exec -- make install DESKTOP_SHORTCUT=0`. Use `1` to re-enable it.
 
@@ -71,7 +73,7 @@ Run [Release](../.github/workflows/release.yml) manually with `dry_run` checked 
 
 ### Check the installed core
 
-Run `& "$env:LOCALAPPDATA\Programs\Hayatty\hayatty.exe" --check | Out-Host` in PowerShell or `~/Applications/Hayatty.app/Contents/MacOS/hayatty --check` on Mac. From the repository, you can use the same make target on either OS.
+Run `& "$env:LOCALAPPDATA\Programs\Hayatty\hayatty.exe" --check | Out-Host` in PowerShell or `/Applications/Hayatty.app/Contents/MacOS/hayatty --check` on Mac. From the repository, you can use the same make target on either OS.
 
 ```sh
 mise exec -- make verify-install

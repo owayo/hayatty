@@ -324,6 +324,8 @@ Windows の和文は BIZ UDゴシックを優先し、未導入時は游ゴシ�
 
 自作のコードには [MIT ライセンス](../../LICENSE) を適用する。CI の対象は Windows x64 と macOS（Apple silicon のみ）とする。Intel Mac 向けのビルドは作らない。配布は端末アプリの完成後に始める。GitHub Releases 用に Windows x64 の NSIS セットアップと ZIP、Apple silicon の PKG と tar.gz を作る。
 
+macOS の `make install` は配布用 PKG と同じ `/Applications/Hayatty.app` を既定の場所とする。更新時はこの場所で起動中のアプリを終了し、置き換えたアプリの検証後に開く。`INSTALL_DIR` で別の場所を指定すれば、自動起動せずに導入と検証ができる。
+
 次の項目は未決である。
 
 | 決めること | 内容 |

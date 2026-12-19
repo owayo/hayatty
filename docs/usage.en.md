@@ -10,7 +10,7 @@ Double-click a workspace or tab name to rename it. In the workspace dialog, **�
 
 Drag an edge or corner to resize the window. Hayatty remembers the size on exit.
 
-The app icon, sidebar toggle and Settings (設定) sit at the top left of the title bar. In **General (一般)**, single-window mode is on by default. Launching Hayatty again on Windows or running the executable again on Mac adds a workspace. On Mac, run `~/Applications/Hayatty.app/Contents/MacOS/hayatty --directory "$PWD"` to open the current directory in the last active Hayatty window. Turning single-window mode off opens a separate window. On Mac, clicking the Dock icon brings the window with the selected tab to the front. Enable **先頭タブと同じフォルダならタブで開く** to add a tab when the requested directory matches a workspace’s first tab. The active workspace takes priority.
+The app icon, sidebar toggle and Settings (設定) sit at the top left of the title bar. In **General (一般)**, single-window mode is on by default. Launching Hayatty again on Windows or running the executable again on Mac adds a workspace. On Mac, run `/Applications/Hayatty.app/Contents/MacOS/hayatty --directory "$PWD"` to open the current directory in the last active Hayatty window. Turning single-window mode off opens a separate window. On Mac, clicking the Dock icon brings the window with the selected tab to the front. Enable **先頭タブと同じフォルダならタブで開く** to add a tab when the requested directory matches a workspace’s first tab. The active workspace takes priority.
 
 Enable **起動時に前回のワークスペースを復元** to restore workspace and tab names, order, emoji, directories and selections. It starts off. Each restored tab starts a fresh shell. Hayatty saves neither commands nor output. A batch file opens separately.
 

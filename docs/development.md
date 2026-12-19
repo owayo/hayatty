@@ -18,9 +18,11 @@
 | OS | コマンド | インストール先 |
 |---|---|---|
 | Windows x64（PowerShell） | `.\install.bat` | `%LOCALAPPDATA%\Programs\Hayatty\hayatty.exe` |
-| macOS（Apple silicon） | `./install.sh` | `$HOME/Applications/Hayatty.app` |
+| macOS（Apple silicon） | `./install.sh` | `/Applications/Hayatty.app` |
 
 どちらのスクリプトも `mise install` と `mise exec -- make install` を実行します。アプリをビルドし、インストール先で `--check` を実行します。更新するときも同じコマンドを使います。PATH は変更しません。
+
+Mac の既定のインストール先では、起動中の Hayatty を終了して入れ替え、検証後に新しいアプリを開きます。以前の既定の場所（`~/Applications`）にこのインストーラーで導入したコピーがあれば、移行後に取り除きます。
 
 `install.bat` はリリース版と同じインストーラーを使い、スタートメニューに Hayatty を登録します。デスクトップのショートカットは初回はオンで、更新時には前回の選択を引き継ぎます。手元でビルドするときは `mise exec -- make install DESKTOP_SHORTCUT=0` で省略でき、`1` で再び作成できます。
 
@@ -71,7 +73,7 @@ GitHub Actions の [Release](../.github/workflows/release.yml) を `dry_run` に
 
 ### インストールしたコアを確かめる
 
-PowerShell では `& "$env:LOCALAPPDATA\Programs\Hayatty\hayatty.exe" --check | Out-Host`、Mac は `~/Applications/Hayatty.app/Contents/MacOS/hayatty --check` で確認できます。リポジトリ直下なら両方の OS で次のコマンドが使えます。
+PowerShell では `& "$env:LOCALAPPDATA\Programs\Hayatty\hayatty.exe" --check | Out-Host`、Mac は `/Applications/Hayatty.app/Contents/MacOS/hayatty --check` で確認できます。リポジトリ直下なら両方の OS で次のコマンドが使えます。
 
 ```sh
 mise exec -- make verify-install
