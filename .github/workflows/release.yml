@@ -57,12 +57,12 @@ jobs:
         include:
           - os: windows-latest
             platform: windows-x64
-            installer: hayatty-windows-x64-setup.exe
-            portable: hayatty-windows-x64.zip
+            installer: windows-x64-setup.exe
+            portable: windows-x64.zip
           - os: macos-latest
             platform: macos-arm64
-            installer: hayatty-macos-arm64.pkg
-            portable: hayatty-macos-arm64.tar.gz
+            installer: macos-arm64.pkg
+            portable: macos-arm64.tar.gz
     env:
       HAYATTY_VERSION: ${{ needs.prepare-release.outputs.version }}
     steps:
@@ -132,14 +132,33 @@ jobs:
           sudo installer -pkg dist/hayatty-macos-arm64.pkg -target /
           codesign --verify --strict /Applications/Hayatty.app
           /Applications/Hayatty.app/Contents/MacOS/hayatty --check
+      - name: Add the release version to the verified packages
+        shell: bash
+        working-directory: dist
+        env:
+          INSTALLER: ${{ matrix.installer }}
+          PORTABLE: ${{ matrix.portable }}
+        run: |
+          set -euo pipefail
+          files=("$INSTALLER" "$PORTABLE")
+          if [[ "$RUNNER_OS" == macOS ]]; then files+=(macos-arm64.dmg); fi
+          for file in "${files[@]}"; do
+            mv "hayatty-$file" "hayatty-$HAYATTY_VERSION-$file"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'macOS'
         with:
-          path: dist/${{ matrix.installer }}
+          path: dist/hayatty-${{ env.HAYATTY_VERSION }}-macos-arm64.dmg
           if-no-files-found: error
           archive: false
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: dist/${{ matrix.portable }}
+          path: dist/hayatty-${{ env.HAYATTY_VERSION }}-${{ matrix.installer }}
+          if-no-files-found: error
+          archive: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/hayatty-${{ env.HAYATTY_VERSION }}-${{ matrix.portable }}
           if-no-files-found: error
           archive: false
 
@@ -148,6 +167,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      VERSION: ${{ needs.prepare-release.outputs.version }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -159,15 +180,18 @@ jobs:
         working-directory: dist
         run: |
           set -euo pipefail
-          expected=(hayatty-macos-arm64.pkg hayatty-macos-arm64.tar.gz hayatty-windows-x64-setup.exe hayatty-windows-x64.zip)
-          test "$(find . -type f | wc -l)" -eq 4
+          expected=("hayatty-$VERSION-macos-arm64.dmg" "hayatty-$VERSION-macos-arm64.pkg"
+                    "hayatty-$VERSION-macos-arm64.tar.gz" "hayatty-$VERSION-windows-x64-setup.exe"
+                    "hayatty-$VERSION-windows-x64.zip")
+          test "$(find . -type f | wc -l)" -eq "${#expected[@]}"
           for asset in "${expected[@]}"; do test -s "$asset"; done
-          sha256sum "${expected[@]}" > SHA256SUMS
-          sha256sum --check SHA256SUMS
-          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+          sha256sum "${expected[@]}" > "SHA256SUMS-$VERSION.txt"
+          sha256sum --check "SHA256SUMS-$VERSION.txt"
+          cat "SHA256SUMS-$VERSION.txt" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: dist/SHA256SUMS
+          path: dist/SHA256SUMS-${{ env.VERSION }}.txt
+          if-no-files-found: error
           archive: false
       - name: Publish verified installers and archives
         if: ${{ !inputs.dry_run }}
@@ -178,6 +202,6 @@ jobs:
           TAG: v${{ needs.prepare-release.outputs.version }}
         run: |
           set -euo pipefail
-          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes ./hayatty-* ./SHA256SUMS
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes ./hayatty-* "./SHA256SUMS-$VERSION.txt"
           gh release view "$TAG" --json assets --jq '.assets[].name' | sort > actual
-          (echo SHA256SUMS; awk '{print $2}' SHA256SUMS) | sort | diff -u - actual
+          (echo "SHA256SUMS-$VERSION.txt"; awk '{print $2}' "SHA256SUMS-$VERSION.txt") | sort | diff -u - actual
