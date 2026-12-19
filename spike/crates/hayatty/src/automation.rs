@@ -91,6 +91,12 @@ pub fn execute(app: &mut App, event: &[u8; 4], args: Arguments) -> Result<Reply,
             if !text.ends_with('\r') {
                 text.push('\r');
             }
+            if ws == app.current
+                && tab == space.active
+                && let Some(panel) = &mut app.mcp_panel
+            {
+                panel.end_review();
+            }
             shell
                 .send(Input::Write(PtyBytes::Owned(text.into_bytes())))
                 .map_err(|_| "コマンドを送信できません。")?;

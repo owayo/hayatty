@@ -113,9 +113,17 @@ Open **MCP** at the right of the tab bar. For initial setup, use **Codex 設定�
 3. Within two minutes, compare the six digits returned by the AI with the code in Hayatty. Click **番号の一致を確認して許可** only if they match. Otherwise click **このタブを停止** to stop sharing.
 4. Ask the AI to read the selection, for example to investigate an error. Access lasts 15 minutes from approval. The selection is frozen when you open the panel. The client cannot read later output or execute commands.
 
-Click the MCP icon on a connected tab to copy the target again, pause, resume or stop. Choose **MCP** → **すべて停止** in any workspace to stop all shares. Esc closes the panel only. Stopping cannot retract data already sent.
+Click the MCP icon on a connected tab to copy the target again, pause, resume or stop. Choose **MCP** → **すべて停止** in any workspace to stop all shares. Esc closes the panel and leaves approved sharing active. Stopping cannot retract data already sent.
 
 Sharing is off by default. If your AI client starts the bridge automatically, disable Hayatty in the client while you are not using it.
+
+### Review a command suggestion and share the result
+
+On a connected tab, click **コマンド案を依頼** to copy a request. Keep the panel open and paste the request into your chat. Tell the AI the host and what you want to do, for example “Check free disk space on host.example.com.” The invitation accepts one suggestion and lasts up to two minutes. Press Esc to cancel it.
+
+The panel shows the host the AI has in mind and the full command. **コマンドをコピー** copies it without a trailing newline. Hayatty cannot verify the SSH destination. Before pasting, check that the session is still on the intended host and that you want to run the command.
+
+To share the result, select the new output on the same tab and click its MCP icon. Check the match code and preview. **この範囲への更新を許可** replaces the shared selection and copies the target. Paste it in the chat and ask the AI to read the selection again. **変更しない** keeps the original selection. Updating the selection does not extend the sharing deadline.
 
 ## AppleScript on macOS
 

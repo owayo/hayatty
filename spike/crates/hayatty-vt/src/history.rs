@@ -1678,11 +1678,12 @@ impl History {
     }
 
     /// 範囲をブロック単位で借りる。展開キャッシュが無効でも各ブロックを一度だけ読む。
-    pub(crate) fn for_each_line(
+    /// 呼び出し側が `None` を返したら、以降のブロックは展開しない。
+    pub(crate) fn try_for_each_line(
         &mut self,
         range: std::ops::Range<u64>,
-        mut visit: impl FnMut(LineView<'_>),
-    ) {
+        mut visit: impl FnMut(LineView<'_>) -> Option<()>,
+    ) -> Option<()> {
         let mut id = range.start.max(self.first_id());
         while id < range.end {
             let fetched;
@@ -1696,13 +1697,14 @@ impl History {
                 None => break,
             };
             for i in start..block.lines.len() {
-                visit(block.line(i));
+                visit(block.line(i))?;
                 id += 1;
                 if id == range.end {
-                    return;
+                    return Some(());
                 }
             }
         }
+        Some(())
     }
 
     /// 論理行の文字列を写して返す。

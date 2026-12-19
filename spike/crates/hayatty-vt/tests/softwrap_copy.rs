@@ -430,3 +430,89 @@ fn a_split_line_does_not_continue_into_the_alternate_screen() {
     t.feed(b"\x1b[?1049l");
     assert_eq!(both(&mut t), long);
 }
+
+#[test]
+fn bounded_copy_obeys_both_limits_at_wrapped_selection_boundaries() {
+    let mut t = Terminal::new(8, 5, HistoryConfig::default());
+    let data = "ab日本語cde\u{301}fghijklmnopqrstuvwxyz".repeat(3);
+    t.feed(format!("{data}\r\n\r\n東京\r\nx").as_bytes());
+    assert_eq!(t.first_screen_line_id(), 0);
+    let first = TextPos { line: 0, cell: 0 };
+    let last = TextPos { line: 3, cell: 1 };
+    let expected = format!("{data}\n\n東京\nx");
+    assert_eq!(t.extract_text(first, last), expected);
+    assert_eq!(
+        t.extract_text_bounded(first, last, expected.len(), 4),
+        Some(expected)
+    );
+    for start in [
+        first,
+        TextPos { line: 0, cell: 3 },
+        TextPos { line: 1, cell: 0 },
+    ] {
+        for end in [
+            TextPos { line: 0, cell: 5 },
+            TextPos {
+                line: 0,
+                cell: u32::MAX,
+            },
+            TextPos { line: 1, cell: 0 },
+            TextPos { line: 2, cell: 0 },
+            TextPos { line: 2, cell: 2 },
+            TextPos { line: 3, cell: 0 },
+            last,
+        ] {
+            if end.line < start.line {
+                continue;
+            }
+            let full = t.extract_text(start, end);
+            let bytes = full.len();
+            let lines = full.lines().count();
+            assert_eq!(
+                t.extract_text_bounded(start, end, bytes, lines).as_ref(),
+                Some(&full)
+            );
+            if bytes > 0 {
+                assert!(
+                    t.extract_text_bounded(start, end, bytes - 1, lines)
+                        .is_none()
+                );
+                assert!(
+                    t.extract_text_bounded(start, end, bytes, lines - 1)
+                        .is_none()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn large_rejected_copy_skips_later_compressed_blocks() {
+    let cfg = HistoryConfig {
+        block_bytes: 512,
+        keep_raw: 0,
+        cache_blocks: 0,
+        ..Default::default()
+    };
+    let mut t = Terminal::new(20, 4, cfg);
+    t.feed("0123456789abcdef\r\n".repeat(2000).as_bytes());
+    let start = TextPos { line: 0, cell: 0 };
+    let end = t.cursor_position();
+    let before = *t.history().stats();
+    assert!(before.compressed_blocks > 1);
+    assert!(t.extract_text_bounded(start, end, 32 * 1024, 200).is_none());
+    assert!(t.history().stats().unpacked - before.unpacked < before.compressed_blocks);
+    let before = t.history().stats().unpacked;
+    assert!(t.extract_text_bounded(start, end, 10, 2000).is_none());
+    assert_eq!(t.history().stats().unpacked - before, 1);
+    let line200 = TextPos { line: 200, cell: 0 };
+    assert_eq!(
+        t.extract_text_bounded(start, line200, 3400, 200).unwrap(),
+        "0123456789abcdef\n".repeat(200)
+    );
+    assert!(
+        t.extract_text_bounded(start, TextPos { line: 200, cell: 1 }, 3401, 200)
+            .is_none()
+    );
+    assert_eq!(t.extract_text(start, end).len(), 34000);
+}

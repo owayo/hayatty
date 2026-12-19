@@ -1967,57 +1967,103 @@ impl Terminal {
     /// 履歴と画面にまたがる範囲も、同じ規則で取り出す。
     pub fn extract_text(&mut self, start: TextPos, end: TextPos) -> String {
         let mut out = String::new();
+        let _ = self.visit_text(start, end, |newline, text| {
+            if newline {
+                out.push('\n');
+            }
+            out.push_str(text);
+            Some(())
+        });
+        out
+    }
+
+    /// 上限内なら通常のコピーと同じ全文を返す。上限を超えたら途中で読み取りを止める。
+    /// 行数の数え方は str::lines と同じで、末尾の改行だけでは次の行に進まない。
+    pub fn extract_text_bounded(
+        &mut self,
+        start: TextPos,
+        end: TextPos,
+        max_bytes: usize,
+        max_lines: usize,
+    ) -> Option<String> {
+        let mut out = String::new();
+        let mut remaining = max_lines;
+        self.visit_text(start, end, |newline, text| {
+            remaining = remaining.checked_sub(usize::from(newline))?;
+            if (remaining == 0 && !text.is_empty())
+                || text.len() + usize::from(newline) > max_bytes - out.len()
+            {
+                return None;
+            }
+            if newline {
+                out.push('\n');
+            }
+            out.push_str(text);
+            Some(())
+        })?;
+        Some(out)
+    }
+
+    fn visit_text(
+        &mut self,
+        start: TextPos,
+        end: TextPos,
+        mut visit: impl FnMut(bool, &str) -> Option<()>,
+    ) -> Option<()> {
         let first = start.line.max(self.hist.first_id());
         let screen = self.first_screen_line_id();
         let mut append = |id: u64, text: &str, ascii: bool, continued: bool| {
-            if id > first && !continued {
-                out.push('\n');
-            }
             let from = if id == start.line { start.cell } else { 0 };
             let to = if id == end.line { end.cell } else { u32::MAX };
-            if from == 0 && to == u32::MAX {
-                out.push_str(text);
+            let piece = if from == 0 && to == u32::MAX {
+                text
             } else {
-                out.push_str(wrap::slice_by_cells(text, ascii, from, to));
-            }
+                wrap::slice_by_cells(text, ascii, from, to)
+            };
+            visit(id > first && !continued, piece)
         };
-        // 画面へ続く行は下でつなげてからセル範囲を切り出す。
         self.hist
-            .for_each_line(first..screen.min(end.line.saturating_add(1)), |line| {
+            .try_for_each_line(first..screen.min(end.line.saturating_add(1)), |line| {
                 append(
                     line.id,
                     line.text,
                     line.is_ascii(),
                     line.continues_previous(),
-                );
-            });
+                )
+            })?;
         if end.line < screen || end.line < first {
-            return out;
+            return Some(());
         }
         let mut id = screen;
         let mut line = String::new();
         if first <= screen && !self.alt_active && self.hist.open_line_id().is_some() {
             self.hist.with_line(screen, |l| line.push_str(l.text));
         }
+        let mut continued = id > first && self.line_continues_previous(id);
         for row in 0..self.rows {
             let p = self.phys(row);
+            let wraps = self.meta[p].is_wrapped() && row + 1 < self.rows;
             if id >= first {
-                self.append_row_text(p, &mut line);
+                // セルの途中で切る行だけを連結する。全体を取る行は折り返しごとに渡せる。
+                let partial = (id == start.line && start.cell != 0)
+                    || (id == end.line && end.cell != u32::MAX);
+                if id != end.line || end.cell != 0 {
+                    self.append_row_text(p, &mut line);
+                }
+                if !wraps || !partial {
+                    append(id, &line, line.is_ascii(), continued)?;
+                    line.clear();
+                    continued = wraps;
+                }
             }
-            if self.meta[p].is_wrapped() && row + 1 < self.rows {
-                continue;
+            if !wraps {
+                if id == end.line {
+                    break;
+                }
+                id += 1;
             }
-            if id >= first {
-                let continued = id == screen && id > first && self.line_continues_previous(id);
-                append(id, &line, line.is_ascii(), continued);
-                line.clear();
-            }
-            if id == end.line {
-                break;
-            }
-            id += 1;
         }
-        out
+        Some(())
     }
 
     // ----- 試験用 -----
