@@ -10,6 +10,26 @@ use common::Rng;
 use hayatty_vt::{HistoryConfig, Terminal, TextPos};
 
 #[test]
+fn screen_row_starts_skip_wide_padding_and_continue_open_lines() {
+    let mut t = Terminal::new(6, 3, HistoryConfig::default());
+    let positions = |t: &Terminal| {
+        t.row_starts()
+            .map(|pos| (pos.line, pos.cell))
+            .collect::<Vec<_>>()
+    };
+    t.feed("abcde東fghijklmnop".as_bytes());
+    assert_eq!(positions(&t), [(0, 5), (0, 11), (0, 17)]);
+    t.feed(b"\r\nend");
+    assert_eq!(positions(&t), [(0, 11), (0, 17), (1, 0)]);
+    assert_eq!(t.text_pos_of(usize::MAX, 2), TextPos { line: 1, cell: 2 });
+    t.feed(b"\x1b[?1049h");
+    let first = t.first_screen_line_id();
+    assert_eq!(positions(&t), [(first, 0), (first + 1, 0), (first + 2, 0)]);
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(positions(&t), [(0, 11), (0, 17), (1, 0)]);
+}
+
+#[test]
 fn copy_decompresses_each_block_once_even_without_a_cache() {
     let cfg = HistoryConfig {
         block_bytes: 512,

@@ -299,6 +299,38 @@ impl Tab {
             self.term.text_pos_of(row - self.history.rows.len(), col)
         }
     }
+
+    // OSC 133 の開始位置は昇順。カーソルを戻す出力もあるので、終了位置の順序は仮定しない。
+    fn block_on_row(
+        &self,
+        row: usize,
+        start: TextPos,
+        expired: &mut usize,
+    ) -> Option<&CommandBlock> {
+        let blocks = self.term.commands();
+        let cells = self
+            .history
+            .rows
+            .get(row)
+            .map_or(self.term.cols(), |r| usize::from(r.cells));
+        let end = TextPos {
+            line: start.line,
+            cell: start.cell + cells as u32,
+        };
+        let n = blocks.partition_point(|b| b.prompt <= end);
+        if n <= *expired {
+            return None;
+        }
+        let hit = blocks
+            .range(*expired..n)
+            .rev()
+            .find(|b| b.end.is_none_or(|e| start < e));
+        if hit.is_none() {
+            // ここまでのコマンドはすべて終了済み。下の行では再検索しない。
+            *expired = n;
+        }
+        hit
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1655,10 +1687,28 @@ impl App {
         }
         let blocks = tab.term.commands();
         if let Some(pos) = tab.selected {
-            blocks.iter().find(|b| b.prompt == pos)
+            blocks
+                .binary_search_by_key(&pos, |b| b.prompt)
+                .ok()
+                .map(|i| &blocks[i])
         } else {
             blocks.back()
         }
+    }
+    pub fn visible_blocks(&self) -> impl Iterator<Item = Option<&CommandBlock>> {
+        let tab = self.tab();
+        let hidden = tab.term.commands().is_empty() || tab.term.alternate_screen();
+        (0..tab.term.rows()).scan((tab.term.row_starts(), 0), move |(starts, expired), row| {
+            if hidden {
+                return Some(None);
+            }
+            let start = if row < tab.history.rows.len() {
+                tab.pos((row, 0))
+            } else {
+                starts.next()?
+            };
+            Some(tab.block_on_row(row, start, expired))
+        })
     }
     pub fn block_at(&self, row: usize) -> Option<&CommandBlock> {
         let tab = self.tab();
@@ -1666,22 +1716,7 @@ impl App {
         if blocks.is_empty() || tab.term.alternate_screen() || row >= tab.term.rows() {
             return None;
         }
-        let start = tab.pos((row, 0));
-        let cells = tab
-            .history
-            .rows
-            .get(row)
-            .map_or(tab.term.cols(), |r| usize::from(r.cells));
-        let end = TextPos {
-            line: start.line,
-            cell: start.cell + cells as u32,
-        };
-        // OSC 133 の開始位置は昇順。過去の画面から新しいコマンドを走査しない。
-        let n = blocks.partition_point(|b| b.prompt <= end);
-        blocks
-            .range(..n)
-            .rev()
-            .find(|b| b.end.is_none_or(|e| start < e))
+        tab.block_on_row(row, tab.pos((row, 0)), &mut 0)
     }
     pub fn context(&mut self, x: i32, y: i32) {
         if self.rename.is_some() || self.mcp_panel.is_some() {
@@ -1711,7 +1746,7 @@ impl App {
         }
         let i = tab
             .selected
-            .and_then(|p| blocks.iter().position(|b| b.prompt == p))
+            .and_then(|p| blocks.binary_search_by_key(&p, |b| b.prompt).ok())
             .map_or(blocks.len() - 1, |i| {
                 if previous {
                     i.saturating_sub(1)
@@ -1882,6 +1917,64 @@ pub(crate) mod tests {
         app.next_id = 3;
         app
     }
+    #[test]
+    fn painted_blocks_match_hit_testing_across_wrapped_history_and_prompt_gaps() {
+        let mut a = app();
+        a.tab_mut().term = Terminal::new(12, 9, Default::default());
+        let check = |a: &App| {
+            let rows = a.tab().term.rows();
+            let expected: Vec<_> = (0..rows).map(|i| a.block_at(i).map(|b| b.prompt)).collect();
+            assert_eq!(
+                a.visible_blocks()
+                    .map(|b| b.map(|b| b.prompt))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                a.visible_blocks().nth(4).unwrap().map(|b| b.prompt),
+                expected[4]
+            );
+        };
+        for _ in 0..12 {
+            a.tab_mut().term.feed("\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x0712345678901日本語\r\n\x1b]133;D;0\x07\r\n\r\n".as_bytes());
+        }
+        check(&a);
+        for delta in [1, 3, 4, 1, 8, -5, -2, -30] {
+            a.scroll(false, delta);
+            check(&a);
+        }
+        a.tab_mut().term.feed(b"\x1b[?1049h");
+        check(&a);
+        assert!(a.visible_blocks().all(|b| b.is_none()));
+        a.tab_mut().term.feed(b"\x1b[?1049l");
+        check(&a);
+    }
+
+    #[test]
+    fn expired_commands_are_skipped_for_the_rest_of_the_frame() {
+        let mut a = app();
+        let t = &mut a.tab_mut().term;
+        for _ in 0..1025 {
+            t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07done\r\n\x1b]133;D;0\x07");
+        }
+        assert_eq!(t.commands().len(), 1024);
+        t.feed(&b"\r\n".repeat(t.rows()));
+        let tab = a.tab();
+        let mut expired = 0;
+        for (row, pos) in tab.term.row_starts().enumerate() {
+            assert!(tab.block_on_row(row, pos, &mut expired).is_none());
+            assert_eq!(expired, 1024);
+        }
+        let selected = tab.term.commands()[987].prompt;
+        a.tab_mut().selected = Some(selected);
+        assert_eq!(a.block().unwrap().prompt, selected);
+        a.block_step(true);
+        assert_eq!(
+            a.block().unwrap().prompt,
+            a.tab().term.commands()[986].prompt
+        );
+    }
+
     #[test]
     fn pinned_actions_target_the_visible_output_even_when_a_new_command_has_finished() {
         let mut a = app();

@@ -1883,26 +1883,33 @@ impl Terminal {
         self.line_id_of_row(self.rows - 1) + 1
     }
 
+    /// 画面の各行の先頭を論理行の位置で順に返す。描画時に先頭から数え直さずに済む。
+    pub fn row_starts(&self) -> impl Iterator<Item = TextPos> + '_ {
+        let first = TextPos {
+            line: self.first_screen_line_id(),
+            cell: self.open_cells_before_screen(),
+        };
+        (0..self.rows).scan(first, |pos, row| {
+            if row > 0 {
+                let p = self.phys(row - 1);
+                let m = self.meta[p];
+                if m.is_wrapped() {
+                    let cells = &self.cells[p * self.cols..(p + 1) * self.cols];
+                    pos.cell += row_take_len(cells, &m) as u32;
+                } else {
+                    pos.line += 1;
+                    pos.cell = 0;
+                }
+            }
+            Some(*pos)
+        })
+    }
+
     /// 画面の位置（行、列）を、論理行の中の位置に直す。
     pub fn text_pos_of(&self, row: usize, col: usize) -> TextPos {
-        let row = row.min(self.rows - 1);
-        let cols = self.cols;
-        let mut id = self.first_screen_line_id();
-        let mut cell = self.open_cells_before_screen();
-        for r in 0..row {
-            let p = self.phys(r);
-            let m = self.meta[p];
-            if m.is_wrapped() {
-                cell += row_take_len(&self.cells[p * cols..(p + 1) * cols], &m) as u32;
-            } else {
-                id += 1;
-                cell = 0;
-            }
-        }
-        TextPos {
-            line: id,
-            cell: cell + col as u32,
-        }
+        let mut pos = self.row_starts().nth(row.min(self.rows - 1)).unwrap();
+        pos.cell += col as u32;
+        pos
     }
 
     /// 論理行の全体の文字列。履歴にある行も、画面にある行も、両方にまたがる行も同じように返す。

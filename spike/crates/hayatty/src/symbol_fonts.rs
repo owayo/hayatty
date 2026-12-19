@@ -57,6 +57,13 @@ pub struct SymbolFonts {
 }
 
 impl SymbolFonts {
+    // An explicit mapping has priority over the terminal's Latin font.
+    pub fn maps_ascii(&self) -> bool {
+        self.mappings
+            .iter()
+            .any(|(range, _)| *range.start() <= '~' && *range.end() >= ' ')
+    }
+
     pub fn from_config(doc: &DocumentMut) -> Self {
         let mappings = doc
             .get("terminal-font-codepoint-map")
@@ -159,6 +166,8 @@ terminal-symbol-fonts = []"#.parse().unwrap();
             "Helvetica"
         );
         assert!(fonts.for_char('C', &primary, false).is_none());
+        assert!(fonts.maps_ascii());
+        assert!(!SymbolFonts::from_config(&DocumentMut::new()).maps_ascii());
         assert!(fonts.for_char('\u{100004}', &primary, false).is_none());
     }
 }

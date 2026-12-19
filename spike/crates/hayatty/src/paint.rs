@@ -5,7 +5,7 @@ use crate::{
     preferences::{FONT_ROWS, PAGES, Page, SETTINGS, Setting},
     theme::{SwitchColors, THEMES},
 };
-use hayatty_vt::{Color, WidthKind, style::attr};
+use hayatty_vt::{Color, Style, WidthKind, style::attr};
 
 #[derive(Clone, Copy)]
 pub enum Font {
@@ -33,6 +33,8 @@ impl UiIcon {
 pub const SWITCH_WIDTH: i32 = 38;
 pub const SWITCH_HEIGHT: i32 = 20;
 pub const THUMB_SIZE: i32 = 14;
+// Bound stack buffers for glyphs and their exact cell origins on both platforms.
+pub const MAX_RUN: usize = 128;
 
 pub trait Canvas {
     fn theme_button(&mut self, x: i32, y: i32, width: i32, frame: u32, fill: u32) {
@@ -81,6 +83,10 @@ pub trait Canvas {
     fn text_width(&self, font: Font, text: &str) -> i32;
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32);
     fn text(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str);
+    // Printable ASCII only, one glyph per cell. Return false to use the per-cell fallback.
+    fn ascii_run(&mut self, _x: i32, _y: i32, _font: Font, _color: u32, _bytes: &[u8]) -> bool {
+        false
+    }
     fn title_text(&mut self, x: i32, font: Font, size: i32, color: u32, text: &str) {
         self.text(x, (BAR - size - 4) / 2, font, color, text);
     }
@@ -446,6 +452,33 @@ fn terminal_text(
     }
 }
 
+fn ascii_text(
+    c: &mut impl Canvas,
+    mut x: i32,
+    y: i32,
+    cw: i32,
+    font: Font,
+    color: u32,
+    text: &str,
+) {
+    for part in text.trim_end_matches(' ').as_bytes().chunks(MAX_RUN) {
+        if part.len() < 2 || !c.ascii_run(x, y, font, color, part) {
+            for (i, &byte) in part.iter().enumerate() {
+                if byte != b' ' {
+                    c.text(
+                        x + i as i32 * cw,
+                        y,
+                        font,
+                        color,
+                        char::from(byte).encode_utf8(&mut [0; 4]),
+                    );
+                }
+            }
+        }
+        x += part.len() as i32 * cw;
+    }
+}
+
 // プレビュー、変換中の文字列、フィルタも端末と同じ書体と文字送りで描く。
 fn terminal_line(
     app: &App,
@@ -456,13 +489,48 @@ fn terminal_line(
     text: &str,
 ) -> i32 {
     use unicode_segmentation::UnicodeSegmentation;
-    for cluster in text.graphemes(true) {
+    let cw = app.font.cell_width();
+    let ascii = |c: &mut _, x, s: &str| {
+        ascii_text(c, x, y, cw, Font::Mono, colors.0, s);
+        x + cw * s.len() as i32
+    };
+    if text.as_bytes().iter().all(|b| matches!(b, b' '..=b'~')) {
+        return ascii(c, x, text);
+    }
+    // Split at grapheme boundaries so a combining mark stays with its ASCII base.
+    let mut start = 0;
+    for (i, cluster) in text.grapheme_indices(true) {
+        if matches!(cluster.as_bytes(), [b' '..=b'~']) {
+            continue;
+        }
+        if start < i {
+            x = ascii(c, x, &text[start..i]);
+        }
         terminal_text(app, c, x, y, Font::Mono, colors, cluster);
         if let Some(base) = cluster.chars().next() {
-            x += app.font.cell_width() * i32::from(hayatty_vt::width::char_width(base));
+            x += cw * i32::from(hayatty_vt::width::char_width(base));
+        }
+        start = i + cluster.len();
+    }
+    ascii(c, x, &text[start..])
+}
+
+struct AsciiRun {
+    bytes: [u8; MAX_RUN],
+    start: usize,
+    len: usize,
+    style: Style,
+    selected: bool,
+}
+
+impl AsciiRun {
+    fn flush(&mut self, draw: &mut impl FnMut(usize, usize, Style, &str)) {
+        if self.len > 0 {
+            let text = std::str::from_utf8(&self.bytes[..self.len]).expect("ASCII cells");
+            draw(self.start, self.len, self.style, text);
+            self.len = 0;
         }
     }
-    x
 }
 
 fn terminal(app: &App, c: &mut impl Canvas) {
@@ -470,14 +538,20 @@ fn terminal(app: &App, c: &mut impl Canvas) {
     let (w, left) = (app.width, app.left());
     let tab = app.tab();
     let t = &tab.term;
-    let rows = t.rows();
     let x0 = left + PAD;
     let selection = app.range();
+    let (cw, lh) = (app.font.cell_width(), app.font.line_height());
+    let mut run = AsciiRun {
+        bytes: [0; MAX_RUN],
+        start: 0,
+        len: 0,
+        style: Style::default(),
+        selected: false,
+    };
     let mut previous = None;
-    for row in 0..rows {
-        let y = TOP + row as i32 * app.font.line_height();
+    for (row, block) in app.visible_blocks().enumerate() {
+        let y = TOP + row as i32 * lh;
         let mut row_bg = ui.base;
-        let block = app.block_at(row);
         if let Some(b) = block {
             let selected = Some(b.prompt) == tab.selected;
             let ink = if b.status.is_some_and(|s| s != 0) {
@@ -515,9 +589,7 @@ fn terminal(app: &App, c: &mut impl Canvas) {
         previous = block.map(|b| b.prompt);
         let selected =
             |col| selection.is_some_and(|(start, end)| (row, col) >= start && (row, col) < end);
-        let cw = app.font.cell_width();
-        let lh = app.font.line_height();
-        let mut paint_cell = |col: usize, cells: usize, s: hayatty_vt::Style, text: &str| {
+        let mut draw = |col: usize, cells: usize, s: Style, text: &str| {
             let x = x0 + col as i32 * cw;
             let width = cells as i32 * cw;
             let (mut fg, mut bg) = (color(s.fg, ui.fg), color(s.bg, ui.base));
@@ -544,13 +616,41 @@ fn terminal(app: &App, c: &mut impl Canvas) {
                 } else {
                     Font::Mono
                 };
-                terminal_text(app, c, x, y, font, (fg, bg), text);
+                if text.len() > 1 && text.is_ascii() {
+                    ascii_text(c, x, y, cw, font, fg, text);
+                } else {
+                    terminal_text(app, c, x, y, font, (fg, bg), text);
+                }
             }
             if s.attrs & attr::UNDERLINE != 0 {
                 c.rect(x, y + lh - 3, width, 1, 0, color(s.ul, fg));
             }
             if s.attrs & attr::STRIKE != 0 {
                 c.rect(x, y + lh / 2, width, 1, 0, fg);
+            }
+        };
+        let mut paint_cell = |col: usize, cells: usize, style: Style, text: &str| {
+            if let [byte @ b' '..=b'~'] = text.as_bytes()
+                && cells == 1
+            {
+                let in_selection = selected(col);
+                if run.len == MAX_RUN
+                    || run.start + run.len != col
+                    || run.style != style
+                    || run.selected != in_selection
+                {
+                    run.flush(&mut draw);
+                }
+                if run.len == 0 {
+                    run.start = col;
+                    run.style = style;
+                    run.selected = in_selection;
+                }
+                run.bytes[run.len] = *byte;
+                run.len += 1;
+            } else {
+                run.flush(&mut draw);
+                draw(col, cells, style, text);
             }
         };
         if row < tab.history.rows.len() {
@@ -574,6 +674,7 @@ fn terminal(app: &App, c: &mut impl Canvas) {
                     col += cells;
                 }
             }
+            run.flush(&mut draw);
             continue;
         }
         let r = row - tab.history.rows.len();
@@ -602,6 +703,7 @@ fn terminal(app: &App, c: &mut impl Canvas) {
                 paint_cell(col, width, style, "");
             }
         }
+        run.flush(&mut draw);
     }
     if t.modes().cursor_visible && tab.history.rows.is_empty() && tab.shell.is_some() {
         let (x, y) = app.cursor();
@@ -1239,6 +1341,137 @@ fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[derive(Default)]
+    struct Grid {
+        cw: i32,
+        calls: usize,
+        glyphs: Vec<(i32, i32, usize, u32, String)>,
+        rects: Vec<(i32, i32, i32, i32, u32)>,
+    }
+    impl Canvas for Grid {
+        fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, _: i32, color: u32) {
+            self.rects.push((x, y, w, h, color));
+        }
+        fn ui_icon(&mut self, _: i32, _: i32, _: UiIcon, _: bool) {
+            unreachable!()
+        }
+        fn text_width(&self, _: Font, _: &str) -> i32 {
+            unreachable!()
+        }
+        fn text(&mut self, x: i32, y: i32, font: Font, ink: u32, s: &str) {
+            self.calls += 1;
+            self.glyphs.push((x, y, font as usize, ink, s.into()));
+        }
+        fn ascii_run(&mut self, x: i32, y: i32, font: Font, ink: u32, bytes: &[u8]) -> bool {
+            if self.cw == 0 {
+                return false;
+            }
+            assert!((2..=MAX_RUN).contains(&bytes.len()));
+            self.calls += 1;
+            for (i, &b) in bytes.iter().enumerate() {
+                assert!((b' '..=b'~').contains(&b));
+                if b != b' ' {
+                    self.glyphs.push((
+                        x + i as i32 * self.cw,
+                        y,
+                        font as usize,
+                        ink,
+                        char::from(b).into(),
+                    ));
+                }
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn ascii_grid_draw_count() {
+        let mut a = crate::app::tests::app();
+        let t = &mut a.spaces[0].tabs[1].term;
+        *t = hayatty_vt::Terminal::new(120, 40, Default::default());
+        t.feed(&[b'x'; 120 * 40]);
+        let mut fallback = Grid::default();
+        terminal(&a, &mut fallback);
+        let mut c = Grid {
+            cw: a.font.cell_width(),
+            ..Default::default()
+        };
+        terminal(&a, &mut c);
+        assert_eq!(fallback.calls, 4800);
+        assert_eq!(c.calls, 40);
+        assert_eq!(c.glyphs, fallback.glyphs);
+    }
+
+    #[test]
+    fn ascii_runs_preserve_selection_styles_gaps_and_scrollback() {
+        let mut a = crate::app::tests::app();
+        let t = &mut a.spaces[0].tabs[1].term;
+        *t = hayatty_vt::Terminal::new(48, 3, Default::default());
+        t.feed("abcde\x1b[1;4;31mFg=>\x1b[0m日e\u{301} XY\x1b[8msecret\x1b[0mZ".as_bytes());
+        let cw = a.font.cell_width();
+        let x = a.left() + PAD;
+        let draw_row = |a: &mut App| {
+            a.selection = Some(((0, 2), (0, 4)));
+            let mut c = Grid {
+                cw,
+                ..Default::default()
+            };
+            terminal(a, &mut c);
+            let first: Vec<_> = c.glyphs.into_iter().filter(|g| g.1 == TOP).collect();
+            assert_eq!(
+                first.iter().map(|g| g.4.as_str()).collect::<String>(),
+                "abcdeFg=>日e\u{301}XYZ"
+            );
+            assert_eq!(first[5].2, Font::Bold as usize);
+            assert_ne!(first[5].3, first[0].3);
+            assert_eq!(first[10].0, x + 11 * cw);
+            assert_eq!(first[10].4, "e\u{301}");
+            assert_eq!(first.last().unwrap().0, x + 21 * cw);
+            assert!(c.rects.contains(&(
+                x + 2 * cw,
+                TOP,
+                2 * cw,
+                a.font.line_height(),
+                a.colors().selection
+            )));
+            assert!(
+                c.rects
+                    .iter()
+                    .any(|r| r.0 == x + 5 * cw && r.2 == 4 * cw && r.3 == 1)
+            );
+            first
+        };
+        let before = draw_row(&mut a);
+        a.spaces[0].tabs[1].term.feed(b"\r\n1\r\n2\r\n3");
+        a.scroll(false, 1);
+        assert_eq!(draw_row(&mut a), before);
+        let t = &mut a.spaces[0].tabs[1].term;
+        t.feed(b"\r\nab\x1b[8Gcd");
+        a.scroll(false, -100);
+        let mut c = Grid {
+            cw,
+            ..Default::default()
+        };
+        terminal(&a, &mut c);
+        assert_eq!(c.glyphs.last().unwrap().0, x + 8 * cw);
+    }
+
+    #[test]
+    fn long_filter_rows_keep_the_grid_across_run_boundaries_and_combining_marks() {
+        let a = crate::app::tests::app();
+        let cw = a.font.cell_width();
+        let text = format!("{}e\u{301}水AB", "a".repeat(2 * MAX_RUN + 1));
+        let mut c = Grid {
+            cw,
+            ..Default::default()
+        };
+        let end = terminal_line(&a, &mut c, 9, 0, (1, 2), &text);
+        assert_eq!(end, 9 + (2 * MAX_RUN + 6) as i32 * cw);
+        assert_eq!(c.glyphs[2 * MAX_RUN + 1].4, "e\u{301}");
+        assert_eq!(c.glyphs.last().unwrap().0, end - cw);
+        assert_eq!(c.calls, 6);
+    }
 
     #[derive(Default)]
     struct Cells(Vec<(i32, i32, i32, i32)>);

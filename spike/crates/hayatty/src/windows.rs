@@ -195,6 +195,7 @@ struct GdiFonts {
     fonts: [HFONT; 10],
     symbol: Option<HFONT>,
     terminal_metrics: [Option<FontMetrics>; 4],
+    ascii: [std::cell::OnceCell<[u16; 95]>; 2],
 }
 
 struct Surface<'a> {
@@ -206,6 +207,7 @@ struct Surface<'a> {
     symbol: &'a mut Option<HFONT>,
     cell: (i32, i32),
     terminal_metrics: &'a mut [Option<FontMetrics>; 4],
+    ascii: &'a [std::cell::OnceCell<[u16; 95]>; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -350,6 +352,19 @@ impl<'a> Surface<'a> {
     fn px(&self, n: i32) -> i32 {
         (self.dpi * n as f32).round() as i32
     }
+    // The matching face must already be selected in the DC.
+    fn text_origin(&mut self, index: usize, y: i32) -> (i32, i32) {
+        let top = self.px(y);
+        let height = self.px(y + self.cell.1) - top;
+        let slot = index - Font::Mono as usize;
+        let metrics = self.terminal_metrics[slot].get_or_insert_with(|| {
+            font_metrics(self.dc, if slot >= 2 { '水' } else { 'H' }, height)
+        });
+        (
+            top + (height - metrics.center_y_twice).div_euclid(2),
+            metrics.advance,
+        )
+    }
     fn new(
         dc: HDC,
         dpi: f32,
@@ -381,6 +396,7 @@ impl<'a> Surface<'a> {
             symbol: &mut set.symbol,
             cell: (ui.cell_width(), ui.line_height()),
             terminal_metrics: &mut set.terminal_metrics,
+            ascii: &set.ascii,
             fonts: &mut set.fonts,
         }
     }
@@ -420,6 +436,7 @@ impl GdiFonts {
             names: names.map(str::to_owned),
             symbol: None,
             terminal_metrics: [None; 4],
+            ascii: Default::default(),
             fonts: [
                 font(size, 400, name),
                 font(size + 2, 700, name),
@@ -495,6 +512,58 @@ fn switch_pixels(width: i32, height: i32, on: bool, colors: SwitchColors) -> Vec
 }
 
 impl Canvas for Surface<'_> {
+    fn ascii_run(&mut self, x: i32, y: i32, font: Font, color: u32, bytes: &[u8]) -> bool {
+        let index = font as usize;
+        let mut glyphs = [0; paint::MAX_RUN];
+        let mut dx = [0; paint::MAX_RUN];
+        let left = self.px(x);
+        let mut previous = left;
+        // SAFETY: this window owns the DC and fonts. Both buffers passed to
+        // ExtTextOutW contain exactly one entry for every glyph in the run.
+        unsafe {
+            if SelectObject(self.dc, self.fonts[index]).is_null() {
+                return false;
+            }
+            let table = self.ascii[index - Font::Mono as usize].get_or_init(|| {
+                let chars: [u16; 95] = std::array::from_fn(|i| b' ' as u16 + i as u16);
+                let mut table = [0; 95];
+                if GetGlyphIndicesW(
+                    self.dc,
+                    chars.as_ptr(),
+                    95,
+                    table.as_mut_ptr(),
+                    GGI_MARK_NONEXISTING_GLYPHS,
+                ) != 95
+                {
+                    return [0; 95];
+                }
+                table
+            });
+            for (i, &byte) in bytes.iter().enumerate() {
+                let glyph = table[usize::from(byte - b' ')];
+                if matches!(glyph, 0 | 0xffff) {
+                    return false;
+                }
+                glyphs[i] = glyph;
+                // Round the absolute position before subtraction, including at fractional DPI.
+                let next = self.px(x + (i + 1) as i32 * self.cell.0);
+                dx[i] = next - previous;
+                previous = next;
+            }
+            let (top, _) = self.text_origin(index, y);
+            SetTextColor(self.dc, rgb(color));
+            ExtTextOutW(
+                self.dc,
+                left,
+                top,
+                ETO_GLYPH_INDEX,
+                null(),
+                glyphs.as_ptr(),
+                bytes.len() as u32,
+                dx.as_ptr(),
+            ) != 0
+        }
+    }
     fn setting_switch(&mut self, x: i32, y: i32, on: bool, colors: SwitchColors) {
         let w = self.px(paint::SWITCH_WIDTH);
         let h = self.px(paint::SWITCH_HEIGHT);
@@ -746,18 +815,14 @@ impl Canvas for Surface<'_> {
             let (mut left, mut top) = (self.px(x), self.px(y));
             if terminal {
                 // 同じ書体では小文字や句読点も必ず同じベースラインに置く。
-                let slot = index - Font::Mono as usize;
-                let height = self.px(y + self.cell.1) - top;
-                let metrics = *self.terminal_metrics[slot].get_or_insert_with(|| {
-                    font_metrics(self.dc, if japanese { '水' } else { 'H' }, height)
-                });
-                top += (height - metrics.center_y_twice).div_euclid(2);
+                let (origin, advance) = self.text_origin(index, y);
+                top = origin;
                 if japanese
-                    && metrics.advance > 0
+                    && advance > 0
                     && first.is_some_and(|ch| hayatty_vt::width::char_width(ch) == 2)
                 {
                     let width = self.px(x + 2 * self.cell.0) - left;
-                    left += (width - metrics.advance).max(0) / 2;
+                    left += (width - advance).max(0) / 2;
                 }
             }
             TextOutW(self.dc, left, top, text.as_ptr(), text.len() as i32);
@@ -1676,6 +1741,33 @@ mod tests {
                             assert!(ja >= top && jb <= bottom, "{size} {scale}");
                             assert!(bounds('。').0 > ja, "{size} {scale}");
                         }
+                        // Compare the second glyph against single-cell drawing at
+                        // its absolute pixel origin, including fractional DPI.
+                        let mut extent = |batch: bool| {
+                            c.rect(0, 0, 80, 80, 0, 0);
+                            if batch {
+                                assert!(c.ascii_run(4, 4, font, 0xffffff, b" 1"));
+                            } else {
+                                c.text(4 + fonts.cell_width(), 4, font, 0xffffff, "1");
+                            }
+                            GdiFlush();
+                            let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), 80 * 80);
+                            let mut bounds = [80, 80, 0, 0];
+                            for (i, &value) in pixels.iter().enumerate() {
+                                if value & 0xff00 > 0x4000 {
+                                    bounds[0] = bounds[0].min(i % 80);
+                                    bounds[1] = bounds[1].min(i / 80);
+                                    bounds[2] = bounds[2].max(i % 80);
+                                    bounds[3] = bounds[3].max(i / 80);
+                                }
+                            }
+                            bounds
+                        };
+                        let (single, run) = (extent(false), extent(true));
+                        assert!(
+                            run[0] < 80 && single.iter().zip(run).all(|(&a, b)| a.abs_diff(b) <= 1),
+                            "{size} {scale} {single:?} {run:?}"
+                        );
                     }
                     RestoreDC(dc, saved);
                 }
