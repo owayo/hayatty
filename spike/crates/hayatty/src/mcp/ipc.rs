@@ -13,10 +13,9 @@ use interprocess::local_socket::{
     prelude::*,
 };
 #[cfg(windows)]
-use interprocess::os::windows::{
-    named_pipe::{DuplexPipeStream, PipeListenerOptions, pipe_mode::Bytes},
-    security_descriptor::SecurityDescriptor,
-};
+mod pipe;
+#[cfg(windows)]
+use interprocess::os::windows::named_pipe::{DuplexPipeStream, pipe_mode::Bytes};
 pub use terminal::{Command, Operation, Outcome, Permission};
 #[cfg(windows)]
 type Stream = DuplexPipeStream<Bytes>;
@@ -218,7 +217,7 @@ pub struct Share {
     pub code: String,
     state: Arc<Mutex<State>>,
     #[cfg(windows)]
-    worker: thread::Thread,
+    control: pipe::Control,
     // Interrupt poll on shutdown or when the panel requests a shorter deadline.
     #[cfg(unix)]
     control: UnixStream,
@@ -254,17 +253,7 @@ impl Share {
             .nonblocking(ListenerNonblockingMode::Both)
             .create_sync()?;
         #[cfg(windows)]
-        let listener = PipeListenerOptions::new()
-            .path(endpoint_path(&target)?)
-            .nonblocking(true)
-            .security_descriptor(Some(SecurityDescriptor::deserialize(
-                widestring::u16cstr!("D:P(A;;GA;;;OW)"),
-            )?))
-            // Fit a framed proposal and several reply chunks. With the 512-byte
-            // defaults a full selection can spend its deadline in retry sleeps.
-            .input_buffer_size_hint(1024)
-            .output_buffer_size_hint(16 * 1024)
-            .create_duplex::<Bytes>()?;
+        let (listener, control) = pipe::Pipe::create(&endpoint_path(&target)?)?;
         let state = Arc::new(Mutex::new(State {
             announcement: Some(Announcement::new(&target, workspace, tab)?),
             permission,
@@ -284,10 +273,13 @@ impl Share {
         let (control, stopped) = UnixStream::pair()?;
         #[cfg(unix)]
         control.set_nonblocking(true)?;
-        let _worker = thread::Builder::new()
+        thread::Builder::new()
             .name("mcp-tab".into())
             .spawn(move || {
                 let serve = || -> io::Result<()> {
+                    #[cfg(windows)]
+                    let mut stream = listener.accept(&shared)?;
+                    #[cfg(unix)]
                     let mut stream = loop {
                         if shared.lock().unwrap().phase() == Phase::Closed {
                             return Ok(());
@@ -295,18 +287,14 @@ impl Share {
                         match listener.accept() {
                             Ok(s) => break s,
                             Err(e) if pending(&e) => {
-                                #[cfg(unix)]
-                                {
-                                    let interprocess::local_socket::Listener::UdSocket(socket) =
-                                        &listener;
-                                    wait_input(socket, &stopped, &shared)?;
-                                }
-                                #[cfg(windows)]
-                                thread::park_timeout(Duration::from_millis(200));
+                                let interprocess::local_socket::Listener::UdSocket(socket) =
+                                    &listener;
+                                wait_input(socket, &stopped, &shared)?;
                             }
                             Err(e) => return Err(e),
                         }
                     };
+                    #[cfg(unix)]
                     drop(listener);
                     #[cfg(unix)]
                     // SAFETY: geteuid takes no arguments and always succeeds.
@@ -334,30 +322,32 @@ impl Share {
                             }
                         }
                         let mut request = [0];
+                        #[cfg(windows)]
+                        let (result, epoch) = stream.receive(&shared, &mut request);
+                        #[cfg(unix)]
                         let (result, epoch) = {
                             let access = shared.lock().unwrap();
                             (SocketReader(&stream).read(&mut request), access.epoch)
                         };
                         match result {
                             Ok(1) if matches!(request[0], b'S' | b'R' | b'P' | b'W') => {}
+                            #[cfg(unix)]
                             Err(e) if pending(&e) => {
-                                #[cfg(unix)]
-                                {
-                                    let Stream::UdSocket(socket) = &stream;
-                                    wait_input(socket, &stopped, &shared)?;
-                                }
-                                #[cfg(windows)]
-                                thread::park_timeout(Duration::from_millis(100));
+                                let Stream::UdSocket(socket) = &stream;
+                                wait_input(socket, &stopped, &shared)?;
                                 continue;
                             }
+                            #[cfg(windows)]
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                             _ => return Ok(()),
                         }
                         let request = if matches!(request[0], b'P' | b'W') {
-                            let bytes = read_frame(
-                                &mut SocketReader(&stream),
-                                MAX_BODY,
-                                Instant::now() + IO_TIME,
-                            )?;
+                            let deadline = Instant::now() + IO_TIME;
+                            #[cfg(unix)]
+                            let mut reader = SocketReader(&stream);
+                            #[cfg(windows)]
+                            let mut reader = stream.reader(&shared, deadline);
+                            let bytes = read_frame(&mut reader, MAX_BODY, deadline)?;
                             if request[0] == b'P' {
                                 Request::Propose(serde_json::from_slice(&bytes)?)
                             } else {
@@ -384,15 +374,19 @@ impl Share {
                                 if Instant::now() >= deadline {
                                     return Err(ErrorKind::TimedOut.into());
                                 }
-                                // Serialize each nonblocking write with pause and stop.
-                                let mut access = shared.lock().unwrap();
-                                if access.phase() != phase {
-                                    return Ok(());
-                                }
-                                let result = stream.write(&rest[..rest.len().min(4096)]);
-                                drop(access);
+                                let part = &rest[..rest.len().min(4096)];
+                                #[cfg(windows)]
+                                let result = stream.write_chunk(&shared, phase, deadline, part);
+                                #[cfg(unix)]
+                                let result = {
+                                    // Serialize each nonblocking write with pause and stop.
+                                    let mut access = shared.lock().unwrap();
+                                    if access.phase() != phase {
+                                        return Ok(());
+                                    }
+                                    stream.write(part)
+                                };
                                 match result {
-                                    Ok(0) if cfg!(windows) => retry(deadline)?,
                                     Ok(0) => return Ok(()),
                                     Ok(n) => rest = &rest[n..],
                                     Err(e) if pending(&e) => retry(deadline)?,
@@ -410,9 +404,6 @@ impl Share {
             target,
             code,
             state,
-            #[cfg(windows)]
-            worker: _worker.thread().clone(),
-            #[cfg(unix)]
             control,
             last: Phase::Waiting,
         }))
@@ -473,13 +464,13 @@ impl Share {
             state.pending = None;
             state.inbox = None;
         }
-        #[cfg(windows)]
-        self.worker.unpark();
+        drop(state);
+        self.interrupt_wait();
     }
 
     fn interrupt_wait(&self) {
         #[cfg(windows)]
-        self.worker.unpark();
+        self.control.signal();
         #[cfg(unix)]
         {
             // A full control socket already has a notification pending.
@@ -741,6 +732,35 @@ mod tests {
         });
         assert!(rx.recv_timeout(IO_TIME).unwrap());
         assert_eq!(client.request(true).unwrap()["untrusted_output"], "text");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pipe_wait_ends_on_expiry_or_stop_during_a_partial_frame() {
+        for partial in [false, true] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let share = Share::start(
+                1,
+                1,
+                "text".into(),
+                Arc::new(move || {
+                    let _ = tx.send(());
+                }),
+            )
+            .unwrap();
+            let mut client = Connection::open(&share.target).unwrap();
+            rx.recv_timeout(IO_TIME).unwrap();
+            if partial {
+                client.stream.write_all(b"P\x00").unwrap();
+                share.transition(Phase::Closed);
+            } else {
+                share.state.lock().unwrap().deadline = Instant::now() + Duration::from_millis(30);
+                share.interrupt_wait();
+            }
+            rx.recv_timeout(IO_TIME / 2).unwrap();
+            assert_eq!(share.phase(), Phase::Closed);
+            assert!(client.request(false).is_err());
+        }
     }
 
     #[test]
