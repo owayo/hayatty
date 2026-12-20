@@ -93,17 +93,29 @@ fn installs_updates_and_removes_only_the_managed_binary() {
         use std::process::Stdio;
 
         let bundle = root.join("ConPTY");
-        let dll = bundle.join("conpty.dll");
-        assert!(bundle.join("LICENSE.txt").is_file());
+        let license = fs::read_to_string(bundle.join("LICENSE.txt")).unwrap();
+        let version = license
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("Microsoft.Windows.Console.ConPTY ")
+            .unwrap()
+            .strip_suffix(" (x64)")
+            .unwrap();
+        let props = include_str!("../../../../packaging/Directory.Packages.props");
+        assert!(props.contains(&format!(r#"Version="{version}""#)));
         assert!(hayatty_pty::pinned_bundle(&bundle).is_ok());
-        let original = fs::read(&dll).unwrap();
-        fs::write(&dll, b"changed").unwrap();
-        assert!(hayatty_pty::pinned_bundle(&bundle).is_err());
-        for action in ["verify", "install", "uninstall"] {
-            run(action, false);
-            assert_eq!(fs::read(&dll).unwrap(), b"changed");
+        for name in ["conpty.dll", "OpenConsole.exe"] {
+            let file = bundle.join(name);
+            let original = fs::read(&file).unwrap();
+            fs::write(&file, b"changed").unwrap();
+            assert!(hayatty_pty::pinned_bundle(&bundle).is_err());
+            for action in ["verify", "install", "uninstall"] {
+                run(action, false);
+                assert_eq!(fs::read(&file).unwrap(), b"changed");
+            }
+            fs::write(&file, original).unwrap();
         }
-        fs::write(&dll, original).unwrap();
 
         // Reproduce the short interval when an exiting process still prevents
         // replacement. Wait for the first sharing violation, not a fixed delay.

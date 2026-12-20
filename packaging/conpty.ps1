@@ -1,12 +1,43 @@
 # A parent pwsh session can pass its own module search path through mise.
 Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1" -Force
+Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1" -Force
 
-# Pinned x64 pair used by hayatty-pty. Keep the archive outside the distribution.
-$conptyVersion = '1.25.261109001'
-$conptyFiles = @{
-    'conpty.dll' = 'e971856f89748dc3b458125e9afdd79b5e9574a7c937676116d3cbbd3b71f492'
-    'OpenConsole.exe' = 'b17e48b07ef153b420f0a6e178bacd31fb4c3390e21ae746586213fc0719a775'
+# The archive and the two x64 binaries share the same pins as hayatty-pty.
+function Read-HayattyConPtyPackage {
+    $xml = New-Object System.Xml.XmlDocument
+    $xml.XmlResolver = $null
+    $xml.Load("$PSScriptRoot\Directory.Packages.props")
+    $pins = $xml.SelectNodes('/Project/ItemGroup/PackageVersion[@Include="Microsoft.Windows.Console.ConPTY"]')
+    if ($pins.Count -ne 1) { throw 'Expected one Microsoft.Windows.Console.ConPTY declaration.' }
+    $pin = $pins[0]
+    $version = $pin.GetAttribute('Version')
+    if ($version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$') { throw 'Expected a stable ConPTY version.' }
+    $hashes = @{}
+    foreach ($line in ($pin.DepupSha256 -split '\r?\n')) {
+        if (-not $line.Trim()) { continue }
+        if ($line.Trim() -cnotmatch '^([0-9a-fA-F]{64})\s+(\S+)$' -or $hashes.ContainsKey($Matches[2])) {
+            throw 'Invalid or duplicate ConPTY checksum.'
+        }
+        $hashes[$Matches[2]] = $Matches[1]
+    }
+    $paths = @('runtimes/win-x64/native/conpty.dll', 'build/native/runtimes/x64/OpenConsole.exe')
+    if ($hashes.Count -ne 3 -or -not $hashes['.']) { throw 'Expected ConPTY package and binary checksums.' }
+    $files = @{}
+    foreach ($path in $paths) {
+        if (-not $hashes[$path]) { throw "Missing ConPTY checksum for $path" }
+        $files[[IO.Path]::GetFileName($path)] = $hashes[$path]
+    }
+    return @{
+        Id = $pin.GetAttribute('Include').ToLowerInvariant()
+        Version = $version
+        Archive = $hashes['.']
+        Paths = $paths
+        Files = $files
+        License = [IO.File]::ReadAllText("$PSScriptRoot\conpty-LICENSE.txt").Replace('{version}', $version)
+    }
 }
+$conptyPackage = Read-HayattyConPtyPackage
+$conptyFiles = $conptyPackage.Files
 
 function Assert-HayattyConPty([string] $Folder) {
     $dir = Get-Item -LiteralPath $Folder -Force
@@ -20,7 +51,7 @@ function Assert-HayattyConPty([string] $Folder) {
         }
         if ($name -eq 'LICENSE.txt') {
             if ([IO.File]::ReadAllText($file.FullName).Replace("`r`n", "`n") -ne
-                [IO.File]::ReadAllText("$PSScriptRoot\conpty-LICENSE.txt").Replace("`r`n", "`n")) {
+                $conptyPackage.License.Replace("`r`n", "`n")) {
                 throw "The ConPTY license has changed: $file"
             }
         } elseif ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne $conptyFiles[$name]) {
@@ -37,11 +68,12 @@ function Remove-HayattyConPty([string] $Folder) {
 }
 
 function New-HayattyConPty([string] $Folder) {
-    $id = 'microsoft.windows.console.conpty'
+    $id = $conptyPackage.Id
+    $conptyVersion = $conptyPackage.Version
     $name = "$id.$conptyVersion.nupkg"
     $cache = [IO.Directory]::CreateDirectory("$PSScriptRoot\..\spike\target\conpty-pkg").FullName
     $package = Join-Path $cache $name
-    $expected = '3d77f535df848e44225c2a8912ac844fecb23f3057732b639f3034b587496f09'
+    $expected = $conptyPackage.Archive
     if (-not [IO.File]::Exists($package)) {
         $download = "$package.$([guid]::NewGuid()).tmp"
         try {
@@ -60,15 +92,23 @@ function New-HayattyConPty([string] $Folder) {
     try {
         $zip = [IO.Compression.ZipFile]::OpenRead($package)
         try {
-            foreach ($path in 'runtimes/win-x64/native/conpty.dll', 'build/native/runtimes/x64/OpenConsole.exe') {
+            foreach ($path in $conptyPackage.Paths) {
                 $entry = $zip.GetEntry($path)
                 [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $stage $entry.Name))
             }
         } finally {
             $zip.Dispose()
         }
-        [IO.File]::Copy("$PSScriptRoot\conpty-LICENSE.txt", "$stage\LICENSE.txt")
+        [IO.File]::WriteAllText("$stage\LICENSE.txt", $conptyPackage.License)
         Assert-HayattyConPty $stage
+        # depup computes hashes from the chosen package. Verify its publisher independently.
+        foreach ($file in $conptyFiles.Keys) {
+            $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $stage $file)
+            if ($signature.Status -ne 'Valid' -or
+                $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ne 'Microsoft Corporation') {
+                throw "Expected a valid Microsoft signature on $file"
+            }
+        }
         [IO.Directory]::Move($stage, $Folder)
     } finally {
         if ([IO.Directory]::Exists($stage)) { Remove-HayattyConPty $stage }

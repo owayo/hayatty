@@ -17,7 +17,7 @@ concurrency:
 
 env:
   MISE_LOCKED: "1"
-  MISE_DISABLE_TOOLS: "github:owayo/depup"
+  MISE_DISABLE_TOOLS: "cargo:owayo/depup"
 
 jobs:
   prepare-release:

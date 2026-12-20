@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[build-dependencies]
+roxmltree = "0.21.3"
+
 # Windows でだけ中身がある。ほかの OS では、空のライブラリと、何もしない実行ファイルになる。
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = [

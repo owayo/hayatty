@@ -226,7 +226,7 @@ end tell
 
 フォルダ本体かフォルダ内の空白部分を右クリックし、**Hayatty で開く** を選ぶと、その場所で PowerShell が起動します。Windows 11 では最初のメニューに表示する拡張機能をインストーラーが登録します。[未署名の開発用パッケージ](https://learn.microsoft.com/en-us/windows/msix/package/unsigned-package) の登録には管理者の承認が必要です。登録できなかった場合は [その他のオプションを確認](https://blogs.windows.com/blog/2021/07/19/extending-the-context-menu-and-share-dialog-in-windows-11/) から開けます。コマンドラインでは `hayatty.exe --directory <フォルダ>` で同じ場所を指定できます。
 
-「Windows 連携」で「同梱版の ConPTY を使う（試験中）」をオンにすると、次に起動するシェルから適用されます。オフにすると OS 標準に戻ります。ZIP を展開するときは `hayatty.exe` と同じ場所に `ConPTY` フォルダを残してください。同梱ファイルがない場合や SHA-256 が一致しない場合も OS 標準で起動します。
+「Windows 連携」で「同梱版の ConPTY を使う（試験中）」をオンにすると、大量のログなどの出力をより速く処理できる場合があります。次に開くシェルから有効です。オフにすると OS 標準に戻ります。ZIP を展開するときは `hayatty.exe` と同じ場所に `ConPTY` フォルダを残してください。同梱ファイルがない場合や SHA-256 が一致しない場合も OS 標準で起動します。
 
 インストーラーの **右クリックに「Hayatty で開く」を追加** は初回はオンです。インストール後も「設定」で変更でき、更新時にはその選択を引き継ぎます。
 

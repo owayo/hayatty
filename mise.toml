@@ -2,5 +2,6 @@
 rust = { version = "1.100.1", profile = "minimal", components = ["rustfmt", "clippy"] }
 make = "4.4.1"
 actionlint = "1.7.12"
-"github:owayo/depup" = "26.12.109"
+# NuGet 対応版の配布まではマージ済みのコミットを使う。ビルド時も上の Rust を選ぶ。
+"cargo:owayo/depup" = { version = "rev:b80ee56101b427394462780fb37507f1d575d2bf", install_env = { RUSTUP_TOOLCHAIN = "1.100.1" } }
 "github:tauri-apps/binary-releases" = { version = "nsis-3.13", os = ["windows"] }
