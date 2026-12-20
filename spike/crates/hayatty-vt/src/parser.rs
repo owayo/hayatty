@@ -1,0 +1,1673 @@
+//! パーサ。
+//!
+//! DEC 互換端末の状態機械（通常、ESC、CSI、OSC、読み飛ばす文字列）に、高速経路を足したもの。
+//! 通常の状態では、次の制御バイトまでを SIMD で探し、表示できる ASCII の連なりをまとめて画面へ書く。
+//!
+//! 状態はすべて `Parser` に持つので、入力がどこで分割されて届いても結果は変わらない。
+//! 知らないシーケンスは、終わりまで読んで捨てる。捨てたものは、種類ごとに数える（[`crate::audit`]）。
+//!
+//! 端末への問い合わせには、解釈した順に応答を作る。応答は端末がためておき、呼び出し側が
+//! [`Terminal::take_replies`] で取り出して、PTY へ書く。
+
+use crate::audit::{Outcome, SeqKey, SeqKind};
+use crate::cell::{Cell, WidthKind};
+use crate::row::row_flag;
+use crate::scan;
+use crate::style::{Color, Style, attr};
+use crate::term::{MouseTracking, Terminal};
+use crate::width::char_width;
+
+fn mouse_tracking_mode(mode: u16) -> Option<MouseTracking> {
+    match mode {
+        1000 => Some(MouseTracking::Buttons),
+        1002 => Some(MouseTracking::Drag),
+        1003 => Some(MouseTracking::Any),
+        _ => None,
+    }
+}
+
+/// CSI のパラメータの数の上限。超えた CSI は、先頭のぶんだけを使わずに、指示の全体を捨てる。
+const MAX_PARAMS: usize = 32;
+
+/// OSC の中身の長さの上限。超えた OSC は、途中までを使わずに全体を捨てる。
+///
+/// 製品では種類ごとに上限を変える（タイトルは数 KiB、クリップボードは 1 MiB など）。
+/// この試作は OSC の中身を使わないので、1 つの値で代表させる。
+pub const OSC_MAX_BYTES: usize = 4096;
+
+/// ためておける応答のバイト数の上限。超えたぶんは捨てる。
+///
+/// 応答は、呼び出し側が [`Terminal::take_replies`] で取り出すまでたまる。問い合わせを大量に含む
+/// 入力（壊れたファイルの表示など）で、際限なく増えないようにする。
+pub const REPLY_BUFFER_MAX: usize = 4096;
+
+/// 1 つの OSC 4 で答える色の数の上限。
+const MAX_PALETTE_ANSWERS: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum State {
+    /// 通常。表示文字と C0 制御文字を受ける。
+    Ground,
+    /// ESC の直後。
+    Escape,
+    /// ESC の後に中間バイト（0x20〜0x2F）が来た。
+    EscapeIntermediate,
+    /// CSI の途中。
+    Csi,
+    /// OSC の中身を集めている。
+    Osc,
+    /// OSC の中で ESC が来た。次が `\` なら終端。
+    OscEscape,
+    /// DCS、SOS、PM、APC。中身を使わず、終端（ST）まで読み飛ばす。
+    IgnoreString,
+    /// 読み飛ばす文字列の中で ESC が来た。
+    IgnoreStringEscape,
+}
+
+pub(crate) struct Parser {
+    pub(crate) state: State,
+
+    // UTF-8 の途中の状態。`utf8_need` は、あと何バイト要るか。
+    utf8_need: u8,
+    utf8_lo: u8,
+    utf8_hi: u8,
+    utf8_cp: u32,
+
+    // CSI の途中の状態。
+    params: [u16; MAX_PARAMS],
+    nparams: u8,
+    /// i 番目のパラメータがコロンで前とつながっていれば、i 番目のビットが立つ。
+    sub_mask: u32,
+    cur: u32,
+    has_digit: bool,
+    private: u8,
+    /// 中間バイトの数。ESC に続く中間バイトにも使う。中間バイトそのものは [`ParserExt`] にある。
+    ninterm: u8,
+    ignore: bool,
+
+    // OSC の中身。
+    osc: Vec<u8>,
+    osc_overflow: bool,
+}
+
+/// パーサの状態のうち、めったに使わないもの。
+///
+/// 文字を書く経路が触る状態（[`Parser`]）とは別の場所に置く。[`Parser`] の大きさと並びを
+/// 変えないためである。
+pub(crate) struct ParserExt {
+    /// 中間バイトの、先頭の 2 つ。`Parser::ninterm` より後ろの値は、前のシーケンスの残りである。
+    interm: [u8; 2],
+    /// 上限を超えて中身を捨てたときに、先に読み取っておいた OSC の番号。
+    osc_number: u32,
+    // 読み飛ばす文字列（DCS、SOS、PM、APC）の種類と、先頭の印。
+    string_kind: SeqKind,
+    string_head: [u8; 2],
+    string_nhead: u8,
+    string_final: u8,
+    /// まだ先頭の印を読んでいる途中か。
+    string_in_head: bool,
+}
+
+impl ParserExt {
+    pub(crate) fn new() -> Self {
+        ParserExt {
+            interm: [0; 2],
+            osc_number: SeqKey::NO_NUMBER,
+            string_kind: SeqKind::Dcs,
+            string_head: [0; 2],
+            string_nhead: 0,
+            string_final: 0,
+            string_in_head: false,
+        }
+    }
+}
+
+impl Parser {
+    pub(crate) fn new() -> Self {
+        Parser {
+            state: State::Ground,
+            utf8_need: 0,
+            utf8_lo: 0x80,
+            utf8_hi: 0xBF,
+            utf8_cp: 0,
+            params: [0; MAX_PARAMS],
+            nparams: 0,
+            sub_mask: 0,
+            cur: 0,
+            has_digit: false,
+            private: 0,
+            ninterm: 0,
+            ignore: false,
+            osc: Vec::new(),
+            osc_overflow: false,
+        }
+    }
+
+    #[inline]
+    fn csi_reset(&mut self) {
+        self.nparams = 0;
+        self.sub_mask = 0;
+        self.cur = 0;
+        self.has_digit = false;
+        self.private = 0;
+        self.ninterm = 0;
+        self.ignore = false;
+    }
+
+    /// OSC の中身の先頭にある番号。数字で始まらなければ [`SeqKey::NO_NUMBER`]。
+    fn osc_leading_number(&self) -> u32 {
+        leading_number(&self.osc, &[])
+    }
+
+    #[inline]
+    fn push_param(&mut self) {
+        if usize::from(self.nparams) < MAX_PARAMS {
+            self.params[usize::from(self.nparams)] = self.cur as u16;
+            self.nparams += 1;
+        } else {
+            // パラメータが多すぎる。先頭のぶんだけで実行すると、送った側の意図と違う指示になる。
+            // 終端まで読んでから、指示の全体を捨てる。
+            self.ignore = true;
+        }
+        self.cur = 0;
+        self.has_digit = false;
+    }
+}
+
+/// 同じ受信データで閉じる枠は、写しを作らずに処理できる。
+/// ESC は文字列や CSI の途中でも新しいシーケンスを開始する。確実に解除される
+/// RIS と DEC リセットだけを拾い、それ以外の解釈は通常のパーサに任せる。
+fn last_sync_end(mut bytes: &[u8]) -> Option<usize> {
+    while let Some(start) = bytes.iter().rposition(|&b| b == 0x1b) {
+        let seq = &bytes[start + 1..];
+        bytes = &bytes[..start];
+        if seq.starts_with(b"[?2026l") {
+            return Some(start + 8);
+        }
+        if seq.starts_with(b"c") {
+            return Some(start + 2);
+        }
+        let Some(params) = seq.strip_prefix(b"[?") else {
+            continue;
+        };
+        let Some(end) = params
+            .iter()
+            .position(|b| !b.is_ascii_digit() && *b != b';')
+        else {
+            continue;
+        };
+        if params[end] != b'l' {
+            continue;
+        }
+        // 複数モードの同時解除。パラメータが多すぎると CSI 全体が無効になる。
+        let mut modes = params[..end].split(|&b| b == b';');
+        if modes.clone().count() <= MAX_PARAMS && modes.any(|p| p == b"2026") {
+            return Some(start + 4 + end);
+        }
+    }
+    None
+}
+
+impl Terminal {
+    /// PTY から届いたバイト列を処理する。どこで区切って渡してもよい。
+    pub fn feed(&mut self, input: &[u8]) {
+        self.parse_input::<false>(input);
+    }
+
+    /// 同期出力中なら最初の解除まで、それ以外は保留が必要な開始位置まで処理する。
+    /// 消費したバイト数を返す。残りを渡す前に表示中の画面を保存できる。
+    pub fn feed_display_segment(&mut self, input: &[u8]) -> usize {
+        let holding = self.modes.sync_output;
+        let used = self.parse_input::<true>(input);
+        if holding || !self.modes.sync_output {
+            return used;
+        }
+        let rest = &input[used..];
+        let Some(end) = last_sync_end(rest) else {
+            return used;
+        };
+        self.feed(&rest[..end]);
+        debug_assert!(!self.modes.sync_output);
+        used + end + self.parse_input::<true>(&rest[end..])
+    }
+
+    /// 描画側の待ち時間を過ぎた場合も、モードの問い合わせに解除済みと答える。
+    pub fn cancel_sync_output(&mut self) {
+        self.modes.sync_output = false;
+    }
+
+    fn parse_input<const STOP_AT_SYNC: bool>(&mut self, mut input: &[u8]) -> usize {
+        let initial_len = input.len();
+        let sync = self.modes.sync_output;
+        while !input.is_empty() {
+            if self.parser.state != State::Ground {
+                let used = self.advance_sequence(input);
+                input = &input[used..];
+                if STOP_AT_SYNC && self.modes.sync_output != sync {
+                    break;
+                }
+                continue;
+            }
+            if self.parser.utf8_need != 0 {
+                let used = self.utf8_continue(input);
+                input = &input[used..];
+                continue;
+            }
+            // 表示できる ASCII の連なりを、まとめて画面へ書く。
+            let run = scan::printable_run(input);
+            if run != 0 {
+                self.print_ascii(&input[..run]);
+                input = &input[run..];
+                if input.is_empty() {
+                    break;
+                }
+            }
+            let b = input[0];
+            if b < 0x20 {
+                input = &input[1..];
+                // 行末の CR と LF は、ここで直接処理する。出力のほとんどの行が通る。
+                match b {
+                    b'\r' => {
+                        self.carriage_return();
+                        if input.first() == Some(&b'\n') {
+                            input = &input[1..];
+                            self.linefeed();
+                        }
+                    }
+                    b'\n' => self.linefeed(),
+                    0x1B => {
+                        // ESC [ は、状態機械を 1 バイトずつ回さずに、CSI の読み取りへ直接入る。
+                        // 状態の移り方は同じなので、途中で入力が切れても結果は変わらない。
+                        if input.first() == Some(&b'[') {
+                            self.parser.csi_reset();
+                            self.parser.state = State::Csi;
+                            let used = self.advance_csi(&input[1..]);
+                            input = &input[1 + used..];
+                            if STOP_AT_SYNC && self.modes.sync_output != sync {
+                                break;
+                            }
+                        } else {
+                            self.parser.state = State::Escape;
+                        }
+                    }
+                    _ => self.execute(b),
+                }
+            } else if b >= 0x80 {
+                let used = self.print_utf8(input);
+                input = &input[used..];
+            } else {
+                // DEL は捨てる。
+                input = &input[1..];
+            }
+        }
+        initial_len - input.len()
+    }
+
+    /// C0 制御文字を実行する。
+    ///
+    /// 行末の CR と LF は、`feed` が自分で処理する。ここへ来るのは、そのほかの制御文字である。
+    #[inline(never)]
+    fn execute(&mut self, b: u8) {
+        match b {
+            b'\n' | 0x0B | 0x0C => self.linefeed(),
+            b'\r' => self.carriage_return(),
+            0x08 => self.backspace(),
+            b'\t' => self.tab(),
+            0x1B => self.parser.state = State::Escape,
+            // SO、SI、BEL、NUL など。この試作では何もしない。件数だけを数える。
+            _ => self.note_c0(b),
+        }
+    }
+
+    // ----- UTF-8 -----
+
+    /// 0x80 以上のバイトで始まる部分を処理する。返り値は消費したバイト数。
+    fn print_utf8(&mut self, input: &[u8]) -> usize {
+        let mut i = 0;
+        while i < input.len() {
+            let b0 = input[i];
+            if b0 < 0x80 {
+                break;
+            }
+            // 3 バイトの文字（日本語の大半）が丸ごと届いていれば、その場で復号する。
+            // 受け付ける範囲は、下の状態機械と同じである。
+            if b0 & 0xF0 == 0xE0 && i + 2 < input.len() {
+                // まず、いまの行に収まるぶんをまとめて書く。
+                let used = self.print_three_byte_run(&input[i..]);
+                if used != 0 {
+                    i += used;
+                    continue;
+                }
+                // まとめて書けない文字（折り返しが要る、幅が 0、など）は、1 文字ずつ書く。
+                let (b1, b2) = (input[i + 1], input[i + 2]);
+                if b1 & 0xC0 == 0x80 && b2 & 0xC0 == 0x80 {
+                    let cp = (u32::from(b0 & 0x0F) << 12)
+                        | (u32::from(b1 & 0x3F) << 6)
+                        | u32::from(b2 & 0x3F);
+                    if cp >= 0x800
+                        && let Some(c) = char::from_u32(cp)
+                    {
+                        self.print_char(c);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            // それ以外は、1 バイトずつ進める。
+            self.utf8_start(b0);
+            i += 1;
+            i += self.utf8_continue(&input[i..]);
+            if self.parser.utf8_need != 0 {
+                // 文字の途中で入力が尽きた。続きは次の呼び出しで読む。
+                break;
+            }
+        }
+        i
+    }
+
+    /// 3 バイトの文字が続く区間を、いまの行に収まるぶんだけ、まとめて書く。
+    ///
+    /// 返り値は消費したバイト数。折り返しが要る文字、幅が 0 の文字、正しくない並びに当たったら、
+    /// そこで止まる（その文字は消費しない）。結果は、1 文字ずつ `print_char` で書いた場合と同じである。
+    fn print_three_byte_run(&mut self, input: &[u8]) -> usize {
+        if self.pending_wrap {
+            return 0;
+        }
+        if self.style_dirty {
+            self.sync_style();
+        }
+        let cols = self.cols;
+        let tmpl = self.tmpl;
+        let phys = self.cur_phys;
+        let start = self.col;
+        let row = &mut self.cells[phys * cols..(phys + 1) * cols];
+        let mut col = start;
+        let mut wide = false;
+        let mut i = 0;
+        while i + 2 < input.len() {
+            let (b0, b1, b2) = (input[i], input[i + 1], input[i + 2]);
+            if b0 & 0xF0 != 0xE0 || b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 {
+                break;
+            }
+            let cp =
+                (u32::from(b0 & 0x0F) << 12) | (u32::from(b1 & 0x3F) << 6) | u32::from(b2 & 0x3F);
+            if cp < 0x800 {
+                break;
+            }
+            let Some(c) = char::from_u32(cp) else { break };
+            let w = usize::from(char_width(c));
+            if w == 0 || col + w > cols {
+                break;
+            }
+            if col == start && col > 0 && row[col].kind() == WidthKind::WideRight {
+                // 上書きの始まりが全角文字の右半分に当たる。残る左半分を空にする。
+                row[col - 1] = Cell::blank(row[col - 1].style());
+            }
+            if w == 2 {
+                row[col] = Cell(tmpl | Cell::WIDE_LEFT | u64::from(cp));
+                row[col + 1] = Cell(tmpl | Cell::WIDE_RIGHT);
+                wide = true;
+            } else {
+                row[col] = Cell(tmpl | u64::from(cp));
+            }
+            col += w;
+            i += 3;
+        }
+        if col == start {
+            return 0;
+        }
+        // REP のために、最後に書いた文字を覚える。書き込みは、連なり 1 つにつき 1 回である。
+        // ループの中で覚えると、文字ごとに保つ値が 1 つ増える。書き終えてから、最後の 3 バイトを
+        // 読み直す（ループが、正しい 3 バイトの文字だと確かめた後である）。
+        if let [.., b0, b1, b2] = input[..i] {
+            let cp =
+                (u32::from(b0 & 0x0F) << 12) | (u32::from(b1 & 0x3F) << 6) | u32::from(b2 & 0x3F);
+            self.last_printed = char::from_u32(cp);
+        }
+        // 右端のセルの中身が変わったか。変わるのは、右端のセルまで書いた場合と、上書きの終わりが
+        // 右端にある全角文字の左半分に当たって、右端の右半分を空にした場合である。どちらの場合も、
+        // 右端のセルに詰め物は残らない。次の行とのつながりは、印を落とすだけで切れる。
+        let mut edge_changed = col == cols;
+        if col < cols && row[col].kind() == WidthKind::WideRight {
+            // 上書きの終わりが全角文字の左半分に当たっていた。残る右半分を空にする。
+            row[col] = Cell::blank(row[col].style());
+            edge_changed = col + 1 == cols;
+        }
+        let meta = &mut self.meta[phys];
+        meta.hw = meta.hw.max(col as u16);
+        meta.out_width = cols as u16;
+        meta.flags |= row_flag::DIRTY | row_flag::NON_ASCII;
+        if wide {
+            meta.flags |= row_flag::HAS_WIDE;
+        }
+        if edge_changed {
+            debug_assert!(row[cols - 1].kind() != WidthKind::WrapPad);
+            meta.cut_wrap_written();
+        }
+        if col == cols {
+            // 右端のセルを書いた。`print_char` と同じ扱いである。
+            self.col = cols - 1;
+            self.pending_wrap = self.autowrap;
+        } else {
+            self.col = col;
+        }
+        i
+    }
+
+    /// 先頭バイトを受け取る。続きが要る場合は、受け付ける範囲を覚える。
+    fn utf8_start(&mut self, b0: u8) {
+        let (need, lo, hi, cp) = match b0 {
+            0xC2..=0xDF => (1, 0x80, 0xBF, u32::from(b0 & 0x1F)),
+            0xE0 => (2, 0xA0, 0xBF, u32::from(b0 & 0x0F)),
+            0xE1..=0xEC | 0xEE..=0xEF => (2, 0x80, 0xBF, u32::from(b0 & 0x0F)),
+            0xED => (2, 0x80, 0x9F, u32::from(b0 & 0x0F)),
+            0xF0 => (3, 0x90, 0xBF, u32::from(b0 & 0x07)),
+            0xF1..=0xF3 => (3, 0x80, 0xBF, u32::from(b0 & 0x07)),
+            0xF4 => (3, 0x80, 0x8F, u32::from(b0 & 0x07)),
+            _ => {
+                // 先頭に来られないバイト。
+                self.note_utf8();
+                self.print_char(char::REPLACEMENT_CHARACTER);
+                return;
+            }
+        };
+        self.parser.utf8_need = need;
+        self.parser.utf8_lo = lo;
+        self.parser.utf8_hi = hi;
+        self.parser.utf8_cp = cp;
+    }
+
+    /// 文字の続きのバイトを読む。返り値は消費したバイト数。
+    ///
+    /// 続きとして正しくないバイトが来たら、そこまでを U+FFFD にして、そのバイトは消費しない。
+    fn utf8_continue(&mut self, input: &[u8]) -> usize {
+        let mut i = 0;
+        while self.parser.utf8_need != 0 {
+            let Some(&b) = input.get(i) else { break };
+            if b < self.parser.utf8_lo || b > self.parser.utf8_hi {
+                self.parser.utf8_need = 0;
+                self.note_utf8();
+                self.print_char(char::REPLACEMENT_CHARACTER);
+                break;
+            }
+            self.parser.utf8_cp = (self.parser.utf8_cp << 6) | u32::from(b & 0x3F);
+            self.parser.utf8_lo = 0x80;
+            self.parser.utf8_hi = 0xBF;
+            self.parser.utf8_need -= 1;
+            i += 1;
+            if self.parser.utf8_need == 0 {
+                let c = char::from_u32(self.parser.utf8_cp).unwrap_or(char::REPLACEMENT_CHARACTER);
+                self.print_char(c);
+            }
+        }
+        i
+    }
+
+    // ----- エスケープシーケンス -----
+
+    /// 通常以外の状態を進める。通常の状態に戻るか、入力が尽きたら戻る。返り値は消費したバイト数。
+    #[inline(never)]
+    fn advance_sequence(&mut self, input: &[u8]) -> usize {
+        let mut i = 0;
+        while i < input.len() {
+            let b = input[i];
+            match self.parser.state {
+                State::Ground => break,
+                State::Escape => {
+                    i += 1;
+                    match b {
+                        b'[' => {
+                            self.parser.csi_reset();
+                            self.parser.state = State::Csi;
+                        }
+                        b']' => {
+                            self.parser.osc.clear();
+                            self.parser.osc_overflow = false;
+                            self.parser.state = State::Osc;
+                        }
+                        b'P' => self.string_start(SeqKind::Dcs),
+                        b'X' => self.string_start(SeqKind::Sos),
+                        b'^' => self.string_start(SeqKind::Pm),
+                        b'_' => self.string_start(SeqKind::Apc),
+                        0x20..=0x2F => {
+                            self.pext.interm = [b, 0];
+                            self.parser.ninterm = 1;
+                            self.parser.state = State::EscapeIntermediate;
+                        }
+                        0x30..=0x7E => {
+                            self.parser.state = State::Ground;
+                            self.esc_dispatch(b);
+                        }
+                        0x1B => {}
+                        0x18 | 0x1A => {
+                            self.parser.state = State::Ground;
+                            self.note(Outcome::Malformed, || SeqKey::esc([0; 2], 0));
+                        }
+                        0x00..=0x1F => self.execute(b),
+                        _ => {}
+                    }
+                }
+                State::EscapeIntermediate => {
+                    i += 1;
+                    match b {
+                        0x20..=0x2F => self.push_intermediate(b),
+                        0x30..=0x7E => {
+                            self.parser.state = State::Ground;
+                            self.esc_intermediate_dispatch(b);
+                        }
+                        0x1B | 0x18 | 0x1A => {
+                            // 終端バイトが来ないまま打ち切られた。
+                            let interm = self.intermediates();
+                            self.note(Outcome::Malformed, || SeqKey::esc(interm, 0));
+                            self.parser.state = if b == 0x1B {
+                                State::Escape
+                            } else {
+                                State::Ground
+                            };
+                        }
+                        0x00..=0x17 | 0x19 | 0x1C..=0x1F => self.execute(b),
+                        _ => {}
+                    }
+                }
+                State::Csi => i += self.advance_csi(&input[i..]),
+                State::Osc => i += self.advance_osc(&input[i..]),
+                State::OscEscape => {
+                    if b == b'\\' {
+                        i += 1;
+                        self.osc_end(false);
+                        self.parser.state = State::Ground;
+                    } else {
+                        // OSC は打ち切る。この ESC から新しいシーケンスが始まるので、b は読み直す。
+                        let number = self.parser.osc_leading_number();
+                        self.note(Outcome::Malformed, || SeqKey::osc(number));
+                        self.parser.osc.clear();
+                        self.parser.state = State::Escape;
+                    }
+                }
+                State::IgnoreString => {
+                    // 先頭の印を読む。DCS では、終端バイトまでの中間バイトと、終端バイトを覚える。
+                    // そのほかでは、最初の 1 バイトを覚える。中身は使わない。
+                    while self.pext.string_in_head && i < input.len() {
+                        let h = input[i];
+                        if matches!(h, 0x1B | 0x18 | 0x1A) {
+                            break;
+                        }
+                        i += 1;
+                        let p = &mut self.pext;
+                        if p.string_kind != SeqKind::Dcs {
+                            p.string_head[0] = h;
+                            p.string_in_head = false;
+                        } else {
+                            match h {
+                                0x20..=0x2F => {
+                                    if p.string_nhead < 2 {
+                                        p.string_head[usize::from(p.string_nhead)] = h;
+                                    }
+                                    p.string_nhead = p.string_nhead.saturating_add(1);
+                                }
+                                0x40..=0x7E => {
+                                    p.string_final = h;
+                                    p.string_in_head = false;
+                                }
+                                // パラメータ（数字と区切り）と、そのほかのバイトは読み飛ばす。
+                                _ => {}
+                            }
+                        }
+                    }
+                    // 終端の候補（ESC、CAN、SUB）まで読み飛ばす。
+                    match input[i..]
+                        .iter()
+                        .position(|&x| matches!(x, 0x1B | 0x18 | 0x1A))
+                    {
+                        Some(off) => {
+                            if input[i + off] == 0x1B {
+                                self.parser.state = State::IgnoreStringEscape;
+                            } else {
+                                self.string_end(false);
+                                self.parser.state = State::Ground;
+                            }
+                            i += off + 1;
+                        }
+                        None => i = input.len(),
+                    }
+                }
+                State::IgnoreStringEscape => {
+                    if b == b'\\' {
+                        i += 1;
+                        self.string_end(true);
+                        self.parser.state = State::Ground;
+                    } else {
+                        // 文字列は打ち切る。この ESC から新しいシーケンスが始まる。
+                        self.string_end(false);
+                        self.parser.state = State::Escape;
+                    }
+                }
+            }
+        }
+        i
+    }
+
+    /// CSI の中身を読む。終端のバイトが来たら実行して戻る。
+    fn advance_csi(&mut self, input: &[u8]) -> usize {
+        let mut i = 0;
+        while i < input.len() {
+            let b = input[i];
+            i += 1;
+            match b {
+                b'0'..=b'9' => {
+                    let p = &mut self.parser;
+                    p.cur = (p.cur * 10 + u32::from(b - b'0')).min(0xFFFF);
+                    p.has_digit = true;
+                    if p.ninterm != 0 {
+                        p.ignore = true;
+                    }
+                }
+                b';' | b':' => {
+                    let p = &mut self.parser;
+                    if p.ninterm != 0 {
+                        p.ignore = true;
+                    }
+                    p.push_param();
+                    if b == b':' && usize::from(p.nparams) < MAX_PARAMS {
+                        p.sub_mask |= 1 << p.nparams;
+                    }
+                }
+                0x40..=0x7E => {
+                    let p = &mut self.parser;
+                    if p.has_digit || p.nparams != 0 {
+                        p.push_param();
+                    }
+                    p.state = State::Ground;
+                    if p.ignore {
+                        // 印や中間バイトの位置が正しくないか、パラメータが多すぎる。
+                        self.csi_malformed(b);
+                    } else if b == b'm' && p.private == 0 && p.ninterm == 0 {
+                        // 表示属性の指定。シーケンスのほとんどがこれである。ほかの指示をまとめた
+                        // 大きな関数（`csi_dispatch`）を通さずに、ここから直接処理する。
+                        self.sgr_dispatch();
+                    } else if p.sub_mask != 0 {
+                        // コロンの副引数を受け付けるのは、表示属性の指定だけである。ほかの指示で
+                        // 副引数を別々のパラメータとして読むと、違う指示を実行してしまう。
+                        self.csi_malformed(b);
+                    } else {
+                        self.csi_dispatch(b);
+                    }
+                    return i;
+                }
+                0x3C..=0x3F => {
+                    // `?` などの印は、先頭でだけ意味を持つ。
+                    let p = &mut self.parser;
+                    if p.nparams == 0 && !p.has_digit && p.ninterm == 0 && p.private == 0 {
+                        p.private = b;
+                    } else {
+                        p.ignore = true;
+                    }
+                }
+                0x20..=0x2F => self.push_intermediate(b),
+                0x1B | 0x18 | 0x1A => {
+                    // 終端バイトが来ないまま打ち切られた。
+                    self.csi_malformed(0);
+                    self.parser.state = if b == 0x1B {
+                        State::Escape
+                    } else {
+                        State::Ground
+                    };
+                    return i;
+                }
+                // CSI の途中の C0 制御文字は、その場で実行する。
+                0x00..=0x1F => self.execute(b),
+                // DEL と 0x80 以上は捨てる。
+                _ => {}
+            }
+        }
+        i
+    }
+
+    /// 形が正しくない CSI を、実行せずに記録する。`final_byte` は、終端バイトである（終端が来ない
+    /// まま打ち切られたときは 0）。
+    ///
+    /// めったに通らないので、CSI を読むループから切り離してある。ループの中で記録の値を組み立てると、
+    /// 読んでいるバイトをメモリに置くことになり、1 バイトごとに書き込みが増える。
+    #[cold]
+    #[inline(never)]
+    fn csi_malformed(&mut self, final_byte: u8) {
+        let (private, interm) = (self.parser.private, self.intermediates());
+        self.note_slow(SeqKey::csi(private, interm, final_byte), Outcome::Malformed);
+    }
+
+    /// OSC の中身を集める。終端（BEL か ST）が来たら戻る。
+    fn advance_osc(&mut self, input: &[u8]) -> usize {
+        let mut i = 0;
+        while i < input.len() {
+            // 次の制御文字までをまとめて取り込む。
+            let run = input[i..]
+                .iter()
+                .position(|&x| x < 0x20)
+                .unwrap_or(input.len() - i);
+            if run != 0 {
+                let p = &mut self.parser;
+                if !p.osc_overflow && p.osc.len() + run <= OSC_MAX_BYTES {
+                    p.osc.extend_from_slice(&input[i..i + run]);
+                } else {
+                    // 上限を超えた。途中までの中身は使わない。番号だけは、数えるために覚えておく。
+                    if !p.osc_overflow {
+                        self.pext.osc_number = leading_number(&p.osc, &input[i..i + run]);
+                    }
+                    p.osc_overflow = true;
+                    p.osc.clear();
+                }
+                i += run;
+                continue;
+            }
+            let b = input[i];
+            i += 1;
+            match b {
+                0x07 => {
+                    self.osc_end(true);
+                    self.parser.state = State::Ground;
+                    return i;
+                }
+                0x1B => {
+                    self.parser.state = State::OscEscape;
+                    return i;
+                }
+                0x18 | 0x1A => {
+                    let number = self.parser.osc_leading_number();
+                    self.note(Outcome::Malformed, || SeqKey::osc(number));
+                    self.parser.osc.clear();
+                    self.parser.state = State::Ground;
+                    return i;
+                }
+                // そのほかの C0 制御文字は捨てる。
+                _ => {}
+            }
+        }
+        i
+    }
+
+    /// 読み飛ばす文字列を始める。
+    fn string_start(&mut self, kind: SeqKind) {
+        let p = &mut self.pext;
+        p.string_kind = kind;
+        p.string_head = [0; 2];
+        p.string_nhead = 0;
+        p.string_final = 0;
+        p.string_in_head = true;
+        self.parser.state = State::IgnoreString;
+    }
+
+    /// 中間バイトを 1 つ覚える。覚えるのは、先頭の 2 つまで。
+    fn push_intermediate(&mut self, b: u8) {
+        let n = self.parser.ninterm;
+        if n < 2 {
+            self.pext.interm[usize::from(n)] = b;
+        }
+        self.parser.ninterm = n.saturating_add(1);
+    }
+
+    /// いまのシーケンスの中間バイト。来ていない所は 0。
+    fn intermediates(&self) -> [u8; 2] {
+        let n = self.parser.ninterm;
+        let i = self.pext.interm;
+        [if n >= 1 { i[0] } else { 0 }, if n >= 2 { i[1] } else { 0 }]
+    }
+
+    // ----- 扱いの記録と、応答 -----
+
+    /// シーケンスをどう扱ったかを記録する。
+    ///
+    /// 実行したものは、全部の記録を頼まれているときだけ残す。それ以外のものは、いつも数える。
+    /// `key` は、記録が要るときにだけ呼ばれる。
+    #[inline]
+    pub(crate) fn note(&mut self, outcome: Outcome, key: impl FnOnce() -> SeqKey) {
+        if outcome != Outcome::Executed || self.audit_on {
+            self.note_slow(key(), outcome);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_slow(&mut self, key: SeqKey, outcome: Outcome) {
+        if outcome != Outcome::Executed {
+            self.unhandled.bump(key, outcome);
+        }
+        if self.audit_on {
+            self.audit_push(key, outcome);
+        }
+    }
+
+    /// 実行しなかった C0 制御文字を数える。
+    ///
+    /// ふつうの出力では、ほとんど通らない。文字を書く経路の近くに置かれないように、切り離してある。
+    #[cold]
+    #[inline(never)]
+    fn note_c0(&mut self, code: u8) {
+        self.unhandled.bump_c0(code);
+        if self.audit_on {
+            self.audit_push(SeqKey::c0(code), crate::audit::c0_outcome(code));
+        }
+    }
+
+    /// UTF-8 として正しくないバイトを数える。
+    #[inline]
+    fn note_utf8(&mut self) {
+        self.unhandled.bump_utf8();
+        if self.audit_on {
+            self.audit_push(SeqKey::utf8(), Outcome::Malformed);
+        }
+    }
+
+    /// 全部の記録に 1 件を足す。ためておける件数を超えたぶんは捨てて、捨てた数を数える
+    /// （[`crate::Counters::audit_dropped`]）。
+    #[cold]
+    #[inline(never)]
+    fn audit_push(&mut self, key: SeqKey, outcome: Outcome) {
+        if self.audit.len() < crate::audit::MAX_AUDIT_RECORDS {
+            self.audit.push(crate::audit::AuditRecord { key, outcome });
+        } else {
+            self.counters.audit_dropped += 1;
+        }
+    }
+
+    /// 応答を足す。ためておける量を超えたら捨てる。
+    fn reply(&mut self, bytes: &[u8]) -> Outcome {
+        if self.replies.len() + bytes.len() > REPLY_BUFFER_MAX {
+            self.counters.replies_dropped += 1;
+            return Outcome::Dropped;
+        }
+        self.replies.extend_from_slice(bytes);
+        Outcome::Executed
+    }
+
+    fn reply_fmt(&mut self, text: std::fmt::Arguments<'_>) -> Outcome {
+        let text = text.to_string();
+        self.reply(text.as_bytes())
+    }
+
+    /// 端末の種類（DA1）。VT220 相当で、色が使えると答える。
+    fn reply_primary_attributes(&mut self) -> Outcome {
+        self.reply(b"\x1b[?62;22c")
+    }
+
+    /// カーソルの位置（CPR）。`private` が真なら DECXCPR の形にする。
+    fn reply_cursor_position(&mut self, private: bool) -> Outcome {
+        let (row, col) = (self.row + 1, self.col + 1);
+        if private {
+            self.reply_fmt(format_args!("\x1b[?{row};{col};1R"))
+        } else {
+            self.reply_fmt(format_args!("\x1b[{row};{col}R"))
+        }
+    }
+
+    /// モードの状態（DECRQM の応答に使う値）。1 は設定、2 は解除、0 は「知らない」。
+    ///
+    /// この試作が持っていないモードには、0 を返す。2 を返すと「設定できる」と答えたことになる。
+    fn private_mode_state(&self, mode: u16) -> u8 {
+        let flag = |on: bool| if on { 1 } else { 2 };
+        match mode {
+            1 => flag(self.modes.app_cursor_keys),
+            7 => flag(self.autowrap),
+            25 => flag(self.modes.cursor_visible),
+            66 => flag(self.modes.app_keypad),
+            47 | 1047 | 1049 => flag(self.alt_active),
+            1000 | 1002 | 1003 => flag(mouse_tracking_mode(mode) == Some(self.mouse.tracking)),
+            1004 => flag(self.modes.focus_events),
+            1006 => flag(self.mouse.sgr),
+            2004 => flag(self.modes.bracketed_paste),
+            2026 => flag(self.modes.sync_output),
+            _ => 0,
+        }
+    }
+
+    fn ansi_mode_state(&self, mode: u16) -> u8 {
+        match mode {
+            20 => {
+                if self.newline_mode {
+                    1
+                } else {
+                    2
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    // ----- シーケンスの実行 -----
+
+    /// OSC を読み終えた。`bel` は、終端が BEL だったか（偽なら ST）。
+    ///
+    /// この試作は、色の問い合わせにだけ答える。ほかの中身は使わず、件数を数える。
+    fn osc_end(&mut self, bel: bool) {
+        let overflow = self.parser.osc_overflow;
+        let number = if overflow {
+            self.pext.osc_number
+        } else {
+            self.parser.osc_leading_number()
+        };
+        let outcome = if overflow {
+            self.counters.osc_dropped += 1;
+            Outcome::Dropped
+        } else {
+            self.counters.osc_accepted += 1;
+            self.osc_dispatch(number, bel)
+        };
+        self.note(outcome, || SeqKey::osc(number));
+        self.parser.osc.clear();
+        self.parser.osc_overflow = false;
+        self.pext.osc_number = SeqKey::NO_NUMBER;
+    }
+
+    fn osc_dispatch(&mut self, number: u32, bel: bool) -> Outcome {
+        let terminator = if bel { "\x07" } else { "\x1b\\" };
+        // 番号の後ろ（最初の `;` より後ろ）。
+        let osc = std::mem::take(&mut self.parser.osc);
+        let rest: &[u8] = match osc.iter().position(|&b| b == b';') {
+            Some(at) => &osc[at + 1..],
+            None => &[],
+        };
+        let outcome = match number {
+            133 | 633 if self.shell_mark(rest) => Outcome::Executed,
+            // 文字、背景、カーソルの色。問い合わせには、尋ねたときの終端で答える。
+            10..=12 if rest == b"?" => {
+                let (r, g, b) = match number {
+                    10 => self.reply_config.foreground,
+                    11 => self.reply_config.background,
+                    _ => self.reply_config.cursor,
+                };
+                self.reply_fmt(format_args!(
+                    "\x1b]{number};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}{terminator}"
+                ))
+            }
+            // 256 色の表。`番号;?` の組に答える。色を変える指定は使わない。
+            4 => {
+                let mut fields = rest.split(|&b| b == b';');
+                let mut outcome = Outcome::Ignored;
+                let mut answered = 0;
+                while let (Some(index), Some(value)) = (fields.next(), fields.next()) {
+                    let index = std::str::from_utf8(index)
+                        .ok()
+                        .and_then(|t| t.parse::<u8>().ok());
+                    if let (Some(index), b"?") = (index, value) {
+                        if answered == MAX_PALETTE_ANSWERS {
+                            outcome = Outcome::Dropped;
+                            break;
+                        }
+                        answered += 1;
+                        let (r, g, b) = palette_rgb(index);
+                        outcome = self.reply_fmt(format_args!(
+                            "\x1b]4;{index};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}{terminator}"
+                        ));
+                    }
+                }
+                outcome
+            }
+            // タイトル、作業ディレクトリ、通知、色の設定と初期化、クリップボードへの書き込み、プロンプトの印、
+            // エージェントの状態の通知（7501。Codex が、待機中・作業中・完了を知らせる）。
+            // 画面の文字にも応答にも影響しない。クリップボードの読み出しには、決して答えない。
+            0..=2 | 7 | 9 | 10..=19 | 52 | 104 | 110..=119 | 133 | 633 | 777 | 7501 => {
+                Outcome::Ignored
+            }
+            // ハイパーリンクは、セルの属性になる。この試作は持っていない。
+            _ => Outcome::Unsupported,
+        };
+        self.parser.osc = osc;
+        outcome
+    }
+
+    /// DCS、SOS、PM、APC を読み終えた。`complete` は、正しい終端（ST）で終わったか。
+    fn string_end(&mut self, complete: bool) {
+        let p = &self.pext;
+        let (kind, head, final_byte) = (p.string_kind, p.string_head, p.string_final);
+        let outcome = if !complete {
+            Outcome::Malformed
+        } else {
+            match (kind, head, final_byte) {
+                // 設定の問い合わせ（DECRQSS）と、terminfo の問い合わせ（XTGETTCAP）。
+                // 中身は見ずに、「無効」と答える。問い合わせた側を待たせないためで、中身には
+                // 対応していない。
+                (SeqKind::Dcs, [b'$', 0], b'q') => match self.reply(b"\x1bP0$r\x1b\\") {
+                    Outcome::Executed => Outcome::Unsupported,
+                    other => other,
+                },
+                (SeqKind::Dcs, [b'+', 0], b'q') => match self.reply(b"\x1bP0+r\x1b\\") {
+                    Outcome::Executed => Outcome::Unsupported,
+                    other => other,
+                },
+                // そのほかの DCS（Sixel など）と APC（画像の表示など）は、対応していない。
+                (SeqKind::Dcs | SeqKind::Apc, _, _) => Outcome::Unsupported,
+                // SOS と PM には、決まった使い道が無い。
+                _ => Outcome::Ignored,
+            }
+        };
+        self.note(outcome, || SeqKey::string(kind, head, final_byte));
+        self.pext.string_in_head = false;
+    }
+
+    /// ESC に続く 1 バイトのシーケンスを実行する。
+    fn esc_dispatch(&mut self, b: u8) {
+        let outcome = match b {
+            b'D' => {
+                self.index_down();
+                Outcome::Executed
+            }
+            b'M' => {
+                self.reverse_index();
+                Outcome::Executed
+            }
+            b'E' => {
+                self.carriage_return();
+                self.index_down();
+                Outcome::Executed
+            }
+            b'7' => {
+                self.save_cursor();
+                Outcome::Executed
+            }
+            b'8' => {
+                self.restore_cursor();
+                Outcome::Executed
+            }
+            b'c' => {
+                self.full_reset();
+                Outcome::Executed
+            }
+            // テンキーのモード。入力の側の話なので、状態を覚えるだけにする。
+            b'=' => {
+                self.modes.app_keypad = true;
+                Outcome::Executed
+            }
+            b'>' => {
+                self.modes.app_keypad = false;
+                Outcome::Executed
+            }
+            // 端末の種類の問い合わせ（DECID）。DA1 と同じ答えを返す。
+            b'Z' => self.reply_primary_attributes(),
+            // ST（ESC \\）が単独で来た。
+            b'\\' => Outcome::Ignored,
+            // タブ位置の設定（HTS）、1 文字だけの文字集合の切り替え（SS2、SS3）など。
+            _ => Outcome::Unsupported,
+        };
+        self.note(outcome, || SeqKey::esc([0; 2], b));
+    }
+
+    /// ESC に中間バイトが続くシーケンスを実行する。この試作が扱うものは無い。
+    fn esc_intermediate_dispatch(&mut self, b: u8) {
+        let (interm, n) = (self.intermediates(), self.parser.ninterm);
+        let outcome = match (n, interm[0], b) {
+            (3.., _, _) => Outcome::Malformed,
+            // 文字集合の指定。この試作は ASCII しか持たないので、ASCII への指定は何もしなくてよい。
+            (1, b'(' | b')' | b'*' | b'+', b'B') => Outcome::Ignored,
+            // 罫線の文字集合などは、表示が変わる。この試作は持っていない。
+            (1, b'(' | b')' | b'*' | b'+', _) => Outcome::Unsupported,
+            // 7 ビットと 8 ビットの制御文字の切り替えと、UTF-8 への切り替え。
+            (1, b' ', b'F' | b'G') | (1, b'%', b'G') => Outcome::Ignored,
+            _ => Outcome::Unsupported,
+        };
+        self.note(outcome, || SeqKey::esc(interm, b));
+    }
+
+    /// 表示属性の指定（印も中間バイトも無い `CSI ... m`）を実行する。
+    #[inline]
+    fn sgr_dispatch(&mut self) {
+        let params = self.parser.params;
+        let n = usize::from(self.parser.nparams);
+        let sub_mask = self.parser.sub_mask;
+        let outcome = if self.audit_on {
+            self.sgr::<true>(&params[..n], sub_mask)
+        } else {
+            self.sgr::<false>(&params[..n], sub_mask)
+        };
+        self.note(outcome, || SeqKey::csi(0, [0; 2], b'm'));
+    }
+
+    /// CSI を実行する。表示属性の指定は、ここへは来ない（[`Self::sgr_dispatch`]）。
+    ///
+    /// 大きな関数なので、呼び出し元へ展開させない。展開されると、文字を書く経路（`feed`）まで
+    /// 大きくなり、コンパイラがそちらの展開をやめることがある。
+    #[inline(never)]
+    fn csi_dispatch(&mut self, final_byte: u8) {
+        let (private, ninterm) = (self.parser.private, self.parser.ninterm);
+        // 中間バイトが無いシーケンスがほとんどなので、その場合は読みに行かない。
+        let interm = if ninterm == 0 {
+            [0; 2]
+        } else {
+            self.intermediates()
+        };
+        let outcome = if ninterm == 0 {
+            match private {
+                0 => self.csi_plain(final_byte),
+                b'?' => self.csi_question(final_byte),
+                _ => self.csi_other_private(private, final_byte),
+            }
+        } else if ninterm <= 2 {
+            self.csi_intermediate(private, interm, final_byte)
+        } else {
+            Outcome::Malformed
+        };
+        self.note(outcome, || SeqKey::csi(private, interm, final_byte));
+    }
+
+    /// 印も中間バイトも無い CSI。
+    #[inline]
+    fn csi_plain(&mut self, final_byte: u8) -> Outcome {
+        let params = self.parser.params;
+        let n = usize::from(self.parser.nparams);
+        // 省略と 0 は、既定値として扱う。
+        let arg = |index: usize, default: usize| -> usize {
+            if index < n && params[index] != 0 {
+                usize::from(params[index])
+            } else {
+                default
+            }
+        };
+        let mode = if n > 0 { params[0] } else { 0 };
+        match final_byte {
+            // 表示属性（`m`）は、ここへ来る前に `sgr_dispatch` が処理している。
+            b'H' | b'f' => self.cursor_to(arg(0, 1) - 1, arg(1, 1) - 1),
+            b'A' => self.cursor_up(arg(0, 1)),
+            b'B' | b'e' => self.cursor_down(arg(0, 1)),
+            b'C' | b'a' => self.cursor_right(arg(0, 1)),
+            b'D' => self.cursor_left(arg(0, 1)),
+            b'E' => {
+                self.cursor_down(arg(0, 1));
+                self.carriage_return();
+            }
+            b'F' => {
+                self.cursor_up(arg(0, 1));
+                self.carriage_return();
+            }
+            b'G' | b'`' => {
+                let row = self.cursor().0;
+                self.cursor_to(row, arg(0, 1) - 1);
+            }
+            b'd' => {
+                let col = self.cursor().1;
+                self.cursor_to(arg(0, 1) - 1, col);
+            }
+            b'J' => {
+                if mode > 3 {
+                    return Outcome::Unsupported;
+                }
+                self.erase_display(mode);
+            }
+            b'K' => {
+                if mode > 2 {
+                    return Outcome::Unsupported;
+                }
+                self.erase_line(mode);
+            }
+            b'X' => self.erase_chars(arg(0, 1)),
+            b'@' => self.insert_chars(arg(0, 1)),
+            b'P' => self.delete_chars(arg(0, 1)),
+            b'L' => self.insert_lines(arg(0, 1)),
+            b'M' => self.delete_lines(arg(0, 1)),
+            b'b' => self.repeat_previous(arg(0, 1)),
+            b'I' => self.tab_forward(arg(0, 1)),
+            b'Z' => self.tab_backward(arg(0, 1)),
+            b'S' => self.scroll_up(arg(0, 1)),
+            b'T' => self.scroll_down(arg(0, 1)),
+            b'r' => {
+                let rows = self.rows();
+                if !self.set_scroll_region(arg(0, 1), arg(1, rows)) {
+                    // 上下が逆か同じになる指定。領域もカーソルも変えていない。
+                    return Outcome::Malformed;
+                }
+            }
+            b'h' | b'l' => return self.set_modes(0, &params[..n], final_byte == b'h'),
+            // カーソルの保存と復元（SCOSC、SCORC）。引数つきの `s` は左右のマージンの指定で、対応していない。
+            b's' if n == 0 => self.save_cursor(),
+            b'u' if n == 0 => self.restore_cursor(),
+            b'c' if mode == 0 => return self.reply_primary_attributes(),
+            b'n' => {
+                return match mode {
+                    5 => self.reply(b"\x1b[0n"),
+                    6 => self.reply_cursor_position(false),
+                    _ => Outcome::Unsupported,
+                };
+            }
+            b't' => {
+                let (rows, cols) = (self.rows, self.cols);
+                let (cw, ch) = (
+                    usize::from(self.reply_config.cell_width_px),
+                    usize::from(self.reply_config.cell_height_px),
+                );
+                return match mode {
+                    14 => self.reply_fmt(format_args!("\x1b[4;{};{}t", rows * ch, cols * cw)),
+                    16 => self.reply_fmt(format_args!("\x1b[6;{ch};{cw}t")),
+                    18 => self.reply_fmt(format_args!("\x1b[8;{rows};{cols}t")),
+                    // タイトルの出し入れ、ウィンドウの操作。タイトルの報告には答えない。
+                    _ => Outcome::Ignored,
+                };
+            }
+            // キーボードのランプ。
+            b'q' => return Outcome::Ignored,
+            // タブ位置の設定と解除、左右のマージンなど。
+            _ => return Outcome::Unsupported,
+        }
+        Outcome::Executed
+    }
+
+    /// `?` の印が付いた CSI。
+    fn csi_question(&mut self, final_byte: u8) -> Outcome {
+        let params = self.parser.params;
+        let n = usize::from(self.parser.nparams);
+        let mode = if n > 0 { params[0] } else { 0 };
+        match final_byte {
+            b'h' | b'l' => self.set_modes(b'?', &params[..n], final_byte == b'h'),
+            b'n' => match mode {
+                6 => self.reply_cursor_position(true),
+                // 配色の明暗。1 は暗い配色、2 は明るい配色。
+                996 => {
+                    let v = if self.reply_config.dark { 1 } else { 2 };
+                    self.reply_fmt(format_args!("\x1b[?997;{v}n"))
+                }
+                _ => Outcome::Unsupported,
+            },
+            // 応答の CSI ? flags u を問い直さない。
+            b'u' if n == 0 => {
+                let flags = u8::from(self.disambiguate_keys());
+                self.reply_fmt(format_args!("\x1b[?{flags}u"))
+            }
+            b'm' if n == 1 && mode == 4 => {
+                let level = self.modify_other_keys;
+                self.reply_fmt(format_args!("\x1b[>4;{level}m"))
+            }
+            b'u' | b'm' => Outcome::Ignored,
+            _ => Outcome::Unsupported,
+        }
+    }
+
+    /// `>`、`=`、`<` の印が付いた CSI。
+    fn csi_other_private(&mut self, private: u8, final_byte: u8) -> Outcome {
+        let mode = if self.parser.nparams > 0 {
+            self.parser.params[0]
+        } else {
+            0
+        };
+        match (private, final_byte) {
+            // 端末の版（DA2）。
+            (b'>', b'c') if mode == 0 => self.reply(b"\x1b[>1;10;0c"),
+            // 端末の名前と版（XTVERSION）。
+            (b'>', b'q') if mode == 0 => self.reply_fmt(format_args!(
+                "\x1bP>|hayatty-vt {}\x1b\\",
+                env!("CARGO_PKG_VERSION")
+            )),
+            (b'>', b'm' | b'n') if mode == 4 => {
+                let level = match (final_byte, self.parser.nparams) {
+                    (_, 1) => 0,
+                    (b'm', 2) if self.parser.params[1] <= 2 => self.parser.params[1] as u8,
+                    _ => return Outcome::Ignored,
+                };
+                self.modify_other_keys = level;
+                Outcome::Executed
+            }
+            (b'>', b'm' | b'n') => Outcome::Ignored,
+            (b'>' | b'<' | b'=', b'u') => {
+                let stack = &mut self.keyboard_stack[self.alt_active as usize];
+                // 実装しているフラグ 1 だけを受け入れる。満杯なら最古の値が落ちる。
+                let flag = mode & 1;
+                match (private, self.parser.nparams) {
+                    (b'>', 0..=1) => *stack = (*stack << 1) | flag,
+                    (b'<', 0..=1) => {
+                        *stack = stack.checked_shr(u32::from(mode.max(1))).unwrap_or(0)
+                    }
+                    (b'=', 1) => *stack = (*stack & !1) | flag,
+                    (b'=', 2) => match self.parser.params[1] {
+                        1 => *stack = (*stack & !1) | flag,
+                        2 => *stack |= flag,
+                        3 => *stack &= !flag,
+                        _ => return Outcome::Ignored,
+                    },
+                    _ => return Outcome::Ignored,
+                }
+                Outcome::Executed
+            }
+            _ => Outcome::Unsupported,
+        }
+    }
+
+    /// 中間バイトが付いた CSI。
+    fn csi_intermediate(&mut self, private: u8, interm: [u8; 2], final_byte: u8) -> Outcome {
+        let mode = if self.parser.nparams > 0 {
+            self.parser.params[0]
+        } else {
+            0
+        };
+        match (private, interm, final_byte) {
+            // モードの問い合わせ（DECRQM）。
+            (b'?', [b'$', 0], b'p') => {
+                let state = self.private_mode_state(mode);
+                self.reply_fmt(format_args!("\x1b[?{mode};{state}$y"))
+            }
+            (0, [b'$', 0], b'p') => {
+                let state = self.ansi_mode_state(mode);
+                self.reply_fmt(format_args!("\x1b[{mode};{state}$y"))
+            }
+            // カーソルの形（DECSCUSR）。描画の側の話である。
+            (0, [b' ', 0], b'q') => Outcome::Ignored,
+            _ => Outcome::Unsupported,
+        }
+    }
+
+    /// モードを設定する（`h`）か、解除する（`l`）。`private` は、先頭の印（無ければ 0）。
+    ///
+    /// モードごとの扱いも記録する。返り値は、シーケンスの全体としての扱いである。
+    fn set_modes(&mut self, private: u8, params: &[u16], on: bool) -> Outcome {
+        if params.is_empty() {
+            return Outcome::Malformed;
+        }
+        let mut seen = Seen::default();
+        for &p in params {
+            let outcome = if private == b'?' {
+                self.set_private_mode(p, on)
+            } else {
+                match p {
+                    20 => {
+                        self.newline_mode = on;
+                        Outcome::Executed
+                    }
+                    // 挿入モード（IRM）など。
+                    _ => Outcome::Unsupported,
+                }
+            };
+            self.note(outcome, || SeqKey::mode(private, u32::from(p), on));
+            seen.add(outcome);
+        }
+        seen.combined()
+    }
+
+    fn set_private_mode(&mut self, mode: u16, on: bool) -> Outcome {
+        if let Some(tracking) = mouse_tracking_mode(mode) {
+            if on != (self.mouse.tracking == tracking) {
+                self.mouse.cancel_gesture();
+                self.mouse.tracking = if on { tracking } else { MouseTracking::Off };
+            }
+            return Outcome::Executed;
+        }
+        match mode {
+            1 => self.modes.app_cursor_keys = on,
+            66 => self.modes.app_keypad = on,
+            7 => {
+                self.autowrap = on;
+                if !on {
+                    self.pending_wrap = false;
+                }
+            }
+            25 => self.modes.cursor_visible = on,
+            // 代替画面。xterm と同じ動きにしてある。
+            //
+            // - 47 は、切り替えるだけ。どちらの画面も消さない
+            // - 1047 は、入るときは切り替えるだけで、出るときに、代替画面を消してから戻る
+            // - 1049 は、入るときにカーソルを保存して、切り替えて、代替画面を消す。出るときは、
+            //   戻ってから、カーソルを復元する
+            47 => {
+                if on {
+                    self.enter_alt_screen();
+                } else {
+                    self.leave_alt_screen();
+                }
+            }
+            1047 => {
+                if on {
+                    self.enter_alt_screen();
+                } else {
+                    if self.alt_active {
+                        self.erase_display(2);
+                    }
+                    self.leave_alt_screen();
+                }
+            }
+            1048 => {
+                if on {
+                    self.save_cursor();
+                } else {
+                    self.restore_cursor();
+                }
+            }
+            1049 => {
+                if on {
+                    self.save_cursor();
+                    self.enter_alt_screen();
+                    self.erase_display(2);
+                } else {
+                    self.leave_alt_screen();
+                    self.restore_cursor();
+                }
+            }
+            1004 => self.modes.focus_events = on,
+            1006 => {
+                if self.mouse.sgr != on {
+                    self.mouse.cancel_gesture();
+                    self.mouse.sgr = on;
+                }
+            }
+            2004 => self.modes.bracketed_paste = on,
+            2026 => self.modes.sync_output = on,
+            // カーソルの点滅、その他の座標形式、代替スクロール（1007。代替画面で、ホイールを矢印キーとして
+            // 送る）、Windows のキー入力の形式。描画と入力の側の話である。
+            12 | 1005 | 1007 | 1015 | 1016 | 9001 => {
+                return Outcome::Ignored;
+            }
+            // 原点モード、画面の反転、書記素クラスタのモードなど。
+            _ => return Outcome::Unsupported,
+        }
+        Outcome::Executed
+    }
+
+    /// SGR（表示属性）を実行する。返り値は、シーケンスの全体としての扱いである。
+    ///
+    /// `AUDIT` が真なら、指定 1 つごとに扱いを記録する。偽なら、扱えなかった指定だけを数える。
+    /// 色の多い出力が通る経路なので、記録が要らないときの処理を増やさないように、型で分けてある。
+    fn sgr<const AUDIT: bool>(&mut self, params: &[u16], sub_mask: u32) -> Outcome {
+        self.style_dirty = true;
+        if params.is_empty() {
+            self.cur_style = Style::default();
+            if AUDIT {
+                self.note_slow(SeqKey::sgr(0), Outcome::Executed);
+            }
+            return Outcome::Executed;
+        }
+        let mut st = self.cur_style;
+        let mut i = 0;
+        // 実行できた指定があったかと、実行できなかった指定の扱い。
+        let mut any_ok = false;
+        let mut bad = Outcome::Executed;
+        while i < params.len() {
+            let p = params[i];
+            // このパラメータにコロンでつながる値の数。
+            let mut subs = 0;
+            while i + 1 + subs < params.len() && sub_mask & (1 << (i + 1 + subs)) != 0 {
+                subs += 1;
+            }
+            let mut skip = 0;
+            let mut outcome = Outcome::Executed;
+            match p {
+                0 => st = Style::default(),
+                1 => st.attrs |= attr::BOLD,
+                2 => st.attrs |= attr::DIM,
+                3 => st.attrs |= attr::ITALIC,
+                4 => {
+                    if subs > 0 && params[i + 1] == 0 {
+                        st.attrs &= !attr::UNDERLINE;
+                    } else {
+                        st.attrs |= attr::UNDERLINE;
+                        if subs > 0 && params[i + 1] > 1 {
+                            // 二重線、波線、点線、破線。この試作は、下線の種類を持たない。
+                            outcome = Outcome::Partly;
+                        }
+                    }
+                }
+                7 => st.attrs |= attr::REVERSE,
+                8 => st.attrs |= attr::HIDDEN,
+                9 => st.attrs |= attr::STRIKE,
+                21 => {
+                    // 二重の下線。下線として残す。
+                    st.attrs |= attr::UNDERLINE;
+                    outcome = Outcome::Partly;
+                }
+                22 => st.attrs &= !(attr::BOLD | attr::DIM),
+                23 => st.attrs &= !attr::ITALIC,
+                24 => st.attrs &= !attr::UNDERLINE,
+                27 => st.attrs &= !attr::REVERSE,
+                28 => st.attrs &= !attr::HIDDEN,
+                29 => st.attrs &= !attr::STRIKE,
+                30..=37 => st.fg = Color::indexed((p - 30) as u8),
+                39 => st.fg = Color::DEFAULT,
+                40..=47 => st.bg = Color::indexed((p - 40) as u8),
+                49 => st.bg = Color::DEFAULT,
+                59 => st.ul = Color::DEFAULT,
+                90..=97 => st.fg = Color::indexed((p - 90 + 8) as u8),
+                100..=107 => st.bg = Color::indexed((p - 100 + 8) as u8),
+                38 | 48 | 58 => {
+                    let color = if subs > 0 {
+                        ext_color_colon(&params[i + 1..i + 1 + subs])
+                    } else {
+                        let (color, used) = ext_color_semicolon(&params[i + 1..]);
+                        skip = used;
+                        color
+                    };
+                    match color {
+                        Some(c) => match p {
+                            38 => st.fg = c,
+                            48 => st.bg = c,
+                            _ => st.ul = c,
+                        },
+                        None => outcome = Outcome::Malformed,
+                    }
+                }
+                // 点滅、上線、フォントの切り替えなど。
+                _ => outcome = Outcome::Unsupported,
+            }
+            if outcome == Outcome::Executed {
+                any_ok = true;
+            } else {
+                if outcome == Outcome::Partly {
+                    any_ok = true;
+                }
+                bad = outcome;
+            }
+            if AUDIT || outcome != Outcome::Executed {
+                self.note_slow(SeqKey::sgr(u32::from(p)), outcome);
+            }
+            i += 1 + subs + skip;
+        }
+        self.cur_style = st;
+        match bad {
+            Outcome::Executed => Outcome::Executed,
+            _ if any_ok => Outcome::Partly,
+            other => other,
+        }
+    }
+}
+
+/// 複数の指定を持つシーケンスの、全体としての扱いを決める。
+#[derive(Default)]
+struct Seen {
+    executed: bool,
+    ignored: bool,
+    unsupported: bool,
+    malformed: bool,
+}
+
+impl Seen {
+    fn add(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Executed => self.executed = true,
+            Outcome::Partly => {
+                self.executed = true;
+                self.unsupported = true;
+            }
+            Outcome::Ignored => self.ignored = true,
+            Outcome::Unsupported | Outcome::Dropped => self.unsupported = true,
+            Outcome::Malformed => self.malformed = true,
+        }
+    }
+
+    /// 扱えない指定が無ければ、実行したか、無視したかのどちらか。扱えない指定があれば、
+    /// 実行できた指定があるかどうかで「一部」かどうかが決まる。
+    fn combined(&self) -> Outcome {
+        match (self.unsupported || self.malformed, self.executed) {
+            (false, true) => Outcome::Executed,
+            (false, false) => Outcome::Ignored,
+            (true, true) => Outcome::Partly,
+            (true, false) if self.unsupported => Outcome::Unsupported,
+            (true, false) => Outcome::Malformed,
+        }
+    }
+}
+
+/// 2 つに分かれたバイト列の先頭にある 10 進の数。数字で始まらないか、長すぎれば [`SeqKey::NO_NUMBER`]。
+fn leading_number(head: &[u8], tail: &[u8]) -> u32 {
+    let mut n = 0u32;
+    let mut digits = 0;
+    for &b in head.iter().chain(tail) {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        digits += 1;
+        if digits > 9 {
+            return SeqKey::NO_NUMBER;
+        }
+        n = n * 10 + u32::from(b - b'0');
+    }
+    if digits == 0 { SeqKey::NO_NUMBER } else { n }
+}
+
+/// 256 色の表の色。0〜15 は基本の 16 色、16〜231 は 6×6×6 の色、232〜255 は灰色。xterm の既定の値である。
+pub(crate) fn palette_rgb(index: u8) -> (u8, u8, u8) {
+    const BASE: [(u8, u8, u8); 16] = [
+        (0x00, 0x00, 0x00),
+        (0xCD, 0x00, 0x00),
+        (0x00, 0xCD, 0x00),
+        (0xCD, 0xCD, 0x00),
+        (0x00, 0x00, 0xEE),
+        (0xCD, 0x00, 0xCD),
+        (0x00, 0xCD, 0xCD),
+        (0xE5, 0xE5, 0xE5),
+        (0x7F, 0x7F, 0x7F),
+        (0xFF, 0x00, 0x00),
+        (0x00, 0xFF, 0x00),
+        (0xFF, 0xFF, 0x00),
+        (0x5C, 0x5C, 0xFF),
+        (0xFF, 0x00, 0xFF),
+        (0x00, 0xFF, 0xFF),
+        (0xFF, 0xFF, 0xFF),
+    ];
+    match index {
+        0..=15 => BASE[usize::from(index)],
+        16..=231 => {
+            let i = index - 16;
+            let level = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+            (level(i / 36), level(i / 6 % 6), level(i % 6))
+        }
+        _ => {
+            let v = 8 + (index - 232) * 10;
+            (v, v, v)
+        }
+    }
+}
+
+#[inline]
+fn byte(v: u16) -> u8 {
+    v.min(255) as u8
+}
+
+/// `38;5;n` と `38;2;r;g;b` の、38 より後ろを読む。返り値は、色と、消費したパラメータの数。
+fn ext_color_semicolon(rest: &[u16]) -> (Option<Color>, usize) {
+    match rest {
+        [5, n, ..] => (Some(Color::indexed(byte(*n))), 2),
+        [2, r, g, b, ..] => (Some(Color::rgb(byte(*r), byte(*g), byte(*b))), 4),
+        // 形が崩れている。残りを全部読み捨てる。
+        _ => (None, rest.len()),
+    }
+}
+
+/// `38:5:n`、`38:2:r:g:b`、`38:2:色空間:r:g:b` の、38 より後ろを読む。
+fn ext_color_colon(subs: &[u16]) -> Option<Color> {
+    match subs {
+        [5, n, ..] => Some(Color::indexed(byte(*n))),
+        [2, r, g, b] => Some(Color::rgb(byte(*r), byte(*g), byte(*b))),
+        [2, _, r, g, b, ..] => Some(Color::rgb(byte(*r), byte(*g), byte(*b))),
+        _ => None,
+    }
+}

@@ -1,0 +1,117 @@
+# Codex の対話画面を、台本で操作する。ツールを使わない質問と、ファイルを読むだけの質問を送る。
+#
+# 起動は、読み取り専用（-s read-only -a never）で、更新の確認を切ってある（record-agent-cli.ps1）。
+# それでも確認の問いかけ、ログイン、更新の選択が出たら、何も送らずに打ち切る。
+forbid "Press enter to confirm"
+forbid "Yes, proceed"
+forbid "Would you like to"
+forbid "Do you trust"
+forbid "don't ask again"
+forbid "Update now"
+forbid "Sign in with"
+forbid "[y/N]"
+forbid "(y/n)"
+
+# 入力は、次の 2 つを確かめてから送る。入力欄の下に「? for shortcuts」が出ていること。
+# 作業中の印「esc to interrupt」が出ていないこと。
+# 始まってすぐは、入力欄のまわりの飾りが動き続ける。出力が途切れるのを待つ手順は、ここでは使えない。
+expect "? for shortcuts" 60000
+expect-gone "esc to interrupt" 60000
+sleep 2500
+
+# 質問 1: 短い箇条書き
+type "ツールを使わずに答えてください。端末エミュレータのスクロールバックとは何かを、日本語で 3 つの箇条書きにして説明してください。" 45
+sleep 700
+expect-gone "esc to interrupt" 2000
+key Enter
+wait-text "esc to interrupt" 15000
+expect-gone "esc to interrupt" 300000
+sleep 2000
+expect-gone "esc to interrupt" 120000
+sleep 1500
+
+# 質問 2: 表
+expect "? for shortcuts" 60000
+expect-gone "esc to interrupt" 120000
+type "ツールを使わずに答えてください。UTF-8、UTF-16、Shift_JIS の違いを、日本語の表にまとめてください。行は 4 つほどにしてください。" 45
+sleep 700
+expect-gone "esc to interrupt" 2000
+key Enter
+wait-text "esc to interrupt" 15000
+expect-gone "esc to interrupt" 300000
+sleep 2000
+expect-gone "esc to interrupt" 120000
+sleep 1500
+
+# 質問 3: コードブロック
+expect "? for shortcuts" 60000
+expect-gone "esc to interrupt" 120000
+type "ツールを使わずに答えてください。文字列の表示幅を数える Rust の関数の例を、30 行ほどのコードブロックで書き、日本語で短く説明してください。" 45
+sleep 700
+expect-gone "esc to interrupt" 2000
+key Enter
+wait-text "esc to interrupt" 15000
+expect-gone "esc to interrupt" 300000
+sleep 2000
+expect-gone "esc to interrupt" 120000
+sleep 1500
+
+# 質問 4: 長い答え。答えが流れている途中で、画面の大きさを変える
+expect "? for shortcuts" 60000
+expect-gone "esc to interrupt" 120000
+type "ツールを使わずに答えてください。端末の制御シーケンスの歴史を、見出しと箇条書きを使って、日本語で 60 行ほどの長さで説明してください。" 45
+sleep 700
+expect-gone "esc to interrupt" 2000
+key Enter
+wait-text "esc to interrupt" 15000
+sleep 5000
+resize 100 32
+sleep 3000
+resize 120 40
+expect-gone "esc to interrupt" 300000
+sleep 2000
+expect-gone "esc to interrupt" 120000
+sleep 1500
+
+# 待ち受けの間に、画面の大きさを変える
+expect "? for shortcuts" 60000
+expect-gone "esc to interrupt" 120000
+resize 90 30
+sleep 2500
+resize 150 45
+sleep 2500
+resize 120 40
+sleep 2000
+
+# 質問 5: ファイルを読むだけの作業
+expect "? for shortcuts" 60000
+expect-gone "esc to interrupt" 120000
+type "このフォルダの README.md と src/main.rs を読んで、何をするプログラムかを日本語で 5 行にまとめてください。ファイルは変更しないでください。" 45
+sleep 700
+expect-gone "esc to interrupt" 2000
+key Enter
+wait-text "esc to interrupt" 15000
+expect-gone "esc to interrupt" 300000
+sleep 2000
+expect-gone "esc to interrupt" 120000
+sleep 1500
+
+# 質問 6: 短い要約
+expect "? for shortcuts" 60000
+expect-gone "esc to interrupt" 120000
+type "ツールを使わずに、ここまでの回答の要点を、日本語で 2 行にまとめてください。" 45
+sleep 700
+expect-gone "esc to interrupt" 2000
+key Enter
+wait-text "esc to interrupt" 15000
+expect-gone "esc to interrupt" 300000
+sleep 2000
+expect-gone "esc to interrupt" 120000
+sleep 1500
+
+# 終える
+expect "? for shortcuts" 60000
+expect-gone "esc to interrupt" 120000
+type "/quit" 80
+sleep 800
+key Enter

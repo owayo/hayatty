@@ -1,0 +1,75 @@
+#[path = "build/emoji.rs"]
+mod emoji;
+include!("src/emoji_normalize.rs");
+
+fn main() {
+    println!("cargo:rerun-if-changed=src/emoji_normalize.rs");
+    println!("cargo:rerun-if-changed=build.rs");
+    emoji_groups();
+    #[cfg(windows)]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=src/emoji.cpp");
+        cc::Build::new()
+            .cpp(true)
+            .file("src/emoji.cpp")
+            .compile("hayatty_emoji");
+        println!("cargo:rustc-link-lib=dwrite");
+        println!("cargo:rustc-link-lib=d2d1");
+        println!("cargo:rerun-if-changed=app.rc");
+        println!("cargo:rerun-if-changed=app.manifest");
+        println!("cargo:rerun-if-changed=../../../assets/icons/app.ico");
+        println!("cargo:rerun-if-changed=../../../assets/icons/titlebar.ico");
+        println!("cargo:rerun-if-changed=../../../assets/icons/mcp.ico");
+        println!("cargo:rerun-if-changed=../../../assets/icons/mcp-light.ico");
+        println!("cargo:rerun-if-changed=../../../assets/icons/octicons");
+        embed_resource::compile_for("app.rc", ["hayatty"], embed_resource::NONE)
+            .manifest_required()
+            .expect("failed to embed the Hayatty icons and manifest");
+    }
+}
+
+// Build packed, read-only UTF-8 lists. No JSON parser or lookup table is
+// needed in the app. Searching is the only operation that touches keywords.
+fn emoji_groups() {
+    println!("cargo:rerun-if-changed=build/emoji.rs");
+    let mut dictionary = emoji::dictionary();
+    let mut keywords = String::new();
+    use emojis::Group;
+    use std::{env, fmt::Write, path::PathBuf};
+    let windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    let mut groups = String::from("&[\n");
+    for (label, group) in [
+        ("表情", Group::SmileysAndEmotion),
+        ("人物", Group::PeopleAndBody),
+        ("自然", Group::AnimalsAndNature),
+        ("食事", Group::FoodAndDrink),
+        ("旅行", Group::TravelAndPlaces),
+        ("趣味", Group::Activities),
+        ("道具", Group::Objects),
+        ("記号", Group::Symbols),
+        ("旗", Group::Flags),
+    ] {
+        let mut glyphs = String::new();
+        for emoji in group.emojis() {
+            let text = emoji.as_str();
+            // The Windows font shows pairs of regional indicators as letters.
+            if windows
+                && group == Group::Flags
+                && matches!(text.chars().next(), Some('\u{1f1e6}'..='\u{1f1ff}'))
+            {
+                continue;
+            }
+            glyphs.push_str(text);
+            glyphs.push(' ');
+            dictionary
+                .remove(&emoji::plain(text))
+                .unwrap_or_default()
+                .write(emoji, &mut keywords);
+        }
+        writeln!(groups, "({label:?}, {glyphs:?}),").unwrap();
+    }
+    groups.push(']');
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("emoji_groups.rs"), groups).unwrap();
+    std::fs::write(out.join("emoji_keywords.tsv"), keywords).unwrap();
+}

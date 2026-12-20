@@ -1,0 +1,170 @@
+# Developing Hayatty
+
+[README](../README.en.md) · [日本語](development.ja.md)
+
+## Requirements
+
+| Target | Build tools |
+|---|---|
+| Windows x64 | MSVC C++ build tools and the Windows SDK |
+| macOS on Apple silicon | Xcode Command Line Tools |
+
+Install [mise](https://mise.jdx.dev/) to use the versions in [mise.toml](../mise.toml). The ConPTY tools and live recording require Windows.
+
+## Installation
+
+Review [mise.toml](../mise.toml) and run `mise trust` from the repository root on first use. Choose the command for your OS.
+
+| OS | Command | Local installation |
+|---|---|---|
+| Windows x64 (PowerShell) | `.\install.bat` | `%LOCALAPPDATA%\Programs\Hayatty\hayatty.exe` |
+| macOS (Apple silicon) | `./install.sh` | `/Applications/Hayatty.app` |
+
+Both scripts run `mise install` and `mise exec -- make install`. They build the app and run its installed `--check` command. Run the same command again to update. The scripts leave your PATH unchanged.
+
+On Windows, `install.bat`, `make install` and `make dev` forcibly stop all instances of the destination `hayatty.exe` immediately before an update, including background MCP bridges. **Save your work first. Active shells will close.** Use another terminal so the installer can keep running when Hayatty exits. Other installations stay open. Running `make verify-install` leaves all processes running.
+
+On Mac, updates and removals stop if the selected installation is in use. Save your work, quit that copy of Hayatty and any clients using its MCP server, then retry from another terminal.
+
+The default install opens the new app after verification. After migration, it also removes a verified copy from the old default location (`~/Applications`) once it confirms that copy is no longer in use.
+
+To keep using the same signing certificate across local updates on Mac, choose a certificate from `security find-identity -v -p codesigning` and run `git config --local hayatty.codesignIdentity "<certificate hash>"` once. macOS may ask you to grant permissions again when you change signatures.
+
+This setting applies only when you install from this checkout into `/Applications`. If signing with the chosen certificate fails, the update stops. Run `git config --local --unset hayatty.codesignIdentity` to restore the default ad hoc signing.
+
+Windows uses the same setup program as a release. Open Hayatty from the Start menu. The desktop shortcut is selected by default and the installer remembers your choice when updating. To omit it from a local build, run `mise exec -- make install DESKTOP_SHORTCUT=0`. Use `1` to re-enable it.
+
+To use a different directory, set `INSTALL_DIR` for each command. For example, after setting up mise, you can test a separate installation in the repository's ignored build directory.
+
+```bash
+mise exec -- make install INSTALL_DIR="spike/target/local bin"
+mise exec -- make verify-install INSTALL_DIR="spike/target/local bin"
+mise exec -- make uninstall INSTALL_DIR="spike/target/local bin"
+```
+
+On Windows a custom `INSTALL_DIR` uses a standalone copy without shortcuts or an entry in Installed apps. That mode and the local Mac installer keep a SHA-256 receipt beside the app. They refuse to overwrite or remove unrecognized files and restore the previous copy if the new build fails its checks.
+
+The installer selects **Add "Open in Hayatty" to Explorer** by default. You can change this in Settings (右クリックに「Hayatty で開く」を追加). Updates retain your choice. For local builds, run `mise exec -- make install EXPLORER_MENU=0` to disable the menu or use `1` to enable it.
+
+## Development
+
+Run `make setup` once, then `make ci` to check formatting, run Clippy and execute the tests. If mise is inactive in your shell, prefix each command with `mise exec --`.
+
+The first build fetches the [emoji dictionaries](../spike/crates/hayatty/build/emoji.rs), verifies their SHA-256 checksums and caches them in `$CARGO_HOME/hayatty/emoji`. Set `HAYATTY_EMOJI_CACHE` to use a different directory. Searches work offline.
+
+| Command | Purpose |
+|---|---|
+| `make setup` | Install the toolchain (mise) and dependencies |
+| `make build` | Build a debug binary |
+| `make release` | Build a release binary |
+| `make icons` | Export the README, Windows and macOS icons |
+| `make run` | Run the debug binary (arguments via ARGS="...") |
+| `make installer` | Build the desktop installer and portable archive in dist |
+| `make install` | Install the release app to INSTALL_DIR and run its checks |
+| `make dev` | Install the debug app to INSTALL_DIR and run its checks |
+| `make verify-install` | Check the installed app without rebuilding |
+| `make test-install` | Test installation, update and removal in a temporary directory |
+| `make uninstall` | Remove the managed app from INSTALL_DIR |
+| `make test` | Run the tests |
+| `make lint` | Run clippy with warnings as errors |
+| `make fmt` | Format the code (rewrites files) |
+| `make fmt-check` | Check the formatting (no changes) |
+| `make check` | Run fmt-check and lint (no changes) |
+| `make ci` | Run the same checks as CI (no changes) |
+| `make help` | Show this help |
+
+`make release` builds the app and tools locally. `make installer` creates a per-user NSIS setup executable and ZIP on Windows, or an arm64 PKG and a tar.gz of Hayatty.app on Mac.
+
+Run [Release](../.github/workflows/release.yml) manually with `dry_run` checked to test both installers and download the artifacts. Clearing it on main publishes the files and SHA256SUMS. The Windows installer and Mac package have no publisher signature. The Mac app is ad hoc signed and has no notarization.
+
+## Verification
+
+### Check the installed core
+
+Run `& "$env:LOCALAPPDATA\Programs\Hayatty\hayatty.exe" --check | Out-Host` in PowerShell or `/Applications/Hayatty.app/Contents/MacOS/hayatty --check` on Mac. From the repository, you can use the same make target on either OS.
+
+```bash
+mise exec -- make verify-install
+```
+
+The check feeds synthetic data into the core. It checks that `A日本語B` occupies eight cells, copies a wrapped line without extra whitespace, and retrieves a line from compressed history after resizing. Expect three `OK` lines and exit code 0. A failed check returns 1. No recording or benchmark starts.
+
+To remove the default installation, run `mise exec -- make uninstall`.
+
+### Check what gets copied
+
+```bash
+mise exec -- cargo test --locked --manifest-path spike/Cargo.toml -p hayatty-vt --test softwrap_copy
+```
+
+The [copy tests](../spike/crates/hayatty-vt/tests/softwrap_copy.rs) check that terminal wrapping adds no newlines to a copied command. They cover the screen, scrollback and resizing.
+
+One test starts an 80-column line with `x` followed by Japanese text. The last column is too narrow for the next two-cell character. Copying the line must recover the original text without an extra space or newline.
+
+### Compare editing operations
+
+```bash
+mise exec -- cargo test --locked --manifest-path spike/Cargo.toml -p hayatty-bench --test editing_differential
+```
+
+The [comparison tests](../spike/crates/hayatty-bench/tests/editing_differential.rs) feed the same input to Hayatty and Alacritty. An unexpected difference fails the test. Both test suites use synthetic input.
+
+### Inspect the recorder on Windows
+
+```powershell
+mise exec -- cargo run --locked --manifest-path spike/Cargo.toml -p hayatty-rec -- --help
+```
+
+This prints the command list without starting a recording. Recordings may contain private terminal output. Keep them out of Git.
+
+### Check AppleScript
+
+Run [the AppleScript check](../scripts/check-applescript.applescript) with `osascript scripts/check-applescript.applescript` from the repository root. It brings Hayatty to the front and compares the workspace IDs before and after `activate`. It then creates a workspace and a tab, activates Hayatty again, and checks the selection, navigation, working directory and command output. It leaves the test workspace open.
+
+## App icons
+
+The two source PNGs live in [assets/icons/](../assets/icons/). After replacing `app_128.png` and `app_512.png`, run `make icons` to regenerate [the README image](images/app.png), [app.ico](../assets/icons/app.ico) and [app.icns](../assets/icons/app.icns).
+
+Windows embeds the icon in `hayatty.exe`. The Mac bundle includes `app.icns`.
+
+The title bar uses a [transparent icon](../assets/icons/app_transparent.png). `make icons` turns this 512 × 512 PNG into `titlebar.ico` for Windows and `titlebar.png` for Mac.
+
+`make icons` also renders the [status bar SVGs](../assets/icons/octicons/) from GitHub’s [Octicons](https://github.com/primer/octicons/tree/29e4a4b83fd280f6bb05ac903e5ea36aa80001b7/icons) (`repo` and `git-branch`). The app uses the rendered icons directly.
+
+## How the core works
+
+[hayatty-vt](../spike/crates/hayatty-vt/) implements its own VT parser, screen, scrollback and text extraction in Rust. It uses `unicode-width` for character widths and `lz4_flex` for compression.
+
+The recorder uses `alacritty_terminal` by default to answer terminal queries. The test suite compares Hayatty with Alacritty and can optionally include libghostty-vt.
+
+| Source | What to look for |
+|---|---|
+| [parser.rs](../spike/crates/hayatty-vt/src/parser.rs) | How incoming bytes become terminal operations |
+| [term.rs](../spike/crates/hayatty-vt/src/term.rs) | How operations change the screen and how text is extracted |
+| [history.rs](../spike/crates/hayatty-vt/src/history.rs) | How lines move into compressed scrollback |
+| [wrap.rs](../spike/crates/hayatty-vt/src/wrap.rs) | Where lines break at a given width |
+
+## Desktop plans
+
+- Keep startup time, memory use, input latency and idle load below Ghostty's as the number of terminals and the length of scrollback grow.
+- Support Japanese IMEs, font fallback, JIS keyboards and Windows code pages without manual setup.
+- Add pane splitting and notifications to the workspace controls.
+
+See the [design decisions](design/12-decisions.md) and [roadmap](design/13-roadmap.md) in Japanese.
+
+## Further reading
+
+- [Design index](design/README.md) — requirements, architecture and open questions.
+- [Prototype guide](../spike/README.md) — workspace layout, recording format and commands.
+- [Core results](../spike/RESULTS.md) — parsing, memory use and resizing.
+- [Windows results](../spike/RESULTS-pty.md) — ConPTY behavior and comparisons using recorded output.
+
+These documents are in Japanese.
+
+## Fonts and data sources
+
+Hayatty uses the [MIT license](../LICENSE). The default UI font is Yu Gothic UI on Windows and the system font on macOS. The Windows terminal uses Cascadia Mono with Consolas as a fallback. It uses BIZ UDGothic or Yu Gothic for Japanese and Segoe UI Symbol for missing symbols. The Mac terminal prefers Fira Code Regular for Latin text and falls back to Menlo.
+
+Hayatty renders emoji with Segoe UI Emoji on Windows and Apple Color Emoji on Mac. Search uses data from [Unicode CLDR](https://github.com/unicode-org/cldr-json), [Emojibase](https://github.com/milesj/emojibase), [emoji-ja](https://github.com/yagays/emoji-ja), [emojilib](https://github.com/muan/emojilib) and [Mozc](https://github.com/google/mozc). See [LICENSE](../LICENSE) for their terms.
+
+GitHub distributes Octicons under the [MIT license](https://github.com/primer/octicons/blob/29e4a4b83fd280f6bb05ac903e5ea36aa80001b7/LICENSE). Run `hayatty --license` to read the copyright notices and license terms.

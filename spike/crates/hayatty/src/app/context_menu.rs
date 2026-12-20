@@ -1,0 +1,554 @@
+//! 右クリックしたタブやコマンドを記録する。出力本文は操作が決まるまで読まない。
+use super::{Action, App, BAR, CloseScope, OverlayKey, Part, Target, TextPos};
+use crate::paint::{Canvas, Font};
+
+#[derive(Clone, Copy)]
+enum Item {
+    Copy(Part),
+    Filter,
+    Preview,
+    Rename,
+    Mcp,
+    Close,
+    CloseRight,
+    CloseOthers,
+    CloseAll,
+}
+
+const TAB_ITEMS: &[(&str, Item)] = &[
+    ("タブ名を変更…", Item::Rename),
+    ("MCP接続…", Item::Mcp),
+    ("このタブを閉じる", Item::Close),
+    ("右のタブを閉じる", Item::CloseRight),
+    ("その他のタブを閉じる", Item::CloseOthers),
+    ("すべてのタブを閉じる", Item::CloseAll),
+];
+const OUTPUT_ITEMS: &[(&str, Item)] = &[
+    ("コマンドをコピー", Item::Copy(Part::Command)),
+    ("出力をコピー", Item::Copy(Part::Output)),
+    ("コマンドと出力をコピー", Item::Copy(Part::Both)),
+    ("プロンプトをコピー", Item::Copy(Part::Prompt)),
+    ("作業フォルダをコピー", Item::Copy(Part::Directory)),
+    ("出力をフィルタ", Item::Filter),
+    ("表示中の出力を MCP へ…", Item::Preview),
+];
+const ROW: i32 = 32;
+const HEADER: i32 = 32;
+
+enum Subject {
+    Output {
+        prompt: TextPos,
+        generation: u64,
+        visible: Option<(TextPos, TextPos)>,
+    },
+    Tab {
+        workspace: usize,
+        index: usize,
+        id: usize,
+    },
+}
+
+pub struct ContextMenu {
+    x: i32,
+    y: i32,
+    title: &'static str,
+    subject: Subject,
+}
+
+impl ContextMenu {
+    pub(crate) fn targets_tab(&self, i: usize) -> bool {
+        matches!(self.subject, Subject::Tab { index, .. } if index == i)
+    }
+
+    fn items(&self) -> &'static [(&'static str, Item)] {
+        match self.subject {
+            Subject::Output { .. } => OUTPUT_ITEMS,
+            Subject::Tab { .. } => TAB_ITEMS,
+        }
+    }
+
+    fn height(&self) -> i32 {
+        HEADER + self.items().len() as i32 * ROW + 5
+    }
+
+    fn bounds(&self, app: &App) -> (i32, i32, i32) {
+        let width = (app.font.size * 12 + 32).max(228);
+        (
+            self.x.min(app.width - width - 8).max(1),
+            self.y.min(app.height - self.height() - 6).max(1),
+            width,
+        )
+    }
+
+    fn current(&self, app: &App) -> bool {
+        match self.subject {
+            Subject::Tab {
+                workspace,
+                index,
+                id,
+            } => {
+                let ws = app.workspace();
+                ws.id == workspace && ws.tabs.get(index).is_some_and(|t| t.id == id)
+            }
+            Subject::Output {
+                prompt, generation, ..
+            } => {
+                let tab = app.tab();
+                tab.selected == Some(prompt)
+                    && !tab.term.alternate_screen()
+                    && tab.term.shell_directory().1 == generation
+                    && app.command_at_prompt(prompt).is_some()
+            }
+        }
+    }
+
+    fn enabled(&self, app: &App, item: Item) -> bool {
+        match (&self.subject, item) {
+            (Subject::Tab { index, .. }, Item::CloseRight) => {
+                index + 1 < app.workspace().tabs.len()
+            }
+            (_, Item::CloseOthers) => app.workspace().tabs.len() > 1,
+            _ => true,
+        }
+    }
+
+    pub(super) fn hit(&self, app: &App, x: i32, y: i32) -> Target {
+        let (left, top, width) = self.bounds(app);
+        let dy = y - top - HEADER;
+        if (left..left + width).contains(&x)
+            && dy >= 0
+            && let Some((_, item)) = self.items().get((dy / ROW) as usize)
+            && self.enabled(app, *item)
+            && self.current(app)
+        {
+            Target::Menu((dy / ROW) as usize)
+        } else {
+            Target::None
+        }
+    }
+
+    pub(crate) fn draw(&self, app: &App, c: &mut impl Canvas) {
+        let (x, y, width) = self.bounds(app);
+        let ui = app.colors();
+        let current = self.current(app);
+        c.rect(x - 1, y - 1, width + 2, self.height() + 2, 9, ui.border);
+        c.rect(x, y, width, self.height(), 8, ui.panel);
+        if current {
+            c.text(x + 15, y + 7, Font::Small, ui.muted, self.title);
+            c.text(x + width - 38, y + 7, Font::Small, ui.muted, "Esc");
+        } else {
+            c.text(
+                x + 15,
+                y + 7,
+                Font::Small,
+                ui.warning,
+                "メニューを開き直してください",
+            );
+        }
+        for (i, &(label, item)) in self.items().iter().enumerate() {
+            let top = y + HEADER + ROW * i as i32;
+            let enabled = current && self.enabled(app, item);
+            if matches!(item, Item::Close) {
+                c.rect(x + 12, top, width - 24, 1, 0, ui.border);
+            }
+            if enabled && app.hover == Target::Menu(i) {
+                c.rect(x + 4, top, width - 8, ROW, 5, ui.active);
+                c.rect(x + 5, top + 7, 3, ROW - 14, 1, ui.accent);
+            }
+            let color = match item {
+                _ if !enabled => ui.muted,
+                Item::Filter | Item::Preview | Item::Mcp => ui.accent,
+                Item::CloseAll => ui.negative,
+                _ => ui.fg,
+            };
+            c.text(
+                x + 15,
+                top + (ROW - app.font.size - 4) / 2,
+                Font::Body,
+                color,
+                label,
+            );
+        }
+    }
+}
+
+impl App {
+    pub fn open_output_menu(&mut self) {
+        if self.settings
+            || self.rename.is_some()
+            || self.filtering()
+            || self.mcp_panel.is_some()
+            || self.grid_picker.is_some()
+            || self.menu.is_some()
+            || self.selecting
+            || !self.marked.is_empty()
+            || self.reporting_drag()
+            || self.tab().term.alternate_screen()
+        {
+            return;
+        }
+        if let Some(pin) = self.pinned.as_ref().filter(|p| p.name.is_some()) {
+            let x = self
+                .pinned_actions()
+                .find(|b| b.3 == Target::PinnedMenu)
+                .map_or(self.width, |b| b.0);
+            self.show_output_menu(x, BAR, pin.prompt, "画面上端のコマンド");
+        } else {
+            let prompt = self.visible_blocks().flatten().last().map(|b| b.prompt);
+            if let Some(prompt) = prompt {
+                self.show_output_menu(self.width, BAR, prompt, "画面内の最後のコマンド");
+            }
+        }
+    }
+
+    pub(super) fn show_output_menu(
+        &mut self,
+        x: i32,
+        y: i32,
+        prompt: TextPos,
+        title: &'static str,
+    ) {
+        let tab = self.tab();
+        let Some(block) = self.command_at_prompt(prompt) else {
+            return;
+        };
+        let visible = if self.presentation.held() {
+            None
+        } else {
+            let start = block.output.max(tab.pos((0, 0)));
+            let bottom = tab.pos((tab.term.rows() - 1, tab.term.cols()));
+            let end = block
+                .end
+                .unwrap_or_else(|| tab.term.cursor_position())
+                .min(bottom);
+            (start < end).then_some((start, end))
+        };
+        self.menu = Some(Box::new(ContextMenu {
+            x,
+            y,
+            title,
+            subject: Subject::Output {
+                prompt,
+                visible,
+                generation: tab.term.shell_directory().1,
+            },
+        }));
+        self.tab_mut().selected = Some(prompt);
+        self.selection = None;
+        self.hover = Target::None;
+    }
+
+    pub(super) fn show_tab_menu(&mut self, x: i32, y: i32, index: usize) {
+        let ws = self.workspace();
+        self.menu = Some(Box::new(ContextMenu {
+            x,
+            y,
+            title: "タブの操作",
+            subject: Subject::Tab {
+                workspace: ws.id,
+                index,
+                id: ws.tabs[index].id,
+            },
+        }));
+        self.hover = Target::None;
+    }
+
+    pub(super) fn finish_menu(&mut self, target: Target) -> Action {
+        let Some(menu) = self.menu.take() else {
+            return Action::None;
+        };
+        self.hover = Target::None;
+        if let Target::Menu(i) = target
+            && let Some(&(_, item)) = menu.items().get(i)
+            && menu.current(self)
+            && menu.enabled(self, item)
+        {
+            match (menu.subject, item) {
+                (Subject::Output { .. }, Item::Copy(part)) => return Action::Copy(part),
+                (Subject::Output { .. }, Item::Filter) => self.toggle_filter(),
+                (Subject::Output { visible, .. }, Item::Preview) => self.preview_output(visible),
+                (Subject::Tab { index, .. }, Item::Rename) => {
+                    self.begin_rename(Target::Tab(index));
+                }
+                (Subject::Tab { index, .. }, Item::Mcp) => self.show_mcp(index),
+                (Subject::Tab { index, .. }, Item::Close) => return self.close(index),
+                (Subject::Tab { index, .. }, Item::CloseRight) => {
+                    return self.request_close(self.current, CloseScope::Right(index));
+                }
+                (Subject::Tab { index, .. }, Item::CloseOthers) => {
+                    return self.request_close(self.current, CloseScope::Others(index));
+                }
+                (Subject::Tab { .. }, Item::CloseAll) => return self.close_workspace(self.current),
+                _ => unreachable!("menu item does not match its subject"),
+            }
+        } else if matches!(menu.subject, Subject::Output { .. }) {
+            self.tab_mut().selected = None;
+        }
+        Action::None
+    }
+
+    pub(super) fn menu_key(&mut self, key: OverlayKey, repeat: bool) -> Action {
+        let current = match self.hover {
+            Target::Menu(i) => Some(i),
+            _ => None,
+        };
+        let Some(menu) = &self.menu else {
+            return Action::None;
+        };
+        let items = menu.items();
+        let last = items.len() - 1;
+        let (start, step) = match key {
+            OverlayKey::Activate => {
+                if repeat || current.is_none() {
+                    return Action::None;
+                }
+                return self.finish_menu(self.hover);
+            }
+            OverlayKey::Home | OverlayKey::Page(1) => (0, 1),
+            OverlayKey::End | OverlayKey::Page(_) => (last, last),
+            OverlayKey::Scroll(1) | OverlayKey::Tab { reverse: true } => {
+                ((current.unwrap_or(0) + last) % items.len(), last)
+            }
+            OverlayKey::Scroll(_) | OverlayKey::Tab { reverse: false } => {
+                (current.map_or(0, |i| (i + 1) % items.len()), 1)
+            }
+        };
+        self.hover = (0..items.len())
+            .map(|n| (start + n * step) % items.len())
+            .find(|&i| menu.enabled(self, items[i].1))
+            .map_or(Target::None, Target::Menu);
+        Action::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{MouseButton, MouseModifiers, OverlayKey::*, TOP, tests::app};
+    use crate::shell::Shell;
+    use std::sync::mpsc;
+
+    fn four_tabs() -> App {
+        let mut a = app();
+        let ws = &mut a.spaces[0];
+        for mut tab in app().spaces.remove(0).tabs {
+            tab.id = ws.next_tab;
+            ws.next_tab += 1;
+            ws.tabs.push(tab);
+        }
+        a
+    }
+
+    fn right_click(a: &mut App, index: usize) {
+        let x = a.left() + 50 + (index - a.workspace().first) as i32 * a.tab_width();
+        let y = BAR + 10;
+        assert_eq!(a.hit(x, y), Target::Tab(index));
+        assert!(!a.mouse_down(x, y, MouseButton::Right, MouseModifiers::default()));
+        a.context(x, y);
+        assert!(!a.mouse_up(x, y, MouseButton::Right));
+        assert!(a.menu.as_ref().unwrap().targets_tab(index));
+    }
+
+    fn choose(a: &mut App, label: &str) -> Action {
+        let menu = a.menu.as_ref().unwrap();
+        let (x, y, _) = menu.bounds(a);
+        let i = TAB_ITEMS.iter().position(|row| row.0 == label).unwrap();
+        let point = (x + 20, y + HEADER + ROW * i as i32 + ROW / 2);
+        assert_eq!(a.hit(point.0, point.1), Target::Menu(i));
+        a.click(point.0, point.1)
+    }
+
+    #[test]
+    fn right_and_other_tabs_close_once_in_the_clicked_workspace() {
+        for (active, expected) in [(0, 1), (3, 2)] {
+            let mut a = four_tabs();
+            a.select_tab(active);
+            right_click(&mut a, 1);
+            assert_eq!(a.workspace().active, active);
+            let Action::ConfirmClose(request) = choose(&mut a, "右のタブを閉じる") else {
+                panic!()
+            };
+            assert!(a.question(request).contains("2 個"));
+            assert_eq!(a.workspace().tabs.len(), 4);
+            assert!(!a.apply_close(request));
+            assert_eq!(a.workspace().tabs.len(), 2);
+            assert_eq!(a.tab().id, expected);
+            assert_eq!(a.spaces[1].tabs.len(), 1);
+        }
+
+        let mut a = four_tabs();
+        right_click(&mut a, 2);
+        let Action::ConfirmClose(request) = choose(&mut a, "その他のタブを閉じる") else {
+            panic!()
+        };
+        assert!(a.question(request).contains("3 個"));
+        assert!(!a.apply_close(request));
+        assert_eq!(a.workspace().tabs.len(), 1);
+        assert_eq!(a.tab().id, 3);
+        assert_eq!(a.workspace().first, 0);
+        assert_eq!(a.workspace().next_tab, 5);
+        right_click(&mut a, 0);
+        let Action::ConfirmClose(request) = choose(&mut a, "すべてのタブを閉じる") else {
+            panic!()
+        };
+        assert_eq!(a.spaces.len(), 2);
+        assert!(!a.apply_close(request));
+        assert_eq!(a.workspace().id, 2);
+        assert_eq!(a.spaces.len(), 1);
+        right_click(&mut a, 0);
+        let Action::ConfirmClose(request) = choose(&mut a, "このタブを閉じる") else {
+            panic!()
+        };
+        assert!(a.apply_close(request));
+    }
+
+    #[test]
+    fn a_replaced_tab_cannot_be_closed_by_a_stale_menu_or_confirmation() {
+        let mut a = app();
+        right_click(&mut a, 0);
+        a.overlay_key(End, false);
+        a.spaces[0].tabs[0].id = 3;
+        a.spaces[0].next_tab = 4;
+        assert_eq!(a.overlay_key(Activate, false), Action::None);
+        right_click(&mut a, 0);
+        let Action::ConfirmClose(request) = choose(&mut a, "右のタブを閉じる") else {
+            panic!()
+        };
+        a.spaces[0].tabs[1].id = 4;
+        a.spaces[0].next_tab = 5;
+        assert!(!a.apply_close(request));
+        assert_eq!(a.workspace().tabs.len(), 2);
+        assert_eq!(a.tab().id, 4);
+    }
+
+    #[test]
+    fn tab_menu_skips_disabled_rows_and_leaves_the_terminal_untouched() {
+        let mut a = app();
+        a.select(1);
+        let (input, keys) = mpsc::channel();
+        let (_tx, output) = mpsc::channel();
+        a.mouse_enabled = true;
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        a.tab_mut().term.feed(b"\x1b[?1049h\x1b[?1000h");
+        right_click(&mut a, 0);
+        let (x, y, _) = a.menu.as_ref().unwrap().bounds(&a);
+        for i in [3, 4] {
+            assert_eq!(a.hit(x + 10, y + HEADER + ROW * i), Target::None);
+        }
+        a.overlay_key(End, false);
+        a.overlay_key(Scroll(1), false);
+        assert_eq!(a.hover, Target::Menu(2));
+        a.overlay_key(Scroll(-1), false);
+        assert_eq!(a.hover, Target::Menu(5));
+        assert_eq!(a.overlay_key(Activate, true), Action::None);
+        assert!(a.escape());
+        assert!(a.menu.is_none());
+        assert!(a.tab().term.alternate_screen());
+        right_click(&mut a, 0);
+        assert_eq!(a.click(0, 0), Action::None);
+        assert!(a.menu.is_none());
+        a.context(a.width - 10, BAR + 10);
+        assert!(a.menu.is_none());
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn tab_actions_use_the_background_tab_and_never_start_sharing() {
+        let mut a = app();
+        right_click(&mut a, 0);
+        choose(&mut a, "タブ名を変更…");
+        a.write("new");
+        a.finish_rename(true);
+        assert_eq!(a.workspace().tabs[0].display_name(), "new");
+        assert_eq!(a.tab().id, 2);
+        right_click(&mut a, 0);
+        choose(&mut a, "MCP接続…");
+        assert!(a.mcp_panel.is_some());
+        assert_eq!(a.tab().id, 1);
+        assert!(a.tab().share.is_none());
+        assert!(a.escape());
+        right_click(&mut a, 1);
+        assert_eq!(choose(&mut a, "このタブを閉じる"), Action::None);
+        assert_eq!(a.workspace().tabs.len(), 1);
+        assert_eq!(a.tab().id, 1);
+    }
+
+    fn feed(app: &mut App, name: &str, text: &str) {
+        app.tab_mut().term.feed(
+            format!(
+                "\x1b]133;A\x07$ \x1b]133;B\x07{name}\r\n\x1b]133;C\x07{text}\r\n\x1b]133;D;0\x07"
+            )
+            .as_bytes(),
+        );
+        app.sync_output();
+    }
+
+    #[test]
+    fn keyboard_menu_prefers_the_pinned_output_and_keeps_repeats_out_of_the_shell() {
+        let mut a = app();
+        let (input, keys) = mpsc::channel();
+        let (_tx, output) = mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        let long = "日本語\r\n".repeat(25);
+        feed(&mut a, "first", &long);
+        feed(&mut a, "second", "short");
+        assert_eq!(a.pinned_name(), Some("first"));
+        a.open_output_menu();
+        assert_eq!(a.overlay_key(Activate, false), Action::None);
+        a.write("ignored");
+        a.paste("ignored");
+        a.overlay_key(Scroll(1), false);
+        assert_eq!(a.hover, Target::Menu(OUTPUT_ITEMS.len() - 1));
+        a.overlay_key(Tab { reverse: false }, false);
+        assert_eq!(a.hover, Target::Menu(0));
+        a.overlay_key(Scroll(-1), false);
+        assert_eq!(a.overlay_key(Activate, true), Action::None);
+        assert!(a.overlay_active(true, false));
+        assert_eq!(a.overlay_key(Activate, false), Action::Copy(Part::Output));
+        assert!(a.menu.is_none());
+        assert!(a.overlay_active(true, true));
+        assert_eq!(a.overlay_key(Activate, true), Action::None);
+        assert!(!a.overlay_active(true, false));
+        assert!(keys.try_recv().is_err());
+        assert_eq!(a.copy_part(Part::Output), long.replace("\r\n", "\n"));
+
+        a.open_output_menu();
+        a.overlay_key(End, false);
+        a.overlay_key(Tab { reverse: true }, false);
+        a.overlay_key(Activate, false);
+        assert!(a.filtering());
+        assert_eq!(a.copy(), long.trim_end().replace("\r\n", "\n"));
+        assert!(a.escape());
+        a.tab_mut().term.feed(b"\x1b[?1049h");
+        a.open_output_menu();
+        assert!(a.menu.is_none());
+    }
+
+    #[test]
+    fn hit_testing_tracks_the_menu_after_resize_and_rejects_a_new_prompt() {
+        let mut a = app();
+        feed(&mut a, "first", "one");
+        feed(&mut a, "second", "two");
+        a.open_output_menu();
+        a.overlay_key(Home, false);
+        assert_eq!(a.overlay_key(Activate, false), Action::Copy(Part::Command));
+        assert_eq!(a.copy_part(Part::Command), "$ second");
+        a.context(950, TOP + 5);
+        a.resize(520, 368);
+        let menu = a.menu.as_ref().unwrap();
+        let (x, y, w) = menu.bounds(&a);
+        assert!(x > 0 && x + w < a.width && y > 0 && y + menu.height() < a.height);
+        for i in 0..OUTPUT_ITEMS.len() {
+            assert_eq!(a.hit(x + 5, y + HEADER + ROW * i as i32), Target::Menu(i));
+        }
+        let point = (x + 5, y + HEADER + ROW);
+        assert_eq!(a.click(point.0, point.1), Action::Copy(Part::Output));
+        assert_eq!(a.copy_part(Part::Output), "one");
+        a.open_output_menu();
+        a.overlay_key(End, false);
+        feed(&mut a, "third", "three");
+        assert!(!a.menu.as_ref().unwrap().current(&a));
+        assert_eq!(a.overlay_key(Activate, false), Action::None);
+        assert!(a.mcp_panel.is_none() && a.menu.is_none());
+    }
+}
