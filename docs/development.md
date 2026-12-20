@@ -111,7 +111,7 @@ mise exec -- cargo run --locked --manifest-path spike/Cargo.toml -p hayatty-rec 
 
 ### AppleScript の確認
 
-リポジトリのルートで `osascript scripts/check-applescript.applescript` を実行すると、[確認用スクリプト](../scripts/check-applescript.applescript) が切り替え、フォルダ指定、コマンド出力をチェックします。確認用のワークスペースは画面に残ります。
+リポジトリのルートで `osascript scripts/check-applescript.applescript` を実行すると、[確認用スクリプト](../scripts/check-applescript.applescript) が Hayatty を前面に出し、`activate` の前後でワークスペースの ID 一覧が一致することを確かめます。続けてワークスペースとタブを作り、再度前面に出した後の選択状態、切り替え、作業フォルダ、コマンド出力を確認します。確認用のワークスペースは画面に残ります。
 
 ## アプリアイコン
 

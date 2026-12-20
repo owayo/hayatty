@@ -111,7 +111,7 @@ This prints the command list without starting a recording. Recordings may contai
 
 ### Check AppleScript
 
-Run [the AppleScript check](../scripts/check-applescript.applescript) with `osascript scripts/check-applescript.applescript` in the repository. It checks navigation, directory selection and command output. It leaves a test workspace open.
+Run [the AppleScript check](../scripts/check-applescript.applescript) with `osascript scripts/check-applescript.applescript` from the repository root. It brings Hayatty to the front and compares the workspace IDs before and after `activate`. It then creates a workspace and a tab, activates Hayatty again, and checks the selection, navigation, working directory and command output. It leaves the test workspace open.
 
 ## App icons
 

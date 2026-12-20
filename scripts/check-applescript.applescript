@@ -1,11 +1,22 @@
 -- Run with the installed Hayatty.app and zsh. The test workspace stays open for inspection.
 tell application id "dev.owayo.hayatty"
+    set originalIDs to list workspaces
+    if class of originalIDs is not list then error "Expected workspace IDs before activation"
+    activate
+    set activatedIDs to list workspaces
+    if activatedIDs is not originalIDs then error "Workspace IDs changed or disappeared after activation"
     set originalID to current workspace ID
     if class of originalID is not integer then error "current workspace ID did not return an integer"
+    if activatedIDs does not contain originalID then error "Current workspace is missing after activation"
     set newID to create workspace working folder "/tmp"
     if class of newID is not integer then error "create workspace did not return an integer"
     set initialTab to current tab ID workspace ID newID
     set newTab to create tab workspace ID newID working folder "/tmp"
+    if class of initialTab is not integer then error "Missing initial tab ID"
+    if class of newTab is not integer then error "create tab did not return an integer"
+    activate
+    if (current workspace ID) is not newID then error "Activation changed the selected workspace"
+    if (current tab ID) is not newTab then error "Activation changed the selected tab"
     if (list workspaces) does not contain newID then error "Workspace is missing"
     if (list tabs workspace ID newID) does not contain newTab then error "Tab is missing"
     select workspace originalID
