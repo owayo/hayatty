@@ -113,7 +113,7 @@ Workspace and tab shortcuts follow [cmux](https://cmux.com/docs/keyboard-shortcu
 
 ## Send keys and paste text in terminal apps
 
-When Codex CLI shows “⇧← to answer”, press `Shift` + `←` to open the answer field and `Shift` + `→` to return to the prompt. Apps that enable extended keyboard input can distinguish `Shift` + `Enter` from `Enter`. By default, both send Enter.
+When Codex CLI shows `⇧← to answer`, press `Shift` + `←` to open the answer field and `Shift` + `→` to return to the prompt. Apps that enable extended keyboard input can distinguish `Shift` + `Enter` from `Enter`. By default, both send Enter.
 
 On a Japanese JIS keyboard on macOS, press `¥` for a backslash (`\`) and `Option` + `¥` for a yen sign.
 

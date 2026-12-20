@@ -359,7 +359,7 @@ Windows の和文は BIZ UDゴシックを優先し、未導入時は游ゴシ�
 
 ## ADR-18 ライセンス、配布、署名
 
-自作のコードには [MIT ライセンス](../../LICENSE) を適用する。CI の対象は Windows x64 と macOS（Apple silicon のみ）とする。Intel Mac 向けのビルドは作らない。配布は端末アプリの完成後に始める。GitHub Releases 用に Windows x64 の NSIS セットアップと ZIP、Apple silicon の DMG（推奨）、PKG と tar.gz を作る。インストール検証後に各配布ファイルの名前へバージョンを付け、`SHA256SUMS-<version>.txt` に SHA-256 を記録する。
+自作のコードには [MIT ライセンス](../../LICENSE) を適用する。CI の対象は Windows x64 と macOS（Apple silicon のみ）とする。Intel Mac 向けのビルドは作らない。配布は端末アプリの完成後に始める。GitHub Releases 用に Windows x64 の NSIS セットアップと ZIP、Apple silicon の DMG（推奨）、PKG と tar.gz を作る。インストール検証後に各配布ファイルの名前へバージョンを付け、`SHA256SUMS-<バージョン>.txt` に SHA-256 を記録する。
 
 macOS の `make install` は配布用 PKG と同じ `/Applications/Hayatty.app` を既定の場所とする。置き換えたアプリの検証後に開く。`INSTALL_DIR` で別の場所を指定すれば、自動起動せずに導入と検証ができる。
 
@@ -731,15 +731,15 @@ Windows のローカル更新では、インストール先を確認し、新し
 
 ## ADR-59 矢印キーと Home・End の修飾キーを両 OS で同じ形式で送る
 
-macOS で `Shift + ←` を `←` と同じ入力として送ると、Codex CLI で質問の回答欄を開けない。IME や Hayatty のショートカットを優先する判断は各 OS に残し、端末に渡すキーの符号化を共通化する。
+macOS で `Shift` + `←` を `←` と同じ入力として送ると、Codex CLI で質問の回答欄を開けない。IME や Hayatty のショートカットを優先する判断は各 OS に残し、端末に渡すキーの符号化を共通化する。
 
 Shift、Alt（macOS では Option）、Ctrl のいずれかを押しているときは、カーソルキーモードにかかわらず `CSI 1 ; m` にキーごとの終端文字を続ける。`m` は 1 に Shift なら 1、Alt なら 2、Ctrl なら 4 を加えた値とする。修飾なしのときだけ、通常モードでは CSI、アプリケーションモードでは SS3 を使う。
 
 ## ADR-60 アプリが要求したときだけキーの符号化を切り替える
 
-シェルには従来どおり Enter を CR、Ctrl+C を割り込み文字として送る。ファンクションキー、編集キーとテンキーは `xterm-256color` の定義と端末のモードに合わせる。F13〜F24 は Shift+F1〜F12 と同じ符号になる。
+シェルには従来どおり Enter を CR、`Ctrl` + `C` を割り込み文字として送る。ファンクションキー、編集キーとテンキーは `xterm-256color` の定義と端末のモードに合わせる。F13〜F24 は `Shift` + `F1` から `Shift` + `F12` までと同じ符号になる。
 
-端末内のアプリから要求があれば、[Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/#progressive-enhancement) のフラグ 1 または [xterm の modifyOtherKeys](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html) のレベル 1、2 を使う。両方が有効なら Kitty を優先する。これにより Shift+Enter と Enter、Ctrl+I と Tab などを区別できる。キーを離した通知や全キーの報告には対応を表明しない。IME の確定文字列はどのモードでも UTF-8 で一度だけ送る。
+端末内のアプリから要求があれば、[Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/#progressive-enhancement) のフラグ 1 または [xterm の modifyOtherKeys](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html) のレベル 1、2 を使う。両方が有効なら Kitty を優先する。これにより `Shift` + `Enter` と Enter、`Ctrl` + `I` と Tab などを区別できる。キーを離した通知や全キーの報告には対応を表明しない。IME の確定文字列はどのモードでも UTF-8 で一度だけ送る。
 
 Kitty のフラグは通常画面と代替画面で別々に 16 段まで保持し、問い合わせには現在の画面の実効値を返す。端末のリセット（RIS）で両画面と modifyOtherKeys の指定を消す。記録ツールでは既存のファイル形式を保ち、キーボード設定の応答を `Other` に分類してバイト列をそのまま記録する。
 
