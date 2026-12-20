@@ -4,7 +4,7 @@ use super::{App, Tab};
 use hayatty_vt::{Cell, CommandBlock, Style, TextPos, row::RowExtra};
 use std::time::{Duration, Instant};
 
-const HOLD: Duration = Duration::from_millis(150);
+pub(super) const HOLD: Duration = Duration::from_millis(150);
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -244,7 +244,14 @@ impl App {
     pub fn output_event(&mut self, timer: bool, schedule: impl FnOnce(Duration) -> bool) -> bool {
         let mut repaint = if timer {
             self.presentation.timer_armed = false;
-            self.expire_frame(Instant::now())
+            let now = Instant::now();
+            for tab in self.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
+                if tab.trim_after.is_some_and(|due| now >= due) {
+                    tab.term.history_mut().trim();
+                    tab.trim_after = None;
+                }
+            }
+            self.expire_frame(now)
         } else {
             self.handle_wake()
         };
@@ -256,6 +263,15 @@ impl App {
             if !self.presentation.timer_armed {
                 repaint |= self.release_frame();
             }
+        } else if !self.presentation.timer_armed
+            && self
+                .spaces
+                .iter()
+                .flat_map(|ws| &ws.tabs)
+                .any(|tab| tab.trim_after.is_some())
+        {
+            // Never delay a subsequent synchronized frame beyond its hold time.
+            self.presentation.timer_armed = schedule(HOLD);
         }
         repaint
     }

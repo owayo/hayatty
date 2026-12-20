@@ -1548,6 +1548,43 @@ impl History {
         self.bytes_slots + self.bytes_cache + self.active.allocated_bytes() + self.overhead_bytes()
     }
 
+    fn cache_reserve(&self) -> usize {
+        let block = self.cfg.block_bytes;
+        self.cfg.cache_blocks * (block + block / 4 + RAW_OVERHEAD)
+    }
+
+    /// Count actual allocations and reserve room for reading compressed blocks.
+    /// A terminal with no packed history needs no decompression cache.
+    pub fn shared_budget_bytes(&self) -> usize {
+        let mut bytes = self.total_bytes();
+        if self.slots.len() > self.raw_count {
+            bytes += self.cache_reserve().saturating_sub(self.bytes_cache);
+            bytes += self
+                .cfg
+                .cache_blocks
+                .saturating_mul(2)
+                .saturating_sub(self.cache.capacity())
+                * size_of::<Arc<BlockData>>();
+        }
+        bytes
+    }
+
+    /// Reclaim one block for a shared budget. Only discard the active block
+    /// when even the unfinished blocks of all terminals no longer fit.
+    pub fn discard_oldest_block(&mut self) {
+        if !self.slots.is_empty() {
+            self.evict_front();
+        } else {
+            self.stats.evicted_lines += self.line_count();
+            self.clear();
+        }
+        if self.slots.is_empty() {
+            self.slots.shrink_to_fit();
+            self.active_map.shrink_to_fit();
+            self.trim();
+        }
+    }
+
     /// メモリの内訳。
     pub fn memory(&self) -> HistoryMemory {
         let mut m = HistoryMemory {
@@ -1584,9 +1621,7 @@ impl History {
     fn enforce_budget(&mut self) {
         let block = self.cfg.block_bytes;
         let active = self.active.allocated_bytes().max(block * 2);
-        let cache = self
-            .bytes_cache
-            .max(self.cfg.cache_blocks * (block + block / 4));
+        let cache = self.bytes_cache.max(self.cache_reserve());
         let fixed = self.overhead_bytes() + active + cache;
         while self.bytes_slots + fixed > self.cfg.budget_bytes && !self.slots.is_empty() {
             self.evict_front();
@@ -1724,7 +1759,11 @@ impl History {
         if self.cfg.cache_blocks > 0 {
             self.bytes_cache += block.allocated_bytes() + RAW_OVERHEAD;
             self.cache.insert(0, Arc::clone(&block));
-            while self.cache.len() > self.cfg.cache_blocks {
+            // A single unusually long line can exceed the normal block size.
+            // Reading it must not retain more than the shared cache reserve.
+            while self.cache.len() > self.cfg.cache_blocks
+                || self.bytes_cache > self.cache_reserve()
+            {
                 if let Some(old) = self.cache.pop() {
                     self.bytes_cache -= old.allocated_bytes() + RAW_OVERHEAD;
                 }
