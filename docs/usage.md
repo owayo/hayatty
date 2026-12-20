@@ -30,7 +30,7 @@ The app icon, sidebar toggle and Settings (設定) sit at the top left of the ti
 
 In **General (一般)**, single-window mode is on by default. Launching Hayatty again on Windows or running the executable again on Mac adds a workspace. On Mac, run `/Applications/Hayatty.app/Contents/MacOS/hayatty --directory "$PWD"` to open the current directory in the last active Hayatty window. Turning single-window mode off opens a separate window. On Mac, clicking the Dock icon brings the window with the selected tab to the front. Enable **先頭タブと同じフォルダならタブで開く** to add a tab when the requested directory matches a workspace’s first tab. The active workspace takes priority.
 
-Enable **起動時に前回のワークスペースを復元** to restore workspace and tab names, order, emoji, directories and selections. It starts off. Each restored tab starts a fresh shell. Hayatty saves neither commands nor output. A batch file opens separately.
+Enable **起動時に前回のワークスペースを復元** to restore workspace and tab names, order, emoji, directories and selections. It starts off. Only the selected tab starts a shell at launch. Other tabs start a fresh shell when you first select them or send them a command via AppleScript. Hayatty saves neither commands nor output. A batch file opens separately.
 
 **Appearance (外観)** covers themes and the sidebar. **Controls (操作)** covers copying and filtering. **Windows 連携** only appears on Windows.
 
