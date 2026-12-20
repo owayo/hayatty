@@ -313,6 +313,15 @@ pub fn terminal_faces() -> (&'static str, &'static str) {
 }
 
 impl<'a> Surface<'a> {
+    fn wide_left(&self, x: i32, advance: i32) -> i32 {
+        let left = self.px(x);
+        if advance <= 0 {
+            return left;
+        }
+        let width = self.px(x + 2 * self.cell.0) - left;
+        left + (width - advance).max(0) / 2
+    }
+
     fn rounded(&self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) -> bool {
         let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
         let diameter = (radius as f32 * 2.0).min(w).min(h);
@@ -516,6 +525,52 @@ fn switch_pixels(width: i32, height: i32, on: bool, colors: SwitchColors) -> Vec
 }
 
 impl Canvas for Surface<'_> {
+    fn wide_run(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str) -> bool {
+        let index = font as usize + 2;
+        let mut units = [0; paint::MAX_RUN];
+        let mut glyphs = [0; paint::MAX_RUN];
+        let mut dx = [0; paint::MAX_RUN];
+        let count = text.len() / 3;
+        for (slot, ch) in units[..count].iter_mut().zip(text.chars()) {
+            *slot = ch as u16;
+        }
+        // SAFETY: each wide cell contributes one UTF-16 unit, glyph and advance.
+        // Fall back to TextOutW for font linking if this face lacks a glyph.
+        unsafe {
+            if SelectObject(self.dc, self.fonts[index]).is_null()
+                || GetGlyphIndicesW(
+                    self.dc,
+                    units.as_ptr(),
+                    count as i32,
+                    glyphs.as_mut_ptr(),
+                    GGI_MARK_NONEXISTING_GLYPHS,
+                ) != count as u32
+                || glyphs[..count].iter().any(|&g| matches!(g, 0 | 0xffff))
+            {
+                return false;
+            }
+            let (top, advance) = self.text_origin(index, y);
+            let origin = |i: usize| self.wide_left(x + i as i32 * 2 * self.cell.0, advance);
+            let left = origin(0);
+            let mut previous = left;
+            for (i, delta) in dx[..count].iter_mut().enumerate() {
+                let next = origin(i + 1);
+                *delta = next - previous;
+                previous = next;
+            }
+            SetTextColor(self.dc, rgb(color));
+            ExtTextOutW(
+                self.dc,
+                left,
+                top,
+                ETO_GLYPH_INDEX,
+                null(),
+                glyphs.as_ptr(),
+                count as u32,
+                dx.as_ptr(),
+            ) != 0
+        }
+    }
     fn ascii_run(&mut self, x: i32, y: i32, font: Font, color: u32, bytes: &[u8]) -> bool {
         let index = font as usize;
         let mut glyphs = [0; paint::MAX_RUN];
@@ -825,8 +880,7 @@ impl Canvas for Surface<'_> {
                     && advance > 0
                     && first.is_some_and(|ch| hayatty_vt::width::char_width(ch) == 2)
                 {
-                    let width = self.px(x + 2 * self.cell.0) - left;
-                    left += (width - advance).max(0) / 2;
+                    left = self.wide_left(x, advance);
                 }
             }
             TextOutW(self.dc, left, top, text.as_ptr(), text.len() as i32);
@@ -2216,6 +2270,18 @@ mod tests {
                             assert!((a + b - ja - jb).abs() <= 3, "{size} {scale}");
                             assert!(ja >= top && jb <= bottom, "{size} {scale}");
                             assert!(bounds('。').0 > ja, "{size} {scale}");
+                            let mut pixels = |batch| {
+                                c.rect(0, 0, 80, 80, 0, 0);
+                                if batch {
+                                    assert!(c.wide_run(1, 4, font, 0xffffff, "時時"));
+                                } else {
+                                    c.text(1, 4, font, 0xffffff, "時");
+                                    c.text(1 + 2 * fonts.cell_width(), 4, font, 0xffffff, "時");
+                                }
+                                GdiFlush();
+                                std::slice::from_raw_parts(bits.cast::<u32>(), 80 * 80).to_vec()
+                            };
+                            assert!(pixels(false) == pixels(true), "{size} {scale}");
                         }
                         // Compare the second glyph against single-cell drawing at
                         // its absolute pixel origin, including fractional DPI.
