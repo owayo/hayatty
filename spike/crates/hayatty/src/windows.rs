@@ -1213,7 +1213,7 @@ fn act(hwnd: HWND, action: Action) {
 }
 // モーダルの操作は TranslateMessage より先に処理し、Enter や空白を
 // WM_CHAR として端末へ渡さない。lParam のビット 30 は押し続けているキーを示す。
-fn dispatch_key(msg: &MSG) -> bool {
+fn dispatch_key(msg: &MSG, repaint: &mut bool) -> bool {
     let k = msg.wParam as u16;
     if matches!(k, VK_PROCESSKEY | VK_PACKET) || state(|s| s.composing) == Some(true) {
         return false;
@@ -1222,7 +1222,7 @@ fn dispatch_key(msg: &MSG) -> bool {
     if k == VK_ESCAPE
         || with_app(|a| a.overlay_active(matches!(k, VK_RETURN | VK_SPACE), repeat)) != Some(true)
     {
-        return dispatch_app_key(msg);
+        return dispatch_app_key(msg, repaint);
     }
     let down = |v: u16| unsafe { GetKeyState(v as i32) < 0 };
     if down(VK_MENU) {
@@ -1312,7 +1312,7 @@ fn special_key(k: u16, extended: bool) -> Option<TerminalKey> {
     })
 }
 
-fn dispatch_app_key(msg: &MSG) -> bool {
+fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
     let hwnd = msg.hwnd;
     let k = msg.wParam as u16;
     let down = |v: u16| unsafe { GetKeyState(v as i32) < 0 };
@@ -1354,7 +1354,9 @@ fn dispatch_app_key(msg: &MSG) -> bool {
                 VK_RETURN => a.finish_rename(true),
                 VK_TAB => a.rename.as_mut().unwrap().switch(),
                 VK_A if ctrl => a.rename.as_mut().unwrap().selected = true,
-                VK_DELETE | VK_BACK => a.write(b"\x08"),
+                VK_DELETE | VK_BACK => {
+                    a.write(b"\x08");
+                }
                 _ => return ctrl || alt,
             }
             true
@@ -1373,7 +1375,9 @@ fn dispatch_app_key(msg: &MSG) -> bool {
                         VK_RETURN => a.confirm_font(),
                         VK_UP => a.step_font(-1),
                         VK_DOWN => a.step_font(1),
-                        VK_BACK | VK_DELETE => a.write(b"\x08"),
+                        VK_BACK | VK_DELETE => {
+                            a.write(b"\x08");
+                        }
                         _ => return ctrl || alt,
                     }
                     true
@@ -1386,11 +1390,17 @@ fn dispatch_app_key(msg: &MSG) -> bool {
             } else {
                 with_app(|a| match k {
                     VK_RETURN => a.edit_color(Control::Apply, 0),
-                    VK_BACK | VK_DELETE => a.write(b"\x08"),
+                    VK_BACK | VK_DELETE => {
+                        a.write(b"\x08");
+                    }
                     VK_A if ctrl => a.edit_color(Control::Hex, 0),
                     VK_TAB => a.next_color_field(shift),
-                    VK_NUMPAD0..=VK_NUMPAD9 => a.write([b'0' + (k - VK_NUMPAD0) as u8]),
-                    _ if !ctrl && !alt && (k as u8).is_ascii_hexdigit() => a.write([k as u8]),
+                    VK_NUMPAD0..=VK_NUMPAD9 => {
+                        a.write([b'0' + (k - VK_NUMPAD0) as u8]);
+                    }
+                    _ if !ctrl && !alt && (k as u8).is_ascii_hexdigit() => {
+                        a.write([k as u8]);
+                    }
                     _ => {}
                 });
             }
@@ -1444,7 +1454,7 @@ fn dispatch_app_key(msg: &MSG) -> bool {
                 if a.navigate(code) {
                     return Some(Action::None);
                 }
-                a.send_key(TerminalKey::Cursor(code), mods);
+                *repaint = a.send_key(TerminalKey::Cursor(code), mods);
             }
             // 通常の Backspace は従来どおり ConPTY に WM_CHAR の BS を渡す。
             VK_BACK
@@ -1474,7 +1484,7 @@ fn dispatch_app_key(msg: &MSG) -> bool {
                 } else {
                     return None;
                 };
-                a.send_key(key, mods);
+                *repaint = a.send_key(key, mods);
             }
         }
         Some(Action::None)
@@ -1860,13 +1870,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 with_app(|a| a.set_focused(msg == WM_SETFOCUS));
             }
             WM_CHAR => {
-                state(|s| {
+                if state(|s| {
                     let mut buf = [0; 8];
                     let bytes = char_input(&mut s.surrogate, w as u16, &mut buf);
-                    if !bytes.is_empty() {
-                        s.app.write(bytes);
-                    }
-                });
+                    !bytes.is_empty() && s.app.write(bytes)
+                }) != Some(true)
+                {
+                    return 0;
+                }
             }
             WM_TIMER if w == repaint::RELEASE => {
                 state(|s| s.repaint.release(hwnd));
@@ -2037,11 +2048,14 @@ pub fn run(launch: Launch) -> ExitCode {
         drop(lock);
         let mut msg = MSG::default();
         while next_message(&mut msg) {
+            let mut repaint = true;
             if msg.hwnd == hwnd
                 && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
-                && dispatch_key(&msg)
+                && dispatch_key(&msg, &mut repaint)
             {
-                InvalidateRect(hwnd, null(), 0);
+                if repaint {
+                    InvalidateRect(hwnd, null(), 0);
+                }
                 continue;
             }
             TranslateMessage(&msg);

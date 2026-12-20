@@ -1234,35 +1234,36 @@ impl App {
         }
         repaint && !self.presentation.hidden
     }
-    pub fn write(&mut self, data: impl AsRef<[u8]>) {
+    /// Return whether input changed the local display before the PTY echoes it.
+    pub fn write(&mut self, data: impl AsRef<[u8]>) -> bool {
         if let Some(picker) = &mut self.grid_picker {
             picker.input(data.as_ref());
-            return;
+            return true;
         }
         if self.mcp_panel.is_some() {
-            return;
+            return false;
         }
         if let Some(menu) = &mut self.font.menu {
             self.hover = Target::None;
             if let Ok(s) = std::str::from_utf8(data.as_ref()) {
                 menu.input(s);
             }
-            return;
+            return true;
         }
         if let Some(editor) = &mut self.rename {
             if let Ok(s) = std::str::from_utf8(data.as_ref()) {
                 editor.input(s);
             }
-            return;
+            return true;
         }
         if let Some(editor) = &mut self.editor {
             if let Ok(text) = std::str::from_utf8(data.as_ref()) {
                 editor.input(text);
             }
-            return;
+            return true;
         }
         if self.settings || self.menu.is_some() {
-            return;
+            return false;
         }
         let tab = self.tab_mut();
         if let Some(f) = &mut tab.filter {
@@ -1278,22 +1279,23 @@ impl App {
             {
                 f.extend_query(text, tab.term.cols());
             }
-            return;
+            return true;
         }
-        self.write_terminal(PtyBytes::copy(data.as_ref()));
+        self.write_terminal(PtyBytes::copy(data.as_ref()))
     }
-    fn write_terminal(&mut self, bytes: PtyBytes) {
+    fn write_terminal(&mut self, bytes: PtyBytes) -> bool {
         let tab = self.tab_mut();
-        tab.selected = None;
+        let block = tab.selected.take().is_some();
         let moved = tab.latest();
         tab.send(Input::Write(bytes));
         if tab.shell.is_some() {
             self.input_wakes_left = OutputBudget::INPUT_WAKES;
         }
-        self.selection = None;
+        let selection = self.selection.take().is_some();
         if moved {
             self.refresh_pinned();
         }
+        moved || block || selection
     }
     pub fn paste(&mut self, text: &str) -> PasteResult {
         if self.mcp_panel.is_some() {
@@ -2661,6 +2663,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ordinary_typing_requests_one_paint_per_echo_and_none_before_it() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        let mut paints = 0;
+        for i in 1..=30 {
+            paints += usize::from(a.write("a"));
+            assert_eq!(paints, i - 1);
+            tx.send(Output::from_bytes(b"a")).unwrap();
+            paints += usize::from(a.output_event(false, |_| panic!("not synchronized")));
+            assert_eq!(paints, i);
+        }
+        assert!(!a.send_key(TerminalKey::Enter, KeyModifiers::default()));
+        a.selection = Some(((0, 0), (0, 2)));
+        assert!(a.send_key(TerminalKey::Cursor('D'), KeyModifiers::default()));
+        assert!(a.selection.is_none());
+        a.tab_mut().selected = Some(TextPos { line: 0, cell: 0 });
+        assert!(a.write("日"));
+        assert!(a.tab().selected.is_none());
+        assert!(!a.write("本"));
+    }
+
+    #[test]
     fn typing_returns_to_live_output_and_sends_cursor_keys_without_a_heap_buffer() {
         let mut a = app();
         let (input, keys) = std::sync::mpsc::channel();
@@ -2669,9 +2693,9 @@ pub(crate) mod tests {
         a.tab_mut().term.feed(&b"row\r\n".repeat(50));
         a.scroll(false, 1);
         assert!(!a.tab().history.rows.is_empty());
-        a.write("日本");
+        assert!(a.write("日本"));
         assert!(a.tab().history.rows.is_empty());
-        a.send_key(TerminalKey::Cursor('C'), KeyModifiers::default());
+        assert!(!a.send_key(TerminalKey::Cursor('C'), KeyModifiers::default()));
         a.tab_mut().term.feed(b"\x1b[?1h");
         a.send_key(TerminalKey::Cursor('A'), KeyModifiers::default());
         for expected in ["日本", "\x1b[C", "\x1bOA"] {
