@@ -104,7 +104,9 @@ PowerShell や zsh で `git st` と入力し、`git status --short` が候補に
 
 「設定」ではテーマ、フォント、自動コピー、起動時の復元を変更できます。詳しい操作や Windows の右クリックメニュー、Mac の AppleScript については[操作ガイド](docs/usage.ja.md)をご覧ください。
 
-Windows では「設定」→「Windows 連携」で同梱版の ConPTY を試せます。既定では OS 標準を使います。
+Windows で「シングルウィンドウモード」をオンにすると、エクスプローラーの「Hayatty で開く」で指定したフォルダは、同じ設定を使っている既存のウィンドウで開きます。更新後は開いている Hayatty を一度終了してから起動してください。
+
+「設定」→「Windows 連携」で同梱版の ConPTY を試せます。既定では OS 標準を使います。
 
 ## ライセンス
 

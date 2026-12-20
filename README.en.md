@@ -104,7 +104,9 @@ Click the app icon on the left of the title bar to check which version of Hayatt
 
 Open **設定** to change themes, fonts, automatic copying and session restoration. The [user guide](docs/usage.md) covers shortcuts, Windows Explorer integration and AppleScript on Mac.
 
-On Windows, enable the experimental bundled ConPTY under **設定 → Windows 連携**. Hayatty uses the system version by default.
+On Windows, turn on single-window mode to open folders from File Explorer in the existing Hayatty window that uses the same settings. After updating, close all Hayatty windows and start the app again.
+
+You can try the experimental bundled ConPTY under **設定 → Windows 連携**. Hayatty uses the system version by default.
 
 ## License
 
