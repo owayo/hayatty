@@ -21,7 +21,7 @@ toml_edit = "0.25.21"
 unicode-segmentation = "1.14.0"
 
 [target.'cfg(windows)'.dependencies]
-widestring = "1.2"
+widestring = "1.2.1"
 hayatty-pty = { path = "../hayatty-pty" }
 winreg = "0.56"
 windows-sys = { version = "0.101.0", features = [
