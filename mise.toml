@@ -1,0 +1,6 @@
+[tools]
+rust = { version = "1.100.1", profile = "minimal", components = ["rustfmt", "clippy"] }
+make = "4.4.1"
+actionlint = "1.7.12"
+"github:owayo/depup" = "26.12.109"
+"github:tauri-apps/binary-releases" = { version = "nsis-3.13", os = ["windows"] }

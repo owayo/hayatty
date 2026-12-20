@@ -1,0 +1,338 @@
+//! 履歴のブロック。圧縮して展開した内容が一致することと、上限を守って古いブロックを捨てること。
+
+mod common;
+
+use common::{Rng, random_text};
+use hayatty_vt::{HistoryConfig, Terminal, ViewPos, ViewRows};
+
+/// 色つきの行、日本語の行、長い行を混ぜて出力する。
+fn feed_mixed(t: &mut Terminal, rng: &mut Rng, lines: usize) {
+    for i in 0..lines {
+        match i % 5 {
+            0 => {
+                let n = rng.below(100);
+                t.feed(random_text(rng, n, 100, false).as_bytes());
+            }
+            1 => {
+                let n = rng.below(60);
+                t.feed(random_text(rng, n, 20, true).as_bytes());
+            }
+            2 => {
+                t.feed(format!("\x1b[38;5;{}m", rng.below(256)).as_bytes());
+                t.feed(b"colored ");
+                t.feed(format!("\x1b[1;48;2;{};0;{}m", rng.below(256), rng.below(256)).as_bytes());
+                let n = rng.below(30);
+                t.feed(random_text(rng, n, 80, false).as_bytes());
+                t.feed(b"\x1b[0m tail");
+            }
+            3 => {
+                let n = rng.range(100, 500);
+                t.feed(random_text(rng, n, 60, false).as_bytes());
+            }
+            _ => {}
+        }
+        t.feed(b"\r\n");
+    }
+}
+
+#[test]
+fn compressed_blocks_decompress_to_the_same_content() {
+    let mut rng = Rng::new(0xB10C);
+    for block_bytes in [512usize, 4096, 64 * 1024] {
+        // 追記の経路では圧縮しない設定にして、まず圧縮前の状態を写し取る。
+        let cfg = HistoryConfig {
+            budget_bytes: 256 * 1024 * 1024,
+            block_bytes,
+            keep_raw: 0,
+            max_pending: usize::MAX,
+            cache_blocks: 3,
+            spare_blocks: 2,
+            ..HistoryConfig::default()
+        };
+        let mut t = Terminal::new(72, 10, cfg);
+        feed_mixed(&mut t, &mut rng, 4000);
+        let before = t.debug_dump();
+        let raw = t.history().memory();
+        assert_eq!(raw.packed_blocks, 0);
+        assert!(raw.raw_blocks > 0);
+
+        let compressed = t.history_mut().compress_pending(0);
+        assert_eq!(compressed, raw.raw_blocks);
+        let packed = t.history().memory();
+        assert_eq!(packed.raw_blocks, 0);
+        assert_eq!(packed.packed_blocks, raw.raw_blocks);
+        assert!(
+            packed.total < raw.total,
+            "{} >= {}",
+            packed.total,
+            raw.total
+        );
+
+        // 展開した内容は、圧縮前と一致する。
+        assert_eq!(t.debug_dump(), before);
+        // 手元に残した展開済みのブロックを捨てて、もう一度。
+        t.history_mut().drop_cache();
+        assert_eq!(t.history().memory().cache, 0);
+        assert_eq!(t.debug_dump(), before);
+        assert!(t.history().stats().unpacked > 0);
+    }
+}
+
+#[test]
+fn inline_compression_gives_the_same_history_as_no_compression() {
+    let build = |max_pending: usize, keep_raw: usize| {
+        let mut rng = Rng::new(77);
+        let cfg = HistoryConfig {
+            budget_bytes: 256 * 1024 * 1024,
+            block_bytes: 2048,
+            keep_raw,
+            max_pending,
+            cache_blocks: 2,
+            spare_blocks: 2,
+            ..HistoryConfig::default()
+        };
+        let mut t = Terminal::new(60, 8, cfg);
+        feed_mixed(&mut t, &mut rng, 3000);
+        t
+    };
+    let mut plain = build(usize::MAX, 0);
+    let mut inline = build(0, 2);
+    assert_eq!(plain.history().stats().compressed_blocks, 0);
+    assert!(inline.history().stats().compressed_inline > 0);
+    // 直近の 2 ブロックは、圧縮せずに置いてある。
+    assert_eq!(inline.history().memory().raw_blocks, 2);
+    assert_eq!(plain.debug_dump(), inline.debug_dump());
+}
+
+#[test]
+fn recycling_block_buffers_does_not_change_the_history() {
+    // 使い終えた入れ物を次の書き込みに使い回しても、履歴の内容と通し番号は変わらない。
+    let build = |budget_bytes: usize, spare_blocks: usize| {
+        let mut rng = Rng::new(0x5FA2E);
+        let cfg = HistoryConfig {
+            budget_bytes,
+            block_bytes: 2048,
+            keep_raw: 2,
+            max_pending: 0,
+            cache_blocks: 2,
+            spare_blocks,
+            ..HistoryConfig::default()
+        };
+        let mut t = Terminal::new(60, 8, cfg);
+        feed_mixed(&mut t, &mut rng, 6000);
+        t
+    };
+
+    // 上限に届かない場合。圧縮で空いた入れ物を使い回す。内容は、色と属性まで一致する。
+    let mut fresh = build(64 * 1024 * 1024, 0);
+    let mut reused = build(64 * 1024 * 1024, 3);
+    assert!(fresh.history().stats().compressed_inline > 0);
+    assert_eq!(fresh.history().stats().evicted_blocks, 0);
+    assert_eq!(fresh.debug_dump(), reused.debug_dump());
+    // 取っておいた入れ物は、落ち着いたときに手放せる。
+    let before = reused.history().total_bytes();
+    reused.history_mut().trim();
+    assert!(reused.history().total_bytes() < before);
+    assert_eq!(fresh.debug_dump(), reused.debug_dump());
+
+    // 上限に届く場合。捨てた入れ物も使い回す。取っておいた入れ物も上限に数えるので、
+    // 古い行を捨てる時期は変わるが、両方に残っている行は一致する。
+    let budget = 96 * 1024;
+    let mut fresh = build(budget, 0);
+    let mut reused = build(budget, 3);
+    assert!(fresh.history().stats().evicted_blocks > 0);
+    assert!(reused.history().stats().evicted_blocks > 0);
+    assert!(fresh.history().total_bytes() <= budget);
+    assert!(reused.history().total_bytes() <= budget);
+    let next = fresh.history().next_id();
+    assert_eq!(reused.history().next_id(), next);
+    let first = fresh.history().first_id().max(reused.history().first_id());
+    assert!(first < next);
+    for id in first..next {
+        assert_eq!(
+            fresh.history_mut().line_text(id),
+            reused.history_mut().line_text(id),
+            "id={id}"
+        );
+    }
+}
+
+#[test]
+fn compression_jobs_can_run_on_another_thread() {
+    let mut rng = Rng::new(0x7EAD);
+    let cfg = HistoryConfig {
+        budget_bytes: 256 * 1024 * 1024,
+        block_bytes: 4096,
+        keep_raw: 1,
+        max_pending: usize::MAX,
+        cache_blocks: 2,
+        spare_blocks: 2,
+        ..HistoryConfig::default()
+    };
+    let mut t = Terminal::new(80, 10, cfg);
+    feed_mixed(&mut t, &mut rng, 3000);
+    let before = t.debug_dump();
+    let raw_blocks = t.history().memory().raw_blocks;
+
+    // 圧縮待ちのブロックを取り出し、別のスレッドで圧縮して、結果を戻す。
+    let mut handles = Vec::new();
+    while let Some(job) = t.history_mut().next_compress_job() {
+        handles.push(std::thread::spawn(move || job.run()));
+    }
+    assert_eq!(handles.len(), raw_blocks - 1);
+    // 取り出した後は、同じブロックを二重には渡さない。
+    assert!(t.history_mut().next_compress_job().is_none());
+    // 結果を、取り出した順と逆に戻す。戻す順が違っても、同じ結果になる。
+    for h in handles.into_iter().rev() {
+        let done = h.join().unwrap();
+        t.history_mut().install_compressed(done);
+    }
+    let m = t.history().memory();
+    assert_eq!(m.raw_blocks, 1);
+    assert_eq!(m.packed_blocks, raw_blocks - 1);
+    assert_eq!(t.debug_dump(), before);
+}
+
+#[test]
+fn late_result_for_a_discarded_block_is_ignored() {
+    let cfg = HistoryConfig {
+        budget_bytes: 64 * 1024,
+        block_bytes: 2048,
+        keep_raw: 0,
+        max_pending: usize::MAX,
+        cache_blocks: 1,
+        spare_blocks: 2,
+        ..HistoryConfig::default()
+    };
+    let mut t = Terminal::new(80, 5, cfg);
+    for i in 0..400 {
+        t.feed(format!("first batch {i:06}\r\n").as_bytes());
+    }
+    let job = t.history_mut().next_compress_job().expect("圧縮待ちがある");
+    // 結果を戻す前に、そのブロックが上限のために捨てられる。
+    for i in 0..20_000 {
+        t.feed(format!("second batch {i:06}\r\n").as_bytes());
+    }
+    assert!(t.history().stats().evicted_blocks > 0);
+    let before = t.debug_dump();
+    let memory = t.history().total_bytes();
+    t.history_mut().install_compressed(job.run());
+    assert_eq!(t.debug_dump(), before);
+    assert_eq!(t.history().total_bytes(), memory);
+    // 圧縮の受け渡しは、その後も続けられる。
+    let n = t.history_mut().compress_pending(0);
+    assert!(n > 0);
+    assert_eq!(t.debug_dump(), before);
+}
+
+#[test]
+fn eviction_keeps_allocated_bytes_within_the_budget() {
+    for (budget, block_bytes, max_pending) in [
+        (256 * 1024usize, 8 * 1024usize, 0usize),
+        (1024 * 1024, 64 * 1024, 0),
+        (1024 * 1024, 64 * 1024, usize::MAX),
+        (300 * 1024, 16 * 1024, 3),
+    ] {
+        let cfg = HistoryConfig {
+            budget_bytes: budget,
+            block_bytes,
+            keep_raw: 2,
+            max_pending,
+            cache_blocks: 2,
+            spare_blocks: 2,
+            ..HistoryConfig::default()
+        };
+        let mut t = Terminal::new(100, 30, cfg);
+        let mut out = ViewRows::new();
+        let mut written = 0u64;
+        let mut peak = 0usize;
+        for step in 0..3000 {
+            // 1 回に数十行ずつ足す。行の中身には、通し番号を入れておく。
+            let mut chunk = String::new();
+            for _ in 0..40 {
+                chunk.push_str(&format!(
+                    "entry {written:08} padding to make the line longer\r\n"
+                ));
+                written += 1;
+            }
+            t.feed(chunk.as_bytes());
+            let total = t.history().total_bytes();
+            peak = peak.max(total);
+            assert!(total <= budget, "step={step} total={total} budget={budget}");
+
+            if step % 100 == 50 {
+                // 古い所を表示して、圧縮済みのブロックを展開させる。展開したぶんも上限に数える。
+                let first = t.history().first_id();
+                out.clear();
+                t.history_mut().rows_forward(
+                    ViewPos {
+                        line: first,
+                        row: 0,
+                    },
+                    100,
+                    30,
+                    &mut out,
+                );
+                assert_eq!(out.rows.len(), 30);
+                assert!(t.history().total_bytes() <= budget, "step={step}");
+            }
+        }
+        let h = t.history();
+        assert!(h.stats().evicted_blocks > 0);
+        assert!(peak > budget / 2, "上限の近くまで使っている: peak={peak}");
+        // 古い行は捨てられたが、残った行の番号は詰め直されていない。
+        let first = h.first_id();
+        let next = h.next_id();
+        assert!(first > 0);
+        assert_eq!(next, written - 29);
+        assert_eq!(h.stats().evicted_lines, first);
+        for id in [first, first + 1, (first + next) / 2, next - 1] {
+            assert_eq!(
+                t.history_mut().line_text(id).unwrap(),
+                format!("entry {id:08} padding to make the line longer")
+            );
+        }
+        assert!(t.history_mut().line_text(first - 1).is_none());
+        // 捨てられた行を指す位置は、残っている最も古い行へ寄せられる。
+        out.clear();
+        t.history_mut()
+            .rows_forward(ViewPos { line: 0, row: 0 }, 100, 1, &mut out);
+        assert_eq!(out.rows[0].line, t.history().first_id());
+    }
+}
+
+#[test]
+fn disabled_history_keeps_nothing() {
+    let mut t = Terminal::new(80, 10, HistoryConfig::disabled());
+    for i in 0..1000 {
+        t.feed(format!("line {i}\r\n").as_bytes());
+    }
+    assert_eq!(t.history().line_count(), 0);
+    assert_eq!(t.history().memory().packed + t.history().memory().raw, 0);
+    assert_eq!(t.row_text(8), "line 999");
+    let mut out = ViewRows::new();
+    let end = t.history().end_pos();
+    t.history_mut().rows_backward(end, 80, 10, &mut out);
+    assert!(out.rows.is_empty());
+}
+
+#[test]
+fn clearing_history_frees_memory_and_keeps_numbering() {
+    let mut t = Terminal::new(80, 10, HistoryConfig::with_budget(4 * 1024 * 1024));
+    for i in 0..50_000 {
+        t.feed(format!("line {i}\r\n").as_bytes());
+    }
+    let next = t.history().next_id();
+    assert!(t.history().total_bytes() > 100 * 1024);
+    t.feed(b"\x1b[3J"); // 履歴の消去
+    assert_eq!(t.history().line_count(), 0);
+    assert!(
+        t.history().total_bytes() < 16 * 1024,
+        "{}",
+        t.history().total_bytes()
+    );
+    // 消去の後も、番号は続きから振られる。
+    assert_eq!(t.history().first_id(), next);
+    t.feed(b"after\r\n");
+    assert_eq!(t.history_mut().line_text(next).unwrap(), "line 49991");
+}

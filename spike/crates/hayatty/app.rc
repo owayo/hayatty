@@ -1,0 +1,11 @@
+#include <winres.h>
+
+1 RT_MANIFEST "app.manifest"
+1 ICON "../../../assets/icons/app.ico"
+2 ICON "../../../assets/icons/octicons/repo.ico"
+3 ICON "../../../assets/icons/octicons/git-branch.ico"
+4 ICON "../../../assets/icons/octicons/repo-light.ico"
+5 ICON "../../../assets/icons/octicons/git-branch-light.ico"
+6 ICON "../../../assets/icons/titlebar.ico"
+7 ICON "../../../assets/icons/mcp.ico"
+8 ICON "../../../assets/icons/mcp-light.ico"

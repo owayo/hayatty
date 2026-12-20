@@ -1,0 +1,491 @@
+//! Window size in terminal cells. The picker and its presets live only while open.
+use super::{Action, App, BOTTOM, OverlayKey, PAD, TOP, Target};
+use crate::{
+    paint::{Canvas, Font},
+    preferences,
+};
+
+const WIDTH: i32 = 452;
+const HEIGHT: i32 = 282;
+const PAGE: usize = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Control {
+    Field(usize),
+    Preset(usize),
+    Prev,
+    Next,
+    Add,
+    Update,
+    Remove,
+    Cancel,
+    Apply,
+    Panel,
+}
+
+pub struct Picker {
+    fields: [String; 2],
+    focus: usize,
+    replace: bool,
+    sizes: Vec<(i32, i32)>,
+    first: usize,
+    selected: Option<usize>,
+    message: Option<&'static str>,
+}
+
+impl Picker {
+    fn new((cols, rows): (usize, usize), sizes: Option<Vec<(i32, i32)>>) -> Self {
+        Self {
+            fields: [cols.to_string(), rows.to_string()],
+            focus: 0,
+            replace: true,
+            message: sizes.is_none().then_some("設定を確認してください"),
+            sizes: sizes.unwrap_or_default(),
+            selected: None,
+            first: 0,
+        }
+    }
+
+    fn focus(&mut self, field: usize) {
+        self.focus = field;
+        self.replace = true;
+        self.message = None;
+    }
+
+    pub(super) fn input(&mut self, bytes: &[u8]) {
+        let value = &mut self.fields[self.focus];
+        if matches!(bytes, b"\x08" | b"\x7f") {
+            if self.replace {
+                value.clear();
+            } else {
+                value.pop();
+            }
+        } else if !bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit) {
+            let limit = [4, 3][self.focus];
+            if bytes.len() + if self.replace { 0 } else { value.len() } > limit {
+                return;
+            }
+            if self.replace {
+                value.clear();
+            }
+            value.push_str(std::str::from_utf8(bytes).unwrap());
+        } else {
+            return;
+        }
+        self.replace = false;
+        self.message = None;
+    }
+
+    fn values(&self) -> Result<(i32, i32), &'static str> {
+        match (self.fields[0].parse(), self.fields[1].parse()) {
+            (Ok(cols @ 8..=1000), Ok(rows @ 2..=500)) => Ok((cols, rows)),
+            (Ok(8..=1000), _) => Err("行数は 2〜500 です"),
+            _ => Err("列数は 8〜1000 です"),
+        }
+    }
+
+    fn change(
+        &mut self,
+        control: Control,
+        save: impl FnOnce(&[(i32, i32)], &[(i32, i32)]) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let mut sizes = self.sizes.clone();
+        let selected = if control == Control::Remove {
+            sizes.remove(self.selected.ok_or("サイズを選んでください")?);
+            None
+        } else {
+            let size = self.values()?;
+            if sizes.contains(&size) {
+                return Err("すでに登録されています");
+            }
+            if control == Control::Add {
+                if sizes.len() >= preferences::SIZE_LIMIT {
+                    return Err("登録は 100 件までです");
+                }
+                sizes.push(size);
+                Some(sizes.len() - 1)
+            } else {
+                let index = self.selected.ok_or("サイズを選んでください")?;
+                sizes[index] = size;
+                Some(index)
+            }
+        };
+        save(&self.sizes, &sizes)?;
+        self.sizes = sizes;
+        self.selected = selected;
+        self.first =
+            selected.unwrap_or(self.first.min(self.sizes.len().saturating_sub(1))) / PAGE * PAGE;
+        Ok(())
+    }
+
+    fn origin(app: &App) -> (i32, i32) {
+        let right = app
+            .grid_button
+            .get()
+            .map_or(app.width - PAD, |(_, end)| end);
+        ((right - WIDTH).max(8), app.height - BOTTOM - HEIGHT - 5)
+    }
+
+    // The same rectangles drive both painting and pointer hit testing.
+    fn controls(&self) -> impl Iterator<Item = (Control, i32, i32, i32)> {
+        use Control::*;
+        [
+            (Prev, 110, 46, 32),
+            (Next, 146, 46, 32),
+            (Field(0), 208, 79, 100),
+            (Field(1), 332, 79, 100),
+            (Add, 208, 133, 70),
+            (Update, 285, 133, 70),
+            (Remove, 362, 133, 70),
+            (Cancel, 208, 230, 116),
+            (Apply, 332, 230, 100),
+        ]
+        .into_iter()
+        .chain(
+            (self.first..self.sizes.len())
+                .take(PAGE)
+                .enumerate()
+                .map(|(row, i)| (Preset(i), 16, 84 + 37 * row as i32, 162)),
+        )
+    }
+
+    fn enabled(&self, control: Control) -> bool {
+        match control {
+            Control::Prev => self.first > 0,
+            Control::Next => self.first + PAGE < self.sizes.len(),
+            Control::Update | Control::Remove => self.selected.is_some(),
+            _ => true,
+        }
+    }
+
+    pub(super) fn hit(&self, app: &App, x: i32, y: i32) -> Target {
+        let (left, top) = Self::origin(app);
+        let (x, y) = (x - left, y - top);
+        for (control, dx, dy, w) in self.controls() {
+            if (dx..dx + w).contains(&x) && (dy..dy + 33).contains(&y) && self.enabled(control) {
+                return Target::Grid(control);
+            }
+        }
+        if (0..WIDTH).contains(&x) && (0..HEIGHT).contains(&y) {
+            Target::Grid(Control::Panel)
+        } else {
+            Target::None
+        }
+    }
+
+    pub(crate) fn draw(&self, app: &App, c: &mut impl Canvas) {
+        use Control::*;
+        let (x, y) = Self::origin(app);
+        let ui = app.colors();
+        c.rect(x - 1, y - 1, WIDTH + 2, HEIGHT + 2, 11, ui.border);
+        c.rect(x, y, WIDTH, HEIGHT, 10, ui.panel);
+        c.text(x + 18, y + 10, Font::Strong, ui.fg, "ウィンドウサイズ");
+        c.text(x + 18, y + 54, Font::Small, ui.muted, "サイズ一覧");
+        c.rect(x + 192, y + 50, 1, 214, 0, ui.line);
+        c.text(x + 208, y + 54, Font::Small, ui.muted, "列数");
+        c.text(x + 332, y + 54, Font::Small, ui.muted, "行数");
+        c.text(
+            x + 314,
+            y + 79 + (29 - app.font.size) / 2,
+            Font::Status,
+            ui.muted,
+            "×",
+        );
+        if self.sizes.is_empty() {
+            c.text(x + 19, y + 96, Font::Small, ui.muted, "登録なし");
+        }
+        if let Some(message) = self.message {
+            c.text(x + 208, y + 185, Font::Small, ui.warning, message);
+        }
+        for (control, dx, dy, w) in self.controls() {
+            let (left, top) = (x + dx, y + dy);
+            let enabled = self.enabled(control);
+            let hover = app.hover == Target::Grid(control);
+            let focused = control == Field(self.focus);
+            let selected = matches!(control, Preset(i) if self.selected == Some(i));
+            let field = matches!(control, Field(_));
+            let mut ink = if !enabled {
+                ui.muted
+            } else if control == Remove {
+                ui.negative
+            } else {
+                ui.fg
+            };
+            let fill = if control == Apply {
+                ink = ui.base;
+                if hover { ui.fg } else { ui.accent }
+            } else if selected || (focused && self.replace) {
+                ink = ui.accent;
+                ui.active
+            } else if hover {
+                ui.hover
+            } else if field {
+                ui.base
+            } else if enabled {
+                ui.bar
+            } else {
+                ui.panel
+            };
+            if field || selected {
+                c.rect(
+                    left - 1,
+                    top - 1,
+                    w + 2,
+                    35,
+                    6,
+                    if focused || selected {
+                        ui.accent
+                    } else {
+                        ui.border
+                    },
+                );
+            }
+            c.rect(left, top, w, 33, 5, fill);
+            let size;
+            let text = match control {
+                Field(i) => self.fields[i].as_str(),
+                Preset(i) => {
+                    let (cols, rows) = self.sizes[i];
+                    size = format!("{cols} × {rows}");
+                    size.as_str()
+                }
+                Prev => "‹",
+                Next => "›",
+                Add => "追加",
+                Update => "更新",
+                Remove => "削除",
+                Cancel => "キャンセル",
+                Apply => "適用",
+                Panel => continue,
+            };
+            let font = if field || matches!(control, Preset(_)) {
+                Font::Status
+            } else {
+                Font::Body
+            };
+            let width = c.text_width(font, text);
+            let tx = left + (w - width) / 2;
+            c.text(tx, top + (29 - app.font.size) / 2, font, ink, text);
+            if focused && !self.replace {
+                c.rect(tx + width + 1, top + 7, 1, 19, 0, ui.accent);
+            }
+        }
+    }
+}
+
+impl App {
+    pub(super) fn open_grid_picker(&mut self) {
+        self.stop_mouse();
+        self.marked.clear();
+        self.grid_picker = Some(Box::new(Picker::new(
+            self.size(),
+            preferences::load_sizes(),
+        )));
+    }
+
+    pub(super) fn grid_click(&mut self, control: Control) -> Action {
+        use Control::*;
+        let Some(picker) = &mut self.grid_picker else {
+            return Action::None;
+        };
+        match control {
+            Field(i) => picker.focus(i),
+            Preset(i) => {
+                let (cols, rows) = picker.sizes[i];
+                picker.selected = Some(i);
+                picker.fields = [cols.to_string(), rows.to_string()];
+                picker.focus(0);
+            }
+            Prev | Next => {
+                picker.first = if control == Prev {
+                    picker.first - PAGE
+                } else {
+                    picker.first + PAGE
+                };
+                picker.selected = None;
+                picker.message = None;
+            }
+            Add | Update | Remove => {
+                picker.message = Some(match picker.change(control, preferences::save_sizes) {
+                    Ok(()) if control == Remove => "一覧から削除しました",
+                    Ok(()) => "一覧に保存しました",
+                    Err(message) => message,
+                });
+            }
+            Apply => match picker.values() {
+                Ok((cols, rows)) => return Action::Resize(cols, rows),
+                Err(message) => picker.message = Some(message),
+            },
+            Cancel => {
+                self.escape();
+            }
+            Panel => {}
+        }
+        Action::None
+    }
+
+    pub(super) fn grid_key(&mut self, key: OverlayKey, repeat: bool) -> Action {
+        let picker = self.grid_picker.as_mut().unwrap();
+        match key {
+            OverlayKey::Tab { .. } => picker.focus(1 - picker.focus),
+            OverlayKey::Activate if !repeat => return self.grid_click(Control::Apply),
+            OverlayKey::Scroll(n) => {
+                let i = picker.focus;
+                let value = picker.fields[i].parse::<i32>().unwrap_or_default();
+                picker.fields[i] = (value + n).clamp(1, [1000, 500][i]).to_string();
+                picker.focus(i);
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    // Invert grid_for, allowing a partial last cell at the native minimum size.
+    pub fn grid_window_size(
+        &self,
+        cols: i32,
+        rows: i32,
+        minimum: (i32, i32),
+        maximum: (i32, i32),
+    ) -> Result<(i32, i32), &'static str> {
+        let width = (self.left() + 2 * PAD + cols * self.font.cell_width()).max(minimum.0);
+        let height = (TOP + BOTTOM + rows * self.font.line_height()).max(minimum.1);
+        if self.grid_for(width, height) != (cols as usize, rows as usize) {
+            return Err("最小サイズを下回ります");
+        }
+        if width > maximum.0 || height > maximum.1 {
+            return Err("画面に収まりません");
+        }
+        Ok((width, height))
+    }
+
+    pub fn grid_resized(&mut self, result: Result<(), &'static str>) {
+        if let Some(picker) = &mut self.grid_picker {
+            if let Err(message) = result {
+                picker.message = Some(message);
+            } else {
+                self.escape();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::tests::app,
+        paint::{self, UiIcon},
+        shell::{Input, Shell},
+    };
+    use std::sync::mpsc;
+
+    #[test]
+    fn grid_dimensions_round_trip_for_each_sidebar_and_font_size() {
+        let mut a = app();
+        a.font = preferences::Fonts::defaults();
+        for sidebar in [false, true] {
+            a.sidebar = sidebar;
+            for size in [10, 13, 24] {
+                a.font.terminal_size = size;
+                let (w, h) = a.grid_window_size(100, 30, (0, 0), (4000, 3000)).unwrap();
+                assert_eq!(a.grid_for(w, h), (100, 30));
+                assert!(
+                    a.grid_window_size(100, 30, (w + 1, h + 1), (4000, 3000))
+                        .is_ok()
+                );
+                assert!(
+                    a.grid_window_size(100, 30, (w + a.font.cell_width(), h), (4000, 3000))
+                        .is_err()
+                );
+                assert!(a.grid_window_size(100, 30, (0, 0), (w, h - 1)).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn saved_sizes_follow_edits_only_after_successful_writes() {
+        use Control::*;
+        let mut picker = Picker::new((88, 28), Some((80..85).map(|cols| (cols, 24)).collect()));
+        let mut stored = picker.sizes.clone();
+        let mut save = |old: &[(i32, i32)], new: &[(i32, i32)]| {
+            assert_eq!(old, stored);
+            stored = new.to_vec();
+            Ok(())
+        };
+        picker.change(Add, &mut save).unwrap();
+        assert_eq!(picker.first, PAGE);
+        assert_eq!(picker.selected, Some(PAGE));
+        assert!(picker.change(Add, &mut save).is_err());
+        picker.input(b"92");
+        picker.change(Update, &mut save).unwrap();
+        assert_eq!(picker.sizes[PAGE], (92, 28));
+        assert!(picker.change(Remove, |_, _| Err("failed")).is_err());
+        assert_eq!(picker.sizes[PAGE], (92, 28));
+        picker.change(Remove, &mut save).unwrap();
+        assert_eq!(picker.sizes, stored);
+        assert_eq!(picker.first, 0);
+        assert_eq!(picker.selected, None);
+    }
+
+    #[derive(Default)]
+    struct Bar(Option<(i32, i32)>);
+    impl Canvas for Bar {
+        fn rect(&mut self, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32) {}
+        fn ui_icon(&mut self, _: i32, _: i32, _: UiIcon, _: bool) {}
+        fn text_width(&self, _: Font, text: &str) -> i32 {
+            text.chars().count() as i32 * 9
+        }
+        fn text(&mut self, x: i32, y: i32, _: Font, _: u32, text: &str) {
+            if text.contains(" × ") && y >= 600 - BOTTOM {
+                self.0 = Some((x, y));
+            }
+        }
+    }
+
+    #[test]
+    fn clicking_the_drawn_size_keeps_edits_out_of_the_shell() {
+        let mut a = app();
+        a.font = preferences::Fonts::defaults();
+        let (input, keys) = mpsc::channel();
+        let (_, output) = mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        let mut bar = Bar::default();
+        paint::draw(&a, &mut bar);
+        let (x, y) = bar.0.unwrap();
+        assert_eq!(a.hit(x, y), Target::GridSize);
+        a.click(x, y);
+        let picker = a.grid_picker.as_ref().unwrap();
+        let (cols, rows) = a.size();
+        assert_eq!(picker.values(), Ok((cols as i32, rows as i32)));
+        a.write(b"0");
+        assert_eq!(a.overlay_key(OverlayKey::Activate, false), Action::None);
+        a.write(b"\x08");
+        a.paste("96");
+        a.overlay_key(OverlayKey::Tab { reverse: false }, false);
+        a.write(b"31");
+        a.paste("123\r");
+        assert_eq!(
+            a.overlay_key(OverlayKey::Activate, false),
+            Action::Resize(96, 31)
+        );
+        assert!(keys.try_recv().is_err());
+        a.grid_resized(Err("test"));
+        assert!(a.grid_picker.is_some());
+        assert!(a.escape());
+        assert_eq!(a.size(), (cols, rows));
+        a.click(x, y);
+        a.grid_picker = Some(Box::new(Picker::new(a.size(), Some(vec![(80, 24)]))));
+        let (left, top) = Picker::origin(&a);
+        a.click(left + 32, top + 90);
+        assert_eq!(a.click(left + 352, top + 245), Action::Resize(80, 24));
+        let (w, h) = a.grid_window_size(80, 24, (0, 0), (4000, 3000)).unwrap();
+        a.resize(w, h);
+        a.grid_resized(Ok(()));
+        assert!(a.grid_picker.is_none());
+        assert_eq!(a.size(), (80, 24));
+        assert!(matches!(keys.try_recv(), Ok(Input::Resize(80, 24))));
+        assert!(keys.try_recv().is_err());
+        assert!(a.grid_button.get().is_none());
+    }
+}

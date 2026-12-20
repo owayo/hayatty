@@ -1,0 +1,950 @@
+use std::{
+    cell::Cell,
+    io,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender, SyncSender},
+    },
+};
+
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+// Closing a tab never joins its worker on the UI thread. On final exit,
+// include workers whose tabs have already disappeared from the layout.
+struct Worker;
+static ACTIVE: Mutex<usize> = Mutex::new(0);
+static FINISHED: std::sync::Condvar = std::sync::Condvar::new();
+
+impl Worker {
+    fn start() -> Self {
+        *ACTIVE.lock().unwrap() += 1;
+        Self
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let mut n = ACTIVE.lock().unwrap();
+        *n -= 1;
+        if *n == 0 {
+            FINISHED.notify_all();
+        }
+    }
+}
+
+pub fn wait_for_shutdown() {
+    let _result = FINISHED
+        .wait_timeout_while(
+            ACTIVE.lock().unwrap(),
+            std::time::Duration::from_secs(2),
+            |n| *n != 0,
+        )
+        .unwrap();
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests;
+#[cfg(target_os = "macos")]
+mod pty;
+#[cfg(target_os = "macos")]
+use pty::InputEvent;
+
+// 1 キーの入力やエコーはキューの要素に直接収める。
+// 貼り付けや端末の応答で既に確保した Vec はそのまま渡す。
+const INLINE: usize = 15;
+pub enum PtyBytes {
+    Inline { len: u8, bytes: [u8; INLINE] },
+    Owned(Vec<u8>),
+}
+impl PtyBytes {
+    pub fn copy(data: &[u8]) -> Self {
+        if data.len() > INLINE {
+            return Self::Owned(data.to_vec());
+        }
+        let mut bytes = [0; INLINE];
+        bytes[..data.len()].copy_from_slice(data);
+        Self::Inline {
+            len: data.len() as u8,
+            bytes,
+        }
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => &bytes[..*len as usize],
+            Self::Owned(data) => data,
+        }
+    }
+}
+
+// キューの末尾がポインタの移動なら、未処理の位置を最新のセルで置き換える。
+// 書き込みスレッドは値を取り出してロックを離した後にだけ PTY を呼ぶ。
+#[derive(Clone, Default)]
+pub struct Motion(Arc<Mutex<Option<PtyBytes>>>);
+
+impl Motion {
+    pub fn take(&self) -> Option<PtyBytes> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn replace(&self, bytes: PtyBytes) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(bytes)
+            .is_some()
+    }
+}
+
+pub enum Input {
+    Write(PtyBytes),
+    Motion(Motion),
+    Resize(u16, u16),
+    #[cfg(windows)]
+    Close,
+}
+
+// PTY への書き込み中にたまったリサイズだけをまとめる。次の操作が来るのは待たず、
+// キーやマウスなどを先に取り出したら、現在のサイズを適用した直後にその操作を渡す。
+fn latest_queued_size(
+    mut size: (u16, u16),
+    commands: &Receiver<Input>,
+    deferred: &mut Option<Input>,
+) -> (u16, u16) {
+    debug_assert!(deferred.is_none());
+    for command in commands.try_iter() {
+        match command {
+            Input::Resize(cols, rows) => size = (cols, rows),
+            other => {
+                *deferred = Some(other);
+                break;
+            }
+        }
+    }
+    size
+}
+
+pub enum Output {
+    Data(PtyBytes),
+    End(String),
+}
+impl Output {
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self::Data(PtyBytes::copy(bytes))
+    }
+}
+
+#[test]
+fn small_packets_fit_the_existing_queues_and_preserve_arbitrary_bytes() {
+    assert!(size_of::<Input>() <= 24);
+    assert!(size_of::<Output>() <= 32);
+    let data: Vec<u8> = (0..=255).rev().collect();
+    for n in 0..=data.len() {
+        let bytes = PtyBytes::copy(&data[..n]);
+        assert_eq!(bytes.as_slice(), &data[..n]);
+        assert_eq!(matches!(bytes, PtyBytes::Inline { .. }), n <= 15);
+    }
+}
+
+#[test]
+fn queued_sizes_do_not_cross_a_key_or_pointer_event() {
+    let (tx, rx) = mpsc::channel();
+    let mut deferred = None;
+    // 次の入力がまだなければ、最初のサイズをすぐに返す。
+    assert_eq!(latest_queued_size((80, 24), &rx, &mut deferred), (80, 24));
+    assert!(deferred.is_none());
+    for col in 81..=120 {
+        tx.send(Input::Resize(col, 25)).unwrap();
+    }
+    tx.send(Input::Write(PtyBytes::copy(b"x"))).unwrap();
+    tx.send(Input::Resize(90, 40)).unwrap();
+    let motion = Motion::default();
+    motion.replace(PtyBytes::copy(b"move"));
+    tx.send(Input::Motion(motion)).unwrap();
+    tx.send(Input::Resize(110, 48)).unwrap();
+    tx.send(Input::Resize(101, 42)).unwrap();
+    drop(tx);
+    assert_eq!(latest_queued_size((80, 25), &rx, &mut deferred), (120, 25));
+    let Some(Input::Write(key)) = deferred.take() else {
+        panic!()
+    };
+    assert_eq!(key.as_slice(), b"x");
+    let Input::Resize(w, h) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(latest_queued_size((w, h), &rx, &mut deferred), (90, 40));
+    let Some(Input::Motion(m)) = deferred.take() else {
+        panic!()
+    };
+    assert_eq!(m.take().unwrap().as_slice(), b"move");
+    let Input::Resize(w, h) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(latest_queued_size((w, h), &rx, &mut deferred), (101, 42));
+    assert!(deferred.is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn the_last_size_precedes_the_close_request() {
+    let (tx, rx) = mpsc::channel();
+    tx.send(Input::Resize(110, 41)).unwrap();
+    tx.send(Input::Close).unwrap();
+    let mut deferred = None;
+    assert_eq!(latest_queued_size((100, 40), &rx, &mut deferred), (110, 41));
+    assert!(matches!(deferred, Some(Input::Close)));
+}
+
+#[test]
+fn pending_motion_reuses_storage_without_reordering_other_input() {
+    let (tx, rx) = mpsc::channel();
+    let (_, output) = mpsc::channel();
+    let shell = Shell::mock(tx, output);
+    let send = |b| shell.send_motion(PtyBytes::copy(&[b]));
+    send(1).unwrap();
+    let Input::Motion(first) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    // The writer has dequeued the entry but has not taken the coordinates.
+    send(2).unwrap();
+    assert_eq!(first.take().unwrap().as_slice(), &[2]);
+    assert!(rx.try_recv().is_err());
+    // A new move arriving during write_all needs another notification.
+    send(3).unwrap();
+    shell.send(Input::Resize(80, 25)).unwrap();
+    send(4).unwrap();
+    let Input::Motion(second) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert!(Arc::ptr_eq(&first.0, &second.0));
+    assert_eq!(second.take().unwrap().as_slice(), &[3]);
+    assert!(matches!(rx.try_recv(), Ok(Input::Resize(80, 25))));
+    let Input::Motion(third) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert!(!Arc::ptr_eq(&second.0, &third.0));
+    assert_eq!(third.take().unwrap().as_slice(), &[4]);
+    drop(rx);
+    assert_eq!(send(5).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    assert!(shell.motion.take().is_none());
+}
+
+#[derive(Clone)]
+pub struct Launch {
+    pub name: String,
+    pub explicit: bool,
+    pub dir: PathBuf,
+    command: PathBuf,
+    #[cfg(windows)]
+    batch: Option<PathBuf>,
+}
+
+impl Launch {
+    #[cfg(windows)]
+    pub fn is_batch(&self) -> bool {
+        self.batch.is_some()
+    }
+    pub fn directory(path: PathBuf) -> io::Result<Self> {
+        let dir = std::path::absolute(path)?;
+        if !dir.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "指定したフォルダを開けません。",
+            ));
+        }
+        Ok(Self {
+            dir,
+            explicit: true,
+            ..Self::shell()
+        })
+    }
+    pub fn shell() -> Self {
+        #[cfg(windows)]
+        let command = {
+            let pwsh = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default())
+                .join(r"PowerShell\7\pwsh.exe");
+            if pwsh.is_file() {
+                pwsh
+            } else {
+                PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default())
+                    .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+            }
+        };
+        #[cfg(target_os = "macos")]
+        let command = std::env::var_os("SHELL")
+            .map(PathBuf::from)
+            .filter(|s| s.is_absolute() && s.is_file())
+            .unwrap_or_else(|| "/bin/zsh".into());
+        let mut dir = std::env::current_dir().unwrap_or_default();
+        if let Some(home) = std::env::home_dir()
+            && (dir.parent().is_none()
+                || Some(dir.as_path())
+                    == std::env::current_exe()
+                        .ok()
+                        .as_deref()
+                        .and_then(|e| e.parent()))
+        {
+            dir = home;
+        }
+        #[cfg(windows)]
+        let name = "PowerShell".to_owned();
+        #[cfg(target_os = "macos")]
+        let name = command
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        Self {
+            name,
+            explicit: false,
+            command,
+            dir,
+            #[cfg(windows)]
+            batch: None,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn batch(path: PathBuf) -> io::Result<Self> {
+        if !path.is_file()
+            || !path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd")
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Specify an existing .bat or .cmd file.",
+            ));
+        }
+        let path = std::path::absolute(path)?;
+        Ok(Self {
+            name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            explicit: true,
+            dir: path.parent().unwrap().into(),
+            command: PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default())
+                .join(r"System32\cmd.exe"),
+            batch: Some(path),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Sink {
+    output: SyncSender<Output>,
+    wake: Wake,
+}
+impl Sink {
+    fn send(&self, event: Output) -> bool {
+        if self.output.send(event).is_err() {
+            return false;
+        }
+        (self.wake)();
+        true
+    }
+}
+
+pub struct Shell {
+    input: Sender<Input>,
+    motion: Cell<Option<Motion>>,
+    ready: Option<InputEvent>,
+    pub output: Receiver<Output>,
+}
+impl Shell {
+    #[cfg(test)]
+    pub fn mock(input: Sender<Input>, output: Receiver<Output>) -> Self {
+        Self {
+            input,
+            motion: Cell::new(None),
+            output,
+            ready: None,
+        }
+    }
+
+    pub fn send(&self, command: Input) -> io::Result<()> {
+        // キー、ボタン、リサイズ、端末の応答をまたいで前の位置を上書きしない。
+        self.motion.take();
+        self.enqueue(command)
+    }
+
+    pub fn send_motion(&self, bytes: PtyBytes) -> io::Result<()> {
+        let motion = self.motion.take().unwrap_or_default();
+        if !motion.replace(bytes) {
+            self.enqueue(Input::Motion(motion.clone()))?;
+        }
+        self.motion.set(Some(motion));
+        Ok(())
+    }
+
+    pub fn discard_motion(&self) {
+        if let Some(motion) = self.motion.take() {
+            motion.take();
+        }
+    }
+
+    fn enqueue(&self, command: Input) -> io::Result<()> {
+        self.input
+            .send(command)
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        if let Some(ready) = &self.ready {
+            ready.signal()?;
+        }
+        Ok(())
+    }
+
+    pub fn open(launch: Launch, cols: u16, rows: u16, wake: Wake) -> Self {
+        let (input, commands) = mpsc::channel();
+        let (tx, output) = mpsc::sync_channel(32);
+        let sink = Sink { output: tx, wake };
+        let event = InputEvent::new();
+        let ready = event.as_ref().ok().cloned();
+        let worker = Worker::start();
+        std::thread::spawn(move || {
+            let _worker = worker;
+            #[cfg(windows)]
+            let result = event
+                .and_then(|event| run_conpty(launch, cols, rows, commands, sink.clone(), event));
+            #[cfg(target_os = "macos")]
+            let result =
+                event.and_then(|event| run_pty(launch, cols, rows, commands, sink.clone(), event));
+            if let Err(err) = result {
+                sink.send(Output::End(err.to_string()));
+            }
+        });
+        Self {
+            input,
+            motion: Cell::new(None),
+            output,
+            ready,
+        }
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        // タブを閉じたときも、子プロセスと入力を待っているスレッドを起こす。
+        #[cfg(target_os = "macos")]
+        if let Some(ready) = &self.ready {
+            ready.close();
+        }
+        #[cfg(windows)]
+        if self.ready.is_some() {
+            let _ = self.send(Input::Close);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct InputEvent(Arc<hayatty_pty::OwnedHandle>);
+
+#[cfg(windows)]
+impl InputEvent {
+    fn new() -> io::Result<Self> {
+        use std::ptr::null;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        // SAFETY: 名前なしで継承しない自動リセットイベント。所有権を一度だけ移す。
+        let event =
+            unsafe { hayatty_pty::OwnedHandle::from_raw(CreateEventW(null(), 0, 0, null())) };
+        Ok(Self(Arc::new(event.ok_or_else(io::Error::last_os_error)?)))
+    }
+
+    fn signal(&self) -> io::Result<()> {
+        use windows_sys::Win32::System::Threading::SetEvent;
+        // SAFETY: 呼び出し中は Arc がイベントを保持する。
+        if unsafe { SetEvent(self.0.as_raw()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn wait_for_input(&self, child: &hayatty_pty::OwnedHandle) -> io::Result<bool> {
+        use windows_sys::Win32::{
+            Foundation::{WAIT_FAILED, WAIT_OBJECT_0},
+            System::Threading::{INFINITE, WaitForMultipleObjects},
+        };
+        // 同時に通知されたら、終了した子プロセスに入力を書き込まないよう終了を優先する。
+        let handles = [child.as_raw(), self.0.as_raw()];
+        // SAFETY: 子プロセスとイベントを借用し、どちらも待ち終わるまで閉じない。
+        match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) } {
+            WAIT_OBJECT_0 => Ok(false),
+            n if n == WAIT_OBJECT_0 + 1 => Ok(true),
+            WAIT_FAILED => Err(io::Error::last_os_error()),
+            _ => Err(io::Error::other("Unexpected process wait result")),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl hayatty_pty::OutputSink for Sink {
+    fn data(&mut self, _: i64, bytes: &[u8]) {
+        self.send(Output::from_bytes(bytes));
+    }
+    fn end(self: Box<Self>, _: i64) {}
+}
+
+#[cfg(windows)]
+fn run_conpty(
+    launch: Launch,
+    cols: u16,
+    rows: u16,
+    commands: Receiver<Input>,
+    sink: Sink,
+    ready: InputEvent,
+) -> io::Result<()> {
+    use hayatty_pty::{Backend, EnvPlan, Session, SessionOptions, command_line};
+    use std::time::Duration;
+    let mut env = EnvPlan::product();
+    let exe = launch.command.to_string_lossy();
+    let command = if let Some(batch) = &launch.batch {
+        // cmd expands this variable once. Characters in the filename remain inside quotes.
+        env.set.push((
+            "HAYATTY_BATCH_PATH".into(),
+            batch.to_string_lossy().into_owned(),
+        ));
+        format!(r#""{exe}" /d /v:off /s /c ""%HAYATTY_BATCH_PATH%"""#)
+    } else {
+        command_line(&[
+            exe.as_ref(),
+            "-NoLogo",
+            "-NoExit",
+            "-Command",
+            include_str!("integration.ps1"),
+        ])
+    };
+    let mut options = SessionOptions::new(&Backend::Inbox, &command, &env);
+    options.cwd = Some(&launch.dir);
+    options.cols = cols;
+    options.rows = rows;
+    let session = Session::start_with_sink(&options, Some(Box::new(sink.clone())))?;
+    while ready.wait_for_input(session.child().handle())? {
+        // 自動リセットイベントでは複数の送信が一つの通知にまとまる。
+        let mut deferred = None;
+        while let Some(input) = deferred.take().or_else(|| commands.try_recv().ok()) {
+            match input {
+                Input::Write(bytes) => session.write(bytes.as_slice())?,
+                Input::Motion(motion) => {
+                    if let Some(bytes) = motion.take() {
+                        session.write(bytes.as_slice())?;
+                    }
+                }
+                Input::Resize(w, h) => {
+                    let (w, h) = latest_queued_size((w, h), &commands, &mut deferred);
+                    session.resize(w, h)?;
+                }
+                Input::Close => return Ok(()),
+            }
+        }
+    }
+    // Closing ConPTY drains the reader before publishing the exit code.
+    let result = session.finish(Duration::from_secs(1))?;
+    let status = result.read_error.unwrap_or_else(|| match result.exit_code {
+        Some(code) => format!("Exit {code}"),
+        None => "Exited".into(),
+    });
+    sink.send(Output::End(status));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn set_terminal_environment(cmd: &mut std::process::Command) {
+    // Windows と同様、起動元の色指定は新しい端末に持ち込まない。
+    // シェルの起動ファイルや個々のコマンドでは改めて指定できる。
+    cmd.env("TERM", "xterm-256color")
+        .env("TERM_PROGRAM", "hayatty")
+        .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
+        .env("COLORTERM", "truecolor")
+        .env_remove("NO_COLOR")
+        .env_remove("FORCE_COLOR");
+}
+
+#[cfg(target_os = "macos")]
+fn run_pty(
+    launch: Launch,
+    cols: u16,
+    rows: u16,
+    commands: Receiver<Input>,
+    sink: Sink,
+    ready: InputEvent,
+) -> io::Result<()> {
+    use std::{
+        fs::File,
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::process::CommandExt,
+        },
+        process::Command,
+    };
+    let size = |ws_col, ws_row| libc::winsize {
+        ws_col,
+        ws_row,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty initializes two distinct descriptors on success. Both become owned Files.
+    if unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size(cols, rows),
+        )
+    } == -1
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+    for fd in [&master, &slave] {
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let mut cmd = Command::new(&launch.command);
+    let _startup = if launch.command.file_name().is_some_and(|s| s == "zsh") {
+        Some(ZshStartup::prepare(&mut cmd)?)
+    } else {
+        None
+    };
+    set_terminal_environment(&mut cmd);
+    cmd.arg("-l")
+        .current_dir(&launch.dir)
+        .stdin(slave.try_clone()?)
+        .stdout(slave.try_clone()?)
+        .stderr(slave);
+    // SAFETY: fd 0 is the slave after the standard stream setup. No allocation in the child.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY.into(), 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn()?;
+    drop(cmd);
+    ready.serve(master, child, commands, &sink)?;
+    sink.send(Output::End("Exited".into()));
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn input_event_merges_writes_wakes_on_close_and_prefers_child_exit() {
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::WaitForSingleObject,
+        };
+
+        let ready = InputEvent::new().unwrap();
+        let (input, commands) = mpsc::channel();
+        let (_, output) = mpsc::channel();
+        let shell = Shell {
+            input,
+            motion: Cell::new(None),
+            output,
+            ready: Some(ready.clone()),
+        };
+        // SAFETY: ready がハンドルを所有している。テストでは通知を待たずに判定する。
+        let poll = || unsafe { WaitForSingleObject(ready.0.as_raw(), 0) };
+        assert_eq!(poll(), WAIT_TIMEOUT);
+        shell.send(Input::Resize(80, 25)).unwrap();
+        shell.send(Input::Write(PtyBytes::copy(b"x"))).unwrap();
+        assert_eq!(poll(), WAIT_OBJECT_0);
+        assert_eq!(poll(), WAIT_TIMEOUT);
+        assert!(matches!(commands.try_recv(), Ok(Input::Resize(80, 25))));
+        assert!(matches!(commands.try_recv(), Ok(Input::Write(_))));
+        drop(shell);
+        assert_eq!(poll(), WAIT_OBJECT_0);
+        assert!(matches!(commands.try_recv(), Ok(Input::Close)));
+
+        let exited = InputEvent::new().unwrap();
+        exited.signal().unwrap();
+        ready.signal().unwrap();
+        assert!(!ready.wait_for_input(&exited.0).unwrap());
+        assert!(ready.wait_for_input(&exited.0).unwrap());
+    }
+
+    #[test]
+    fn powershell_accepts_predictions_by_step_or_in_full() {
+        use hayatty_pty::{Backend, EnvPlan, Session, SessionOptions, command_line};
+        let exe = Launch::shell().command;
+        let script = concat!(
+            r#"
+            Import-Module PSReadLine
+            if (![Microsoft.PowerShell.PSConsoleReadLine].GetMethod('AcceptSuggestion')) {
+                [Console]::WriteLine('NO_PREDICTIONS')
+                exit
+            }
+            Set-PSReadLineOption -HistorySaveStyle SaveNothing -PredictionSource History
+            Set-PSReadLineKeyHandler -Chord Ctrl+p -ScriptBlock {
+                [Microsoft.PowerShell.PSConsoleReadLine]::RevertLine()
+                [Microsoft.PowerShell.PSConsoleReadLine]::ClearHistory()
+                [Microsoft.PowerShell.PSConsoleReadLine]::AddToHistory('echo hayatty42 C:\my\src\file "two words" end')
+                [Console]::WriteLine("READY[$((Get-PSReadLineOption).PredictionSource)]")
+            }
+            function prompt { 'test> ' }
+            Set-PSReadLineKeyHandler -Chord Ctrl+g -ScriptBlock {
+                $line = $null
+                $pos = 0
+                [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$line,[ref]$pos)
+                [Console]::WriteLine("BUF[$line]@$pos!")
+            }
+            "#,
+            include_str!("integration.ps1")
+        );
+        let command = command_line(&[
+            &exe.to_string_lossy(),
+            "-NoProfile",
+            "-NoLogo",
+            "-NoExit",
+            "-Command",
+            script,
+        ]);
+        let env = EnvPlan::product();
+        let mut options = SessionOptions::new(&Backend::Inbox, &command, &env);
+        options.cols = 140;
+        let (tx, rx) = mpsc::sync_channel(32);
+        let sink = Sink {
+            output: tx,
+            wake: Arc::new(|| {}),
+        };
+        let session = Session::start_with_sink(&options, Some(Box::new(sink))).unwrap();
+        let wait_for = |needle: &str| {
+            let mut raw = Vec::new();
+            while let Ok(Output::Data(bytes)) = rx.recv_timeout(Duration::from_secs(5)) {
+                raw.extend_from_slice(bytes.as_slice());
+                let text = String::from_utf8_lossy(&raw);
+                if text.contains("NO_PREDICTIONS") {
+                    return false;
+                }
+                if text.contains(needle) {
+                    return true;
+                }
+            }
+            panic!("missing {needle:?} in {:?}", String::from_utf8_lossy(&raw))
+        };
+        if !wait_for("133;B") {
+            return;
+        }
+        let reset = || {
+            session.write(b"\x10").unwrap();
+            assert!(wait_for("READY[History]"));
+        };
+        let check = |key: &[u8], line: &str, cursor: usize| {
+            session.write(key).unwrap();
+            session.write(b"\x07").unwrap();
+            assert!(wait_for(&format!("BUF[{line}]@{cursor}!")));
+        };
+        reset();
+        session.write(b"echo haya").unwrap();
+        assert!(wait_for("two words"));
+        check(b"\x1b[C", "echo hayatty42", 14);
+        check(b"\x1b[C", r"echo hayatty42 C:\", 18);
+        check(b"\x1b[C", r"echo hayatty42 C:\my\", 21);
+        check(b"\x1b[C", r"echo hayatty42 C:\my\src\", 25);
+        check(b"\x1b[C", r"echo hayatty42 C:\my\src\file", 29);
+        check(
+            b"\x1b[C",
+            r#"echo hayatty42 C:\my\src\file "two words""#,
+            41,
+        );
+        let full = r#"echo hayatty42 C:\my\src\file "two words" end"#;
+        check(b"\t", full, full.len());
+        check(b"\x1b[D\x1b[D\x1b[C", full, full.len() - 1);
+        check(b"\x1b[C", full, full.len());
+        check(b"\x1b[C", full, full.len());
+        reset();
+        session.write(b"echo haya").unwrap();
+        assert!(wait_for("two words"));
+        check(b"\t", full, full.len());
+        reset();
+        check(b"Get-ChildIte\t", "Get-ChildItem", 13);
+    }
+
+    #[test]
+    fn interactive_shell_marks_commands() {
+        let shell = Shell::open(Launch::shell(), 100, 26, Arc::new(|| {}));
+        let mut raw = Vec::new();
+        let mut sent = false;
+        while let Ok(Output::Data(bytes)) = shell.output.recv_timeout(Duration::from_secs(8)) {
+            raw.extend_from_slice(bytes.as_slice());
+            let text = String::from_utf8_lossy(&raw);
+            if !sent && (text.contains("133;B") || text.contains("> ")) {
+                shell
+                    .send(Input::Write(PtyBytes::copy(b"echo hello123\r")))
+                    .unwrap();
+                sent = true;
+            }
+            if sent && text.matches("133;B").count() > 1 {
+                break;
+            }
+        }
+        let out = String::from_utf8_lossy(&raw);
+        assert!(
+            out.contains("133;C") && out.contains("hello123") && out.contains("133;A;cwd-uri="),
+            "{out:?}"
+        );
+        let mut term = hayatty_vt::Terminal::new(100, 26, Default::default());
+        term.feed(&raw);
+        let block = term.commands().back().unwrap().clone();
+        assert_eq!(
+            term.extract_text(block.input, block.output).trim_end(),
+            "echo hello123"
+        );
+        assert_eq!(
+            term.extract_text(block.output, block.end.unwrap())
+                .trim_end(),
+            "hello123"
+        );
+    }
+
+    #[test]
+    fn explorer_starts_powershell_in_the_selected_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "Hayatty folder 日本語 & 100% {}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let launch = Launch::directory(dir.join(".")).unwrap();
+        assert_eq!(launch.dir, dir);
+        assert!(launch.batch.is_none());
+        assert!(Launch::directory(dir.join("missing")).is_err());
+        let shell = Shell::open(launch, 120, 26, Arc::new(|| {}));
+        let mut term = hayatty_vt::Terminal::new(120, 26, Default::default());
+        while let Ok(Output::Data(bytes)) = shell.output.recv_timeout(Duration::from_secs(10)) {
+            term.feed(bytes.as_slice());
+            if !term.shell_directory().0.is_empty() {
+                break;
+            }
+        }
+        let reported = PathBuf::from(term.shell_directory().0);
+        drop(shell);
+        assert_eq!(
+            std::fs::canonicalize(&reported)
+                .unwrap_or_else(|e| panic!("Reported {reported:?}: {e}")),
+            std::fs::canonicalize(&dir).unwrap()
+        );
+        // The process may still have the directory open until ConPTY drains.
+        for _ in 0..100 {
+            if std::fs::remove_dir(&dir).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn batch_runs_from_its_directory_and_reports_exit_code() {
+        let dir =
+            std::env::temp_dir().join(format!("Hayatty 日本語 & 100% {}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let script = dir.join("確認 & 100%.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\nchcp 65001 >nul\r\nif exist marker.txt echo batch-ok 日本語の確認\r\nexit /b 7\r\n",
+        )
+        .unwrap();
+        let marker = dir.join("marker.txt");
+        std::fs::write(&marker, "").unwrap();
+        assert!(Launch::batch(marker.clone()).is_err());
+        let shell = Shell::open(
+            Launch::batch(script.clone()).unwrap(),
+            80,
+            25,
+            Arc::new(|| {}),
+        );
+        let mut raw = Vec::new();
+        let result = loop {
+            match shell.output.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Output::Data(bytes) => raw.extend_from_slice(bytes.as_slice()),
+                Output::End(status) => break status,
+            }
+        };
+        drop(shell);
+        std::fs::remove_file(marker).unwrap();
+        std::fs::remove_file(script).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!(result, "Exit 7");
+        assert!(String::from_utf8_lossy(&raw).contains("batch-ok 日本語の確認"));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn zsh_steps_keep_quoted_paths_and_escaped_spaces_together() {
+    let check = concat!(
+        include_str!("integration.zsh"),
+        r#"
+        [[ $(bindkey '^I') == *' _hayatty_accept' &&
+           $(bindkey '^[[C') == *' _hayatty_accept' &&
+           $(bindkey '^[OC') == *' _hayatty_accept' ]] || exit 1
+        line='echo h'
+        for part in 'ello' ' /usr/' 'local/' 'bin' ' "my dir/' 'a b"' ' one\ two' ' end'; do
+            _hayatty_step 'echo hello /usr/local/bin "my dir/a b" one\ two end' "${#line}"
+            [[ $REPLY == "$part" ]] || { print -r -- "got $REPLY, expected $part"; exit 1; }
+            line+=$part
+        done
+        "#
+    );
+    let output = std::process::Command::new("/bin/zsh")
+        .args(["-fc", check])
+        .env("HAYATTY_ZDOTDIR", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+struct ZshStartup(PathBuf);
+#[cfg(target_os = "macos")]
+impl ZshStartup {
+    fn prepare(cmd: &mut std::process::Command) -> io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ID: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "hayatty-{}-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let startup = Self(dir);
+        for name in [".zshenv", ".zprofile"] {
+            std::fs::write(
+                startup.0.join(name),
+                format!(
+                    r#"if [[ -r "${{HAYATTY_ZDOTDIR:-$HOME}}/{name}" ]]; then source "${{HAYATTY_ZDOTDIR:-$HOME}}/{name}"; fi
+"#
+                ),
+            )?;
+        }
+        std::fs::write(startup.0.join(".zshrc"), include_str!("integration.zsh"))?;
+        cmd.env(
+            "HAYATTY_ZDOTDIR",
+            std::env::var_os("ZDOTDIR").unwrap_or_default(),
+        )
+        .env("ZDOTDIR", &startup.0);
+        Ok(startup)
+    }
+}
+#[cfg(target_os = "macos")]
+impl Drop for ZshStartup {
+    fn drop(&mut self) {
+        for name in [".zshenv", ".zprofile", ".zshrc"] {
+            let _ = std::fs::remove_file(self.0.join(name));
+        }
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}

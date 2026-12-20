@@ -1,0 +1,534 @@
+//! 端末への問い合わせに対する応答と、シーケンスの扱いの記録。
+//!
+//! 応答は、解釈した順にたまり、呼び出し側が取り出して PTY へ書く。入力をどこで分けて渡しても、
+//! 同じ応答になる。
+
+use hayatty_vt::{
+    HistoryConfig, Modes, OSC_MAX_BYTES, Outcome, REPLY_BUFFER_MAX, ReplyConfig, SeqKey, SeqKind,
+    Terminal,
+};
+
+fn term() -> Terminal {
+    Terminal::new(80, 24, HistoryConfig::disabled())
+}
+
+/// 入力を渡して、応答を文字列で受け取る。
+fn ask(t: &mut Terminal, input: &str) -> String {
+    t.feed(input.as_bytes());
+    String::from_utf8(t.take_replies()).expect("応答は ASCII である")
+}
+
+#[test]
+fn status_and_cursor_reports() {
+    let mut t = term();
+    assert_eq!(ask(&mut t, "\x1b[5n"), "\x1b[0n");
+    assert_eq!(ask(&mut t, "\x1b[6n"), "\x1b[1;1R");
+    assert_eq!(ask(&mut t, "abc\r\n\r\nxy\x1b[6n"), "\x1b[3;3R");
+    // DECXCPR は、ページの番号（1）を付けて答える。
+    assert_eq!(ask(&mut t, "\x1b[?6n"), "\x1b[?3;3;1R");
+    // 右端に書いた直後は、最終桁を答える。
+    assert_eq!(ask(&mut t, "\x1b[5;80Hz\x1b[6n"), "\x1b[5;80R");
+    // 全角文字のぶんも、セルで数える。
+    assert_eq!(ask(&mut t, "\x1b[2;1H日本語\x1b[6n"), "\x1b[2;7R");
+    assert!(!t.has_replies());
+}
+
+#[test]
+fn device_attributes_and_version() {
+    let mut t = term();
+    assert_eq!(ask(&mut t, "\x1b[c"), "\x1b[?62;22c");
+    assert_eq!(ask(&mut t, "\x1b[0c"), "\x1b[?62;22c");
+    assert_eq!(ask(&mut t, "\x1bZ"), "\x1b[?62;22c");
+    assert_eq!(ask(&mut t, "\x1b[>c"), "\x1b[>1;10;0c");
+    assert_eq!(ask(&mut t, "\x1b[>0c"), "\x1b[>1;10;0c");
+    let version = ask(&mut t, "\x1b[>0q");
+    assert!(version.starts_with("\x1bP>|hayatty-vt "), "{version:?}");
+    assert!(version.ends_with("\x1b\\"), "{version:?}");
+    assert_eq!(ask(&mut t, "\x1b[>q"), version);
+    // 引数つきの DA1 と、DA3 には答えない。
+    assert_eq!(ask(&mut t, "\x1b[1c\x1b[=c"), "");
+}
+
+#[test]
+fn mode_reports_tell_what_the_core_really_tracks() {
+    let mut t = term();
+    // 状態を持っているモードは、いまの状態（1: 設定、2: 解除）を答える。
+    assert_eq!(ask(&mut t, "\x1b[?7$p"), "\x1b[?7;1$y");
+    assert_eq!(ask(&mut t, "\x1b[?25$p"), "\x1b[?25;1$y");
+    assert_eq!(ask(&mut t, "\x1b[?1004$p"), "\x1b[?1004;2$y");
+    assert_eq!(ask(&mut t, "\x1b[?1000$p"), "\x1b[?1000;2$y");
+    assert_eq!(ask(&mut t, "\x1b[?1006$p"), "\x1b[?1006;2$y");
+    assert_eq!(ask(&mut t, "\x1b[?2004$p"), "\x1b[?2004;2$y");
+    assert_eq!(ask(&mut t, "\x1b[?2026$p"), "\x1b[?2026;2$y");
+    assert_eq!(ask(&mut t, "\x1b[?1049$p"), "\x1b[?1049;2$y");
+    assert_eq!(
+        ask(
+            &mut t,
+            "\x1b[?7l\x1b[?25l\x1b[?1004h\x1b[?2004h\x1b[?2026h\x1b[?1049h"
+        ),
+        ""
+    );
+    assert_eq!(ask(&mut t, "\x1b[?7$p"), "\x1b[?7;2$y");
+    assert_eq!(ask(&mut t, "\x1b[?25$p"), "\x1b[?25;2$y");
+    assert_eq!(ask(&mut t, "\x1b[?1004$p"), "\x1b[?1004;1$y");
+    assert_eq!(ask(&mut t, "\x1b[?2004$p"), "\x1b[?2004;1$y");
+    assert_eq!(ask(&mut t, "\x1b[?2026$p"), "\x1b[?2026;1$y");
+    assert_eq!(ask(&mut t, "\x1b[?1049$p"), "\x1b[?1049;1$y");
+    // 持っていないモードには、0（知らない）を答える。2 と答えると、設定できると言ったことになる。
+    assert_eq!(ask(&mut t, "\x1b[?9001$p"), "\x1b[?9001;0$y");
+    assert_eq!(ask(&mut t, "\x1b[?1005$p"), "\x1b[?1005;0$y");
+    assert_eq!(ask(&mut t, "\x1b[?1016$p"), "\x1b[?1016;0$y");
+    assert_eq!(ask(&mut t, "\x1b[?12345$p"), "\x1b[?12345;0$y");
+    assert_eq!(ask(&mut t, "\x1b[?2027$p"), "\x1b[?2027;0$y");
+    // ANSI のモード。
+    assert_eq!(ask(&mut t, "\x1b[20$p"), "\x1b[20;2$y");
+    assert_eq!(ask(&mut t, "\x1b[20h\x1b[20$p"), "\x1b[20;1$y");
+    assert_eq!(ask(&mut t, "\x1b[4$p"), "\x1b[4;0$y");
+    assert_eq!(ask(&mut t, "\x1b[12$p"), "\x1b[12;0$y");
+}
+
+#[test]
+fn input_modes_preserve_the_public_iterators_auto_traits() {
+    use std::panic::{RefUnwindSafe, UnwindSafe};
+
+    fn check<T: Send + Sync + Unpin + UnwindSafe + RefUnwindSafe>(_: &T) {}
+    let t = term();
+    check(&t);
+    check(&t.mouse_mode());
+    check(&t.row_starts());
+    check(&t.unhandled().iter());
+}
+
+#[test]
+fn mouse_tracking_is_exclusive_and_encoding_is_independent() {
+    use hayatty_vt::MouseTracking::{Any, Buttons, Drag, Off};
+    let input = b"\x1b[?1000;1006h\x1b[?1002h\x1b[?1000l\x1b[?1000$p\x1b[?1002$p\x1b[?1006$p";
+    for split in 0..=input.len() {
+        let mut t = term();
+        t.feed(&input[..split]);
+        t.feed(&input[split..]);
+        assert_eq!(t.mouse_mode().tracking, Drag);
+        assert!(t.mouse_mode().sgr);
+        let before = t.mouse_mode();
+        t.feed(b"\x1b[?1002;1006h\x1b[?1000l");
+        assert_eq!(t.mouse_mode(), before);
+        t.feed(b"\x1b[?1002l\x1b[?1002h");
+        assert_ne!(t.mouse_mode(), before);
+        assert_eq!(
+            t.take_replies(),
+            b"\x1b[?1000;2$y\x1b[?1002;1$y\x1b[?1006;1$y"
+        );
+        assert_eq!(
+            ask(&mut t, "\x1b[?1006l\x1b[?1003h\x1b[?1003$p"),
+            "\x1b[?1003;1$y"
+        );
+        assert_eq!(t.mouse_mode().tracking, Any);
+        assert!(!t.mouse_mode().sgr);
+        t.feed(b"\x1b[?1003l");
+        assert_eq!(t.mouse_mode().tracking, Off);
+        t.feed(b"\x1b[?1000;1006h");
+        assert_eq!(t.mouse_mode().tracking, Buttons);
+        t.feed(b"\x1bc");
+        assert_eq!(t.mouse_mode().tracking, Off);
+        assert!(!t.mouse_mode().sgr);
+        assert_eq!(*t.modes(), Modes::default());
+    }
+}
+
+#[test]
+fn modes_are_tracked_and_reset() {
+    let mut t = term();
+    assert_eq!(*t.modes(), Modes::default());
+    assert!(t.modes().cursor_visible);
+    t.feed(b"\x1b[?25l\x1b[?1h\x1b=\x1b[?2004h\x1b[?1004h\x1b[?2026h");
+    let m = *t.modes();
+    assert!(!m.cursor_visible);
+    assert!(m.app_cursor_keys && m.app_keypad && m.bracketed_paste);
+    assert!(m.focus_events && m.sync_output);
+    // 1 つのシーケンスに並べた指定も、1 つずつ効く。
+    t.feed(b"\x1b[?2004;2026l\x1b[?25;7h\x1b>");
+    let m = *t.modes();
+    assert!(m.cursor_visible && !m.bracketed_paste && !m.sync_output && !m.app_keypad);
+    assert!(m.app_cursor_keys && m.focus_events);
+    // RIS で、全部が初期値に戻る。
+    t.feed(b"\x1bc");
+    assert_eq!(*t.modes(), Modes::default());
+}
+
+#[test]
+fn colour_queries_are_answered_with_the_terminator_that_was_used() {
+    let mut t = term();
+    assert_eq!(
+        ask(&mut t, "\x1b]10;?\x07"),
+        "\x1b]10;rgb:d0d0/d0d0/d0d0\x07"
+    );
+    assert_eq!(
+        ask(&mut t, "\x1b]11;?\x1b\\"),
+        "\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\"
+    );
+    assert_eq!(
+        ask(&mut t, "\x1b]12;?\x1b\\"),
+        "\x1b]12;rgb:d0d0/d0d0/d0d0\x1b\\"
+    );
+    // 色とセルの大きさは、描画の側が決めて渡す。
+    t.set_reply_config(ReplyConfig {
+        foreground: (0x10, 0x20, 0x30),
+        background: (0xFF, 0xFE, 0xFD),
+        cursor: (1, 2, 3),
+        dark: false,
+        cell_width_px: 9,
+        cell_height_px: 20,
+    });
+    assert_eq!(
+        ask(&mut t, "\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07"),
+        "\x1b]10;rgb:1010/2020/3030\x07\x1b]11;rgb:ffff/fefe/fdfd\x07\x1b]12;rgb:0101/0202/0303\x07"
+    );
+    assert_eq!(ask(&mut t, "\x1b[?996n"), "\x1b[?997;2n");
+    assert_eq!(ask(&mut t, "\x1b[14t"), "\x1b[4;480;720t");
+    assert_eq!(ask(&mut t, "\x1b[16t"), "\x1b[6;20;9t");
+    assert_eq!(ask(&mut t, "\x1b[18t"), "\x1b[8;24;80t");
+    // 256 色の表。
+    assert_eq!(
+        ask(&mut t, "\x1b]4;1;?\x07"),
+        "\x1b]4;1;rgb:cdcd/0000/0000\x07"
+    );
+    assert_eq!(
+        ask(&mut t, "\x1b]4;16;?;231;?;255;?\x1b\\"),
+        "\x1b]4;16;rgb:0000/0000/0000\x1b\\\x1b]4;231;rgb:ffff/ffff/ffff\x1b\\\x1b]4;255;rgb:eeee/eeee/eeee\x1b\\"
+    );
+    // 色を設定する指定には、答えない。
+    assert_eq!(
+        ask(&mut t, "\x1b]4;1;rgb:00/00/00\x07\x1b]11;#101010\x07"),
+        ""
+    );
+    assert_eq!(ask(&mut t, "\x1b[?996n"), "\x1b[?997;2n");
+}
+
+#[test]
+fn some_queries_are_never_answered() {
+    let mut t = term();
+    // Kitty のキーボードの問い合わせ。対応していない端末は、黙っている。
+    assert_eq!(ask(&mut t, "\x1b[?u"), "");
+    // クリップボードの読み出しと、タイトルの報告。画面の外の情報を、入力として返さない。
+    assert_eq!(ask(&mut t, "\x1b]52;c;?\x07"), "");
+    assert_eq!(ask(&mut t, "\x1b]0;title\x07\x1b[21t\x1b[20t"), "");
+    // 答えなかったことは、件数に残る。
+    let u = t.unhandled();
+    assert_eq!(
+        u.count(SeqKey::csi(b'?', [0; 2], b'u'), Outcome::Ignored),
+        1
+    );
+    assert_eq!(u.count(SeqKey::osc(52), Outcome::Ignored), 1);
+    assert_eq!(u.count(SeqKey::csi(0, [0; 2], b't'), Outcome::Ignored), 2);
+}
+
+#[test]
+fn setting_queries_get_the_invalid_reply() {
+    let mut t = term();
+    // DECRQSS と XTGETTCAP。中身には対応していないが、問い合わせた側を待たせないように答える。
+    assert_eq!(ask(&mut t, "\x1bP$qm\x1b\\"), "\x1bP0$r\x1b\\");
+    assert_eq!(ask(&mut t, "\x1bP$q q\x1b\\"), "\x1bP0$r\x1b\\");
+    assert_eq!(ask(&mut t, "\x1bP+q544e;636f\x1b\\"), "\x1bP0+r\x1b\\");
+    let u = t.unhandled();
+    assert_eq!(
+        u.count(
+            SeqKey::string(SeqKind::Dcs, [b'$', 0], b'q'),
+            Outcome::Unsupported
+        ),
+        2
+    );
+    assert_eq!(
+        u.count(
+            SeqKey::string(SeqKind::Dcs, [b'+', 0], b'q'),
+            Outcome::Unsupported
+        ),
+        1
+    );
+    // 終端（ST）が来ないまま打ち切られた問い合わせには、答えない。
+    assert_eq!(ask(&mut t, "\x1bP$qm\x18"), "");
+    assert_eq!(ask(&mut t, "\x1bP$qm\x1b[0m"), "");
+}
+
+#[test]
+fn replies_come_in_the_order_of_the_queries() {
+    let mut t = term();
+    let got = ask(
+        &mut t,
+        "\x1b[>0q\x1b[c\x1b]11;?\x07ab\x1b[6n\x1b[?2004$p\x1b[5n",
+    );
+    let version = format!("\x1bP>|hayatty-vt {}\x1b\\", env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        got,
+        format!(
+            "{version}\x1b[?62;22c\x1b]11;rgb:1e1e/1e1e/1e1e\x07\x1b[1;3R\x1b[?2004;2$y\x1b[0n"
+        )
+    );
+}
+
+#[test]
+fn replies_do_not_depend_on_how_the_input_is_split() {
+    let input: &[u8] = b"\x1b[>0q\x1b[c\x1b]11;?\x1b\\ab\r\n\x1b[6n\x1b[?2004h\x1b[?2004$p\x1b[5n\
+        \x1b]4;200;?\x07\x1b[?6n\x1b[18t\x1bP$qm\x1b\\\x1b[20$p\x1b[>c\x1b]10;?\x07";
+    let mut whole = term();
+    whole.feed(input);
+    let expected = whole.take_replies();
+    assert!(expected.len() > 100);
+
+    // 分ける位置を全部試す。問い合わせの途中で切れても、応答は同じになる。
+    for cut in 0..=input.len() {
+        let mut t = term();
+        t.feed(&input[..cut]);
+        let mut got = t.take_replies();
+        t.feed(&input[cut..]);
+        got.extend(t.take_replies());
+        assert_eq!(got, expected, "cut={cut}");
+    }
+    // 1 バイトずつ渡し、そのたびに取り出す。
+    let mut t = term();
+    let mut got = Vec::new();
+    for b in input {
+        t.feed(std::slice::from_ref(b));
+        got.extend(t.take_replies());
+    }
+    assert_eq!(got, expected);
+    // 途中まで届いた問い合わせには、まだ答えない。
+    let mut t = term();
+    t.feed(b"\x1b[6");
+    assert!(!t.has_replies());
+    t.feed(b"n");
+    assert_eq!(t.take_replies(), b"\x1b[1;1R");
+}
+
+#[test]
+fn the_reply_buffer_is_bounded() {
+    let mut t = term();
+    // 取り出さないまま、問い合わせを大量に送る。
+    for _ in 0..10_000 {
+        t.feed(b"\x1b[c");
+    }
+    let replies = t.take_replies();
+    assert!(replies.len() <= REPLY_BUFFER_MAX, "{}", replies.len());
+    // 応答が途中で切れることは無い。
+    assert_eq!(replies.len() % b"\x1b[?62;22c".len(), 0);
+    let kept = (replies.len() / b"\x1b[?62;22c".len()) as u64;
+    assert_eq!(t.counters().replies_dropped, 10_000 - kept);
+    assert_eq!(
+        t.unhandled()
+            .count(SeqKey::csi(0, [0; 2], b'c'), Outcome::Dropped),
+        10_000 - kept
+    );
+    // 取り出した後は、また答える。
+    assert_eq!(ask(&mut t, "\x1b[5n"), "\x1b[0n");
+}
+
+#[test]
+fn sequences_that_are_not_executed_are_counted() {
+    let mut t = term();
+    t.feed(b"\x1b[1;5;31;53mx\x1b[5m\x1b[38;5m\x1b[4:3m\x1b[0m");
+    t.feed(b"\x1b[?25;9999h\x1b[?1000;1006h\x1b[?1005;1016h\x1b[?9999l\x1b[4h");
+    t.feed(b"\x1b[1;10s\x1b]9999;x\x07\x1b]0;title\x07\x1b(0\x1b(B\x1b[2 q\x07\x07\x0e");
+    t.feed(b"\x1b_Gf=24;AAAA\x1b\\\x1bPq#0\x1b\\\x1b^pm\x1b\\\x1b[1;2");
+    t.feed(b"\x18\xff");
+    let mut osc = b"\x1b]133;".to_vec();
+    osc.resize(osc.len() + OSC_MAX_BYTES, b'x');
+    osc.push(0x07);
+    t.feed(&osc);
+    let u = t.unhandled();
+    let c = |key: SeqKey, outcome: Outcome| u.count(key, outcome);
+    let csi = |private: u8, interm: [u8; 2], fin: u8| SeqKey::csi(private, interm, fin);
+
+    // SGR。扱えない指定が混ざったシーケンスは「一部」、扱えない指定だけなら「対応していない」。
+    assert_eq!(c(SeqKey::sgr(5), Outcome::Unsupported), 2);
+    assert_eq!(c(SeqKey::sgr(53), Outcome::Unsupported), 1);
+    assert_eq!(c(SeqKey::sgr(38), Outcome::Malformed), 1);
+    assert_eq!(c(SeqKey::sgr(4), Outcome::Partly), 1);
+    assert_eq!(c(csi(0, [0; 2], b'm'), Outcome::Partly), 2);
+    assert_eq!(c(csi(0, [0; 2], b'm'), Outcome::Unsupported), 1);
+    assert_eq!(c(csi(0, [0; 2], b'm'), Outcome::Malformed), 1);
+    // 実行した指定は、数えない。
+    assert_eq!(c(SeqKey::sgr(1), Outcome::Executed), 0);
+    assert_eq!(c(SeqKey::sgr(31), Outcome::Executed), 0);
+
+    // モード。指定ごとに数える。
+    assert_eq!(c(SeqKey::mode(b'?', 9999, true), Outcome::Unsupported), 1);
+    assert_eq!(c(SeqKey::mode(b'?', 9999, false), Outcome::Unsupported), 1);
+    assert_eq!(c(SeqKey::mode(b'?', 1000, true), Outcome::Ignored), 0);
+    assert_eq!(c(SeqKey::mode(b'?', 1006, true), Outcome::Ignored), 0);
+    assert_eq!(c(SeqKey::mode(b'?', 1005, true), Outcome::Ignored), 1);
+    assert_eq!(c(SeqKey::mode(b'?', 1016, true), Outcome::Ignored), 1);
+    assert_eq!(c(SeqKey::mode(0, 4, true), Outcome::Unsupported), 1);
+    assert_eq!(c(csi(b'?', [0; 2], b'h'), Outcome::Partly), 1);
+    assert_eq!(c(csi(b'?', [0; 2], b'h'), Outcome::Ignored), 1);
+    assert_eq!(c(csi(b'?', [0; 2], b'l'), Outcome::Unsupported), 1);
+    assert_eq!(c(csi(0, [0; 2], b'h'), Outcome::Unsupported), 1);
+
+    // そのほか。
+    assert_eq!(c(csi(0, [0; 2], b's'), Outcome::Unsupported), 1);
+    assert_eq!(c(SeqKey::osc(9999), Outcome::Unsupported), 1);
+    assert_eq!(c(SeqKey::osc(0), Outcome::Ignored), 1);
+    assert_eq!(c(SeqKey::osc(133), Outcome::Dropped), 1);
+    assert_eq!(c(SeqKey::esc([b'(', 0], b'0'), Outcome::Unsupported), 1);
+    assert_eq!(c(SeqKey::esc([b'(', 0], b'B'), Outcome::Ignored), 1);
+    assert_eq!(c(csi(0, [b' ', 0], b'q'), Outcome::Ignored), 1);
+    assert_eq!(c(SeqKey::c0(0x07), Outcome::Ignored), 2);
+    assert_eq!(c(SeqKey::c0(0x0E), Outcome::Unsupported), 1);
+    assert_eq!(
+        c(
+            SeqKey::string(SeqKind::Apc, [b'G', 0], 0),
+            Outcome::Unsupported
+        ),
+        1
+    );
+    assert_eq!(
+        c(
+            SeqKey::string(SeqKind::Dcs, [0; 2], b'q'),
+            Outcome::Unsupported
+        ),
+        1
+    );
+    assert_eq!(
+        c(SeqKey::string(SeqKind::Pm, [b'p', 0], 0), Outcome::Ignored),
+        1
+    );
+    // 終端バイトが来ないまま打ち切られた CSI と、UTF-8 として正しくないバイト。
+    assert_eq!(c(csi(0, [0; 2], 0), Outcome::Malformed), 1);
+    assert_eq!(c(SeqKey::utf8(), Outcome::Malformed), 1);
+    assert_eq!(t.counters().osc_dropped, 1);
+
+    // 実行したシーケンスだけなら、何も数えない。
+    let mut t = term();
+    t.feed(b"\x1b[1;31mhello\x1b[0m\r\n\x1b[2J\x1b[H\x1b[?25l\x1b[?25h\x1b[K\x1b[3;4r\x1b[r");
+    assert_eq!(t.unhandled().iter().count(), 0);
+    assert_eq!(t.unhandled().sequences(), 0);
+}
+
+#[test]
+fn sequences_seen_in_agent_cli_sessions_are_recognised() {
+    // エージェント CLI の記録に出てきたもの。画面の文字には関係しないので、何もしない。
+    // 知らないものとは分けて数える。
+    let mut t = term();
+    t.feed(b"\x1b]7501;state=working:app=codex\x07\x1b]7501;state=idle:app=codex\x1b\\");
+    t.feed(b"\x1b[?1007l\x1b[?1007h");
+    let u = t.unhandled();
+    assert_eq!(u.count(SeqKey::osc(7501), Outcome::Ignored), 2);
+    assert_eq!(u.count(SeqKey::osc(7501), Outcome::Unsupported), 0);
+    assert_eq!(
+        u.count(SeqKey::mode(b'?', 1007, false), Outcome::Ignored),
+        1
+    );
+    assert_eq!(u.count(SeqKey::mode(b'?', 1007, true), Outcome::Ignored), 1);
+    // 状態は持たないので、問い合わせには 0（知らない）と答える。
+    assert_eq!(ask(&mut t, "\x1b[?1007$p"), "\x1b[?1007;0$y");
+    assert_eq!(t.row_text(0), "");
+}
+
+#[test]
+fn the_audit_records_every_sequence_with_its_outcome() {
+    let mut t = term();
+    t.set_audit(true);
+    t.feed(b"ab\x1b[1;53;31mc\x1b[?25;9999h\x1b[2J\x1b]0;t\x07\x1b[6n\x07");
+    let records: Vec<(String, Outcome)> = t
+        .take_audit()
+        .into_iter()
+        .map(|r| (r.key.label(), r.outcome))
+        .collect();
+    let expect = |label: &str, outcome: Outcome| (label.to_string(), outcome);
+    assert_eq!(
+        records,
+        vec![
+            // SGR は、指定ごとの記録の後に、シーケンスの記録が来る。
+            expect("SGR 1", Outcome::Executed),
+            expect("SGR 53", Outcome::Unsupported),
+            expect("SGR 31", Outcome::Executed),
+            expect("CSI m", Outcome::Partly),
+            expect("モード ?25 h", Outcome::Executed),
+            expect("モード ?9999 h", Outcome::Unsupported),
+            expect("CSI ? h", Outcome::Partly),
+            expect("CSI J", Outcome::Executed),
+            expect("OSC 0", Outcome::Ignored),
+            expect("CSI n", Outcome::Executed),
+            expect("C0 BEL", Outcome::Ignored),
+        ]
+    );
+    assert_eq!(t.take_replies(), b"\x1b[1;4R");
+    // 取り出した後は空になる。記録をやめると、たまらない。
+    assert!(t.take_audit().is_empty());
+    t.set_audit(false);
+    t.feed(b"\x1b[1m\x1b[2J");
+    assert!(t.take_audit().is_empty());
+}
+
+#[test]
+fn display_segment_skips_finished_frames_and_stops_before_partial_output() {
+    let mut t = term();
+    let input = b"a\x1b[?2026hb\x1b[?2026lc\x1b[?2026hd\x1b[?2026l\x1b[?25;2026htail";
+    assert_eq!(t.feed_display_segment(input), input.len() - 4);
+    assert_eq!(t.cursor(), (0, 4));
+    assert!(t.modes().sync_output);
+    let rest = b"tail\x1b[?2026h\x1b[?25;2026lmore";
+    assert_eq!(t.feed_display_segment(rest), rest.len() - 4);
+    assert_eq!(t.cursor(), (0, 8));
+    assert!(!t.modes().sync_output);
+    assert!(!t.modes().cursor_visible);
+    t.feed(b"\x1b[?2026h");
+    assert_eq!(t.feed_display_segment(b"\x1bcnext"), 2);
+    assert!(!t.modes().sync_output);
+    assert_eq!(t.cursor(), (0, 0));
+}
+
+#[test]
+fn display_segments_preserve_replies_and_text_at_every_byte_boundary() {
+    let mut data = "日\x1b[?2026h本語\x1b[6n\x1b[?2026$p\x1b[?2026l"
+        .as_bytes()
+        .to_vec();
+    data.extend_from_slice(b"\x1b[?2026;25hX\x1b[?2026h\x1b[?25;2026l\x1b[?2026$p\x1b[c");
+    data.extend_from_slice(b"\x1b[?2026h\x1b]2;cut\x1b[?2026l!\x1b[?2026h\x1bPq\x1b[?2026l");
+    data.extend_from_slice(b"\x1b[?2026h\x1b[23\x1b[?2026l\x1b[?2026h\x1b(\x1b[?2026l");
+    data.extend_from_slice(b"\x1b[?2026h\xe3\x81\x1b[?2026l\x1b[?2026\x18h\x1b[6n");
+    let mut expected = term();
+    expected.feed(&data);
+    assert!(!expected.modes().sync_output);
+    let replies = expected.take_replies();
+    for split in 0..=data.len() {
+        let mut t = term();
+        for mut chunk in [&data[..split], &data[split..]] {
+            while !chunk.is_empty() {
+                let used = t.feed_display_segment(chunk);
+                assert!(used > 0 && used <= chunk.len());
+                chunk = &chunk[used..];
+            }
+        }
+        assert_eq!(t.take_replies(), replies, "split {split}");
+        assert_eq!(t.cursor(), expected.cursor());
+        assert_eq!(t.modes(), expected.modes());
+        assert_eq!(t.row_cells(0), expected.row_cells(0));
+        assert_eq!(t.unhandled().count(SeqKey::osc(2), Outcome::Malformed), 1);
+    }
+}
+
+#[test]
+fn display_segment_requires_an_unambiguous_reset() {
+    let mut t = term();
+    let data = b"\x1b[?2026hold\x1bc\x1b[?2026hshow\x1b[?25;2026l\x1b[?2026hhide";
+    assert_eq!(t.feed_display_segment(data), data.len() - 4);
+    assert_eq!(t.row_text(0), "show");
+    assert!(t.modes().sync_output);
+    assert!(!t.modes().cursor_visible);
+
+    let too_many = format!("\x1b[?{}2026l", "1;".repeat(32));
+    for invalid in [
+        "\x1b[?1:2026l",
+        "\x1b[?12026l",
+        "\x1b[?2026;",
+        "\x1b[?2026$l",
+        "\x1b[?25;2026h",
+        "\x1b[?2026\x18l",
+        &too_many,
+    ] {
+        let mut t = term();
+        let seq = format!("\x1b[?2026htext{invalid}");
+        assert_eq!(t.feed_display_segment(seq.as_bytes()), 8, "{invalid:?}");
+        assert!(t.modes().sync_output);
+        assert_eq!(t.row_text(0), "");
+    }
+}

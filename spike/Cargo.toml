@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/hayatty-vt",
+    "crates/hayatty",
+    "crates/hayatty-bench",
+    "crates/hayatty-pty",
+    "crates/hayatty-rec",
+    "tools/icons",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/owayo/hayatty"
+publish = false
+
+# 計測用。値は技術検証の指示どおり。
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false
+
+# 試験は乱数で多くの入力を流すので、最適化を少し効かせる。
+[profile.dev]
+opt-level = 1
+
+[profile.test]
+opt-level = 1

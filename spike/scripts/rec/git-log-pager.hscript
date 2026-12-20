@@ -1,0 +1,21 @@
+# ページャ（less）つきの git log を、キーで送って閉じる。
+wait-quiet 600 15000
+key Space
+wait-quiet 300 5000
+key Space
+wait-quiet 300 5000
+type "j" 30
+type "j" 30
+type "j" 30
+type "k" 30
+wait-quiet 300 5000
+type "/docs" 40
+key Enter
+wait-quiet 300 5000
+type "n" 40
+wait-quiet 300 5000
+type "G" 40
+wait-quiet 300 5000
+type "g" 40
+wait-quiet 300 5000
+type "q" 40
