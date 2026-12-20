@@ -1,4 +1,5 @@
 use crate::shell::{Input, Launch, Output, PtyBytes, Shell, Wake};
+mod grid_size;
 mod mcp_panel;
 mod mouse;
 mod output_menu;
@@ -425,6 +426,8 @@ impl Tab {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Target {
+    GridSize,
+    Grid(grid_size::Control),
     Mcp(usize),
     McpButton(McpButton),
     NewWorkspace,
@@ -470,6 +473,7 @@ pub enum Target {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
+    Resize(i32, i32),
     CopyMcp(McpButton),
     Copy(Part),
     #[cfg(windows)]
@@ -519,6 +523,9 @@ struct PinnedOutput {
 }
 
 pub struct App {
+    pub grid_picker: Option<Box<grid_size::Picker>>,
+    // The status font is measured by the native canvas. Only the drawn label is clickable.
+    pub grid_button: std::cell::Cell<Option<(i32, i32)>>,
     pub mcp_panel: Option<Box<mcp_panel::Panel>>,
     pub transient: bool,
     pub changes: Tracker,
@@ -591,6 +598,8 @@ impl App {
         });
         Self {
             transient: false,
+            grid_picker: None,
+            grid_button: std::cell::Cell::new(None),
             mcp_panel: None,
             changes: Tracker::new(wake.clone()),
             show_git: read_from(&config, Setting::Git),
@@ -642,9 +651,12 @@ impl App {
         ((self.height - LIST - 54) / ITEM).max(1) as usize
     }
     pub fn size(&self) -> (usize, usize) {
+        self.grid_for(self.width, self.height)
+    }
+    fn grid_for(&self, width: i32, height: i32) -> (usize, usize) {
         (
-            ((self.width - self.left() - 2 * PAD) / self.font.cell_width()).clamp(8, 1000) as usize,
-            ((self.height - TOP - BOTTOM) / self.font.line_height()).clamp(2, 500) as usize,
+            ((width - self.left() - 2 * PAD) / self.font.cell_width()).clamp(8, 1000) as usize,
+            ((height - TOP - BOTTOM) / self.font.line_height()).clamp(2, 500) as usize,
         )
     }
     pub fn workspace(&self) -> &Workspace {
@@ -814,6 +826,7 @@ impl App {
         self.input_wakes_left = 0;
         self.presentation.clear();
         ws.tabs[i].term.cancel_sync_output();
+        self.grid_picker = None;
         self.mcp_panel = None;
         ws.tabs[i].unread = false;
         if !self.presentation.hidden {
@@ -940,6 +953,7 @@ impl App {
         }
         self.width = w;
         self.height = h;
+        self.grid_button.set(None);
         let (cols, rows) = self.size();
         let visible = self.filter_rows();
         if (cols, rows) != (self.tab().term.cols(), self.tab().term.rows()) {
@@ -1072,6 +1086,10 @@ impl App {
         repaint && !self.presentation.hidden
     }
     pub fn write(&mut self, data: impl AsRef<[u8]>) {
+        if let Some(picker) = &mut self.grid_picker {
+            picker.input(data.as_ref());
+            return;
+        }
         if self.mcp_panel.is_some() {
             return;
         }
@@ -1132,7 +1150,7 @@ impl App {
         if self.mcp_panel.is_some() {
             return;
         }
-        if self.font.menu.is_some() {
+        if self.font.menu.is_some() || self.grid_picker.is_some() {
             self.write(text);
             return;
         }
@@ -1378,6 +1396,9 @@ impl App {
             .take_while(|(start, _, _)| *start >= self.left())
     }
     pub fn hit(&self, x: i32, y: i32) -> Target {
+        if let Some(picker) = &self.grid_picker {
+            return picker.hit(self, x, y);
+        }
         if let Some(panel) = &self.mcp_panel {
             return panel.hit(self, x, y);
         }
@@ -1501,6 +1522,13 @@ impl App {
             if y >= BAR + 42 {
                 let right = self.width - x;
                 if y >= self.height - BOTTOM {
+                    if self
+                        .grid_button
+                        .get()
+                        .is_some_and(|(start, end)| (start..end).contains(&x))
+                    {
+                        return Target::GridSize;
+                    }
                     return self
                         .status_actions()
                         .find(|(start, _, _)| x >= *start)
@@ -1583,6 +1611,10 @@ impl App {
             return Action::None;
         }
         let target = self.hit(x, y);
+        if self.grid_picker.is_some() && target == Target::None {
+            self.escape();
+            return Action::None;
+        }
         if let Some(editor) = &mut self.editor {
             editor.drag = None;
         }
@@ -1590,6 +1622,8 @@ impl App {
             return self.finish_output_menu(target);
         }
         match target {
+            Target::GridSize => self.open_grid_picker(),
+            Target::Grid(control) => return self.grid_click(control),
             #[cfg(windows)]
             Target::Minimize | Target::Maximize | Target::Quit => return Action::Window(target),
             Target::Mcp(i) => self.show_mcp(i),
@@ -1761,6 +1795,7 @@ impl App {
         }
     }
     pub fn open_settings(&mut self) {
+        self.grid_picker = None;
         self.stop_mouse();
         self.selecting = false;
         self.mcp_panel = None;
@@ -1933,7 +1968,7 @@ impl App {
         tab.block_on_row(row, tab.pos((row, 0)), &mut 0)
     }
     pub fn context(&mut self, x: i32, y: i32) {
-        if self.rename.is_some() || self.mcp_panel.is_some() {
+        if self.rename.is_some() || self.mcp_panel.is_some() || self.grid_picker.is_some() {
             return;
         }
         if self.settings || self.tab().filter.is_some() || x < self.left() || y < TOP {
@@ -1947,7 +1982,7 @@ impl App {
     }
     // Enter・空白の長押しでメニューが閉じても、同じ打鍵の続きをシェルへ渡さない。
     pub fn overlay_active(&mut self, confirm: bool, repeat: bool) -> bool {
-        let active = self.menu.is_some() || self.mcp_panel.is_some();
+        let active = self.menu.is_some() || self.mcp_panel.is_some() || self.grid_picker.is_some();
         if confirm {
             if !repeat {
                 self.block_confirm_repeat = active;
@@ -1958,7 +1993,9 @@ impl App {
     }
 
     pub fn overlay_key(&mut self, key: OverlayKey, repeat: bool) -> Action {
-        if self.menu.is_some() {
+        if self.grid_picker.is_some() {
+            self.grid_key(key, repeat)
+        } else if self.menu.is_some() {
             self.output_menu_key(key, repeat)
         } else {
             self.mcp_key(key, repeat)
@@ -2010,6 +2047,11 @@ impl App {
         }
     }
     pub fn escape(&mut self) -> bool {
+        if self.grid_picker.take().is_some() {
+            self.hover = Target::None;
+            self.marked.clear();
+            return true;
+        }
         if let Some(panel) = &mut self.mcp_panel {
             if !panel.back_to_main() {
                 self.mcp_panel = None;

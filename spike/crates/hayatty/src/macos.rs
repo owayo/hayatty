@@ -805,8 +805,48 @@ impl View {
         let pos = self.convertPoint_fromView(e.locationInWindow(), None);
         (pos.x as i32, pos.y as i32)
     }
+    fn resize_grid(&self, cols: i32, rows: i32) -> Result<(), &'static str> {
+        let window = self.window().ok_or("ウィンドウが見つかりません")?;
+        if window.styleMask().contains(Mask::FullScreen) {
+            return Err("全画面を解除してください");
+        }
+        let area = window
+            .screen()
+            .ok_or("画面が見つかりません")?
+            .visibleFrame();
+        let mut frame = window.frame();
+        let old_top = frame.origin.y + frame.size.height;
+        let content = self.bounds().size;
+        let dx = frame.size.width - content.width;
+        let dy = frame.size.height - content.height;
+        let maximum = (
+            (area.size.width - dx) as i32,
+            (area.size.height - dy) as i32,
+        );
+        let minimum = window.contentMinSize();
+        let (width, height) = self.ivars().borrow().grid_window_size(
+            cols,
+            rows,
+            (minimum.width as i32, minimum.height as i32),
+            maximum,
+        )?;
+        frame.size = NSSize::new(f64::from(width) + dx, f64::from(height) + dy);
+        frame.origin.x = frame
+            .origin
+            .x
+            .min(area.origin.x + area.size.width - frame.size.width)
+            .max(area.origin.x);
+        frame.origin.y =
+            (old_top.min(area.origin.y + area.size.height) - frame.size.height).max(area.origin.y);
+        window.setFrame_display(frame, true);
+        Ok(())
+    }
     fn act(&self, action: Action) {
         match action {
+            Action::Resize(cols, rows) => {
+                let result = self.resize_grid(cols, rows);
+                self.ivars().borrow_mut().grid_resized(result);
+            }
             Action::CloseWorkspace(i) => {
                 let msg = self.ivars().borrow().question(i);
                 if (!confirm_close() || prompt(self.mtm(), &msg))
@@ -853,6 +893,27 @@ impl View {
         let option = m.contains(Mods::Option);
         if event.keyCode() == 53 && a.marked.is_empty() && a.escape() {
         } else if a.overlay_active(matches!(event.keyCode(), 36 | 49 | 76), event.isARepeat()) {
+            if a.grid_picker.is_some() {
+                if cmd && key == "v" {
+                    if let Some(s) = NSPasteboard::generalPasteboard()
+                        .stringForType(unsafe { NSPasteboardTypeString })
+                    {
+                        a.paste(&s.to_string());
+                    }
+                    self.setNeedsDisplay(true);
+                    return true;
+                }
+                if !cmd && !ctrl && !option {
+                    if matches!(event.keyCode(), 51 | 117) {
+                        a.write(b"\x08");
+                        return true;
+                    }
+                    if key.len() == 1 && key.as_bytes()[0].is_ascii_digit() {
+                        a.write(&key);
+                        return true;
+                    }
+                }
+            }
             if cmd || ctrl || option {
                 return !cmd;
             }

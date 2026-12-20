@@ -316,6 +316,9 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
     if let Some(panel) = &app.mcp_panel {
         panel.draw(app, c);
     }
+    if let Some(picker) = &app.grid_picker {
+        picker.draw(app, c);
+    }
 }
 // 省略する名前があるときだけ、同じ描画中の候補と書記素の境界を使い回す。
 #[derive(Default)]
@@ -827,22 +830,33 @@ fn status_bar(app: &App, c: &mut impl Canvas) {
         c.text(start + 9, text_top, Font::Status, color, text);
         right = start - 6;
     }
-    if !actions {
-        // Drop ancillary fields first when the window is narrow.
-        let (cols, rows) = app.size();
-        let reserve = if repo.is_some() { 282 } else { 96 };
-        let info = [
-            (format!("{cols} × {rows}"), ui.muted),
-            ("UTF-8".into(), ui.muted),
-        ];
-        for (text, ink) in info {
-            let width = c.text_width(Font::Status, &text);
-            if right - x < reserve + width {
-                break;
+    app.grid_button.set(None);
+    let (cols, rows) = app.size();
+    let size = format!("{cols} × {rows}");
+    let width = c.text_width(Font::Status, &size);
+    let reserve = if repo.is_some() { 180 } else { 24 };
+    if right - x >= reserve + width {
+        right -= width;
+        app.grid_button.set(Some((right - 7, right + width + 6)));
+        let active = app.hover == Target::GridSize || app.grid_picker.is_some();
+        if active {
+            c.rect(right - 7, y + 3, width + 13, BOTTOM - 6, 5, ui.hover);
+        }
+        c.text(
+            right,
+            text_top,
+            Font::Status,
+            if active { ui.accent } else { ui.muted },
+            &size,
+        );
+        right -= 24;
+        if !actions {
+            let width = c.text_width(Font::Status, "UTF-8");
+            if right - x >= width + if repo.is_some() { 282 } else { 96 } {
+                right -= width;
+                c.text(right, text_top, Font::Status, ui.muted, "UTF-8");
+                right -= 24;
             }
-            right -= width;
-            c.text(right, text_top, Font::Status, ink, &text);
-            right -= 24;
         }
     }
     if let Some(repo) = repo

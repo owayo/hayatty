@@ -113,6 +113,7 @@ impl App {
             || self.settings
             || self.menu.is_some()
             || self.mcp_panel.is_some()
+            || self.grid_picker.is_some()
             || self.rename.is_some()
             || !self.marked.is_empty()
             || self.presentation.hidden
@@ -225,7 +226,7 @@ impl App {
         precise: bool,
         mods: MouseModifiers,
     ) -> bool {
-        if !dy.is_finite() || dy == 0.0 {
+        if self.grid_picker.is_some() || !dy.is_finite() || dy == 0.0 {
             return false;
         }
         let side = x < self.left();

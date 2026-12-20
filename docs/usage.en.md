@@ -10,7 +10,11 @@ The confirmation dialog shows **キャンセル** (Cancel) on the left and **閉
 
 Double-click a workspace or tab name to rename it. In the workspace dialog, **絵文字を選択** opens an emoji-only grid. Click a category icon or press Tab to switch categories. Search by Japanese reading (`うれしなき`), synonym (`いいね`), English keyword (`deploy`) or shortcode (`:+1:`). Separate terms with spaces to narrow the results, as in `ねこ 顔`. Use the arrow keys to move and Enter to choose an emoji. You can also paste one directly. Choose **なし** to return to the default icon. Click **保存** to save.
 
-Drag an edge or corner to resize the window. Hayatty remembers the size on exit.
+Drag an edge or corner to resize the window, or click the dimensions in the status bar (for example, **73 × 14**). Choose a preset or enter the number of columns and rows. Press Tab to switch fields, Enter or **適用** to apply, or Esc to close without resizing. Hayatty remembers the window size on exit.
+
+To save a preset, enter both numbers and click **追加** (Add). Select a preset and edit the numbers to **更新** (Update) it, or click **削除** (Delete) to remove it. Changes to the list are saved immediately under `window-sizes` in `config.toml`. You can save up to 100 presets. Use **‹** and **›** to browse five at a time.
+
+If the requested size is below the window minimum or exceeds the available screen area, Hayatty explains why and leaves the window unchanged. On Mac, exit full screen before applying a size.
 
 The app icon, sidebar toggle and Settings (設定) sit at the top left of the title bar. In **General (一般)**, single-window mode is on by default. Launching Hayatty again on Windows or running the executable again on Mac adds a workspace. On Mac, run `/Applications/Hayatty.app/Contents/MacOS/hayatty --directory "$PWD"` to open the current directory in the last active Hayatty window. Turning single-window mode off opens a separate window. On Mac, clicking the Dock icon brings the window with the selected tab to the front. Enable **先頭タブと同じフォルダならタブで開く** to add a tab when the requested directory matches a workspace’s first tab. The active workspace takes priority.
 

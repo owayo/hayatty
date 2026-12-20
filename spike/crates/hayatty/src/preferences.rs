@@ -185,6 +185,9 @@ fn config() -> io::Result<DocumentMut> {
 fn edit(change: impl FnOnce(&mut DocumentMut)) -> io::Result<()> {
     let mut doc = config()?;
     change(&mut doc);
+    save_config(&doc)
+}
+fn save_config(doc: &DocumentMut) -> io::Result<()> {
     let dir = settings_dir()?;
     let temp = dir.join(format!("config.{}.tmp", std::process::id()));
     fs::write(&temp, doc.to_string())?;
@@ -193,6 +196,50 @@ fn edit(change: impl FnOnce(&mut DocumentMut)) -> io::Result<()> {
 /// 起動や設定画面の表示ごとに一度だけ読み、その操作が終わったら破棄する。
 pub fn snapshot() -> DocumentMut {
     config().unwrap_or_default()
+}
+
+const SIZE_KEY: &str = "window-sizes";
+pub const SIZE_LIMIT: usize = 100;
+
+fn window_sizes(doc: &DocumentMut) -> Option<Vec<(i32, i32)>> {
+    let Some(item) = doc.get(SIZE_KEY) else {
+        return Some(vec![(80, 24), (100, 30), (120, 36), (132, 43), (160, 48)]);
+    };
+    let list = item.as_array()?;
+    if list.len() > SIZE_LIMIT {
+        return None;
+    }
+    let mut sizes = Vec::with_capacity(list.len());
+    for entry in list {
+        let (cols, rows) = entry.as_str()?.split_once('x')?;
+        let size = (cols.parse().ok()?, rows.parse().ok()?);
+        if !matches!(size, (8..=1000, 2..=500)) || sizes.contains(&size) {
+            return None;
+        }
+        sizes.push(size);
+    }
+    Some(sizes)
+}
+
+pub fn load_sizes() -> Option<Vec<(i32, i32)>> {
+    window_sizes(&config().ok()?)
+}
+
+fn set_sizes(doc: &mut DocumentMut, sizes: &[(i32, i32)]) {
+    let mut list = toml_edit::Array::new();
+    for (cols, rows) in sizes {
+        list.push(format!("{cols}x{rows}"));
+    }
+    doc[SIZE_KEY] = value(list);
+}
+
+pub fn save_sizes(previous: &[(i32, i32)], sizes: &[(i32, i32)]) -> Result<(), &'static str> {
+    let mut doc = config().map_err(|_| "設定を読み込めません")?;
+    if window_sizes(&doc).as_deref() != Some(previous) {
+        return Err("一覧を開き直してください");
+    }
+    set_sizes(&mut doc, sizes);
+    save_config(&doc).map_err(|_| "一覧を保存できません")
 }
 pub fn load_theme(doc: &DocumentMut) -> Appearance {
     let text = |k: &str| doc.get(k).and_then(Item::as_str).unwrap_or("");
@@ -509,6 +556,29 @@ impl Fonts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_presets_round_trip_without_overwriting_other_settings() {
+        let mut doc: DocumentMut = "# other settings\nsidebar = true\n".parse().unwrap();
+        assert_eq!(window_sizes(&doc).unwrap()[0], (80, 24));
+        for sizes in [vec![(88, 29), (128, 37)], vec![]] {
+            set_sizes(&mut doc, &sizes);
+            let stored = doc.to_string();
+            assert!(stored.starts_with("# other settings\nsidebar = true"));
+            doc = stored.parse().unwrap();
+            assert_eq!(window_sizes(&doc), Some(sizes));
+        }
+        for invalid in [
+            r#"["80x24", "80x24"]"#,
+            r#"["0x100"]"#,
+            r#"["20x501"]"#,
+            "[1]",
+            "false",
+        ] {
+            let doc = format!("window-sizes = {invalid}").parse().unwrap();
+            assert!(window_sizes(&doc).is_none());
+        }
+    }
 
     #[test]
     fn terminal_fonts_and_reset_leave_ui_and_other_preferences_alone() {

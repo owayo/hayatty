@@ -41,7 +41,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSError", "NSTask", "NSURL",
 ] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-    "std", "NSApplication", "NSWindow", "NSView", "NSResponder", "NSEvent", "NSColor", "NSFontManager",
+    "std", "NSApplication", "NSWindow", "NSScreen", "NSView", "NSResponder", "NSEvent", "NSColor", "NSFontManager",
     "NSBezierPath", "NSFont", "NSFontDescriptor", "NSLayoutManager", "NSPasteboard", "NSRunningApplication", "NSImage", "NSImageRep",
     "NSStringDrawing", "NSAttributedString", "NSAffineTransform", "NSGraphics", "NSGraphicsContext", "NSMenu", "NSMenuItem",
     "objc2-core-foundation", "NSTextInputClient", "NSAppearance", "NSAlert", "NSButton", "NSControl",

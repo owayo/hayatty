@@ -108,6 +108,7 @@ impl App {
             || self.rename.is_some()
             || self.filtering()
             || self.mcp_panel.is_some()
+            || self.grid_picker.is_some()
             || self.menu.is_some()
             || self.selecting
             || !self.marked.is_empty()

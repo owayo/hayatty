@@ -974,9 +974,90 @@ fn approve_close(hwnd: HWND, message: &str) -> bool {
     }
 }
 
+fn minimum_window(dpi: f32) -> POINT {
+    POINT {
+        x: (580.0 * dpi) as i32,
+        y: (390.0 * dpi) as i32,
+    }
+}
+
+fn resize_grid(hwnd: HWND, cols: i32, rows: i32) -> Result<(), &'static str> {
+    const ERROR: &str = "サイズを変更できません";
+    // SAFETY: this runs on the window thread, with no App borrow across window messages.
+    unsafe {
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mut frame = RECT::default();
+        let mut client = RECT::default();
+        if GetMonitorInfoW(
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        ) == 0
+            || GetWindowRect(hwnd, &mut frame) == 0
+            || GetClientRect(hwnd, &mut client) == 0
+        {
+            return Err(ERROR);
+        }
+        let area = monitor.rcWork;
+        let dpi = scale(hwnd);
+        let maximized = IsZoomed(hwnd) != 0;
+        let border_x = frame.right - frame.left - client.right;
+        // WM_NCCALCSIZE only reserves the top frame while maximized.
+        let border_y = frame.bottom
+            - frame.top
+            - client.bottom
+            - if maximized {
+                let dpi = GetDpiForWindow(hwnd);
+                GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)
+                    + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+            } else {
+                0
+            };
+        let logical = |pixels: i32| (pixels as f32 / dpi).floor() as i32;
+        let min = minimum_window(dpi);
+        let minimum = (logical(min.x - border_x), logical(min.y - border_y));
+        let maximum = (
+            logical(area.right - area.left - border_x),
+            logical(area.bottom - area.top - border_y),
+        );
+        let (width, height) =
+            with_app(|a| a.grid_window_size(cols, rows, minimum, maximum)).ok_or(ERROR)??;
+        // WM_SIZE truncates to logical units. Round up so a fractional DPI cannot lose a cell.
+        let width = ((width as f32 * dpi).ceil() as i32 + border_x).max(min.x);
+        let height = ((height as f32 * dpi).ceil() as i32 + border_y).max(min.y);
+        if maximized {
+            ShowWindow(hwnd, SW_RESTORE);
+            if GetWindowRect(hwnd, &mut frame) == 0 {
+                return Err(ERROR);
+            }
+        }
+        let x = frame.left.min(area.right - width).max(area.left);
+        let y = frame.top.min(area.bottom - height).max(area.top);
+        if SetWindowPos(
+            hwnd,
+            null_mut(),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        ) == 0
+        {
+            return Err(ERROR);
+        }
+    }
+    Ok(())
+}
+
 fn act(hwnd: HWND, action: Action) {
     unsafe {
         match action {
+            Action::Resize(cols, rows) => {
+                let result = resize_grid(hwnd, cols, rows);
+                with_app(|a| a.grid_resized(result));
+            }
             Action::CloseWorkspace(i) => {
                 let Some(msg) = with_app(|a| a.question(i)) else {
                     return;
@@ -1057,6 +1138,22 @@ fn dispatch_key(msg: &MSG) -> bool {
         return k != VK_F4;
     }
     if down(VK_CONTROL) {
+        if k == VK_V && with_app(|a| a.grid_picker.is_some()) == Some(true) {
+            clipboard(msg.hwnd, false, None);
+        }
+        return true;
+    }
+    if matches!(k, VK_BACK | VK_DELETE | VK_0..=VK_9 | VK_NUMPAD0..=VK_NUMPAD9) {
+        with_app(|a| {
+            if a.grid_picker.is_some() {
+                let byte = match k {
+                    VK_0..=VK_9 => b'0' + (k - VK_0) as u8,
+                    VK_NUMPAD0..=VK_NUMPAD9 => b'0' + (k - VK_NUMPAD0) as u8,
+                    _ => 8,
+                };
+                a.write([byte]);
+            }
+        });
         return true;
     }
     let input = match k {
@@ -1436,10 +1533,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             WM_GETMINMAXINFO => {
                 let info = &mut *(l as *mut MINMAXINFO);
-                info.ptMinTrackSize = POINT {
-                    x: (580.0 * scale(hwnd)) as i32,
-                    y: (390.0 * scale(hwnd)) as i32,
-                };
+                info.ptMinTrackSize = minimum_window(scale(hwnd));
                 return 0;
             }
             WM_DPICHANGED => {
