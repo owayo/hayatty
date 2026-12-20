@@ -6,6 +6,14 @@ fn main() {
     println!("cargo:rerun-if-changed=src/emoji_normalize.rs");
     println!("cargo:rerun-if-changed=build.rs");
     emoji_groups();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=src/changes/events.c");
+        cc::Build::new()
+            .file("src/changes/events.c")
+            .compile("hayatty_events");
+        println!("cargo:rustc-link-lib=framework=CoreServices");
+        println!("cargo:rustc-link-lib=framework=CoreFoundation");
+    }
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-changed=src/emoji.cpp");
