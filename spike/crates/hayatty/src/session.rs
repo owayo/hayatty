@@ -48,32 +48,34 @@ impl Layout {
                 .collect(),
         }
     }
-    fn apply(self, app: &mut App) -> bool {
+    fn apply(self, app: &mut App, activate: bool) -> bool {
         if self.current >= self.spaces.len()
             || self.spaces.iter().any(|s| s.active >= s.tabs.len())
             || self.spaces.iter().map(|s| s.tabs.len()).sum::<usize>() > 128
         {
             return false;
         }
+        let shell = Launch::shell();
         for (i, space) in self.spaces.into_iter().enumerate() {
+            app.append_space();
             for (j, tab) in space.tabs.into_iter().enumerate() {
-                let mut launch = Launch::shell();
-                if tab.directory.is_absolute() && tab.directory.is_dir() {
+                let mut launch = shell.clone();
+                if tab.directory.is_absolute() {
                     launch.dir = tab.directory;
                 }
-                if j == 0 {
-                    app.new_space(launch);
-                } else {
-                    app.open(launch);
-                }
+                app.append_tab(launch, true);
                 app.spaces[i].tabs[j].custom_name = tab.name;
             }
             let ws = &mut app.spaces[i];
             ws.custom_name = space.name;
             ws.emoji = space.emoji;
-            app.select_tab(space.active);
+            ws.active = space.active;
         }
-        app.select(self.current);
+        app.current = self.current;
+        // An explicit directory will open a new tab immediately after restore.
+        if activate {
+            app.select(self.current);
+        }
         true
     }
 }
@@ -111,18 +113,70 @@ pub fn save(app: &App) -> io::Result<()> {
     }
     Ok(())
 }
-pub fn restore(app: &mut App) -> bool {
+pub fn restore(app: &mut App, activate: bool) -> bool {
     !app.transient
         && preferences::read(Setting::Restore)
         && load(FILE)
             .and_then(|data| serde_json::from_slice::<Layout>(&data).ok())
-            .is_some_and(|layout| layout.apply(app))
+            .is_some_and(|layout| layout.apply(app, activate))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn twenty_restored_tabs_only_start_shells_on_first_use() {
+        let dir = std::env::temp_dir();
+        let layout = Layout {
+            current: 0,
+            spaces: vec![Space {
+                active: 13,
+                name: None,
+                emoji: "📂".into(),
+                tabs: (0..20)
+                    .map(|i| Tab {
+                        name: Some(format!("tab {i}")),
+                        directory: dir.clone(),
+                    })
+                    .collect(),
+            }],
+        };
+        let saved = serde_json::to_vec(&layout).unwrap();
+        let mut app = App::empty(800, 500, Arc::new(|| {}));
+        assert!(layout.apply(&mut app, true));
+        app.resize(960, 610);
+        assert_eq!(serde_json::to_vec(&Layout::capture(&app)).unwrap(), saved);
+        for (i, tab) in app.workspace().tabs.iter().enumerate() {
+            assert_eq!(tab.shell.is_some(), i == 13);
+            if i != 13 {
+                assert_eq!((tab.term.cols(), tab.term.rows()), (2, 1));
+            }
+        }
+        app.select_tab(2);
+        assert!(app.tab().shell.is_some());
+        assert_eq!(app.tab().dir, dir);
+        assert_eq!((app.tab().term.cols(), app.tab().term.rows()), app.size());
+        app.spaces[0].tabs[2].shell = None;
+        app.select_tab(13);
+        app.select_tab(2);
+        assert!(app.tab().shell.is_none());
+
+        let mut explicit = App::empty(800, 500, Arc::new(|| {}));
+        let mut layout: Layout = serde_json::from_slice(&saved).unwrap();
+        layout.spaces[0].tabs[3].directory = dir.join("hayatty-missing-test-folder");
+        assert!(layout.apply(&mut explicit, false));
+        assert!(
+            explicit
+                .workspace()
+                .tabs
+                .iter()
+                .all(|tab| tab.shell.is_none())
+        );
+        explicit.select_tab(3);
+        assert_eq!(explicit.tab().dir, Launch::shell().dir);
+    }
 
     #[test]
     fn layout_round_trip_never_replays_terminal_input() {
@@ -140,7 +194,7 @@ mod tests {
         assert!(
             serde_json::from_str::<Layout>(&json)
                 .unwrap()
-                .apply(&mut restored)
+                .apply(&mut restored, true)
         );
         assert_eq!(restored.spaces.len(), 2);
         assert_eq!(restored.workspace().display_name(), "開発");
@@ -152,7 +206,7 @@ mod tests {
                 current: 0,
                 spaces: vec![]
             }
-            .apply(&mut restored)
+            .apply(&mut restored, true)
         );
     }
 }

@@ -123,11 +123,20 @@ pub struct Tab {
     pub filter: Option<Box<Filter>>,
     pub term: Terminal,
     pub shell: Option<Shell>,
+    // A shell that exited must never be restarted just by selecting its tab.
+    deferred: bool,
     pub status: Option<String>,
     pub unread: bool,
     pub history: ViewRows,
     // リサイズのたびに折り返しの先頭へ丸めると、元の幅に戻しても読んでいた位置に戻れない。
     history_cell: u32,
+}
+
+fn folder_name(dir: &std::path::Path) -> String {
+    dir.file_name()
+        .unwrap_or(dir.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 impl Tab {
@@ -191,11 +200,7 @@ impl Tab {
                         if path.is_absolute() && path != self.dir {
                             update.repaint = true;
                             self.dir = path.into();
-                            self.folder = path
-                                .file_name()
-                                .unwrap_or(path.as_os_str())
-                                .to_string_lossy()
-                                .into_owned();
+                            self.folder = folder_name(path);
                         }
                     }
                     if self.term.has_replies() {
@@ -667,7 +672,7 @@ impl App {
         {
             app.transient = launch.is_batch();
         }
-        if !cfg!(test) && crate::session::restore(&mut app) {
+        if !cfg!(test) && crate::session::restore(&mut app, !launch.explicit) {
             if launch.explicit {
                 app.reopen(launch);
             }
@@ -800,6 +805,10 @@ impl App {
         ((self.width - self.left() - 50) / self.tab_width()).max(1) as usize
     }
     pub fn new_space(&mut self, launch: Launch) {
+        self.append_space();
+        self.open(launch);
+    }
+    pub(crate) fn append_space(&mut self) {
         self.spaces.push(Workspace {
             id: self.next_id,
             custom_name: None,
@@ -811,7 +820,6 @@ impl App {
         });
         self.next_id += 1;
         self.current = self.spaces.len() - 1;
-        self.open(launch);
     }
     fn matching_space(&self, dir: &std::path::Path) -> Option<usize> {
         #[cfg(target_os = "macos")]
@@ -854,16 +862,16 @@ impl App {
         }
     }
     pub(crate) fn open(&mut self, launch: Launch) {
-        let (cols, rows) = self.size();
-        let folder = launch
-            .dir
-            .file_name()
-            .unwrap_or(launch.dir.as_os_str())
-            .to_string_lossy()
-            .into_owned();
+        self.append_tab(launch, false);
+        self.select(self.current);
+    }
+    pub(crate) fn append_tab(&mut self, launch: Launch, deferred: bool) {
+        let (cols, rows) = if deferred { (2, 1) } else { self.size() };
+        let folder = folder_name(&launch.dir);
         let title = launch.name.clone();
         let dir = launch.dir.clone();
-        let shell = Shell::open(launch, cols as u16, rows as u16, self.wake.clone());
+        let shell =
+            (!deferred).then(|| Shell::open(launch, cols as u16, rows as u16, self.wake.clone()));
         let ws = &mut self.spaces[self.current];
         // A script holding a closed tab's ID must never target its replacement.
         let id = ws.next_tab;
@@ -879,7 +887,8 @@ impl App {
             generation: 0,
             selected: None,
             filter: None,
-            shell: Some(shell),
+            shell,
+            deferred,
             term: Terminal::new(cols, rows, HistoryConfig::default()),
             status: None,
             unread: false,
@@ -887,7 +896,28 @@ impl App {
             history_cell: 0,
         });
         ws.active = ws.tabs.len() - 1;
-        self.select(self.current);
+    }
+    pub(crate) fn start_restored_shell(&mut self, workspace: usize, index: usize) {
+        if !self.spaces[workspace].tabs[index].deferred {
+            return;
+        }
+        let (cols, rows) = self.size();
+        let tab = &mut self.spaces[workspace].tabs[index];
+        let mut launch = Launch::shell();
+        if tab.dir.is_absolute() && tab.dir.is_dir() {
+            launch.dir.clone_from(&tab.dir);
+        } else {
+            tab.dir.clone_from(&launch.dir);
+            tab.folder = folder_name(&tab.dir);
+        }
+        tab.term = Terminal::new(cols, rows, HistoryConfig::default());
+        tab.shell = Some(Shell::open(
+            launch,
+            cols as u16,
+            rows as u16,
+            self.wake.clone(),
+        ));
+        tab.deferred = false;
     }
     pub fn add(&mut self) {
         self.open(Launch::shell());
@@ -909,10 +939,11 @@ impl App {
             .min(self.spaces.len().saturating_sub(self.visible()));
     }
     pub fn select_tab(&mut self, i: usize) {
-        let ws = &mut self.spaces[self.current];
-        if i >= ws.tabs.len() {
+        if i >= self.workspace().tabs.len() {
             return;
         }
+        self.start_restored_shell(self.current, i);
+        let ws = &mut self.spaces[self.current];
         ws.active = i;
         self.input_wakes_left = 0;
         self.presentation.clear();
@@ -1101,6 +1132,9 @@ impl App {
             self.tab_mut().term.cancel_sync_output();
         }
         for tab in self.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
+            if tab.deferred {
+                continue;
+            }
             let width_changed = cols != tab.term.cols();
             if (cols, rows) != (tab.term.cols(), tab.term.rows()) {
                 tab.term.resize(cols, rows);
@@ -2362,6 +2396,7 @@ pub(crate) mod tests {
             filter: None,
             term: Terminal::new(72, 20, Default::default()),
             shell: None,
+            deferred: false,
             status: None,
             unread: false,
             history: ViewRows::new(),

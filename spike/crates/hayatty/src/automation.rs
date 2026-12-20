@@ -87,6 +87,8 @@ pub fn execute(app: &mut App, event: &[u8; 4], args: Arguments) -> Result<Reply,
             if command.is_empty() || command.contains(['\0', '\x1b']) {
                 return Err("空のコマンドや制御シーケンスは送信できません。");
             }
+            app.start_restored_shell(ws, tab);
+            let space = &app.spaces[ws];
             let target = &space.tabs[tab];
             let shell = target.shell.as_ref().ok_or("シェルは終了しています。")?;
             let mut text = command.replace("\r\n", "\r").replace('\n', "\r");
