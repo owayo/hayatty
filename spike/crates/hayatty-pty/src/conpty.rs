@@ -22,12 +22,9 @@ use crate::handle::{OwnedHandle, pipe};
 use crate::process::{HostProcess, child_processes, open_process_for_query};
 use crate::sha256;
 
-/// 確かめた同梱版（Microsoft.Windows.Console.ConPTY 1.25.261109001、x64）の SHA-256。
-///
-/// パッケージを取得した後、`conpty.dll` と `OpenConsole.exe` の署名（Microsoft Corporation、
-/// 状態は Valid）を確かめ、そのときの値をここに写した。値が違うファイルは読み込まない。
-const PINNED_DLL_SHA256: &str = "e971856f89748dc3b458125e9afdd79b5e9574a7c937676116d3cbbd3b71f492";
-const PINNED_EXE_SHA256: &str = "b17e48b07ef153b420f0a6e178bacd31fb4c3390e21ae746586213fc0719a775";
+// 配布スクリプトと同じ Directory.Packages.props の値をビルド時に埋め込む。
+const PINNED_DLL_SHA256: &str = env!("HAYATTY_CONPTY_DLL_SHA256");
+const PINNED_EXE_SHA256: &str = env!("HAYATTY_OPENCONSOLE_SHA256");
 
 /// 照合の済んだ、同梱版のファイルの組。[`pinned_bundle`] だけが作る。
 #[derive(Clone, Debug)]

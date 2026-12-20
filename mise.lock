@@ -57,28 +57,10 @@ url = "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_
 url_api = "https://api.github.com/repos/rhysd/actionlint/releases/assets/384924919"
 provenance = "github-attestations"
 
-[[tools."github:owayo/depup"]]
-version = "26.12.109"
-backend = "github:owayo/depup"
-specifiers = ["26.12.109"]
-
-[tools."github:owayo/depup"."platforms.linux-x64"]
-checksum = "sha256:ddd2c8e476d762f7d50f5813588cfb896c3407e1427bcb9b33a104328b37ba51"
-checksum_source = "mise-versions"
-url = "https://github.com/owayo/depup/releases/download/v26.12.109/depup-x86_64-unknown-linux-gnu.tar.gz"
-url_api = "https://api.github.com/repos/owayo/depup/releases/assets/884088742"
-
-[tools."github:owayo/depup"."platforms.macos-arm64"]
-checksum = "sha256:f31da4c7829e5522e8a481ddc63d9fb82b793329558bb7c70a5e13693b7737db"
-checksum_source = "mise-versions"
-url = "https://github.com/owayo/depup/releases/download/v26.12.109/depup-aarch64-apple-darwin.tar.gz"
-url_api = "https://api.github.com/repos/owayo/depup/releases/assets/884088743"
-
-[tools."github:owayo/depup"."platforms.windows-x64"]
-checksum = "sha256:22beaaa990b4447314bf8b61f5079dcf4d12d5225342013a7818230c8529ba6b"
-checksum_source = "mise-versions"
-url = "https://github.com/owayo/depup/releases/download/v26.12.109/depup-x86_64-pc-windows-msvc.zip"
-url_api = "https://api.github.com/repos/owayo/depup/releases/assets/884088745"
+[[tools."cargo:owayo/depup"]]
+version = "rev:b80ee56101b427394462780fb37507f1d575d2bf"
+backend = "cargo:owayo/depup"
+specifiers = ["rev:b80ee56101b427394462780fb37507f1d575d2bf"]
 
 [[tools."github:tauri-apps/binary-releases"]]
 version = "nsis-3.13"

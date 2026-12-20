@@ -106,6 +106,8 @@ Open **設定** to change themes, fonts, automatic copying and session restorati
 
 On Windows, turn on single-window mode to open folders from File Explorer in the existing Hayatty window that uses the same settings. After updating, close all Hayatty windows and start the app again.
 
+For faster processing of large amounts of output, try **同梱版の ConPTY を使う（試験中）** under **設定 → Windows 連携**. The setting applies to new shells.
+
 You can try the experimental bundled ConPTY under **設定 → Windows 連携**. Hayatty uses the system version by default.
 
 ## License

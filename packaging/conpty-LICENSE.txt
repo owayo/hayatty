@@ -1,4 +1,4 @@
-Microsoft.Windows.Console.ConPTY 1.25.261109001 (x64)
+Microsoft.Windows.Console.ConPTY {version} (x64)
 https://github.com/microsoft/terminal
 
 MIT License

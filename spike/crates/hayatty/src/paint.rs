@@ -1325,7 +1325,7 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 Setting::Batch => Some("ダブルクリックで実行し、終了後も出力を残します。"),
                 #[cfg(windows)]
                 Setting::BundledConpty => {
-                    Some("次に起動するシェルから適用します。オフで OS 標準に戻ります。")
+                    Some("大量の出力をより速く処理できます。次のシェルから有効です。")
                 }
                 Setting::Case => Some("コマンド出力のフィルタに適用します。"),
                 Setting::CopyOnSelect => Some("端末でドラッグしてマウスを離すとコピーします。"),

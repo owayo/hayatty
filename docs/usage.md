@@ -224,7 +224,7 @@ end tell
 
 Right-click a folder or the empty space inside it and select **Hayatty で開く** to start PowerShell there. The installer registers the Windows 11 primary menu extension. Registering an [unsigned development package](https://learn.microsoft.com/en-us/windows/msix/package/unsigned-package) requires administrator approval. If the extension is unavailable, look under [Show more options](https://blogs.windows.com/blog/2021/07/19/extending-the-context-menu-and-share-dialog-in-windows-11/). From the command line, use `hayatty.exe --directory <folder>`.
 
-Enable **同梱版の ConPTY を使う（試験中）** under **Windows 連携** to try the bundled version for new shells. Turn it off to use the system version. Keep the `ConPTY` folder next to `hayatty.exe` when extracting the ZIP. Missing files or a SHA-256 mismatch also select the system version.
+Enable **同梱版の ConPTY を使う（試験中）** under **Windows 連携** to try the bundled version for new shells. It can process large amounts of output faster. Turn it off to use the system version. Keep the `ConPTY` folder next to `hayatty.exe` when extracting the ZIP. Missing files or a SHA-256 mismatch also select the system version.
 
 The installer selects **Add "Open in Hayatty" to Explorer** by default. You can change this in Settings (右クリックに「Hayatty で開く」を追加). Updates retain your choice.
 

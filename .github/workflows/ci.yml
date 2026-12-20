@@ -16,7 +16,7 @@ concurrency:
 env:
   MISE_LOCKED: "1"
   CARGO_TERM_COLOR: always
-  MISE_DISABLE_TOOLS: "github:owayo/depup"
+  MISE_DISABLE_TOOLS: "cargo:owayo/depup"
 
 jobs:
   quality:

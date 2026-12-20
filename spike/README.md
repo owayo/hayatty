@@ -38,7 +38,7 @@ Rust と開発ツールの版はリポジトリ直下の [mise.toml](../mise.tom
 
 Windows 11（x64、MSVC）で試験した。macOS（Apple silicon）向けには、Windows から Clippy で検査した。Mac 実機ではまだ試験していない。`hayatty-pty` と、それを使う部分（記録、疑似コンソールを通した計測）は、Windows でだけ動く。
 
-同梱版を試す場合は、NuGet の Microsoft.Windows.Console.ConPTY 1.25.261109001 を使う。x64 の `conpty.dll` と `OpenConsole.exe` を取り出し、`target/conpty-pkg/x64` に置く。`hayatty-pty` は、SHA-256 が所定の値と一致したファイルだけを読み込む。ファイルがなければ OS 標準の疑似コンソールだけを使う。
+同梱版を試す場合は、[Directory.Packages.props](../packaging/Directory.Packages.props) に指定した版の Microsoft.Windows.Console.ConPTY を NuGet から取得する。x64 の `conpty.dll` と `OpenConsole.exe` を取り出し、`target/conpty-pkg/x64` に置く。`hayatty-pty` は、SHA-256 が所定の値と一致したファイルだけを読み込む。ファイルがなければ OS 標準の疑似コンソールだけを使う。
 
 ## ビルドと試験
 
