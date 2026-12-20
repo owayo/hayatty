@@ -101,6 +101,8 @@ fn forward_folder(class: &[u16], dir: &std::path::Path) -> bool {
     }
 }
 
+#[path = "windows/frames.rs"]
+mod frames;
 const DATA: u32 = WM_APP + 1;
 const SYNC_TIMER: usize = 0x48594652;
 const UNICODE_TEXT: u32 = 13;
@@ -890,6 +892,7 @@ impl Canvas for Surface<'_> {
 
 struct State {
     app: App,
+    frames: frames::Frames,
     resources: RenderResources,
     surrogate: Option<u16>,
     composing: bool,
@@ -1686,7 +1689,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             WM_ERASEBKGND => return 1,
             WM_PAINT => {
-                if state(|s| paint(hwnd, &s.app, &mut s.resources)).is_some() {
+                if state(|s| {
+                    s.frames.painting(hwnd);
+                    paint(hwnd, &s.app, &mut s.resources);
+                })
+                .is_some()
+                {
                     return 0;
                 }
                 return DefWindowProcW(hwnd, msg, w, l);
@@ -1708,9 +1716,16 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
+            WM_DISPLAYCHANGE | WM_EXITSIZEMOVE | WM_MOVE => {
+                state(|s| s.frames.display_changed(hwnd, msg == WM_DISPLAYCHANGE));
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
             WM_SIZE => {
                 if w as u32 == SIZE_MINIMIZED {
-                    with_app(|a| a.change_visibility(false));
+                    state(|s| {
+                        s.frames.reset(hwnd);
+                        s.app.change_visibility(false);
+                    });
                     return 0;
                 }
                 let (x, y) = position(hwnd, l);
@@ -1857,28 +1872,30 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     }
                 });
             }
+            WM_TIMER if w == frames::TIMER => {
+                state(|s| s.frames.request(hwnd, true));
+                return 0;
+            }
             DATA | WM_TIMER if msg == DATA || w == SYNC_TIMER => {
                 let timer = msg == WM_TIMER;
-                match with_app(|app| {
+                if state(|s| {
                     if timer {
                         KillTimer(hwnd, SYNC_TIMER);
                     }
-                    app.output_event(timer, |delay| {
+                    if s.app.output_event(timer, |delay| {
                         let ms = delay.as_nanos().div_ceil(1_000_000) as u32;
                         SetTimer(hwnd, SYNC_TIMER, ms, None) != 0
-                    })
-                }) {
-                    Some(false) => return 0,
-                    Some(true) => {}
-                    None => {
-                        // ネストしたウィンドウ処理で、予約済みの通知を失わない。
-                        // タイマーは KillTimer するまで再通知される。
-                        if !timer {
-                            PostMessageW(hwnd, DATA, 0, 0);
-                        }
-                        return 0;
+                    }) {
+                        s.frames.request(hwnd, false);
                     }
+                })
+                .is_none()
+                    && !timer
+                {
+                    // ネストしたウィンドウ処理で、予約済みの通知を失わない。
+                    PostMessageW(hwnd, DATA, 0, 0);
                 }
+                return 0;
             }
             _ => return DefWindowProcW(hwnd, msg, w, l),
         }
@@ -1907,21 +1924,13 @@ fn char_input<'a>(pending: &mut Option<u16>, next: u16, buf: &'a mut [u8; 8]) ->
     &buf[..used]
 }
 
-fn next_message(msg: &mut MSG, last_paint: Instant) -> bool {
+fn next_message(msg: &mut MSG) -> bool {
     // 通知を再投稿し続けると GetMessageW はキー入力や描画まで進めない。
     // 出力を処理した直後だけ、次の DATA より先にシステムのメッセージを 1 件受ける。
     // SAFETY: msg はこのスレッドの MSG。フィルタ指定時にも WM_QUIT は返り得る。
     unsafe {
-        if msg.message == DATA {
-            // 毎回画面全体を描かず、通常のキューに空きがあればすぐ描けるようにする。
-            let first = if last_paint.elapsed() < Duration::from_millis(8) {
-                WM_PAINT + 1
-            } else {
-                0
-            };
-            if PeekMessageW(msg, null_mut(), first, WM_USER - 1, PM_REMOVE) != 0 {
-                return msg.message != WM_QUIT;
-            }
+        if msg.message == DATA && PeekMessageW(msg, null_mut(), 0, WM_USER - 1, PM_REMOVE) != 0 {
+            return msg.message != WM_QUIT;
         }
         GetMessageW(msg, null_mut(), 0, 0) > 0
     }
@@ -2017,6 +2026,7 @@ pub fn run(launch: Launch) -> ExitCode {
         STATE.with(|s| {
             *s.borrow_mut() = Some(State {
                 app,
+                frames: frames::Frames::new(),
                 surrogate: None,
                 composing: false,
                 resources: RenderResources::default(),
@@ -2025,8 +2035,7 @@ pub fn run(launch: Launch) -> ExitCode {
         ShowWindow(hwnd, SW_SHOW);
         drop(lock);
         let mut msg = MSG::default();
-        let mut last_paint = Instant::now();
-        while next_message(&mut msg, last_paint) {
+        while next_message(&mut msg) {
             if msg.hwnd == hwnd
                 && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
                 && dispatch_key(&msg)
@@ -2036,9 +2045,6 @@ pub fn run(launch: Launch) -> ExitCode {
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
-            if msg.hwnd == hwnd && msg.message == WM_PAINT {
-                last_paint = Instant::now();
-            }
         }
         if let Some(Err(err)) = with_app(|app| crate::session::save(app)) {
             error(&err.to_string());
@@ -2171,11 +2177,11 @@ mod tests {
                 }
             }
             for expected in [DATA, WM_CHAR, DATA] {
-                assert!(next_message(&mut msg, Instant::now()));
+                assert!(next_message(&mut msg));
                 assert_eq!(msg.message, expected);
             }
             unsafe { PostQuitMessage(0) };
-            assert!(!next_message(&mut msg, Instant::now()));
+            assert!(!next_message(&mut msg));
         })
         .join()
         .unwrap();
