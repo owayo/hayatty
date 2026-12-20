@@ -58,15 +58,15 @@ fn keypad(key: u8) -> (u8, u16) {
 
 impl App {
     // 数値を含む最長のキーも PTY キューに直接収まる。途中で別の打鍵を挟まない。
-    fn write_key_sequence(&mut self, args: std::fmt::Arguments<'_>) {
+    fn write_key_sequence(&mut self, args: std::fmt::Arguments<'_>) -> bool {
         let mut bytes = [0; 15];
         let mut dst = &mut bytes[..];
         dst.write_fmt(args).expect("terminal key fits inline");
         let remaining = dst.len();
-        self.write(&bytes[..bytes.len() - remaining]);
+        self.write(&bytes[..bytes.len() - remaining])
     }
 
-    pub fn send_key(&mut self, key: TerminalKey, mods: KeyModifiers) {
+    pub fn send_key(&mut self, key: TerminalKey, mods: KeyModifiers) -> bool {
         use TerminalKey::*;
         let term = &self.tab().term;
         let modes = *term.modes();
@@ -75,16 +75,16 @@ impl App {
         let modified = modifier != 1;
         let extended = |a: &mut App, code: u32| {
             if modified {
-                a.write_key_sequence(format_args!("\x1b[{code};{modifier}u"));
+                a.write_key_sequence(format_args!("\x1b[{code};{modifier}u"))
             } else {
-                a.write_key_sequence(format_args!("\x1b[{code}u"));
+                a.write_key_sequence(format_args!("\x1b[{code}u"))
             }
         };
         let tilde = |a: &mut App, code: u8| {
             if modified {
-                a.write_key_sequence(format_args!("\x1b[{code};{modifier}~"));
+                a.write_key_sequence(format_args!("\x1b[{code};{modifier}~"))
             } else {
-                a.write_key_sequence(format_args!("\x1b[{code}~"));
+                a.write_key_sequence(format_args!("\x1b[{code}~"))
             }
         };
         match key {
@@ -96,24 +96,22 @@ impl App {
                     _ => unreachable!(),
                 };
                 if modified {
-                    self.write([27, b'[', b'1', b';', b'0' + modifier, end]);
+                    self.write([27, b'[', b'1', b';', b'0' + modifier, end])
                 } else {
-                    self.write([27, if ss3 { b'O' } else { b'[' }, end]);
+                    self.write([27, if ss3 { b'O' } else { b'[' }, end])
                 }
             }
             Function(n @ 5..=12) => {
                 tilde(self, [15, 17, 18, 19, 20, 21, 23, 24][usize::from(n - 5)])
             }
             // xterm-256color の kf13..kf24 は Shift + F1..F12 と同じ。
-            Function(n @ 13..=24) if !kitty => {
-                self.send_key(
-                    Function(n - 12),
-                    KeyModifiers {
-                        shift: true,
-                        ..mods
-                    },
-                );
-            }
+            Function(n @ 13..=24) if !kitty => self.send_key(
+                Function(n - 12),
+                KeyModifiers {
+                    shift: true,
+                    ..mods
+                },
+            ),
             Function(n) => extended(self, 57363 + u32::from(n)),
             Insert => tilde(self, 2),
             Delete => tilde(self, 3),
@@ -123,9 +121,9 @@ impl App {
             Keypad(k) if modes.app_keypad => {
                 let end = keypad(k).0;
                 if modified {
-                    self.write([27, b'O', b'0' + modifier, end]);
+                    self.write([27, b'O', b'0' + modifier, end])
                 } else {
-                    self.write([27, b'O', end]);
+                    self.write([27, b'O', end])
                 }
             }
             Keypad(b'\r') => self.send_key(Enter, mods),
@@ -179,7 +177,7 @@ impl App {
                 let mut bytes = [27; 5];
                 let start = usize::from(mods.alt);
                 let len = ch.encode_utf8(&mut bytes[start..]).len();
-                self.write(&bytes[..start + len]);
+                self.write(&bytes[..start + len])
             }
         }
     }

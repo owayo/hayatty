@@ -771,7 +771,6 @@ define_class!(
         #[unsafe(method(keyDown:))]
         fn key(&self,event:&NSEvent){
             if !self.shortcut(event) {self.interpretKeyEvents(&NSArray::from_slice(&[event]));}
-            self.setNeedsDisplay(true);
         }
         #[unsafe(method(performKeyEquivalent:))]
         fn equivalent(&self,event:&NSEvent)->bool{
@@ -782,9 +781,9 @@ define_class!(
         #[unsafe(method(insertText:replacementRange:))]
         unsafe fn insert(&self,string:&AnyObject,_range:NSRange){
             let mut app=self.ivars().borrow_mut();
+            let composing = !app.marked.is_empty();
             app.marked.clear();
-            app.write(text_of(string));
-            self.setNeedsDisplay(true);
+            if app.write(text_of(string)) || composing {self.setNeedsDisplay(true);}
         }
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
         unsafe fn mark(&self,string:&AnyObject,_selection:NSRange,_range:NSRange){
@@ -792,7 +791,10 @@ define_class!(
             self.setNeedsDisplay(true);
         }
         #[unsafe(method(unmarkText))]
-        fn unmark(&self){self.ivars().borrow_mut().marked.clear();self.setNeedsDisplay(true);}
+        fn unmark(&self){
+            let mut app = self.ivars().borrow_mut();
+            if !app.marked.is_empty(){app.marked.clear();self.setNeedsDisplay(true);}
+        }
         #[unsafe(method(hasMarkedText))]
         fn marked(&self)->bool{!self.ivars().borrow().marked.is_empty()}
         #[unsafe(method(markedRange))]
@@ -958,10 +960,12 @@ impl View {
                 if !cmd && !ctrl && !option {
                     if matches!(event.keyCode(), 51 | 117) {
                         a.write(b"\x08");
+                        self.setNeedsDisplay(true);
                         return true;
                     }
                     if key.len() == 1 && key.as_bytes()[0].is_ascii_digit() {
                         a.write(&key);
+                        self.setNeedsDisplay(true);
                         return true;
                     }
                 }
@@ -1021,7 +1025,9 @@ impl View {
                 match event.keyCode() {
                     36 | 76 => a.finish_rename(true),
                     48 => a.rename.as_mut().unwrap().switch(),
-                    51 | 117 => a.write(b"\x08"),
+                    51 | 117 => {
+                        a.write(b"\x08");
+                    }
                     _ => return false,
                 }
             }
@@ -1040,7 +1046,9 @@ impl View {
                     36 | 76 => a.confirm_font(),
                     126 => a.step_font(-1),
                     125 => a.step_font(1),
-                    51 | 117 => a.write(b"\x08"),
+                    51 | 117 => {
+                        a.write(b"\x08");
+                    }
                     _ => return false,
                 }
             }
@@ -1066,8 +1074,12 @@ impl View {
                 match event.keyCode() {
                     36 | 76 => a.edit_color(crate::palette::Control::Apply, 0),
                     48 => a.next_color_field(shift),
-                    51 | 117 => a.write(b"\x08"),
-                    _ => a.write(key),
+                    51 | 117 => {
+                        a.write(b"\x08");
+                    }
+                    _ => {
+                        a.write(key);
+                    }
                 }
             }
             self.setNeedsDisplay(true);
@@ -1163,7 +1175,7 @@ impl View {
                 ctrl,
             };
             let code = event.keyCode();
-            if let Some(special) = special_key(code) {
+            let repaint = if let Some(special) = special_key(code) {
                 if matches!(special, TerminalKey::Keypad(k) if k != b'\r')
                     && !a.tab().term.modes().app_keypad
                     && !a.tab().term.disambiguate_keys()
@@ -1173,10 +1185,10 @@ impl View {
                     // 小数点などは現在の入力ソースの文字を使う。
                     return false;
                 }
-                a.send_key(special, mods);
+                a.send_key(special, mods)
             } else if code == 93 && !shift && !ctrl {
                 // JIS の円記号キー。確定文字列や貼り付けの円記号は置換しない。
-                a.write(if option { "¥" } else { "\\" });
+                a.write(if option { "¥" } else { "\\" })
             } else if (ctrl || option) && !matches!(code, 102 | 104) {
                 let kitty = a.tab().term.disambiguate_keys();
                 if option && !ctrl {
@@ -1209,9 +1221,12 @@ impl View {
                 if shift && !kitty {
                     ch = ch.to_ascii_uppercase();
                 }
-                a.send_key(TerminalKey::Character(ch), mods);
+                a.send_key(TerminalKey::Character(ch), mods)
             } else {
                 return false;
+            };
+            if !repaint {
+                return true;
             }
         }
         drop(a);
