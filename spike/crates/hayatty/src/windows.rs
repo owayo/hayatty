@@ -1311,12 +1311,7 @@ fn key(hwnd: HWND, k: u16) -> bool {
                 if a.navigate(code) {
                     return Some(Action::None);
                 }
-                if ctrl || shift || alt {
-                    let modifier = b'1' + shift as u8 + 2 * alt as u8 + 4 * ctrl as u8;
-                    a.write([27, b'[', b'1', b';', modifier, code as u8]);
-                } else {
-                    a.arrow(code);
-                }
+                a.arrow(code, KeyModifiers { shift, alt, ctrl });
             }
             VK_DELETE => a.write(b"\x1b[3~"),
             VK_INSERT => a.write(b"\x1b[2~"),

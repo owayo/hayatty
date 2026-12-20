@@ -1095,18 +1095,23 @@ impl View {
         } else if ctrl && let Some(i) = key.parse::<usize>().ok().filter(|i| (1..=9).contains(i)) {
             a.select_tab(i - 1);
         } else {
+            let mods = KeyModifiers {
+                shift,
+                alt: option,
+                ctrl,
+            };
             match event.keyCode() {
                 36 | 76 => a.write(b"\r"),
                 51 => a.write(b"\x7f"),
                 53 => a.write(b"\x1b"),
                 48 if shift => a.write(b"\x1b[Z"),
                 48 => a.write(b"\t"),
-                123 => a.arrow('D'),
-                124 => a.arrow('C'),
-                125 => a.arrow('B'),
-                126 => a.arrow('A'),
-                115 => a.arrow('H'),
-                119 => a.arrow('F'),
+                123 => a.arrow('D', mods),
+                124 => a.arrow('C', mods),
+                125 => a.arrow('B', mods),
+                126 => a.arrow('A', mods),
+                115 => a.arrow('H', mods),
+                119 => a.arrow('F', mods),
                 117 => a.write(b"\x1b[3~"),
                 116 => a.write(b"\x1b[5~"),
                 121 => a.write(b"\x1b[6~"),

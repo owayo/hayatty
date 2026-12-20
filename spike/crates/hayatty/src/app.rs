@@ -520,6 +520,14 @@ pub enum OverlayKey {
     Home,
     End,
 }
+
+#[derive(Clone, Copy, Default)]
+pub struct KeyModifiers {
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+}
+
 type Point = (usize, usize);
 
 pub struct Workspace {
@@ -1265,13 +1273,19 @@ impl App {
         }
         self.write_terminal(PtyBytes::Owned(bytes));
     }
-    pub fn arrow(&mut self, code: char) {
+    pub fn arrow(&mut self, code: char, mods: KeyModifiers) {
+        debug_assert!(code.is_ascii());
+        // 修飾付きの矢印・Home・End はアプリケーションカーソルモードでも CSI を使う。
+        if mods.shift || mods.alt || mods.ctrl {
+            let modifier = b'1' + mods.shift as u8 + 2 * mods.alt as u8 + 4 * mods.ctrl as u8;
+            self.write([27, b'[', b'1', b';', modifier, code as u8]);
+            return;
+        }
         let prefix = if self.tab().term.modes().app_cursor_keys {
             b'O'
         } else {
             b'['
         };
-        debug_assert!(code.is_ascii());
         self.write([27, prefix, code as u8]);
     }
     pub fn wheel(&mut self, sidebar: bool, lines: f64) -> bool {
@@ -2573,15 +2587,58 @@ pub(crate) mod tests {
         assert!(!a.tab().history.rows.is_empty());
         a.write("日本");
         assert!(a.tab().history.rows.is_empty());
-        a.arrow('C');
+        a.arrow('C', KeyModifiers::default());
         a.tab_mut().term.feed(b"\x1b[?1h");
-        a.arrow('A');
+        a.arrow('A', KeyModifiers::default());
         for expected in ["日本", "\x1b[C", "\x1bOA"] {
             let Input::Write(bytes) = keys.try_recv().unwrap() else {
                 panic!()
             };
             assert!(matches!(bytes, PtyBytes::Inline { .. }));
             assert_eq!(bytes.as_slice(), expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn modified_cursor_keys_keep_their_modifiers_in_both_cursor_modes() {
+        let mut a = app();
+        let (input, keys) = std::sync::mpsc::channel();
+        let (_, output) = std::sync::mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let alt = KeyModifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let all = KeyModifiers {
+            shift: true,
+            alt: true,
+            ctrl: true,
+        };
+        for mode in [b"\x1b[?1l", b"\x1b[?1h"] {
+            a.tab_mut().term.feed(mode);
+            for (code, mods, expected) in [
+                ('D', shift, b"\x1b[1;2D"),
+                ('C', shift, b"\x1b[1;2C"),
+                ('A', alt, b"\x1b[1;3A"),
+                ('B', alt, b"\x1b[1;3B"),
+                ('H', ctrl, b"\x1b[1;5H"),
+                ('F', all, b"\x1b[1;8F"),
+            ] {
+                a.arrow(code, mods);
+                let Input::Write(bytes) = keys.try_recv().unwrap() else {
+                    panic!()
+                };
+                assert!(matches!(bytes, PtyBytes::Inline { .. }));
+                assert_eq!(bytes.as_slice(), expected);
+            }
         }
     }
 
