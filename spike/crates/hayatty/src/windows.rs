@@ -213,6 +213,7 @@ struct Surface<'a> {
     marks: &'a mut Vec<CommandMark>,
     origin: (i32, i32),
     drew_emoji: bool,
+    ascii_widths: std::cell::OnceCell<Option<[ABC; 95]>>,
     emoji_renderer: &'a mut EmojiRenderer,
     dc: HDC,
     dpi: f32,
@@ -388,7 +389,7 @@ impl<'a> Surface<'a> {
     fn px(&self, n: i32) -> i32 {
         (self.dpi * n as f32).round() as i32
     }
-    // The matching face must already be selected in the DC.
+    // 呼び出し元で対象の書体を選択しておく。
     fn text_origin(&mut self, index: usize, y: i32) -> (i32, i32) {
         let top = self.y(y);
         let height = self.y(y + self.cell.1) - top;
@@ -431,6 +432,7 @@ impl<'a> Surface<'a> {
             marks: &mut resources.marks,
             emoji_renderer: &mut resources.emoji,
             drew_emoji: false,
+            ascii_widths: std::cell::OnceCell::new(),
             origin: (0, 0),
             symbol: &mut set.symbol,
             cell: (ui.cell_width(), ui.line_height()),
@@ -493,7 +495,7 @@ impl GdiFonts {
 }
 impl Drop for Surface<'_> {
     fn drop(&mut self) {
-        // Release the color renderer when there is no longer a visible emoji.
+        // 絵文字が画面からなくなったらカラー描画用のリソースを解放する。
         if !self.drew_emoji && self.emoji_renderer.0.get().is_some() {
             *self.emoji_renderer = EmojiRenderer::default();
         }
@@ -550,7 +552,172 @@ fn switch_pixels(width: i32, height: i32, on: bool, colors: SwitchColors) -> Vec
     pixels
 }
 
+// 文字色ごとに字形と次の絶対位置までの距離を持つ。描画中だけスタックを使う。
+#[derive(Clone, Copy)]
+struct InkRun {
+    ink: u32,
+    left: i32,
+    last: i32,
+    len: usize,
+    glyphs: [u16; 2 * paint::MAX_RUN],
+    dx: [i32; 2 * paint::MAX_RUN],
+}
+
+impl InkRun {
+    const EMPTY: Self = Self {
+        ink: 0,
+        left: 0,
+        last: 0,
+        len: 0,
+        glyphs: [0; 2 * paint::MAX_RUN],
+        dx: [0; 2 * paint::MAX_RUN],
+    };
+    // 1 行分の送りを描画順と独立して計算する。上限を超えたら描き始める前に戻す。
+    fn group<'a>(
+        runs: &'a mut [Self; 4],
+        cells: &[hayatty_vt::Cell],
+        styles: &[hayatty_vt::Style],
+        fg: u32,
+        glyphs: &[u16; 95],
+        widths: &[ABC; 95],
+        origin: impl Fn(usize) -> i32,
+    ) -> Option<&'a [Self]> {
+        use hayatty_vt::{Cell, Color};
+        let mut count = 0;
+        let mut changes = 0;
+        let mut previous = None;
+        let mut right = i32::MIN;
+        let mut left = origin(0);
+        for (i, cell) in cells.iter().enumerate() {
+            let ch = cell.0 & Cell::CONTENT_MASK;
+            if !(32..=126).contains(&ch) {
+                return None;
+            }
+            let style = styles.get(cell.style() as usize)?;
+            if style.attrs != 0 || style.bg != Color::DEFAULT {
+                return None;
+            }
+            let ink = paint::color(style.fg, fg);
+            let k = ch as usize - 32;
+            let glyph = glyphs[k];
+            let abc = widths[k];
+            let next = origin(i + 1);
+            let end = left + abc.abcA + abc.abcB as i32;
+            // 字面がセルをはみ出す場合や色の境で余白がない場合は順序を変えない。
+            if matches!(glyph, 0 | 0xffff) || abc.abcA < 0 || end > next {
+                return None;
+            }
+            if previous != Some(ink) {
+                if previous.is_some() && right >= left + abc.abcA {
+                    return None;
+                }
+                changes += 1;
+                previous = Some(ink);
+            }
+            right = end;
+            let slot = runs[..count]
+                .iter()
+                .position(|run| run.ink == ink)
+                .unwrap_or(count);
+            let run = runs.get_mut(slot)?;
+            if run.len == run.glyphs.len() {
+                return None;
+            }
+            if run.len == 0 {
+                run.left = left;
+                run.ink = ink;
+                count += 1;
+            } else {
+                run.dx[run.len - 1] = left - run.last;
+            }
+            run.last = left;
+            run.glyphs[run.len] = glyph;
+            run.dx[run.len] = next - left;
+            run.len += 1;
+            left = next;
+        }
+        (changes > count).then_some(&runs[..count])
+    }
+}
+
+impl Surface<'_> {
+    // 呼び出し元で対象フォントを選択してから、ASCII の字形を一度だけ調べる。
+    fn ascii_glyphs(&self, index: usize) -> &[u16; 95] {
+        // SAFETY: 文字と出力の領域はいずれも印字可能な ASCII 全 95 文字分を持つ。
+        unsafe {
+            self.ascii[index - Font::Mono as usize].get_or_init(|| {
+                let chars: [u16; 95] = std::array::from_fn(|i| b' ' as u16 + i as u16);
+                let mut table = [0; 95];
+                if GetGlyphIndicesW(
+                    self.dc,
+                    chars.as_ptr(),
+                    95,
+                    table.as_mut_ptr(),
+                    GGI_MARK_NONEXISTING_GLYPHS,
+                ) != 95
+                {
+                    return [0; 95];
+                }
+                table
+            })
+        }
+    }
+}
+
 impl Canvas for Surface<'_> {
+    fn colored_ascii(
+        &mut self,
+        x: i32,
+        y: i32,
+        cells: &[hayatty_vt::Cell],
+        styles: &[hayatty_vt::Style],
+        fg: u32,
+    ) -> bool {
+        // 単色や短い行には通常の連続描画を使う。
+        if cells.len() < 16 || cells.iter().take(32).all(|c| c.style() == cells[0].style()) {
+            return false;
+        }
+        let font = Font::Mono as usize;
+        // SAFETY: フォントを選択した後、描画中に一度だけ印字可能な 95 文字の幅を取得する。
+        if unsafe { SelectObject(self.dc, self.fonts[font]).is_null() } {
+            return false;
+        }
+        let Some(widths) = self.ascii_widths.get_or_init(|| {
+            let mut result = [ABC::default(); 95];
+            (unsafe { GetCharABCWidthsW(self.dc, 32, 126, result.as_mut_ptr()) } != 0)
+                .then_some(result)
+        }) else {
+            return false;
+        };
+        let glyphs = self.ascii_glyphs(font);
+        let mut storage = [InkRun::EMPTY; 4];
+        let Some(runs) = InkRun::group(&mut storage, cells, styles, fg, glyphs, widths, |col| {
+            self.x(x + col as i32 * self.cell.0)
+        }) else {
+            return false;
+        };
+        let (top, _) = self.text_origin(font, y);
+        // SAFETY: 全セルの検査を終えてから、字形と送りを同じ個数だけ渡す。
+        for run in runs {
+            unsafe {
+                SetTextColor(self.dc, rgb(run.ink));
+                if ExtTextOutW(
+                    self.dc,
+                    run.left,
+                    top,
+                    ETO_GLYPH_INDEX,
+                    null(),
+                    run.glyphs.as_ptr(),
+                    run.len as u32,
+                    run.dx.as_ptr(),
+                ) == 0
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
     fn wide_run(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str) -> bool {
         let index = font as usize + 2;
         let mut units = [0; paint::MAX_RUN];
@@ -560,8 +727,8 @@ impl Canvas for Surface<'_> {
         for (slot, ch) in units[..count].iter_mut().zip(text.chars()) {
             *slot = ch as u16;
         }
-        // SAFETY: each wide cell contributes one UTF-16 unit, glyph and advance.
-        // Fall back to TextOutW for font linking if this face lacks a glyph.
+        // SAFETY: 全角 1 文字につき UTF-16、字形、送りを 1 個ずつ用意する。
+        // 字形がなければ TextOutW によるフォントリンクに任せる。
         unsafe {
             if SelectObject(self.dc, self.fonts[index]).is_null()
                 || GetGlyphIndicesW(
@@ -603,34 +770,19 @@ impl Canvas for Surface<'_> {
         let mut dx = [0; paint::MAX_RUN];
         let left = self.x(x);
         let mut previous = left;
-        // SAFETY: this window owns the DC and fonts. Both buffers passed to
-        // ExtTextOutW contain exactly one entry for every glyph in the run.
+        // SAFETY: ウィンドウが描画先と書体を保持し、字形と送りを同じ個数だけ渡す。
         unsafe {
             if SelectObject(self.dc, self.fonts[index]).is_null() {
                 return false;
             }
-            let table = self.ascii[index - Font::Mono as usize].get_or_init(|| {
-                let chars: [u16; 95] = std::array::from_fn(|i| b' ' as u16 + i as u16);
-                let mut table = [0; 95];
-                if GetGlyphIndicesW(
-                    self.dc,
-                    chars.as_ptr(),
-                    95,
-                    table.as_mut_ptr(),
-                    GGI_MARK_NONEXISTING_GLYPHS,
-                ) != 95
-                {
-                    return [0; 95];
-                }
-                table
-            });
+            let table = self.ascii_glyphs(index);
             for (i, &byte) in bytes.iter().enumerate() {
                 let glyph = table[usize::from(byte - b' ')];
                 if matches!(glyph, 0 | 0xffff) {
                     return false;
                 }
                 glyphs[i] = glyph;
-                // Round the absolute position before subtraction, including at fractional DPI.
+                // 端数のある倍率でも絶対座標を丸めてから差を取る。
                 let next = self.x(x + (i + 1) as i32 * self.cell.0);
                 dx[i] = next - previous;
                 previous = next;
@@ -779,13 +931,11 @@ impl Canvas for Surface<'_> {
         (size.cx as f32 / self.dpi).ceil() as i32
     }
     fn command_mark(&mut self, [x, y, w, h]: [i32; 4], ink: u32, bg: u32) {
-        // Round both ends in screen coordinates. Adjacent rows can differ by
-        // one pixel at fractional DPI, even within a single command.
+        // 倍率によっては隣り合う行でも高さが 1 ピクセルずれるため、両端を個別に丸める。
         let (l, t) = (self.x(x), self.y(y));
         let (width, height) = (self.x(x + w) - l, self.y(y + h) - t);
         let key = (width, height, self.px(1), ink, bg);
-        // Rasterize on a tiny bitmap so GDI+ never has to access the entire
-        // frame for a two-pixel line. Release tiles with the idle buffer.
+        // 細い線のために GDI+ が画面全体に触れないよう小さな画像に描き、待機時に解放する。
         if !self.marks.iter().any(|m| m.key == key)
             && let Some(buffer) = repaint::Buffer::new(self.dc, width, height)
         {
@@ -795,7 +945,7 @@ impl Canvas for Surface<'_> {
                 right: width,
                 bottom: height,
             };
-            // SAFETY: each buffer owns its memory DC and selected bitmap.
+            // SAFETY: 各バッファがメモリ DC と選択済みビットマップを保持する。
             let filled = unsafe {
                 SetDCBrushColor(buffer.dc, rgb(bg));
                 FillRect(buffer.dc, &rect, GetStockObject(DC_BRUSH)) != 0
@@ -2387,6 +2537,72 @@ mod tests {
     }
 
     #[test]
+    fn grouped_ink_preserves_origins_and_rejects_unsafe_rows() {
+        use hayatty_vt::{Cell, Color, Style};
+        let styles: [Style; 5] = std::array::from_fn(|i| Style {
+            fg: Color::indexed(i as u8),
+            ..Default::default()
+        });
+        let cells = |n: usize| {
+            (0..n)
+                .map(|i| Cell::narrow(b'x' as u32, (i / 4 % 2) as u32))
+                .collect::<Vec<_>>()
+        };
+        let widths = [ABC {
+            abcA: 1,
+            abcB: 6,
+            abcC: 1,
+        }; 95];
+        let glyphs = [9; 95];
+        let x = |i: usize| 5 + (i as i32 * 17 + 1) / 2;
+        let mut storage = [InkRun::EMPTY; 4];
+        let runs =
+            InkRun::group(&mut storage, &cells(512), &styles, 0, &glyphs, &widths, x).unwrap();
+        assert_eq!(runs.len(), 2);
+        for (i, r) in runs.iter().enumerate() {
+            assert_eq!(r.len, 256);
+            let mut left = r.left;
+            for (j, delta) in r.dx[..r.len].iter().enumerate() {
+                assert_eq!(left, x((j / 4) * 8 + i * 4 + j % 4));
+                left += delta;
+            }
+        }
+        let can_group = |row: &[Cell], styles: &[Style], widths: &[ABC; 95]| {
+            InkRun::group(&mut [InkRun::EMPTY; 4], row, styles, 0, &glyphs, widths, x).is_some()
+        };
+        assert!(!can_group(&cells(513), &styles, &widths));
+        let mut row = cells(20);
+        for i in 0..5 {
+            row[i * 4] = Cell::narrow(97, i as u32);
+        }
+        assert!(!can_group(&row, &styles, &widths));
+        let row = cells(20);
+        let mut changed = styles;
+        changed[0].attrs = hayatty_vt::style::attr::BOLD;
+        assert!(!can_group(&row, &changed, &widths));
+        changed[0] = Style {
+            bg: Color::indexed(1),
+            ..styles[0]
+        };
+        assert!(!can_group(&row, &changed, &widths));
+        let overhang = [ABC {
+            abcA: -1,
+            abcB: 7,
+            abcC: 2,
+        }; 95];
+        assert!(!can_group(&row, &styles, &overhang));
+        let touching = [ABC {
+            abcA: 0,
+            abcB: 8,
+            abcC: 0,
+        }; 95];
+        assert!(!can_group(&row, &styles, &touching));
+        let mut mixed = row;
+        mixed[12] = Cell::narrow('é' as u32, 1);
+        assert!(!can_group(&mixed, &styles, &widths));
+    }
+
+    #[test]
     fn mixed_terminal_text_stays_centered_without_lifting_descenders() {
         let mut fonts = crate::preferences::Fonts::defaults();
         // SAFETY: 描画後に GDI の書き込みを完了し、DIB の生存中にだけ行を調べる。
@@ -2454,8 +2670,7 @@ mod tests {
                             };
                             assert!(pixels(false) == pixels(true), "{size} {scale}");
                         }
-                        // Compare the second glyph against single-cell drawing at
-                        // its absolute pixel origin, including fractional DPI.
+                        // 端数のある倍率でも 2 文字目の位置を単独描画と比較する。
                         let mut extent = |batch: bool| {
                             c.rect(0, 0, 80, 80, 0, 0);
                             if batch {

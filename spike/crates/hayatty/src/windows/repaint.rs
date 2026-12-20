@@ -284,7 +284,7 @@ mod tests {
             ),
             |b| (b.rect.right - b.rect.left, b.rect.bottom - b.rect.top),
         );
-        // SAFETY: read the synthetic DIB only after GDI has flushed it.
+        // SAFETY: GDI の書き込み完了後に試験用の DIB を読み取る。
         unsafe {
             let dc = CreateCompatibleDC(null_mut());
             let mut info = BITMAPINFO::default();
@@ -304,6 +304,23 @@ mod tests {
             DeleteObject(bitmap);
             DeleteDC(dc);
             pixels
+        }
+    }
+
+    #[test]
+    fn colored_ascii_matches_sequential_paint_at_fractional_scale() {
+        let mut a = app();
+        a.resize(1600, 480);
+        let term = &mut a.tab_mut().term;
+        term.feed(&b"\x1b[31mabcd\x1b[32mefgh\x1b[0m".repeat(16));
+        term.feed(b"\r\n\x1b[33mINFO    \x1b[34m42  \x1b[33mcomplete  \x1b[34m/opt/test");
+        term.feed("\r\n\x1b[31merror \x1b[32m日本語\x1b[31m e\u{301}    \x1b[4mend".as_bytes());
+        for dpi in [1., 1.25, 1.5, 2.] {
+            a.selection = None;
+            let grouped = pixels(&a, dpi, None);
+            // 長さ 0 の選択で見た目を変えずに、色の出現順で描く経路を通す。
+            a.selection = Some(((0, 0), (0, 0)));
+            assert!(grouped == pixels(&a, dpi, None), "dpi {dpi}");
         }
     }
 

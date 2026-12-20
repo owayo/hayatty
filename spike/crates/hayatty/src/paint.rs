@@ -85,6 +85,18 @@ pub trait Canvas {
         self.rect(x, y, w, h, 1, ink);
     }
     fn text(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str);
+    // 色だけが切り替わる行をまとめられない場合は、従来どおり連続するセルを描く。
+    #[cfg(windows)]
+    fn colored_ascii(
+        &mut self,
+        _x: i32,
+        _y: i32,
+        _cells: &[hayatty_vt::Cell],
+        _styles: &[Style],
+        _fg: u32,
+    ) -> bool {
+        false
+    }
     // 印字可能な ASCII を 1 セル 1 字形で描く。false ならセルごとに描き直す。
     fn ascii_run(&mut self, _x: i32, _y: i32, _font: Font, _color: u32, _bytes: &[u8]) -> bool {
         false
@@ -103,7 +115,7 @@ const ANSI: [u32; 16] = [
     0xff96a0, 0xa4ebaf, 0xffde94, 0x99c5ff, 0xe5b6ff, 0x99f3ec, 0xffffff,
 ];
 
-fn color(c: Color, default: u32) -> u32 {
+pub(crate) fn color(c: Color, default: u32) -> u32 {
     if c == Color::DEFAULT {
         return default;
     }
@@ -686,6 +698,16 @@ pub(crate) fn terminal_rows(app: &App, c: &mut impl Canvas, rows: std::ops::Rang
             }
         }
         previous = block.map(|b| b.prompt);
+        let live = row
+            .checked_sub(tab.history.rows.len())
+            .map(|r| app.display_row(r));
+        #[cfg(windows)]
+        if let Some((cells, used, _)) = live
+            && selection.is_none()
+            && c.colored_ascii(x0, y, &cells[..used.min(cells.len())], styles, ui.fg)
+        {
+            continue;
+        }
         let selected =
             |col| selection.is_some_and(|(start, end)| (row, col) >= start && (row, col) < end);
         let mut draw = |col: usize, cells: usize, s: Style, text: &str, wide: bool| {
@@ -743,7 +765,7 @@ pub(crate) fn terminal_rows(app: &App, c: &mut impl Canvas, rows: std::ops::Rang
         let mut paint_cell = |col, cells, style, text: &str| {
             run.push(col, cells, style, text, selected(col), &mut draw);
         };
-        if row < tab.history.rows.len() {
+        let Some((cells, used, extra)) = live else {
             let mut col = 0;
             let text = tab.history.row_text(row);
             let mut chars = text.char_indices().peekable();
@@ -766,9 +788,7 @@ pub(crate) fn terminal_rows(app: &App, c: &mut impl Canvas, rows: std::ops::Rang
             }
             run.flush(&mut draw);
             continue;
-        }
-        let r = row - tab.history.rows.len();
-        let (cells, used, extra) = app.display_row(r);
+        };
         let end = if selection.is_some() {
             cells.len()
         } else {
