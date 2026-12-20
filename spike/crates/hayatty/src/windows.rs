@@ -1947,16 +1947,31 @@ fn next_message(msg: &mut MSG) -> bool {
     }
 }
 
-pub fn run(launch: Launch) -> ExitCode {
+fn window_class(settings: &std::path::Path) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
+    // Explorer can launch the installed copy with a different spelling of the
+    // path and a different legacy APPDATA. Scope both lookup and startup to
+    // the profile that actually supplies single-window and the saved layout.
     let mut hash = DefaultHasher::new();
-    std::env::current_exe().ok().hash(&mut hash);
-    std::env::var_os("APPDATA").hash(&mut hash);
-    std::env::var_os("XDG_CONFIG_HOME").hash(&mut hash);
-    let name = format!("Hayatty.Window.{:x}", hash.finish());
-    let class_name = wide(&name);
+    match settings.canonicalize() {
+        Ok(path) => path.hash(&mut hash),
+        Err(_) => settings.hash(&mut hash),
+    }
+    format!("Hayatty.Window.{:x}", hash.finish())
+}
+
+pub fn run(launch: Launch) -> ExitCode {
+    // Read first so migration can create the settings directory before lookup.
     let single =
         !launch.is_batch() && crate::preferences::read(crate::preferences::Setting::SingleWindow);
+    let name = if launch.is_batch() {
+        "Hayatty.Batch".to_owned()
+    } else {
+        crate::preferences::settings_dir()
+            .map(|dir| window_class(&dir))
+            .unwrap_or_else(|_| format!("Hayatty.Isolated.{}", std::process::id()))
+    };
+    let class_name = wide(&name);
     let lock = single.then(|| Startup::lock(&wide(&format!("Local\\{name}"))));
     if single && forward_folder(&class_name, &launch.dir) {
         return ExitCode::SUCCESS;
@@ -1974,11 +1989,7 @@ pub fn run(launch: Launch) -> ExitCode {
             hIcon: icon(APP_ICON, 48),
             hIconSm: icon(APP_ICON, 16),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            lpszClassName: if launch.is_batch() {
-                w!("Hayatty.Batch")
-            } else {
-                class_name.as_ptr()
-            },
+            lpszClassName: class_name.as_ptr(),
             ..Default::default()
         };
         if RegisterClassExW(&class) == 0 {
@@ -2120,6 +2131,19 @@ pub fn fonts(target: FontTarget) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_and_shell_share_a_window_only_within_the_same_profile() {
+        let root = std::env::temp_dir().join(format!("hayatty-profile-{}", std::process::id()));
+        let profile = root.join("Hayatty");
+        std::fs::create_dir_all(&profile).unwrap();
+        let class = window_class(&profile);
+        assert_eq!(class, window_class(&profile.canonicalize().unwrap()));
+        assert_eq!(class, window_class(&root.join(r"hayatty\.")));
+        assert_ne!(class, window_class(&root));
+        std::fs::remove_dir(profile).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn close_dialog_resources_are_embedded() {
