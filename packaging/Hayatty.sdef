@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<dictionary title="Hayatty">
+  <suite name="Hayatty Suite" code="Hyty" description="Control workspaces, tabs and shells.">
+    <command name="create workspace" code="HytyNewW" description="Create and select a workspace, then bring its window to the front. Returns its ID.">
+      <cocoa class="HayattyScriptCommand"/>
+      <parameter name="working folder" code="Wdir" type="text" optional="yes" description="Absolute POSIX path."/>
+      <result type="integer"/>
+    </command>
+    <command name="create tab" code="HytyNewT" description="Create and select a tab, then bring its window to the front. Returns its ID within the workspace.">
+      <cocoa class="HayattyScriptCommand"/>
+      <parameter name="workspace ID" code="Wsid" type="integer" optional="yes" description="Defaults to the active workspace."/>
+      <parameter name="working folder" code="Wdir" type="text" optional="yes" description="Absolute POSIX path."/>
+      <result type="integer"/>
+    </command>
+    <command name="select workspace" code="HytySelW" description="Select a workspace by ID and bring its window to the front.">
+      <cocoa class="HayattyScriptCommand"/>
+      <direct-parameter type="integer"/>
+      <result type="integer"/>
+    </command>
+    <command name="select tab" code="HytySelT" description="Select a tab by ID and bring its window to the front.">
+      <cocoa class="HayattyScriptCommand"/>
+      <direct-parameter type="integer"/>
+      <parameter name="workspace ID" code="Wsid" type="integer" optional="yes" description="Defaults to the active workspace."/>
+      <result type="integer"/>
+    </command>
+    <command name="list workspaces" code="HytyLstW" description="List workspace IDs in sidebar order.">
+      <cocoa class="HayattyScriptCommand"/>
+      <result><type type="integer" list="yes"/></result>
+    </command>
+    <command name="list tabs" code="HytyLstT" description="List tab IDs in display order.">
+      <cocoa class="HayattyScriptCommand"/>
+      <parameter name="workspace ID" code="Wsid" type="integer" optional="yes" description="Defaults to the active workspace."/>
+      <result><type type="integer" list="yes"/></result>
+    </command>
+    <command name="current workspace ID" code="HytyCurW" description="Return the active workspace ID.">
+      <cocoa class="HayattyScriptCommand"/>
+      <result type="integer"/>
+    </command>
+    <command name="current tab ID" code="HytyCurT" description="Return the selected tab ID.">
+      <cocoa class="HayattyScriptCommand"/>
+      <parameter name="workspace ID" code="Wsid" type="integer" optional="yes" description="Defaults to the active workspace."/>
+      <result type="integer"/>
+    </command>
+    <command name="do script" code="HytyExec" description="Send a command to the shell and return the tab ID immediately.">
+      <cocoa class="HayattyScriptCommand"/>
+      <direct-parameter type="text"/>
+      <parameter name="workspace ID" code="Wsid" type="integer" optional="yes" description="Defaults to the active workspace."/>
+      <parameter name="tab ID" code="Tbid" type="integer" optional="yes" description="Defaults to the selected tab."/>
+      <result type="integer"/>
+    </command>
+    <command name="read output" code="HytyRead" description="Return the latest command output, including partial output while running. Requires shell integration.">
+      <cocoa class="HayattyScriptCommand"/>
+      <parameter name="workspace ID" code="Wsid" type="integer" optional="yes" description="Defaults to the active workspace."/>
+      <parameter name="tab ID" code="Tbid" type="integer" optional="yes" description="Defaults to the selected tab."/>
+      <result type="text"/>
+    </command>
+    <command name="tab directory" code="HytyPath" description="Return the tab's current POSIX path.">
+      <cocoa class="HayattyScriptCommand"/>
+      <parameter name="workspace ID" code="Wsid" type="integer" optional="yes" description="Defaults to the active workspace."/>
+      <parameter name="tab ID" code="Tbid" type="integer" optional="yes" description="Defaults to the selected tab."/>
+      <result type="text"/>
+    </command>
+  </suite>
+</dictionary>

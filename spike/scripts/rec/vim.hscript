@@ -1,0 +1,40 @@
+# vim を、読み取り専用で開いて動かす。保存はしない。打つのは ASCII だけにする。
+wait-quiet 800 20000
+key PageDown 4
+wait-quiet 300 5000
+key PageUp 2
+wait-quiet 300 5000
+type "20j" 40
+type "10k" 40
+wait-quiet 300 5000
+type "/hayatty" 60
+key Enter
+wait-quiet 300 5000
+type "n" 60
+type "n" 60
+wait-quiet 300 5000
+type "G" 60
+wait-quiet 300 5000
+type "gg" 60
+wait-quiet 300 5000
+resize 100 30
+wait-quiet 700 5000
+# 大きさを変えた直後のキーは、取りこぼされることがある。先に Esc を送って、通常のモードを確かめる
+key Esc
+sleep 300
+key Esc
+sleep 200
+type ":set number" 40
+key Enter
+wait-quiet 300 5000
+key Ctrl+f
+key Ctrl+b
+wait-quiet 300 5000
+resize 120 40
+wait-quiet 700 5000
+key Esc
+sleep 300
+key Esc
+sleep 200
+type ":q!" 60
+key Enter

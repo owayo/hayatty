@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+bin=$1
+app=$2
+identity=${3:--}
+base=$(cd "$(dirname "$0")/.." && pwd)
+version=${HAYATTY_VERSION:-0.0.0}
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+[[ $(lipo -archs "$bin") == arm64 ]] || { echo "Expected an arm64 executable" >&2; exit 1; }
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+install -m 755 "$bin" "$app/Contents/MacOS/hayatty"
+install -m 644 "$base/assets/icons/app.icns" "$base/LICENSE" "$app/Contents/Resources/"
+install -m 644 "$base/packaging/Hayatty.sdef" "$app/Contents/Resources/"
+sed "s/@VERSION@/$version/g" "$base/packaging/Info.plist" > "$app/Contents/Info.plist"
+plutil -lint "$app/Contents/Info.plist"
+xmllint --noout "$app/Contents/Resources/Hayatty.sdef"
+codesign --force --sign "$identity" "$app"
+codesign --verify --strict "$app"
+"$app/Contents/MacOS/hayatty" --check

@@ -1,0 +1,65 @@
+# Codex を、代替画面を使わない形（--no-alt-screen）で動かす。答えは、端末の履歴へ流れていく。
+#
+# 起動は、読み取り専用（-s read-only -a never）で、更新の確認を切ってある（record-agent-cli.ps1）。
+# それでも確認の問いかけ、ログイン、更新の選択が出たら、何も送らずに打ち切る。
+forbid "Press enter to confirm"
+forbid "Yes, proceed"
+forbid "Would you like to"
+forbid "Do you trust"
+forbid "don't ask again"
+forbid "Update now"
+forbid "Sign in with"
+forbid "[y/N]"
+forbid "(y/n)"
+
+expect "? for shortcuts" 60000
+expect-gone "esc to interrupt" 60000
+sleep 2500
+
+# 質問 1: 短い箇条書き
+type "ツールを使わずに答えてください。全角文字と半角文字の違いを、日本語で 3 つの箇条書きにして説明してください。" 45
+sleep 700
+expect-gone "esc to interrupt" 2000
+key Enter
+wait-text "esc to interrupt" 15000
+expect-gone "esc to interrupt" 300000
+sleep 2000
+expect-gone "esc to interrupt" 120000
+sleep 1500
+
+# 質問 2: コードブロック
+expect "? for shortcuts" 60000
+expect-gone "esc to interrupt" 120000
+type "ツールを使わずに答えてください。リングバッファの Rust の実装の例を、40 行ほどのコードブロックで書き、日本語で短く説明してください。" 45
+sleep 700
+expect-gone "esc to interrupt" 2000
+key Enter
+wait-text "esc to interrupt" 15000
+expect-gone "esc to interrupt" 300000
+sleep 2000
+expect-gone "esc to interrupt" 120000
+sleep 1500
+
+# 質問 3: 長い答え。画面より長いので、履歴へ流れる。途中で画面の大きさを変える
+expect "? for shortcuts" 60000
+expect-gone "esc to interrupt" 120000
+type "ツールを使わずに答えてください。文字コードの歴史を、見出しと表と箇条書きを使って、日本語で 80 行ほどの長さで説明してください。" 45
+sleep 700
+expect-gone "esc to interrupt" 2000
+key Enter
+wait-text "esc to interrupt" 15000
+sleep 5000
+resize 90 28
+sleep 3000
+resize 100 30
+expect-gone "esc to interrupt" 300000
+sleep 2000
+expect-gone "esc to interrupt" 120000
+sleep 1500
+
+# 終える
+expect "? for shortcuts" 60000
+expect-gone "esc to interrupt" 120000
+type "/quit" 80
+sleep 800
+key Enter

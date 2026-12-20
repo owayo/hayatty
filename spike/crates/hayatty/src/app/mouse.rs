@@ -1,0 +1,573 @@
+//! Mouse gestures belong either to the terminal application or to Hayatty.
+//! Never forward pointer coordinates from chrome, scrollback or a modal view.
+use super::{App, BOTTOM, ITEM, Input, PAD, PtyBytes, TOP, Tab};
+use hayatty_vt::MouseTracking;
+use std::io::Write;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    Left = 0,
+    Middle = 1,
+    Right = 2,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct MouseModifiers {
+    pub local: bool,
+    pub alt: bool,
+    pub control: bool,
+}
+
+impl MouseModifiers {
+    fn bits(self) -> u8 {
+        u8::from(self.alt) * 8 + u8::from(self.control) * 16
+    }
+}
+
+type Cell = (u16, u16);
+
+#[derive(Default)]
+pub(super) struct MouseState {
+    pressed: Option<MouseButton>,
+    modifiers: u8,
+    last: Option<Cell>,
+    wheel: f64,
+}
+
+impl MouseState {
+    pub(super) fn finish(self, tab: &Tab) {
+        if let Some(shell) = &tab.shell {
+            shell.discard_motion();
+        }
+        if let (Some(button), Some(cell)) = (self.pressed, self.last)
+            && tab.term.mouse_mode().tracking != MouseTracking::Off
+        {
+            report(tab, cell, button as u8 + self.modifiers, true, 1);
+        }
+    }
+}
+
+fn encode(bytes: &mut [u8; 20], (x, y): Cell, code: u8, release: bool, sgr: bool) -> &[u8] {
+    if sgr {
+        let end = if release { 'm' } else { 'M' };
+        let mut output = &mut bytes[..];
+        // Even two five-digit coordinates fit. The usual report fits inline in PtyBytes.
+        write!(&mut output, "\x1b[<{code};{x};{y}{end}").unwrap();
+        let remaining = output.len();
+        &bytes[..bytes.len() - remaining]
+    } else {
+        let code = if release { code | 3 } else { code };
+        bytes[..6].copy_from_slice(&[27, b'[', b'M', 32 + code, 32 + x as u8, 32 + y as u8]);
+        &bytes[..6]
+    }
+}
+
+fn report(tab: &Tab, cell: Cell, code: u8, release: bool, count: usize) {
+    let mut bytes = [0; 20];
+    let data = encode(&mut bytes, cell, code, release, tab.term.mouse_mode().sgr);
+    // Bit 5 identifies motion reports. Button and wheel events keep their place in the queue.
+    if code & 32 != 0 {
+        if let Some(shell) = &tab.shell {
+            let _ = shell.send_motion(PtyBytes::copy(data));
+        }
+        return;
+    }
+    let payload = if count == 1 {
+        PtyBytes::copy(data)
+    } else {
+        PtyBytes::Owned(data.repeat(count))
+    };
+    tab.send(Input::Write(payload));
+}
+
+impl App {
+    pub(crate) fn mouse_status(&self) -> Option<&'static str> {
+        let tab = self.tab();
+        let mode = tab.term.mouse_mode().tracking;
+        if !self.mouse_enabled
+            || mode == MouseTracking::Off
+            || tab.shell.is_none()
+            || tab.filter.is_some()
+            || !tab.history.rows.is_empty()
+        {
+            return None;
+        }
+        Some(if tab.mouse_paused {
+            "マウス停止中"
+        } else if mode == MouseTracking::Any && self.mouse_motion_enabled {
+            "移動も送信中"
+        } else {
+            "マウス送信中"
+        })
+    }
+
+    fn mouse_cell(&self, x: i32, y: i32) -> Option<Cell> {
+        let tab = self.tab();
+        let mode = tab.term.mouse_mode();
+        if mode.tracking == MouseTracking::Off
+            || !self.mouse_enabled
+            || tab.mouse_paused
+            || tab.shell.is_none()
+            || tab.filter.is_some()
+            || !tab.history.rows.is_empty()
+            || self.settings
+            || self.menu.is_some()
+            || self.mcp_panel.is_some()
+            || self.grid_picker.is_some()
+            || self.rename.is_some()
+            || !self.marked.is_empty()
+            || self.presentation.hidden
+            || self.selecting
+        {
+            return None;
+        }
+        let left = self.left() + PAD;
+        if !(left..self.width - PAD).contains(&x) || !(TOP..self.height - BOTTOM).contains(&y) {
+            return None;
+        }
+        // Selection rounds to a boundary. Mouse reports use the cell under the pointer.
+        let col = ((x - left) / self.font.cell_width()) as usize + 1;
+        let row = ((y - TOP) / self.font.line_height()) as usize + 1;
+        if col > tab.term.cols() || row > tab.term.rows() || (!mode.sgr && (col > 223 || row > 223))
+        {
+            return None;
+        }
+        Some((col as u16, row as u16))
+    }
+
+    #[cfg(windows)]
+    pub fn mouse_activation_click(&self, x: i32, y: i32) -> bool {
+        self.mouse_cell(x, y).is_some()
+    }
+
+    pub fn mouse_down(
+        &mut self,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        mods: MouseModifiers,
+    ) -> bool {
+        if self.mouse.pressed.is_some() {
+            return true;
+        }
+        if mods.local || !self.focused {
+            return false;
+        }
+        let Some(cell) = self.mouse_cell(x, y) else {
+            return false;
+        };
+        self.mouse.pressed = Some(button);
+        self.mouse.last = Some(cell);
+        self.mouse.modifiers = mods.bits();
+        report(self.tab(), cell, button as u8 + mods.bits(), false, 1);
+        true
+    }
+
+    pub fn mouse_up(&mut self, x: i32, y: i32, button: MouseButton) -> bool {
+        if self.mouse.pressed != Some(button) {
+            return false;
+        }
+        // A drag may end outside the terminal. Finish at the last known cell in that case.
+        if let Some(cell) = self.mouse_cell(x, y) {
+            self.mouse.last = Some(cell);
+        }
+        self.mouse.pressed = None;
+        if self.focused
+            && self.tab().term.mouse_mode().tracking != MouseTracking::Off
+            && let Some(cell) = self.mouse.last
+        {
+            report(
+                self.tab(),
+                cell,
+                button as u8 + self.mouse.modifiers,
+                true,
+                1,
+            );
+        }
+        true
+    }
+
+    pub fn reporting_drag(&self) -> bool {
+        self.mouse.pressed.is_some()
+    }
+
+    pub fn wants_hover(&self) -> bool {
+        self.mouse_motion_enabled
+            && self.mouse_enabled
+            && self.focused
+            && self.tab().term.mouse_mode().tracking == MouseTracking::Any
+    }
+
+    pub fn mouse_moved(&mut self, x: i32, y: i32, mods: MouseModifiers) {
+        let tracking = self.tab().term.mouse_mode().tracking;
+        if !matches!(tracking, MouseTracking::Drag | MouseTracking::Any) || !self.focused {
+            return;
+        }
+        let button = match self.mouse.pressed {
+            Some(button) => button as u8,
+            None if tracking == MouseTracking::Any && self.mouse_motion_enabled && !mods.local => 3,
+            None => return,
+        };
+        let Some(cell) = self.mouse_cell(x, y) else {
+            return;
+        };
+        if self.mouse.last == Some(cell) {
+            return;
+        }
+        self.mouse.last = Some(cell);
+        report(self.tab(), cell, 32 + button + mods.bits(), false, 1);
+    }
+
+    pub fn pointer_wheel(
+        &mut self,
+        x: i32,
+        y: i32,
+        dy: f64,
+        precise: bool,
+        mods: MouseModifiers,
+    ) -> bool {
+        if self.grid_picker.is_some() || !dy.is_finite() || dy == 0.0 {
+            return false;
+        }
+        let side = x < self.left();
+        let units = if precise {
+            dy / f64::from(if side { ITEM } else { self.font.line_height() })
+        } else {
+            dy
+        };
+        if self.focused
+            && !mods.local
+            && let Some(cell) = self.mouse_cell(x, y)
+        {
+            self.wheel_remainder = 0.0;
+            if self.mouse.wheel.signum() != units.signum() {
+                self.mouse.wheel = 0.0;
+            }
+            let total = self.mouse.wheel + units;
+            self.mouse.wheel = total.fract();
+            let count = total.abs().min(32.0) as usize;
+            if count > 0 {
+                let button = if total > 0.0 { 64 } else { 65 };
+                report(self.tab(), cell, button + mods.bits(), false, count);
+            }
+            return false;
+        }
+        self.mouse.wheel = 0.0;
+        self.wheel(side, if precise || side { units } else { units * 3.0 })
+    }
+
+    pub(super) fn stop_mouse(&mut self) {
+        let previous = std::mem::take(&mut self.mouse);
+        if previous.last.is_some() {
+            previous.finish(self.tab());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        App, BOTTOM, Input,
+        MouseButton::{Left, Middle, Right},
+        MouseModifiers, PAD, PtyBytes, TOP, encode,
+    };
+    use crate::shell::{Output, Shell};
+    use std::sync::mpsc::{self, Receiver, Sender};
+
+    fn mouse_app(modes: &[u8]) -> (App, Receiver<Input>, Sender<Output>) {
+        let mut app = crate::app::tests::app();
+        let (input, keys) = mpsc::channel();
+        let (events, output) = mpsc::channel();
+        app.tab_mut().shell = Some(Shell::mock(input, output));
+        app.mouse_enabled = true;
+        app.mouse_motion_enabled = false;
+        app.select_tab(1);
+        app.tab_mut().term.feed(modes);
+        (app, keys, events)
+    }
+
+    fn check_bytes(keys: &Receiver<Input>, expected: &[u8]) {
+        let bytes = match keys.try_recv().unwrap() {
+            Input::Write(bytes) => bytes,
+            Input::Motion(motion) => motion.take().expect("pending position"),
+            _ => panic!("unexpected command"),
+        };
+        assert_eq!(bytes.as_slice(), expected);
+        if expected.len() <= 15 {
+            assert!(matches!(bytes, PtyBytes::Inline { .. }));
+        }
+    }
+
+    #[test]
+    fn buttons_use_one_based_cells_even_at_cell_edges_and_release_outside() {
+        let (mut a, keys, _) = mouse_app(b"\x1b[?1000;1006h");
+        let x = a.left() + PAD;
+        let w = a.font.cell_width();
+        let h = a.font.line_height();
+        let mods = MouseModifiers {
+            alt: true,
+            control: true,
+            local: false,
+        };
+        for button in [Left, Middle, Right] {
+            assert!(a.mouse_down(x + w - 1, TOP + h - 1, button, mods));
+            let code = 24 + button as u8;
+            check_bytes(&keys, format!("\x1b[<{code};1;1M").as_bytes());
+            a.mouse_moved(x + w, TOP + h, mods);
+            assert!(keys.try_recv().is_err());
+            assert!(a.mouse_up(x + w, TOP + h, button));
+            check_bytes(&keys, format!("\x1b[<{code};2;2m").as_bytes());
+        }
+        assert!(a.mouse_down(x, TOP, Right, mods));
+        assert!(a.mouse_up(-500, -500, Right));
+        check_bytes(&keys, b"\x1b[<26;1;1M");
+        check_bytes(&keys, b"\x1b[<26;1;1m");
+        assert!(!a.mouse_up(x, TOP, Right));
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn dragging_reports_cell_changes_and_preserves_input_order_under_backpressure() {
+        let (mut a, keys, _) = mouse_app(b"\x1b[?1002;1006h");
+        let x = a.left() + PAD;
+        let w = a.font.cell_width();
+        let mods = MouseModifiers::default();
+        assert!(a.mouse_down(x, TOP, Middle, mods));
+        check_bytes(&keys, b"\x1b[<1;1;1M");
+        for n in 0..10_000 {
+            a.mouse_moved(x + n % w, TOP, mods);
+        }
+        assert!(keys.try_recv().is_err());
+        for n in 0..10_000 {
+            a.mouse_moved(x + (n % 10) * w, TOP, mods);
+        }
+        a.write(b"k");
+        a.mouse_moved(x, TOP, mods);
+        a.mouse_moved(x + w * 2, TOP, mods);
+        assert!(a.mouse_up(-1, -1, Middle));
+        check_bytes(&keys, b"\x1b[<33;10;1M");
+        check_bytes(&keys, b"k");
+        check_bytes(&keys, b"\x1b[<33;3;1M");
+        check_bytes(&keys, b"\x1b[<1;3;1m");
+        a.mouse_moved(x + w, TOP, mods);
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn motion_requires_opt_in_and_a_focused_visible_terminal() {
+        let (mut a, keys, _) = mouse_app(b"\x1b[?1003;1006h");
+        let x = a.left() + PAD;
+        let mods = MouseModifiers::default();
+        assert_eq!(a.mouse_status(), Some("マウス送信中"));
+        assert!(!a.wants_hover());
+        a.mouse_moved(x, TOP, mods);
+        assert!(keys.try_recv().is_err());
+        a.mouse_motion_enabled = true;
+        assert!(a.wants_hover());
+        assert_eq!(a.mouse_status(), Some("移動も送信中"));
+        a.mouse_moved(x, TOP, mods);
+        check_bytes(&keys, b"\x1b[<35;1;1M");
+        a.mouse_moved(x, TOP, mods);
+        assert!(keys.try_recv().is_err());
+        let other = x + a.font.cell_width();
+        a.mouse_moved(
+            other,
+            TOP,
+            MouseModifiers {
+                local: true,
+                ..mods
+            },
+        );
+        a.set_focused(false);
+        assert!(!a.wants_hover());
+        a.mouse_moved(other, TOP, mods);
+        assert!(!a.mouse_down(other, TOP, Left, mods));
+        a.set_focused(true);
+        a.change_visibility(false);
+        a.mouse_moved(other, TOP, mods);
+        a.change_visibility(true);
+        assert!(keys.try_recv().is_err());
+        a.mouse_moved(other, TOP, mods);
+        check_bytes(&keys, b"\x1b[<35;2;1M");
+        a.mouse_moved(x, TOP, mods);
+        check_bytes(&keys, b"\x1b[<35;1;1M");
+    }
+
+    #[test]
+    fn focus_loss_discards_queued_motion_and_releases_the_original_button() {
+        let (mut a, keys, _) = mouse_app(b"\x1b[?1002;1006h");
+        let x = a.left() + PAD;
+        let mods = MouseModifiers::default();
+        assert!(a.mouse_down(x, TOP, Left, mods));
+        assert!(a.mouse_down(x, TOP, Right, mods));
+        assert!(!a.mouse_up(x, TOP, Right));
+        assert!(a.reporting_drag());
+        a.mouse_moved(x + a.font.cell_width(), TOP, mods);
+        a.set_focused(false);
+        check_bytes(&keys, b"\x1b[<0;1;1M");
+        assert!(matches!(keys.try_recv(), Ok(Input::Motion(motion)) if motion.take().is_none()));
+        check_bytes(&keys, b"\x1b[<0;2;1m");
+        assert!(!a.reporting_drag());
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn local_selection_chrome_modals_and_history_are_never_forwarded() {
+        let (mut a, keys, _) = mouse_app(b"\x1b[?1003;1006h");
+        a.mouse_motion_enabled = true;
+        a.copy_on_select = true;
+        let x = a.left() + PAD;
+        let mods = MouseModifiers::default();
+        let local = MouseModifiers {
+            local: true,
+            ..mods
+        };
+        for (u, v) in [
+            (0, TOP),
+            (x - 1, TOP),
+            (x, TOP - 1),
+            (a.width - PAD, TOP),
+            (x, a.height - BOTTOM),
+        ] {
+            assert!(!a.mouse_down(u, v, Left, mods));
+            a.mouse_moved(u, v, mods);
+        }
+        assert!(!a.mouse_down(x, TOP, Left, local));
+        a.click(x, TOP);
+        assert!(!a.drag(x, TOP));
+        let next = x + a.font.cell_width();
+        assert!(a.drag(next, TOP));
+        assert!(!a.drag(next, TOP));
+        a.mouse_moved(next, TOP, mods);
+        assert!(a.finish_selection());
+        assert!(!a.finish_selection());
+        a.marked = "入力".to_string();
+        assert!(!a.mouse_down(x, TOP, Right, mods));
+        a.marked.clear();
+        a.open_settings();
+        assert!(!a.mouse_down(x, TOP, Left, mods));
+        a.open_settings();
+        a.show_mcp(1);
+        assert!(!a.mouse_down(x, TOP, Left, mods));
+        a.escape();
+        a.tab_mut()
+            .term
+            .feed(b"\x1b]133;A\x07> \x1b]133;B\x07test\r\n\x1b]133;C\x07");
+        a.tab_mut().term.feed(&b"line\r\n".repeat(40));
+        assert!(a.pointer_wheel(x, TOP, 1.0, false, local));
+        assert!(!a.tab().history.rows.is_empty());
+        assert!(a.mouse_status().is_none());
+        assert!(!a.mouse_down(x, TOP, Left, mods));
+        assert!(a.pointer_wheel(x, TOP, -1.0, false, mods));
+        assert!(a.tab().history.rows.is_empty());
+        a.toggle_filter();
+        assert!(a.filtering());
+        assert!(!a.mouse_down(x, TOP, Left, mods));
+        a.mouse_moved(x, TOP, mods);
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn status_button_pauses_only_the_requested_tab() {
+        let (mut a, keys, _) = mouse_app(b"\x1b[?1000;1006h");
+        let x = a.left() + PAD;
+        let mods = MouseModifiers::default();
+        for width in [580, 1200] {
+            a.width = width;
+            let (left, _, target) = a.status_actions().next().unwrap();
+            assert_eq!(target, super::super::Target::Mouse);
+            assert!(left >= a.left());
+            assert_eq!(a.hit(left + 1, a.height - 10), target);
+            a.click(left + 1, a.height - 10);
+            assert_eq!(a.mouse_status(), Some("マウス停止中"));
+            assert!(!a.mouse_down(x, TOP, Left, mods));
+            a.select_tab(0);
+            assert!(!a.tab().mouse_paused);
+            a.select_tab(1);
+            assert!(a.tab().mouse_paused);
+            a.click(left + 1, a.height - 10);
+            assert_eq!(a.mouse_status(), Some("マウス送信中"));
+        }
+        a.mouse_enabled = false;
+        assert!(a.mouse_status().is_none());
+        assert!(!a.mouse_down(x, TOP, Left, mods));
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn legacy_coordinates_never_wrap_and_sgr_handles_wide_grids() {
+        let (mut a, keys, _) = mouse_app(b"");
+        a.width = a.left() + PAD * 2 + 300 * a.font.cell_width();
+        a.tab_mut().term = hayatty_vt::Terminal::new(300, 20, Default::default());
+        let x = a.left() + PAD + 222 * a.font.cell_width();
+        let next = x + a.font.cell_width();
+        let mods = MouseModifiers::default();
+        assert!(!a.mouse_down(x, TOP, Right, mods));
+        a.tab_mut().term.feed(b"\x1b[?1002h");
+        assert!(!a.mouse_down(next, TOP, Right, mods));
+        assert!(a.mouse_down(x, TOP, Right, mods));
+        a.mouse_moved(next, TOP, mods);
+        assert!(a.mouse_up(next, TOP, Right));
+        check_bytes(&keys, &[27, 91, 77, 34, 255, 33]);
+        check_bytes(&keys, &[27, 91, 77, 35, 255, 33]);
+        a.tab_mut().term.feed(b"\x1b[?1006h");
+        assert!(a.mouse_down(next, TOP, Right, mods));
+        check_bytes(&keys, b"\x1b[<2;224;1M");
+        assert!(keys.try_recv().is_err());
+        assert_eq!(
+            encode(&mut [0; 20], (u16::MAX, u16::MAX), 89, false, true),
+            b"\x1b[<89;65535;65535M"
+        );
+    }
+
+    #[test]
+    fn wheel_accumulates_fractional_steps_and_caps_a_single_packet() {
+        let (mut a, keys, _) = mouse_app(b"\x1b[?1000;1006h");
+        let x = a.left() + PAD;
+        let mods = MouseModifiers::default();
+        let half = f64::from(a.font.line_height()) / 2.0;
+        for dy in [0.0, f64::NAN, half, -half] {
+            assert!(!a.pointer_wheel(x, TOP, dy, true, mods));
+        }
+        assert!(keys.try_recv().is_err());
+        assert!(!a.pointer_wheel(x, TOP, -half, true, mods));
+        check_bytes(&keys, b"\x1b[<65;1;1M");
+        assert!(!a.pointer_wheel(x, TOP, 200., false, mods));
+        check_bytes(&keys, &b"\x1b[<64;1;1M".repeat(32));
+        assert!(!a.pointer_wheel(x, TOP, 0.5, false, mods));
+        a.select_tab(0);
+        a.select_tab(1);
+        assert!(!a.pointer_wheel(x, TOP, 0.5, false, mods));
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn release_precedes_focus_out_and_stale_gestures_never_reach_a_new_tab_or_mode() {
+        let (mut a, keys, events) = mouse_app(b"\x1b[?1002;1004;1006h");
+        let x = a.left() + PAD;
+        let mods = MouseModifiers::default();
+        assert!(a.mouse_down(x, TOP, Left, mods));
+        a.select_tab(0);
+        check_bytes(&keys, b"\x1b[<0;1;1M");
+        check_bytes(&keys, b"\x1b[<0;1;1m");
+        check_bytes(&keys, b"\x1b[O");
+        assert!(!a.mouse_up(x, TOP, Left));
+        a.select_tab(1);
+        check_bytes(&keys, b"\x1b[I");
+        for data in [
+            b"\x1b[?1002l\x1b[?1002h".as_slice(),
+            b"\x1b[?1049h\x1b[?1049l",
+            b"\x1b[?1006l",
+            b"\x1b[?1049h",
+            b"\x1b[?1002l",
+        ] {
+            assert!(a.mouse_down(x, TOP, Left, mods));
+            assert!(matches!(keys.try_recv(), Ok(Input::Write(_))));
+            events.send(Output::from_bytes(data)).unwrap();
+            a.sync_output();
+            assert!(!a.mouse_up(x, TOP, Left));
+            assert!(!a.reporting_drag());
+            assert!(keys.try_recv().is_err());
+        }
+    }
+}

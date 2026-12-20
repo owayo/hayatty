@@ -1,0 +1,4 @@
+The quick brown fox jumps over the lazy dog. The dog sleeps, the fox runs.
+端末は、届いたバイト列を解釈して画面に描く。端末は速く、軽くあるべきだ。
+Terminal emulators parse bytes and draw cells. Cells hold a character and a style.
+春は あけぼの。 やうやう 白くなりゆく 山ぎは、 少し あかりて。

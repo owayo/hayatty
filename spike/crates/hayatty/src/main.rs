@@ -1,0 +1,182 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
+mod app;
+#[cfg(windows)]
+mod associations;
+#[cfg(any(target_os = "macos", test))]
+mod automation;
+mod blocks;
+mod changes;
+#[cfg(any(windows, test))]
+mod clipboard_text;
+mod emoji;
+mod mcp;
+mod paint;
+mod palette;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod platform;
+mod preferences;
+mod rename;
+mod session;
+mod shell;
+#[cfg(target_os = "macos")]
+mod symbol_fonts;
+mod theme;
+#[cfg(target_os = "macos")]
+mod window_launch;
+
+use std::process::ExitCode;
+
+use hayatty_vt::{HistoryConfig, Terminal, TextPos};
+
+fn japanese() -> bool {
+    let mut term = Terminal::new(12, 2, HistoryConfig::default());
+    // PTY の読み取り境界が UTF-8 の途中に来ても、1 字を 2 セルとして扱う。
+    for byte in "A日本語B".as_bytes() {
+        term.feed(&[*byte]);
+    }
+    term.row_text(0) == "A日本語B"
+        && term.cell_text(0, 3) == "本"
+        && term.cell_text(0, 7) == "B"
+        && term.cursor() == (0, 8)
+}
+
+fn copy_line(term: &mut Terminal, line: u64) -> String {
+    term.extract_text(
+        TextPos { line, cell: 0 },
+        TextPos {
+            line,
+            cell: u32::MAX,
+        },
+    )
+}
+
+fn wrapping() -> bool {
+    let mut term = Terminal::new(8, 3, HistoryConfig::default());
+    let text = "x日本語の行";
+    term.feed(text.as_bytes());
+    // 右端の 1 セルに「の」が収まらない。コピーにはその空きも改行も入らない。
+    term.row_meta(0).is_wrapped()
+        && term.row_meta(0).has_wide_pad()
+        && term.row_text(0) == "x日本語"
+        && term.row_text(1) == "の行"
+        && copy_line(&mut term, 0) == text
+}
+
+fn scrollback() -> bool {
+    // 小さいブロックを使い、短い入力でも圧縮と展開の両方を通す。
+    let config = HistoryConfig {
+        block_bytes: 128,
+        keep_raw: 0,
+        max_pending: usize::MAX,
+        ..HistoryConfig::default()
+    };
+    let mut term = Terminal::new(8, 3, config);
+    let text = "履歴に残す日本語の行";
+    term.feed(text.as_bytes());
+    for _ in 0..32 {
+        term.feed(b"\r\nnext");
+    }
+    if term.history().line_count() == 0 || term.history_mut().compress_pending(0) == 0 {
+        return false;
+    }
+    term.resize(13, 3);
+    term.first_screen_line_id() > 0
+        && copy_line(&mut term, 0) == text
+        && copy_line(&mut term, 1) == "next"
+}
+
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [] => return platform::run(shell::Launch::shell()),
+        [flag] if flag == "--mcp" => return mcp::run(),
+        #[cfg(windows)]
+        [flag, pid] if flag == "--check-vt-input" => {
+            return shell::paste_mode::check(pid);
+        }
+        [flag, path] if flag == "--directory" => match shell::Launch::directory(path.into()) {
+            Ok(launch) => return platform::run(launch),
+            Err(err) => {
+                platform::error(&err.to_string());
+                return ExitCode::FAILURE;
+            }
+        },
+        #[cfg(windows)]
+        [flag, choice] if flag == "--folder-menu" && (choice == "on" || choice == "off") => {
+            return if associations::set_folder_menu(choice == "on").is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(windows)]
+        [flag, path] if flag == "--batch" => match shell::Launch::batch(path.into()) {
+            Ok(launch) => return platform::run(launch),
+            Err(err) => {
+                platform::error(&err.to_string());
+                return ExitCode::FAILURE;
+            }
+        },
+        #[cfg(windows)]
+        [flag] if flag == "--remove-batch-handler" => {
+            return if associations::set(false).is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        _ => {}
+    }
+    #[cfg(windows)]
+    platform::attach_console();
+    match args.as_slice() {
+        [flag] if flag == "--check" => {}
+        [flag] if flag == "--license" => {
+            print!("{}", include_str!("../../../../LICENSE"));
+            return ExitCode::SUCCESS;
+        }
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!(
+                "hayatty [--check | --help | --version | --license]\n引数なしでターミナルを開きます。--check で端末コアを検証します。"
+            );
+            #[cfg(windows)]
+            println!("hayatty --batch <file.bat | file.cmd>");
+            println!("hayatty --directory <folder>");
+            println!("hayatty --mcp  タブを共有する MCP 中継を標準入出力で起動します。");
+            return ExitCode::SUCCESS;
+        }
+        [flag] if flag == "--version" || flag == "-V" => {
+            println!(
+                "hayatty {}",
+                option_env!("HAYATTY_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+            );
+            return ExitCode::SUCCESS;
+        }
+        _ => {
+            eprintln!("使い方: hayatty --help");
+            return ExitCode::from(2);
+        }
+    }
+
+    let checks = [
+        ("日本語  A日本語B は 8 セル", japanese()),
+        ("折り返し  x日本語の行 を空白や改行なしでコピー", wrapping()),
+        (
+            "履歴  圧縮後に幅を 8 桁から 13 桁に変えて復元",
+            scrollback(),
+        ),
+    ];
+    for (label, ok) in checks {
+        println!("{:4}  {label}", if ok { "OK" } else { "FAIL" });
+    }
+    if checks.iter().all(|(_, ok)| *ok) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}

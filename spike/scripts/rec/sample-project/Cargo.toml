@@ -1,0 +1,7 @@
+[package]
+name = "wordfreq"
+version = "0.1.0"
+edition = "2021"
+
+# 親のワークスペース（spike）に入らないようにする。写した先でも、単独で cargo が動く。
+[workspace]

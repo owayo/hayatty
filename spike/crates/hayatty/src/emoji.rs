@@ -1,0 +1,442 @@
+//! Workspace emoji picker. Both platforms use their native color fonts.
+use crate::{
+    paint::{Canvas, Font},
+    theme::Theme,
+};
+use unicode_segmentation::UnicodeSegmentation;
+
+include!("emoji_normalize.rs");
+const KEYWORDS: &str = include_str!(concat!(env!("OUT_DIR"), "/emoji_keywords.tsv"));
+const GROUPS: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/emoji_groups.rs"));
+const WIDTH: i32 = 502;
+const HEIGHT: i32 = 350;
+const COLS: usize = 11;
+const PAGE: usize = COLS * 5;
+const STEP: i32 = 42;
+const TOP: i32 = 93;
+const CATEGORY_ICONS: [&str; 9] = ["😀", "👋", "🐾", "🍙", "🚗", "⚽", "💡", "💜", "🏁"];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Item {
+    Clear,
+    Category(usize),
+    Glyph(usize),
+    Prev,
+    Next,
+    Back,
+}
+
+pub struct Picker {
+    category: usize,
+    index: usize,
+    first: usize,
+    pub query: String,
+    values: Vec<&'static str>,
+}
+impl Picker {
+    pub fn new(current: &str) -> Self {
+        let mut p = Self {
+            category: 0,
+            index: 0,
+            first: 0,
+            query: String::new(),
+            values: Vec::new(),
+        };
+        if !current.is_empty() {
+            for (category, (_, values)) in GROUPS.iter().enumerate() {
+                if let Some(index) = values.split_ascii_whitespace().position(|s| s == current) {
+                    p.category = category;
+                    p.index = index;
+                    p.first = index / PAGE * PAGE;
+                    break;
+                }
+            }
+        }
+        p.values
+            .extend(GROUPS[p.category].1.split_ascii_whitespace());
+        p
+    }
+    fn values(&self) -> &[&'static str] {
+        &self.values
+    }
+    fn refresh(&mut self) {
+        self.index = 0;
+        self.first = 0;
+        self.values.clear();
+        let q = normalize(self.query.trim());
+        if q.is_empty() {
+            self.values
+                .extend(GROUPS[self.category].1.split_ascii_whitespace());
+            return;
+        }
+        let q = q
+            .strip_prefix(':')
+            .and_then(|s| s.strip_suffix(':'))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&q);
+        // 名前とショートコード、別名、部分一致の順。候補は一つの配列で保持する。
+        let mut primary = 0;
+        let mut exact = 0;
+        for line in KEYWORDS.lines() {
+            let Some((glyph, keywords)) = line.split_once('\t') else {
+                continue;
+            };
+            if !q
+                .split_ascii_whitespace()
+                .all(|word| keywords.contains(word))
+            {
+                continue;
+            }
+            let mut fields = keywords.split('\t');
+            if fields.by_ref().take(4).any(|s| s == q) {
+                self.values.insert(primary, glyph);
+                primary += 1;
+                exact += 1;
+            } else if fields.any(|s| s == q) {
+                self.values.insert(exact, glyph);
+                exact += 1;
+            } else {
+                self.values.push(glyph);
+            }
+        }
+    }
+    pub fn input(&mut self, text: &str) {
+        if matches!(text, "\x08" | "\x7f") {
+            if let Some((i, _)) = self.query.grapheme_indices(true).next_back() {
+                self.query.truncate(i);
+            }
+        } else {
+            let max = 48usize.saturating_sub(self.query.chars().count());
+            self.query
+                .extend(text.chars().filter(|c| !c.is_control()).take(max));
+        }
+        self.refresh();
+    }
+    pub fn clear(&mut self) {
+        self.query.clear();
+        self.refresh();
+    }
+    fn start(&self) -> usize {
+        self.first
+    }
+    pub fn category(&mut self, reverse: bool) {
+        let n = GROUPS.len();
+        self.category = (self.category + if reverse { n - 1 } else { 1 }) % n;
+        self.clear();
+    }
+    pub fn step(&mut self, dx: isize, dy: isize) {
+        self.index = self
+            .index
+            .saturating_add_signed(dx + dy * COLS as isize)
+            .min(self.values().len().saturating_sub(1));
+        if self.index < self.first {
+            self.first = self.index / COLS * COLS;
+        } else if self.index >= self.first + PAGE {
+            self.first = self.index / COLS * COLS + COLS - PAGE;
+        }
+    }
+    pub fn scroll(&mut self, lines: i32) {
+        let last_row = self.values.len().saturating_sub(PAGE).div_ceil(COLS);
+        self.first = (self.first / COLS)
+            .saturating_add_signed(-(lines as isize))
+            .min(last_row)
+            * COLS;
+        self.index = self.index.clamp(self.first, self.first + PAGE - 1);
+    }
+    pub fn page(&mut self, previous: bool) {
+        if previous && self.first > 0 {
+            self.first = self.first.saturating_sub(PAGE);
+        } else if !previous && self.first + PAGE < self.values.len() {
+            self.first += PAGE;
+        } else {
+            return;
+        }
+        self.index = self.first;
+    }
+    pub fn current(&self) -> Option<&'static str> {
+        self.values.get(self.index).copied()
+    }
+    pub fn choose(&mut self, item: Item) -> Option<&'static str> {
+        match item {
+            Item::Category(i) => {
+                self.category = i;
+                self.clear();
+            }
+            Item::Clear => self.clear(),
+            Item::Glyph(i) => return self.values().get(i).copied(),
+            Item::Prev => self.page(true),
+            Item::Next => self.page(false),
+            Item::Back => {}
+        }
+        None
+    }
+    pub fn origin(w: i32, h: i32) -> (i32, i32) {
+        ((w - WIDTH) / 2, (h - HEIGHT) / 2)
+    }
+    pub fn hit(&self, w: i32, h: i32, x: i32, y: i32) -> Option<Item> {
+        let (ox, oy) = Self::origin(w, h);
+        let (x, y) = (x - ox, y - oy);
+        if !self.query.is_empty() && (434..482).contains(&x) && (8..46).contains(&y) {
+            return Some(Item::Clear);
+        }
+        if self.query.trim().is_empty() && (25..475).contains(&x) && (49..87).contains(&y) {
+            return Some(Item::Category(((x - 25) / 50) as usize));
+        }
+        if (20..482).contains(&x) && (TOP..TOP + 200).contains(&y) {
+            let i = self.start() + ((y - TOP) / 40) as usize * COLS + ((x - 20) / STEP) as usize;
+            return (i < self.values().len()).then_some(Item::Glyph(i));
+        }
+        if (302..338).contains(&y) {
+            return match x {
+                20..=100 => Some(Item::Back),
+                322..=395 if self.start() > 0 => Some(Item::Prev),
+                408..=481 if self.start() + PAGE < self.values().len() => Some(Item::Next),
+                _ => None,
+            };
+        }
+        None
+    }
+    pub fn draw(
+        &self,
+        c: &mut impl Canvas,
+        ui: &Theme,
+        w: i32,
+        h: i32,
+        hover: Option<Item>,
+        marked: &str,
+    ) {
+        let (x, y) = Self::origin(w, h);
+        c.rect(x - 1, y - 1, WIDTH + 2, HEIGHT + 2, 12, ui.border);
+        c.rect(x, y, WIDTH, HEIGHT, 11, ui.panel);
+        c.rect(x + 20, y + 9, 462, 36, 6, ui.accent);
+        c.rect(x + 21, y + 10, 460, 34, 5, ui.side);
+        let mut search = format!("{}{marked}", self.query);
+        while !search.is_empty() && c.text_width(Font::Body, &search) > 393 {
+            search.remove(0);
+        }
+        if search.is_empty() {
+            c.text(
+                x + 36,
+                y + 16,
+                Font::Body,
+                ui.muted,
+                "絵文字を検索（いいね・ねこ・rocket）",
+            );
+        } else {
+            c.text(x + 33, y + 16, Font::Body, ui.fg, &search);
+            c.text(x + 454, y + 15, Font::Strong, ui.muted, "×");
+        }
+        c.rect(
+            x + 33 + c.text_width(Font::Body, &search),
+            y + 17,
+            1,
+            20,
+            0,
+            ui.accent,
+        );
+        if !self.query.trim().is_empty() {
+            c.text(
+                x + 24,
+                y + 59,
+                Font::Body,
+                ui.muted,
+                &format!("検索結果  {} 件", self.values.len()),
+            );
+            if self.values.is_empty() {
+                c.text(
+                    x + 98,
+                    y + 177,
+                    Font::Body,
+                    ui.muted,
+                    "一致する絵文字がありません",
+                );
+            }
+        } else {
+            c.rect(x + 22, y + 49, 456, 38, 7, ui.side);
+            for (i, icon) in CATEGORY_ICONS.iter().enumerate() {
+                let left = x + 25 + 50 * i as i32;
+                let bg = if i == self.category {
+                    ui.active
+                } else if hover == Some(Item::Category(i)) {
+                    ui.hover
+                } else {
+                    ui.side
+                };
+                if bg != ui.side {
+                    c.rect(left + 1, y + 51, 48, 34, 6, bg);
+                }
+                c.emoji(left + 13, y + 56, ui.fg, bg, icon);
+                if i == self.category {
+                    c.rect(left + 15, y + 83, 20, 2, 1, ui.accent);
+                }
+            }
+            let label = match hover {
+                Some(Item::Category(i)) => GROUPS[i].0,
+                _ => GROUPS[self.category].0,
+            };
+            c.text(x + 118, y + 310, Font::Body, ui.fg, label);
+        }
+        for (j, s) in self
+            .values()
+            .iter()
+            .skip(self.start())
+            .take(PAGE)
+            .enumerate()
+        {
+            let left = x + 20 + (j % COLS) as i32 * STEP;
+            let top = y + TOP + (j / COLS) as i32 * 40;
+            let i = self.start() + j;
+            let bg = if hover == Some(Item::Glyph(i)) {
+                ui.hover
+            } else if self.index == i {
+                ui.active
+            } else {
+                ui.panel
+            };
+            if bg != ui.panel {
+                c.rect(left + 2, top + 1, 38, 38, 6, bg);
+            }
+            c.emoji(left + 9, top + 8, ui.fg, bg, s);
+        }
+        if !self.values.is_empty() {
+            let end = (self.first + PAGE).min(self.values.len());
+            let range = format!("{}–{} / {}", self.first + 1, end, self.values.len());
+            c.text(
+                x + 304 - c.text_width(Font::Small, &range),
+                y + 312,
+                Font::Small,
+                ui.muted,
+                &range,
+            );
+        }
+        for (dx, item, label) in [
+            (20, Item::Back, "戻る"),
+            (322, Item::Prev, "前へ"),
+            (408, Item::Next, "次へ"),
+        ] {
+            let enabled = self.hit(w, h, x + dx, y + 319).is_some();
+            let bg = if hover == Some(item) {
+                ui.hover
+            } else {
+                ui.line
+            };
+            c.rect(x + dx, y + 302, 74, 36, 6, bg);
+            let left = x + dx + (74 - c.text_width(Font::Body, label)) / 2;
+            c.text(
+                left,
+                y + 309,
+                Font::Body,
+                if enabled { ui.fg } else { ui.muted },
+                label,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyword_search_handles_japanese_english_and_empty_results() {
+        let mut p = Picker::new("");
+        for (query, glyph) in [
+            ("いいね", "👍"),
+            ("ろけっと", "🚀"),
+            ("ROCKET", "🚀"),
+            ("猫", "🐱"),
+            ("❤", "❤️"),
+        ] {
+            p.clear();
+            p.input(query);
+            assert!(p.values.contains(&glyph), "{query}");
+        }
+        p.input("zzzzz");
+        p.step(1, 0);
+        assert_eq!(p.current(), None);
+        p.clear();
+        assert_eq!(p.current(), Some("😀"));
+    }
+    #[test]
+    fn searches_readings_nicknames_shortcodes_and_combinations() {
+        let mut p = Picker::new("");
+        for (query, glyph) in [
+            ("うれしなき", "😂"),
+            ("プログラマー", "👨‍💻"),
+            ("かいはつしゃ", "🧑‍💻"),
+            ("りょうかい", "👍"),
+            ("ほのお", "🔥"),
+            ("おすし", "🍣"),
+            ("DEPLOY", "🚀"),
+            ("：＋１：", "👍"),
+            ("kitty", "🐱"),
+            ("ねこ　顔", "🐱"),
+            ("ねこ meow", "🐱"),
+            ("  :thumbs_up:  ", "👍"),
+            ("outer_space", "🚀"),
+            ("笑顔", "😄"),
+            (":D", "😀"),
+        ] {
+            p.clear();
+            p.input(query);
+            assert_eq!(
+                p.values.iter().filter(|&&v| v == glyph).count(),
+                1,
+                "{query}"
+            );
+        }
+        for (query, glyph) in [
+            ("❤", "❤️"),
+            ("ROCKET", "🚀"),
+            ("ろけっと", "🚀"),
+            (":+1:", "👍"),
+            ("ねこ", "🐈"),
+        ] {
+            p.clear();
+            p.input(query);
+            assert_eq!(p.current(), Some(glyph), "{query}");
+        }
+        p.clear();
+        p.input("👨‍💻");
+        p.input("\x08");
+        assert!(p.query.is_empty());
+    }
+
+    #[test]
+    fn scroll_tracks_rows_and_keeps_the_selection_visible() {
+        let mut p = Picker::new("");
+        p.scroll(-1);
+        assert_eq!(p.current(), Some(p.values[COLS]));
+        assert_eq!(p.hit(WIDTH, HEIGHT, 41, TOP + 20), Some(Item::Glyph(COLS)));
+        p.step(0, -1);
+        assert_eq!(p.start(), 0);
+        p.scroll(-1000);
+        assert!(p.start() + PAGE >= p.values.len());
+        assert!(p.current().is_some());
+        p.input("rocket");
+        assert_eq!(p.start(), 0);
+        assert_eq!(p.current(), Some("🚀"));
+    }
+
+    #[test]
+    fn groups_and_pages_only_offer_single_graphemes() {
+        let mut p = Picker::new("");
+        assert_eq!(GROUPS.len(), 9);
+        for (i, (_, glyphs)) in GROUPS.iter().enumerate() {
+            let cat = p.hit(WIDTH, HEIGHT, 48 + i as i32 * 50, 68).unwrap();
+            p.choose(cat);
+            for (j, glyph) in glyphs.split_ascii_whitespace().enumerate() {
+                if j > 0 && j % PAGE == 0 {
+                    p.page(false);
+                }
+                assert_eq!(glyph.graphemes(true).count(), 1);
+                let x = 41 + (j % COLS) as i32 * STEP;
+                let y = TOP + 20 + ((j % PAGE) / COLS) as i32 * 40;
+                let cell = p.hit(WIDTH, HEIGHT, x, y).unwrap();
+                assert_eq!(p.choose(cell), Some(glyph));
+            }
+            assert_eq!(p.hit(WIDTH, HEIGHT, 429, 317), None);
+        }
+        assert_eq!(Picker::new("🚀").current(), Some("🚀"));
+    }
+}
