@@ -32,7 +32,7 @@ impl UiIcon {
 pub const SWITCH_WIDTH: i32 = 38;
 pub const SWITCH_HEIGHT: i32 = 20;
 pub const THUMB_SIZE: i32 = 14;
-// Bound stack buffers for glyphs and their exact cell origins on both platforms.
+// 両 OS とも、字形とセルの開始位置を保持するスタック領域に上限を設ける。
 pub const MAX_RUN: usize = 128;
 
 pub trait Canvas {
@@ -85,11 +85,11 @@ pub trait Canvas {
         self.rect(x, y, w, h, 1, ink);
     }
     fn text(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str);
-    // Printable ASCII only, one glyph per cell. Return false to use the per-cell fallback.
+    // 印字可能な ASCII を 1 セル 1 字形で描く。false ならセルごとに描き直す。
     fn ascii_run(&mut self, _x: i32, _y: i32, _font: Font, _color: u32, _bytes: &[u8]) -> bool {
         false
     }
-    // One BMP character per two cells, no combining marks or selectors.
+    // 結合文字や異体字セレクタを含まない BMP の 1 文字で 2 セルを占める。
     fn wide_run(&mut self, _x: i32, _y: i32, _font: Font, _color: u32, _text: &str) -> bool {
         false
     }
@@ -548,7 +548,7 @@ fn terminal_line(
     if text.as_bytes().iter().all(|b| matches!(b, b' '..=b'~')) {
         return ascii(c, x, text);
     }
-    // Split at grapheme boundaries so a combining mark stays with its ASCII base.
+    // 結合文字が基底の ASCII と離れないように、書記素の境界で分ける。
     let mut start = 0;
     for (i, cluster) in text.grapheme_indices(true) {
         if matches!(cluster.as_bytes(), [b' '..=b'~']) {
@@ -580,10 +580,50 @@ impl CellRun {
         self.len * if self.wide { 2 } else { 1 }
     }
 
+    // 履歴と表示中の行で、まとめて描けるセルの条件をそろえる。
+    fn push(
+        &mut self,
+        col: usize,
+        cells: usize,
+        style: Style,
+        text: &str,
+        selected: bool,
+        draw: &mut impl FnMut(usize, usize, Style, &str, bool),
+    ) {
+        let wide = cells == 2
+            && text.len() == 3
+            && matches!(
+                text.chars().next(),
+                Some('\u{2e80}'..='\u{d7ff}' | '\u{f900}'..='\u{ffef}')
+            );
+        if !(wide || (cells == 1 && matches!(text.as_bytes(), [b' '..=b'~']))) {
+            self.flush(draw);
+            draw(col, cells, style, text, false);
+            return;
+        }
+        if self.len == MAX_RUN
+            || self.wide != wide
+            || self.start + self.cells() != col
+            || self.style != style
+            || self.selected != selected
+        {
+            self.flush(draw);
+        }
+        if self.len == 0 {
+            self.start = col;
+            self.wide = wide;
+            self.style = style;
+            self.selected = selected;
+        }
+        let offset = self.len * text.len();
+        self.bytes[offset..offset + text.len()].copy_from_slice(text.as_bytes());
+        self.len += 1;
+    }
+
     fn flush(&mut self, draw: &mut impl FnMut(usize, usize, Style, &str, bool)) {
         if self.len > 0 {
             let end = self.len * if self.wide { 3 } else { 1 };
-            let text = std::str::from_utf8(&self.bytes[..end]).expect("complete cells");
+            let text = std::str::from_utf8(&self.bytes[..end]).expect("セル単位の UTF-8");
             draw(self.start, self.cells(), self.style, text, self.wide);
             self.len = 0;
         }
@@ -700,36 +740,8 @@ pub(crate) fn terminal_rows(app: &App, c: &mut impl Canvas, rows: std::ops::Rang
                 c.rect(x, y + lh / 2, width, 1, 0, fg);
             }
         };
-        let mut paint_cell = |col: usize, cells: usize, style: Style, text: &str| {
-            let wide = cells == 2
-                && text.len() == 3
-                && matches!(
-                    text.chars().next(),
-                    Some('\u{2e80}'..='\u{d7ff}' | '\u{f900}'..='\u{ffef}')
-                );
-            if wide || (cells == 1 && matches!(text.as_bytes(), [b' '..=b'~'])) {
-                let in_selection = selected(col);
-                if run.len == MAX_RUN
-                    || run.wide != wide
-                    || run.start + run.cells() != col
-                    || run.style != style
-                    || run.selected != in_selection
-                {
-                    run.flush(&mut draw);
-                }
-                if run.len == 0 {
-                    run.start = col;
-                    run.wide = wide;
-                    run.style = style;
-                    run.selected = in_selection;
-                }
-                let offset = run.len * text.len();
-                run.bytes[offset..offset + text.len()].copy_from_slice(text.as_bytes());
-                run.len += 1;
-            } else {
-                run.flush(&mut draw);
-                draw(col, cells, style, text, false);
-            }
+        let mut paint_cell = |col, cells, style, text: &str| {
+            run.push(col, cells, style, text, selected(col), &mut draw);
         };
         if row < tab.history.rows.len() {
             let mut col = 0;
@@ -1752,6 +1764,33 @@ mod tests {
         a.spaces[0].tabs[1].term.feed(b"\r\n\r\n\r\n");
         a.scroll(false, 1);
         check(&mut a);
+    }
+
+    #[test]
+    fn long_runs_split_at_capacity_without_losing_styles_or_cell_offsets() {
+        let mut a = crate::app::tests::app();
+        let t = &mut a.tab_mut().term;
+        *t = hayatty_vt::Terminal::new(4 * MAX_RUN, 2, Default::default());
+        t.feed("あ".repeat(MAX_RUN + 1).as_bytes());
+        t.feed(b"\x1b[1;32m");
+        t.feed(&[b'x'; MAX_RUN + 1]);
+        t.feed("e\u{301}\x1b[0mZ".as_bytes());
+        let cw = a.font.cell_width();
+        let mut grid = Grid {
+            cw,
+            ..Default::default()
+        };
+        let mut reference = Grid::default();
+        terminal(&a, &mut grid);
+        terminal(&a, &mut reference);
+        assert_eq!(grid.glyphs, reference.glyphs);
+        assert_eq!(grid.calls, 6);
+        assert_eq!(grid.glyphs[MAX_RUN + 1].2, Font::Bold as usize);
+        assert_eq!(grid.glyphs[2 * MAX_RUN + 2].4, "e\u{301}");
+        assert_eq!(
+            grid.glyphs.last().unwrap().0,
+            a.left() + PAD + (3 * MAX_RUN as i32 + 4) * cw
+        );
     }
 
     #[test]
