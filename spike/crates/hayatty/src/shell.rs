@@ -1,8 +1,9 @@
 use std::{
+    cell::Cell,
     io,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         mpsc::{self, Receiver, Sender, SyncSender},
     },
 };
@@ -36,12 +37,53 @@ impl PtyBytes {
     }
 }
 
+// キューの末尾がポインタの移動なら、未処理の位置を最新のセルで置き換える。
+// 書き込みスレッドは値を取り出してロックを離した後にだけ PTY を呼ぶ。
+#[derive(Clone, Default)]
+pub struct Motion(Arc<Mutex<Option<PtyBytes>>>);
+
+impl Motion {
+    pub fn take(&self) -> Option<PtyBytes> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn replace(&self, bytes: PtyBytes) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(bytes)
+            .is_some()
+    }
+}
+
 pub enum Input {
     Write(PtyBytes),
+    Motion(Motion),
     Resize(u16, u16),
     #[cfg(windows)]
     Close,
 }
+
+// PTY への書き込み中にたまったリサイズだけをまとめる。次の操作が来るのは待たず、
+// キーやマウスなどを先に取り出したら、現在のサイズを適用した直後にその操作を渡す。
+fn latest_queued_size(
+    mut size: (u16, u16),
+    commands: &Receiver<Input>,
+    deferred: &mut Option<Input>,
+) -> (u16, u16) {
+    debug_assert!(deferred.is_none());
+    for command in commands.try_iter() {
+        match command {
+            Input::Resize(cols, rows) => size = (cols, rows),
+            other => {
+                *deferred = Some(other);
+                break;
+            }
+        }
+    }
+    size
+}
+
 pub enum Output {
     Data(PtyBytes),
     End(String),
@@ -62,6 +104,89 @@ fn small_packets_fit_the_existing_queues_and_preserve_arbitrary_bytes() {
         assert_eq!(bytes.as_slice(), &data[..n]);
         assert_eq!(matches!(bytes, PtyBytes::Inline { .. }), n <= 15);
     }
+}
+
+#[test]
+fn queued_sizes_do_not_cross_a_key_or_pointer_event() {
+    let (tx, rx) = mpsc::channel();
+    let mut deferred = None;
+    // 次の入力がまだなければ、最初のサイズをすぐに返す。
+    assert_eq!(latest_queued_size((80, 24), &rx, &mut deferred), (80, 24));
+    assert!(deferred.is_none());
+    for col in 81..=120 {
+        tx.send(Input::Resize(col, 25)).unwrap();
+    }
+    tx.send(Input::Write(PtyBytes::copy(b"x"))).unwrap();
+    tx.send(Input::Resize(90, 40)).unwrap();
+    let motion = Motion::default();
+    motion.replace(PtyBytes::copy(b"move"));
+    tx.send(Input::Motion(motion)).unwrap();
+    tx.send(Input::Resize(110, 48)).unwrap();
+    tx.send(Input::Resize(101, 42)).unwrap();
+    drop(tx);
+    assert_eq!(latest_queued_size((80, 25), &rx, &mut deferred), (120, 25));
+    let Some(Input::Write(key)) = deferred.take() else {
+        panic!()
+    };
+    assert_eq!(key.as_slice(), b"x");
+    let Input::Resize(w, h) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(latest_queued_size((w, h), &rx, &mut deferred), (90, 40));
+    let Some(Input::Motion(m)) = deferred.take() else {
+        panic!()
+    };
+    assert_eq!(m.take().unwrap().as_slice(), b"move");
+    let Input::Resize(w, h) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(latest_queued_size((w, h), &rx, &mut deferred), (101, 42));
+    assert!(deferred.is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn the_last_size_precedes_the_close_request() {
+    let (tx, rx) = mpsc::channel();
+    tx.send(Input::Resize(110, 41)).unwrap();
+    tx.send(Input::Close).unwrap();
+    let mut deferred = None;
+    assert_eq!(latest_queued_size((100, 40), &rx, &mut deferred), (110, 41));
+    assert!(matches!(deferred, Some(Input::Close)));
+}
+
+#[test]
+fn pending_motion_reuses_storage_without_reordering_other_input() {
+    let (tx, rx) = mpsc::channel();
+    let (_, output) = mpsc::channel();
+    let shell = Shell::mock(tx, output);
+    let send = |b| shell.send_motion(PtyBytes::copy(&[b]));
+    send(1).unwrap();
+    let Input::Motion(first) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    // The writer has dequeued the entry but has not taken the coordinates.
+    send(2).unwrap();
+    assert_eq!(first.take().unwrap().as_slice(), &[2]);
+    assert!(rx.try_recv().is_err());
+    // A new move arriving during write_all needs another notification.
+    send(3).unwrap();
+    shell.send(Input::Resize(80, 25)).unwrap();
+    send(4).unwrap();
+    let Input::Motion(second) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert!(Arc::ptr_eq(&first.0, &second.0));
+    assert_eq!(second.take().unwrap().as_slice(), &[3]);
+    assert!(matches!(rx.try_recv(), Ok(Input::Resize(80, 25))));
+    let Input::Motion(third) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert!(!Arc::ptr_eq(&second.0, &third.0));
+    assert_eq!(third.take().unwrap().as_slice(), &[4]);
+    drop(rx);
+    assert_eq!(send(5).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    assert!(shell.motion.take().is_none());
 }
 
 #[derive(Clone)]
@@ -180,6 +305,7 @@ impl Sink {
 
 pub struct Shell {
     input: Sender<Input>,
+    motion: Cell<Option<Motion>>,
     #[cfg(windows)]
     ready: Option<InputEvent>,
     pub output: Receiver<Output>,
@@ -189,6 +315,7 @@ impl Shell {
     pub fn mock(input: Sender<Input>, output: Receiver<Output>) -> Self {
         Self {
             input,
+            motion: Cell::new(None),
             output,
             #[cfg(windows)]
             ready: None,
@@ -196,6 +323,27 @@ impl Shell {
     }
 
     pub fn send(&self, command: Input) -> io::Result<()> {
+        // キー、ボタン、リサイズ、端末の応答をまたいで前の位置を上書きしない。
+        self.motion.take();
+        self.enqueue(command)
+    }
+
+    pub fn send_motion(&self, bytes: PtyBytes) -> io::Result<()> {
+        let motion = self.motion.take().unwrap_or_default();
+        if !motion.replace(bytes) {
+            self.enqueue(Input::Motion(motion.clone()))?;
+        }
+        self.motion.set(Some(motion));
+        Ok(())
+    }
+
+    pub fn discard_motion(&self) {
+        if let Some(motion) = self.motion.take() {
+            motion.take();
+        }
+    }
+
+    fn enqueue(&self, command: Input) -> io::Result<()> {
         self.input
             .send(command)
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
@@ -226,6 +374,7 @@ impl Shell {
         });
         Self {
             input,
+            motion: Cell::new(None),
             output,
             #[cfg(windows)]
             ready,
@@ -328,10 +477,19 @@ fn run_conpty(
     let session = Session::start_with_sink(&options, Some(Box::new(sink.clone())))?;
     while ready.wait_for_input(session.child().handle())? {
         // 自動リセットイベントでは複数の送信が一つの通知にまとまる。
-        for input in commands.try_iter() {
+        let mut deferred = None;
+        while let Some(input) = deferred.take().or_else(|| commands.try_recv().ok()) {
             match input {
                 Input::Write(bytes) => session.write(bytes.as_slice())?,
-                Input::Resize(w, h) => session.resize(w, h)?,
+                Input::Motion(motion) => {
+                    if let Some(bytes) = motion.take() {
+                        session.write(bytes.as_slice())?;
+                    }
+                }
+                Input::Resize(w, h) => {
+                    let (w, h) = latest_queued_size((w, h), &commands, &mut deferred);
+                    session.resize(w, h)?;
+                }
                 Input::Close => return Ok(()),
             }
         }
@@ -431,16 +589,28 @@ fn run_pty(
         }
         sink.send(Output::End("Exited".into()));
     });
-    while let Ok(input) = commands.recv() {
+    let mut deferred = None;
+    while let Some(input) = deferred.take().or_else(|| commands.recv().ok()) {
         match input {
             Input::Write(bytes) => {
                 if master.write_all(bytes.as_slice()).is_err() {
                     break;
                 }
             }
-            Input::Resize(w, h) => unsafe {
-                libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size(w, h));
-            },
+            Input::Motion(motion) => {
+                if let Some(bytes) = motion.take()
+                    && master.write_all(bytes.as_slice()).is_err()
+                {
+                    break;
+                }
+            }
+            Input::Resize(w, h) => {
+                let (w, h) = latest_queued_size((w, h), &commands, &mut deferred);
+                // SAFETY: master と winsize は ioctl が戻るまで有効。
+                unsafe {
+                    libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size(w, h));
+                }
+            }
         }
         if reader_thread.is_finished() {
             break;
@@ -471,6 +641,7 @@ mod tests {
         let (_, output) = mpsc::channel();
         let shell = Shell {
             input,
+            motion: Cell::new(None),
             output,
             ready: Some(ready.clone()),
         };

@@ -352,6 +352,15 @@ impl Share {
         self.state.lock().unwrap().revision
     }
 
+    /// パネルでの確認用。AI 側の読み取り許可や期限は変更しない。
+    pub(crate) fn local_snapshot(&self) -> Option<(u64, Arc<String>)> {
+        let mut state = self.state.lock().unwrap();
+        if state.phase() == Phase::Closed {
+            return None;
+        }
+        Some((state.revision, Arc::clone(state.snapshot.as_ref()?)))
+    }
+
     pub fn replace_selection(&self, revision: u64, text: String) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.phase() != Phase::Connected || state.revision != revision {
@@ -569,6 +578,34 @@ mod tests {
             assert!(read_frame(&mut reader, MAX_PROPOSAL, Instant::now() + IO_TIME).is_err());
         }
         assert!(read_frame(&mut &[0u8; 4][..], MAX_PROPOSAL, Instant::now()).is_err());
+    }
+
+    #[test]
+    fn inspecting_a_snapshot_is_local_and_does_not_extend_access() {
+        let share = Share::start(1, 1, "one".into(), Arc::new(|| {})).unwrap();
+        let (rev, snapshot) = share.local_snapshot().unwrap();
+        assert_eq!((rev, snapshot.as_str()), (1, "one"));
+        assert_eq!(share.phase(), Phase::Waiting);
+        let mut client = Connection::open(&share.target).unwrap();
+        assert_eq!(client.request(true).unwrap()["status"], "verify");
+        assert!(Arc::ptr_eq(&snapshot, &share.local_snapshot().unwrap().1));
+        assert!(
+            client
+                .request(true)
+                .unwrap()
+                .get("untrusted_output")
+                .is_none()
+        );
+        share.transition(Phase::Connected);
+        let deadline = share.state.lock().unwrap().deadline;
+        assert!(share.replace_selection(rev, "two".into()));
+        share.transition(Phase::Paused);
+        let (rev, current) = share.local_snapshot().unwrap();
+        assert_eq!((rev, current.as_str()), (2, "two"));
+        assert_eq!(client.request(true).unwrap()["status"], "paused");
+        assert_eq!(share.state.lock().unwrap().deadline, deadline);
+        share.state.lock().unwrap().deadline = Instant::now();
+        assert!(share.local_snapshot().is_none());
     }
 
     #[test]

@@ -900,13 +900,18 @@ fn clipboard(hwnd: HWND, copy: bool, part: Option<Part>) {
 }
 
 fn put_text(hwnd: HWND, text: &str) -> bool {
+    use crate::clipboard_text::{clipboard_layout, encode_clipboard};
     if text.is_empty() {
         return false;
     }
-    let data = wide(&text.replace('\n', "\r\n"));
-    // SAFETY: the clipboard owns the buffer only after SetClipboardData succeeds.
+    let Some(layout) = clipboard_layout(text) else {
+        return false;
+    };
+    // SAFETY: GlobalLock gives exclusive access to this newly allocated, zeroed
+    // block. The checked u16 layout fits in isize and the slice expires before
+    // GlobalUnlock. Only a successful SetClipboardData transfers ownership.
     unsafe {
-        let mem = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
+        let mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, layout.size());
         if mem.is_null() {
             return false;
         }
@@ -915,9 +920,10 @@ fn put_text(hwnd: HWND, text: &str) -> bool {
             GlobalFree(mem);
             return false;
         }
-        p.copy_from_nonoverlapping(data.as_ptr(), data.len());
+        let out = std::slice::from_raw_parts_mut(p, layout.size() / size_of::<u16>());
+        let encoded = encode_clipboard(text, out);
         GlobalUnlock(mem);
-        if OpenClipboard(hwnd) == 0 {
+        if !encoded || OpenClipboard(hwnd) == 0 {
             GlobalFree(mem);
             return false;
         }
@@ -1006,6 +1012,42 @@ fn act(hwnd: HWND, action: Action) {
         }
     }
 }
+// モーダルの操作は TranslateMessage より先に処理し、Enter や空白を
+// WM_CHAR として端末へ渡さない。lParam のビット 30 は押し続けているキーを示す。
+fn dispatch_key(msg: &MSG) -> bool {
+    let k = msg.wParam as u16;
+    let repeat = msg.lParam & (1 << 30) != 0;
+    if k == VK_ESCAPE
+        || with_app(|a| a.overlay_active(matches!(k, VK_RETURN | VK_SPACE), repeat)) != Some(true)
+    {
+        return key(msg.hwnd, k);
+    }
+    let down = |v: u16| unsafe { GetKeyState(v as i32) < 0 };
+    if down(VK_MENU) {
+        return k != VK_F4;
+    }
+    if down(VK_CONTROL) {
+        return true;
+    }
+    let input = match k {
+        VK_TAB => OverlayKey::Tab {
+            reverse: down(VK_SHIFT),
+        },
+        VK_RETURN | VK_SPACE => OverlayKey::Activate,
+        VK_UP => OverlayKey::Scroll(1),
+        VK_DOWN => OverlayKey::Scroll(-1),
+        VK_PRIOR => OverlayKey::Page(1),
+        VK_NEXT => OverlayKey::Page(-1),
+        VK_HOME => OverlayKey::Home,
+        VK_END => OverlayKey::End,
+        _ => return true,
+    };
+    if let Some(action) = with_app(|a| a.overlay_key(input, repeat)) {
+        act(msg.hwnd, action);
+    }
+    true
+}
+
 fn key(hwnd: HWND, k: u16) -> bool {
     let down = |v: u16| unsafe { GetKeyState(v as i32) < 0 };
     let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
@@ -1013,9 +1055,6 @@ fn key(hwnd: HWND, k: u16) -> bool {
         return false;
     }
     if k == VK_ESCAPE && with_app(App::escape) == Some(true) {
-        return true;
-    }
-    if with_app(|a| a.mcp_panel.is_some()) == Some(true) {
         return true;
     }
     if with_app(|a| a.rename.is_some()) == Some(true) {
@@ -1106,6 +1145,8 @@ fn key(hwnd: HWND, k: u16) -> bool {
                 a.navigate(if k == VK_PRIOR { 'P' } else { 'N' });
             }
             VK_T if ctrl && shift => a.add(),
+            VK_M if ctrl && shift && !alt => a.open_mcp(),
+            VK_O if ctrl && shift && !alt => a.open_output_menu(),
             VK_N if ctrl && shift => a.new_space(Launch::shell()),
             VK_OEM_COMMA if ctrl && shift => return Some(Action::Settings),
             VK_OEM_4 | VK_OEM_6 if ctrl && alt => a.cycle_space(k == VK_OEM_4),
@@ -1168,6 +1209,31 @@ fn position(hwnd: HWND, l: LPARAM) -> (i32, i32) {
         (l as i16 as f32 / dpi) as i32,
         ((l >> 16) as i16 as f32 / dpi) as i32,
     )
+}
+fn mouse_position(hwnd: HWND, screen: LPARAM) -> (i32, i32) {
+    let mut point = POINT {
+        x: screen as i16 as i32,
+        y: (screen >> 16) as i16 as i32,
+    };
+    if unsafe { ScreenToClient(hwnd, &mut point) } == 0 {
+        return (-1, -1);
+    }
+    let dpi = scale(hwnd);
+    ((point.x as f32 / dpi) as i32, (point.y as f32 / dpi) as i32)
+}
+fn mouse_modifiers(w: WPARAM) -> MouseModifiers {
+    MouseModifiers {
+        local: w & 4 != 0,   // MK_SHIFT
+        control: w & 8 != 0, // MK_CONTROL
+        alt: unsafe { GetKeyState(VK_MENU as i32) } < 0,
+    }
+}
+fn mouse_button(msg: u32) -> MouseButton {
+    match msg {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP => MouseButton::Left,
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_RBUTTONUP => MouseButton::Right,
+        _ => MouseButton::Middle,
+    }
 }
 fn ime(hwnd: HWND) {
     let Some((x, y)) = with_app(|a| a.cursor()) else {
@@ -1374,14 +1440,28 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     a.change_visibility(true);
                 });
             }
+            WM_MOUSEACTIVATE if (l & 0xffff) as u32 == HTCLIENT => {
+                let (x, y) = mouse_position(hwnd, GetMessagePos() as LPARAM);
+                if with_app(|a| a.mouse_activation_click(x, y)) == Some(true) {
+                    return MA_ACTIVATEANDEAT as isize;
+                }
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
             WM_MOUSEMOVE => {
                 let (x, y) = position(hwnd, l);
                 let changed = with_app(|a| {
+                    if a.reporting_drag() {
+                        a.mouse_moved(x, y, mouse_modifiers(w));
+                        return false;
+                    }
                     if w & 1 != 0 && GetCapture() == hwnd {
-                        a.drag(x, y);
-                        return true;
+                        return a.drag(x, y);
                     }
                     let hover = a.hit(x, y);
+                    // Ignore movement from a button press outside the terminal.
+                    if hover == Target::Screen && w & 0x13 == 0 && a.wants_hover() {
+                        a.mouse_moved(x, y, mouse_modifiers(w));
+                    }
                     SetCursor(LoadCursorW(
                         null_mut(),
                         match hover {
@@ -1398,11 +1478,26 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     return 0;
                 }
             }
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK
+            | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
                 SetFocus(hwnd);
                 let (x, y) = position(hwnd, l);
+                let button = mouse_button(msg);
+                if with_app(|a| a.mouse_down(x, y, button, mouse_modifiers(w))) == Some(true) {
+                    SetCapture(hwnd);
+                    return 0;
+                }
+                if button == MouseButton::Right {
+                    with_app(|a| a.context(x, y));
+                    InvalidateRect(hwnd, null(), 0);
+                    return 0;
+                }
+                if button == MouseButton::Middle {
+                    return DefWindowProcW(hwnd, msg, w, l);
+                }
                 if msg == WM_LBUTTONDBLCLK
-                    && with_app(|a| a.begin_rename(a.hit(x, y))) == Some(true)
+                    && with_app(|a| a.mcp_panel.is_some() || a.begin_rename(a.hit(x, y)))
+                        == Some(true)
                 {
                     InvalidateRect(hwnd, null(), 0);
                     return 0;
@@ -1417,7 +1512,25 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     act(hwnd, action);
                 }
             }
-            WM_LBUTTONUP => {
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+                let (x, y) = position(hwnd, l);
+                let released = with_app(|a| {
+                    let handled = a.mouse_up(x, y, mouse_button(msg));
+                    (handled, a.reporting_drag())
+                });
+                if released == Some((false, true)) {
+                    return 0;
+                }
+                if released == Some((true, false)) || msg != WM_LBUTTONUP {
+                    if GetCapture() == hwnd && w & 0x13 == 0 {
+                        ReleaseCapture();
+                    }
+                    return if released == Some((true, false)) {
+                        0
+                    } else {
+                        DefWindowProcW(hwnd, msg, w, l)
+                    };
+                }
                 if GetCapture() == hwnd {
                     let copy = with_app(App::finish_selection) == Some(true);
                     ReleaseCapture();
@@ -1430,24 +1543,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 with_app(App::cancel_drag);
                 return 0;
             }
-            WM_RBUTTONDOWN => {
-                let (x, y) = position(hwnd, l);
-                with_app(|a| a.context(x, y));
-            }
             WM_MOUSEWHEEL => {
-                let mut pt = POINT {
-                    x: l as i16 as i32,
-                    y: (l >> 16) as i16 as i32,
-                };
-                ScreenToClient(hwnd, &mut pt);
-                let delta = (w >> 16) as i16 as i32;
-                if with_app(|a| {
-                    let side = (pt.x as f32) < a.left() as f32 * scale(hwnd);
-                    a.wheel(
-                        side,
-                        f64::from(delta) * if side { 1.0 } else { 3.0 } / 120.0,
-                    )
-                }) != Some(true)
+                let (x, y) = mouse_position(hwnd, l);
+                let delta = f64::from((w >> 16) as i16) / 120.0;
+                if with_app(|a| a.pointer_wheel(x, y, delta, false, mouse_modifiers(w)))
+                    != Some(true)
                 {
                     return 0;
                 }
@@ -1638,7 +1738,7 @@ pub fn run(launch: Launch) -> ExitCode {
         while next_message(&mut msg, last_paint) {
             if msg.hwnd == hwnd
                 && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
-                && key(hwnd, msg.wParam as u16)
+                && dispatch_key(&msg)
             {
                 InvalidateRect(hwnd, null(), 0);
                 continue;

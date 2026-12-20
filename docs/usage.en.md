@@ -85,10 +85,19 @@ Windows uses PSReadLine with inline predictions. Older versions without predicti
 | Settings | `Ctrl+Shift+,` | `⌘,` |
 | Copy or paste | `Ctrl+Shift+C` / `Ctrl+Shift+V` | `⌘C` / `⌘V` |
 | Copy output | `Ctrl+Alt+Shift+C` | `⌥⇧⌘C` |
+| Open the command menu | `Ctrl+Shift+O` | `⇧⌘O` |
 | Filter output | `Alt+Shift+F` | `⌥⇧F` |
 | Previous or next command | `Ctrl+Shift+↑` / `Ctrl+Shift+↓` | `⌘↑` / `⌘↓` |
 
 Workspace and tab shortcuts follow [cmux](https://cmux.com/docs/keyboard-shortcuts). Block actions follow [Warp](https://docs.warp.dev/terminal/blocks/block-actions/).
+
+## Use the mouse in terminal apps
+
+When you enable mouse support in Vim or tmux, **マウス送信中** appears in the bottom right. Hayatty sends clicks, wheel events and drags as requested by the app. Hold `Shift` before dragging to select text in Hayatty or hold `Shift` and right-click a command to open its menu. Hayatty keeps pointer positions local while you browse scrollback or filter output.
+
+Click **マウス送信中** to pause reporting for the current tab and **マウス停止中** to resume. To disable it across tabs, turn off **端末内のアプリにマウス操作を送る** in **Settings → Controls**.
+
+By default, moving the pointer without pressing a button sends nothing. If you enable **ボタンを押していないときの移動も送る** in **Controls**, the indicator changes to **移動も送信中** when an app requests those movements. Over SSH, the remote host also receives the row and column under the pointer. Click the indicator to pause all mouse reporting for the tab.
 
 ## Copy commands and filter output
 
@@ -98,7 +107,13 @@ In PowerShell and zsh, right-click a command or its output, or use **⋮** on th
 
 When the prompt scrolls above the window during long output, **出力をコピー** (Copy output), **フィルタ** (Filter) and **⋮** stay at the top. These controls act on the entire command output visible at the top of the terminal, even when you scroll back to an earlier command. Narrow windows use shorter labels (**出力** and **絞込**). Open **⋮** for actions that do not fit.
 
+Press `Ctrl+Shift+O` on Windows or `⇧⌘O` on Mac to open the pinned command’s menu. If nothing is pinned, the menu targets the last command visible on screen. Use `↑` and `↓` or `Tab` and `Shift+Tab` to move, `Enter` to choose and `Esc` to close. If a new prompt disables the menu, reopen it.
+
+Choose **表示中の出力を MCP へ…** to preview only the part of that command’s output that was on screen when you opened the menu. To share it, [copy the target and approve the connection](#share-a-selection-over-mcp). Even if a client is already connected, it keeps seeing the previous selection until you approve the update.
+
 New output leaves your reading position in the history intact. Use `Shift+Page Up` and `Shift+Page Down` to move by page and **最新へ** at the bottom to jump to the latest output.
+
+If you resize the window while reading a long line in history or filtered output, Hayatty keeps the part you were reading in view. Your text selection stays in place as long as the terminal keeps the same number of rows and columns.
 
 By default, copying a command with or without its output adds the last prompt symbol (`>`, `$`, `%` or `#`) once before the command. For example, `PS C:\work> git status` becomes `> git status`. If the symbol is unclear, Hayatty uses `>` for PowerShell and `$` for Unix shells. Turn off **コマンドのコピー時にプロンプト記号を付ける** in Settings to copy commands for execution. Copying output or a text selection preserves the original text.
 
@@ -113,7 +128,11 @@ Open **MCP** at the right of the tab bar. For initial setup, use **Codex 設定�
 3. Within two minutes, compare the six digits returned by the AI with the code in Hayatty. Click **番号の一致を確認して許可** only if they match. Otherwise click **このタブを停止** to stop sharing.
 4. Ask the AI to read the selection, for example to investigate an error. Access lasts 15 minutes from approval. The selection is frozen when you open the panel. The client cannot read later output or execute commands.
 
-Click the MCP icon on a connected tab to copy the target again, pause, resume or stop. Choose **MCP** → **すべて停止** in any workspace to stop all shares. Esc closes the panel and leaves approved sharing active. Stopping cannot retract data already sent.
+Click the MCP icon on a connected tab to copy the target again, pause, resume or stop. Choose **共有内容を確認** to review the selection, including before approval or during a pause. Reviewing it leaves the client's permissions and the expiry time unchanged.
+
+To find a tab in another workspace, open **共有一覧** at the top right of the panel. Choose a row by workspace number, tab number and connection status to open that tab's panel in the same window. Choose **すべて停止** to stop all shares. Closing the panel leaves approved sharing active. Stopping cannot retract data already sent.
+
+Open the panel with Cmd+Shift+M on macOS or Ctrl+Shift+M on Windows. Move between buttons with Tab or Shift+Tab and press Enter or Space to activate one. Use ↑ and ↓ to move through the list or scroll the preview. The preview also supports Page Up, Page Down, Home and End. Esc returns from the list or shared output to the main panel. Press Esc again to close it.
 
 Sharing is off by default. If your AI client starts the bridge automatically, disable Hayatty in the client while you are not using it.
 

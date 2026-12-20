@@ -1,10 +1,89 @@
 //! 画面を折り返し直すときの、結合文字つきのセル（書記素クラスタ）。
 //!
-//! 折り返し直しは、画面の全部のセルを 1 本の並びに集めてから、新しい幅で並べ直す。集めている間、
-//! 結合文字つきのセルの文字列は、セルとは別に持つ。セルの番号の欄（21 ビット）に通し番号を入れると、
-//! 画面の全体で 2,097,152 個を超えたときに、番号が欄からあふれて、幅の種別やスタイルの欄を壊す。
+//! 結合文字の番号は行ごとに振る。画面全体で通し番号を振ると、2,097,152 個を超えたときに
+//! セルの番号の欄（21 ビット）からあふれて、幅の種別やスタイルの欄を壊す。
 
-use hayatty_vt::{HistoryConfig, Terminal, WidthKind};
+use hayatty_vt::{HistoryConfig, Terminal, WidthKind, row_flag};
+
+#[test]
+fn a_short_row_moves_only_the_clusters_still_in_use() {
+    let mut t = Terminal::new(12, 3, HistoryConfig::disabled());
+    t.feed("a\u{301}b\u{308}\rZ\u{302}".as_bytes());
+    t.resize(10, 4);
+    assert_eq!(t.row_extra(0).unwrap().clusters, ["Z\u{302}", "b\u{308}"]);
+    assert_eq!(t.row_text(0), "Z\u{302}b\u{308}");
+    t.feed("\u{301}".as_bytes());
+    assert_eq!(t.row_text(0), "Z\u{302}\u{301}b\u{308}");
+}
+
+#[test]
+fn a_reused_row_keeps_no_suffix_or_clusters_from_the_previous_wrap() {
+    let mut t = Terminal::new(20, 6, HistoryConfig::default());
+    let line = "日\u{3099}x\u{301}本語abcde\u{308}".repeat(7);
+    t.feed(format!("\x1b[32m{line}\x1b[0m\r\nend\r\nz").as_bytes());
+    t.resize(4, 2);
+    assert_eq!(t.row_text(0), "end");
+    assert_eq!(t.row_text(1), "z");
+    for r in 0..2 {
+        assert!(t.row_extra(r).is_none());
+        assert_eq!(t.row_meta(r).flags & row_flag::CONTENT, 0);
+        let n = t.row_meta(r).hw as usize;
+        assert!(
+            t.row_cells(r)[n..]
+                .iter()
+                .all(|c| c.is_unwritten() && c.style() == 0)
+        );
+    }
+    t.feed(b"\r\nmore");
+    for (cols, rows) in [(3, 1), (2, 3), (20, 6)] {
+        t.resize(cols, rows);
+        for (id, expected) in [line.as_str(), "end", "z", "more"].into_iter().enumerate() {
+            assert_eq!(t.logical_line_text(id as u64).as_deref(), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn a_short_row_places_the_cursor_on_the_left_half_or_at_the_margin() {
+    let mut t = Terminal::new(8, 2, HistoryConfig::disabled());
+    t.feed("ab東京".as_bytes());
+    t.resize(6, 2);
+    assert_eq!(t.cursor(), (0, 5));
+    assert!(t.pending_wrap());
+    t.feed(b"\x1b[1;4H");
+    t.resize(9, 2);
+    assert_eq!(t.cursor(), (0, 2));
+    assert!(!t.pending_wrap());
+}
+
+#[test]
+fn narrowing_the_alternate_screen_releases_clipped_clusters() {
+    let mut t = Terminal::new(20, 3, HistoryConfig::disabled());
+    t.feed("\x1b[?1049he\u{301}日\u{3099}a\u{301}Z\r\n12x\u{301}".as_bytes());
+    t.resize(2, 3);
+    assert_eq!(t.row_text(0), "e\u{301}");
+    assert_eq!(t.row_extra(0).unwrap().clusters, ["e\u{301}"]);
+    assert_eq!(t.row_text(1), "12");
+    assert!(t.row_extra(1).is_none());
+    assert_eq!(t.row_meta(1).flags & row_flag::HAS_EXTRA, 0);
+    t.resize(20, 3);
+    t.feed("\rY\u{308}".as_bytes());
+    assert_eq!(t.row_text(1), "Y\u{308}2");
+}
+
+#[test]
+fn an_inactive_alternate_screen_is_recreated_on_demand_after_resize() {
+    let mut t = Terminal::new(120, 40, HistoryConfig::disabled());
+    t.feed(b"main\x1b[?47hother\x1b[?47l");
+    t.resize(121, 40);
+    let fresh = Terminal::new(121, 40, HistoryConfig::disabled());
+    assert_eq!(t.screen_allocated_bytes(), fresh.screen_allocated_bytes());
+    assert_eq!(t.row_text(0), "main");
+    t.feed(b"\x1b[?47h");
+    assert!(t.alternate_screen());
+    assert!(t.row_text(0).is_empty());
+    assert!(t.screen_allocated_bytes() > fresh.screen_allocated_bytes());
+}
 
 #[test]
 fn clusters_in_the_open_line_survive_a_reflow() {

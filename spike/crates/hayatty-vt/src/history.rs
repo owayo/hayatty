@@ -351,6 +351,29 @@ pub fn encode_block(block: &BlockData, out: &mut Vec<u8>) {
 
 /// `encode_block` の逆。確保量は中身にちょうど合わせる。
 pub fn decode_block(first_id: u64, data: &[u8]) -> Result<BlockData, CodecError> {
+    let mut decoder = BlockDecoder::default();
+    decode_into(&mut decoder, first_id, data)?;
+    Ok(decoder.block)
+}
+
+/// 範囲を読む間だけ、展開先と幅の差分を示す配列を使い回す。
+#[derive(Default)]
+struct BlockDecoder {
+    block: BlockData,
+    changed: Vec<bool>,
+}
+
+fn prepare_buffer<T>(buf: &mut Vec<T>, len: usize) {
+    buf.clear();
+    if buf.capacity() == 0 {
+        // 1 回だけ展開してキャッシュに置く場合は余分に確保しない。
+        buf.reserve_exact(len);
+    } else {
+        buf.reserve(len);
+    }
+}
+
+fn decode_into(decoder: &mut BlockDecoder, first_id: u64, data: &[u8]) -> Result<(), CodecError> {
     let mut r = Reader { buf: data, pos: 0 };
     if *r.bytes(1)?.first().ok_or(CodecError::Truncated)? != FORMAT_VERSION {
         return Err(CodecError::BadVersion);
@@ -360,10 +383,14 @@ pub fn decode_block(first_id: u64, data: &[u8]) -> Result<BlockData, CodecError>
     let n_styles = r.count()?;
     let text_len = r.count()?;
 
-    let mut lines = Vec::with_capacity(n_lines);
+    let BlockDecoder { block, changed } = decoder;
+    let lines = &mut block.lines;
+    prepare_buffer(lines, n_lines);
     let mut acc = 0u64;
     for _ in 0..n_lines {
-        acc += r.varint()?;
+        acc = acc
+            .checked_add(r.varint()?)
+            .ok_or(CodecError::Inconsistent)?;
         if acc > text_len as u64 {
             return Err(CodecError::Inconsistent);
         }
@@ -378,8 +405,10 @@ pub fn decode_block(first_id: u64, data: &[u8]) -> Result<BlockData, CodecError>
         return Err(CodecError::Inconsistent);
     }
     acc = 0;
-    for l in &mut lines {
-        acc += r.varint()?;
+    for l in lines.iter_mut() {
+        acc = acc
+            .checked_add(r.varint()?)
+            .ok_or(CodecError::Inconsistent)?;
         if acc > n_spans as u64 {
             return Err(CodecError::Inconsistent);
         }
@@ -388,21 +417,22 @@ pub fn decode_block(first_id: u64, data: &[u8]) -> Result<BlockData, CodecError>
     if n_lines > 0 && acc != n_spans as u64 {
         return Err(CodecError::Inconsistent);
     }
-    let mut changed = Vec::with_capacity(n_lines);
-    for l in &mut lines {
+    prepare_buffer(changed, n_lines);
+    for l in lines.iter_mut() {
         let v = r.varint()?;
         l.flags = u16::try_from(v >> 1).map_err(|_| CodecError::Inconsistent)?;
         changed.push(v & 1 != 0);
     }
     let mut width = 0u16;
-    for (l, &c) in lines.iter_mut().zip(&changed) {
+    for (l, &c) in lines.iter_mut().zip(changed.iter()) {
         if c {
             width = u16::try_from(r.varint()?).map_err(|_| CodecError::Inconsistent)?;
         }
         l.out_width = width;
     }
 
-    let mut spans = Vec::with_capacity(n_spans);
+    let spans = &mut block.spans;
+    prepare_buffer(spans, n_spans);
     for _ in 0..n_spans {
         let style = u16::try_from(r.varint()?).map_err(|_| CodecError::Inconsistent)?;
         if usize::from(style) >= n_styles {
@@ -410,11 +440,12 @@ pub fn decode_block(first_id: u64, data: &[u8]) -> Result<BlockData, CodecError>
         }
         spans.push(Span { style, len: 0 });
     }
-    for s in &mut spans {
+    for s in spans {
         s.len = u16::try_from(r.varint()?).map_err(|_| CodecError::Inconsistent)?;
     }
 
-    let mut styles = Vec::with_capacity(n_styles);
+    let styles = &mut block.styles;
+    prepare_buffer(styles, n_styles);
     for _ in 0..n_styles {
         let raw: &[u8; Style::ENCODED_LEN] = r
             .bytes(Style::ENCODED_LEN)?
@@ -428,19 +459,16 @@ pub fn decode_block(first_id: u64, data: &[u8]) -> Result<BlockData, CodecError>
         return Err(CodecError::Inconsistent);
     }
     // 行の境目が文字の途中に来ていないことも確かめる。
-    for l in &lines {
+    for l in lines {
         let at = l.text_end as usize;
         if at < text.len() && (text[at] & 0xC0) == 0x80 {
             return Err(CodecError::Inconsistent);
         }
     }
-    Ok(BlockData {
-        first_id,
-        text: text.to_vec(),
-        lines,
-        spans,
-        styles,
-    })
+    prepare_buffer(&mut block.text, text_len);
+    block.text.extend_from_slice(text);
+    block.first_id = first_id;
+    Ok(())
 }
 
 thread_local! {
@@ -468,16 +496,30 @@ pub fn pack_block(block: &BlockData) -> (Box<[u8]>, u32) {
 
 /// `pack_block` の逆。
 pub fn unpack_block(first_id: u64, packed: &[u8], plain_len: u32) -> Result<BlockData, CodecError> {
+    let mut decoder = BlockDecoder::default();
+    unpack_into(&mut decoder, first_id, packed, plain_len)?;
+    Ok(decoder.block)
+}
+
+fn unpack_into(
+    decoder: &mut BlockDecoder,
+    first_id: u64,
+    packed: &[u8],
+    plain_len: u32,
+) -> Result<(), CodecError> {
     SCRATCH.with(|cell| {
         let mut guard = cell.borrow_mut();
         let (plain, _) = &mut *guard;
-        plain.clear();
-        plain.resize(plain_len as usize, 0);
+        let len = plain_len as usize;
+        if plain.len() < len {
+            plain.resize(len, 0);
+        }
+        let plain = &mut plain[..len];
         let n = lz4_flex::block::decompress_into(packed, plain).map_err(|_| CodecError::Lz4)?;
-        if n != plain_len as usize {
+        if n != len {
             return Err(CodecError::Lz4);
         }
-        decode_block(first_id, plain)
+        decode_into(decoder, first_id, plain)
     })
 }
 
@@ -671,6 +713,32 @@ struct Slot {
     in_flight: bool,
     /// このブロックのために確保しているバイト数。
     bytes: usize,
+}
+
+impl Slot {
+    /// コピーや絞り込みで、スクロールに備えたブロックやその順番を変えない。
+    fn read_for_scan<'a>(
+        &'a self,
+        cache: &'a [Arc<BlockData>],
+        stats: &mut HistoryStats,
+        decoder: &'a mut BlockDecoder,
+    ) -> Option<&'a BlockData> {
+        match &self.body {
+            Body::Raw(block) => Some(block),
+            Body::Packed { data, plain_len } => {
+                if let Some(block) = cache.iter().find(|b| b.first_id == self.first_id) {
+                    stats.cache_hits += 1;
+                    return Some(block);
+                }
+                if unpack_into(decoder, self.first_id, data, *plain_len).is_err() {
+                    debug_assert!(false, "自分で圧縮したブロックを展開できない");
+                    return None;
+                }
+                stats.unpacked += 1;
+                Some(&decoder.block)
+            }
+        }
+    }
 }
 
 /// 圧縮していないブロック 1 つにつく、表以外の確保量（`Arc` の管理部と構造体）。
@@ -1685,14 +1753,17 @@ impl History {
         mut visit: impl FnMut(LineView<'_>) -> Option<()>,
     ) -> Option<()> {
         let mut id = range.start.max(self.first_id());
+        let mut decoder = BlockDecoder::default();
         while id < range.end {
-            let fetched;
             let (block, start) = match self.locate(id) {
                 Some(Loc::Active(index)) => (&self.active, index),
                 Some(Loc::Slot(slot, index)) => {
-                    let Some(data) = self.fetch(slot) else { break };
-                    fetched = data;
-                    (fetched.as_ref(), index)
+                    let Some(data) =
+                        self.slots[slot].read_for_scan(&self.cache, &mut self.stats, &mut decoder)
+                    else {
+                        break;
+                    };
+                    (data, index)
                 }
                 None => break,
             };
@@ -1976,6 +2047,52 @@ mod tests {
         let (packed, plain_len) = pack_block(&b);
         let d = unpack_block(100, &packed, plain_len).unwrap();
         assert_eq!(d, b);
+    }
+
+    #[test]
+    fn decoder_reuses_buffers_after_shrink_and_failed_decode() {
+        let mut decoder = BlockDecoder::default();
+        let large = sample_block();
+        let (packed, len) = pack_block(&large);
+        unpack_into(&mut decoder, large.first_id, &packed, len).unwrap();
+        assert_eq!(decoder.block, large);
+
+        let mut invalid = Vec::new();
+        encode_block(&large, &mut invalid);
+        *invalid.last_mut().unwrap() = 0xff;
+        assert_eq!(
+            decode_into(&mut decoder, 200, &invalid),
+            Err(CodecError::Inconsistent)
+        );
+        assert_eq!(
+            unpack_into(&mut decoder, 200, &packed, len + 1),
+            Err(CodecError::Lz4)
+        );
+
+        let mut small = BlockData::with_capacity(300, 0, 0, 0);
+        small.lines.push(LineEntry {
+            text_end: 0,
+            span_end: 0,
+            out_width: 0,
+            flags: 0,
+        });
+        let (other, other_len) = pack_block(&small);
+        unpack_into(&mut decoder, small.first_id, &other, other_len).unwrap();
+        assert_eq!(decoder.block, small);
+        unpack_into(&mut decoder, large.first_id, &packed, len).unwrap();
+        assert_eq!(decoder.block, large);
+    }
+
+    #[test]
+    fn decode_rejects_overflowing_line_offsets() {
+        // 2 行目で文字列か区間の累積位置が u64 に収まらなくなる。
+        for mut data in [
+            vec![FORMAT_VERSION, 2, 0, 0, 1, 1],
+            vec![FORMAT_VERSION, 2, 1, 0, 0, 0, 0, 1],
+        ] {
+            put_varint(&mut data, u64::MAX);
+            assert_eq!(decode_block(0, &data), Err(CodecError::Inconsistent));
+        }
     }
 
     #[test]

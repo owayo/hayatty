@@ -29,9 +29,9 @@ Hayatty combines **hayate** (疾風, a swift wind) with **tty**, a term for a te
 ## Features
 
 - **Workspaces** group tabs by project. Give each workspace a name and an emoji.
-- **Copy and filter** commands and output. The controls stay at the top while you scroll through long output. Copying a wrapped line preserves the original text.
+- **Copy and filter** commands and output. The controls stay at the top while you scroll through long output. Open **⋮** to preview the visible part of a command’s output before sharing it over MCP. Copying a wrapped line preserves the original text.
 - **Git status** shows the active tab’s repository and branch at the bottom and the number of added and deleted lines at the top.
-- **[MCP sharing](docs/usage.en.md#share-a-selection-over-mcp)** lets an AI client read selected output. You can request, review and copy one command suggestion at a time. Use **MCP** on the tab bar to copy the Codex or Claude Code configuration and the target for your chat.
+- **[MCP sharing](docs/usage.en.md#share-a-selection-over-mcp)** lets an AI client read selected output. You can request, review and copy one command suggestion at a time. Use **MCP** on the tab bar to copy the Codex or Claude Code configuration and the target for your chat. Open **共有一覧** to switch to a shared tab in another workspace and review its selection.
 
 ## Requirements
 
@@ -63,6 +63,8 @@ Open **System Settings** → [**Privacy & Security**](https://support.apple.com/
 Choose **新規ワークスペース** in the sidebar, then use **＋** to add a shell. Double-click a workspace or tab name to rename it. You can also give a workspace an emoji. Try searching for `うれしなき`, `いいね` or `deploy`.
 
 Drag to select text and release to copy it. In PowerShell and zsh, right-click a result to copy the command, its output or both.
+
+When an app such as Vim captures the mouse, hold `Shift` and drag to copy text. Click **マウス送信中** in the bottom right to pause mouse reporting for that tab.
 
 When PowerShell or zsh suggests `git status --short` after you type `git st`, press `Tab` to fill in the whole command. Press `→` once for `git status` and again to add `--short`. Press `Enter` to run it.
 

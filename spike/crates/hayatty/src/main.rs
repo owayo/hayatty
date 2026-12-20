@@ -7,6 +7,8 @@ mod associations;
 mod automation;
 mod blocks;
 mod changes;
+#[cfg(any(windows, test))]
+mod clipboard_text;
 mod emoji;
 mod mcp;
 mod paint;

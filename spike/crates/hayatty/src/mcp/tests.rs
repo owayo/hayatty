@@ -153,9 +153,14 @@ fn panel_freezes_selection_copies_only_address_and_binds_to_original_tab() {
     assert_eq!(a.hit(open.0, open.1), Target::Mcp(1));
     a.click(open.0, open.1);
     a.spaces[0].tabs[1].term.feed(b"\rDIFFERENT OUTPUT");
+    assert_eq!(a.click(x + 300, y + 210), Action::None);
+    assert!(a.tab().share.is_none());
+    draw(&a, &mut Icons::default());
     assert_eq!(a.click(x + 40, y + 67), Action::CopyMcp(Codex));
     assert!(a.mcp_copy(Codex).unwrap().contains("--mcp"));
+    draw(&a, &mut Icons::default());
     assert_eq!(a.click(x + 300, y + 67), Action::CopyMcp(Claude));
+    draw(&a, &mut Icons::default());
     assert_eq!(a.click(x + 300, y + 210), Action::CopyMcp(Address));
     let id = a.tab().share.as_ref().unwrap().target.clone();
     assert_eq!(
@@ -215,12 +220,216 @@ fn panel_freezes_selection_copies_only_address_and_binds_to_original_tab() {
     a.select(1);
     assert!(a.tab().share.is_none());
     a.click(open.0, open.1);
+    draw(&a, &mut Icons::default());
     assert_eq!(a.hit(x + 300, y + 210), Target::None);
     a.click(x + 60, y + 295);
     assert!(client.access(&id, true).is_err());
     assert!(a.spaces[0].tabs[1].share.is_none());
     assert!(a.escape());
     assert!(a.mcp_panel.is_none());
+}
+
+#[derive(Default)]
+struct PanelScreen(Vec<String>);
+
+impl crate::paint::Canvas for PanelScreen {
+    fn rect(&mut self, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32) {}
+    fn text(&mut self, _: i32, _: i32, font: crate::paint::Font, _: u32, s: &str) {
+        if matches!(font, crate::paint::Font::UiMono) {
+            self.0.push(s.to_owned());
+        }
+    }
+    fn text_width(&self, _: crate::paint::Font, s: &str) -> i32 {
+        hayatty_vt::width::str_width(s) as i32 * 8
+    }
+    fn ui_icon(&mut self, _: i32, _: i32, _: crate::paint::UiIcon, _: bool) {}
+}
+
+fn panel_rows(app: &crate::app::App) -> Vec<String> {
+    let mut screen = PanelScreen::default();
+    app.mcp_panel.as_ref().unwrap().draw(app, &mut screen);
+    screen.0
+}
+
+#[test]
+fn keyboard_uses_visible_buttons_and_never_sends_input_or_implicitly_grants_access() {
+    use crate::app::{Action, McpButton::*, OverlayKey::*, tests::app};
+    use std::sync::mpsc;
+
+    let mut a = app();
+    let (input, keys) = mpsc::channel();
+    let (_tx, output) = mpsc::channel();
+    let tab = &mut a.spaces[0].tabs[1];
+    tab.shell = Some(crate::shell::Shell::mock(input, output));
+    tab.term.feed(b"one\r\ntwo\r\nthree\r\nfour");
+    a.selection = Some(((0, 0), (3, 4)));
+    a.open_mcp();
+    a.write(b"ignored");
+    a.paste("ignored");
+    assert_eq!(panel_rows(&a), ["one", "two", "three"]);
+    assert_eq!(a.mcp_key(Activate, false), Action::None);
+    a.mcp_key(Tab { reverse: false }, false);
+    assert_eq!(a.mcp_key(Activate, false), Action::None);
+    panel_rows(&a);
+    assert_eq!(a.mcp_key(Activate, true), Action::None);
+    assert_eq!(a.mcp_key(Activate, false), Action::CopyMcp(Codex));
+    panel_rows(&a);
+    a.mcp_key(Tab { reverse: true }, false);
+    a.mcp_key(End, false);
+    assert_eq!(panel_rows(&a), ["two", "three", "four"]);
+    let original = a.width;
+    a.width = 470;
+    assert_eq!(a.mcp_key(Activate, false), Action::None);
+    panel_rows(&a);
+    assert!(a.tab().share.is_none());
+    a.width = original;
+    panel_rows(&a);
+    a.mcp_key(Tab { reverse: true }, false);
+    panel_rows(&a);
+    assert_eq!(a.mcp_key(Activate, false), Action::CopyMcp(Address));
+    let id = a.tab().share.as_ref().unwrap().target.clone();
+    panel_rows(&a);
+    let advance = |a: &mut crate::app::App| {
+        for _ in 0..5 {
+            a.mcp_key(Tab { reverse: false }, false);
+        }
+        panel_rows(a);
+    };
+    advance(&mut a);
+    let mut client = Bridge::default();
+    client.access(&id, false).unwrap();
+    // 接続待ちで選んだ「宛先をコピー」を、許可待ち画面の操作に引き継がない。
+    assert_eq!(a.mcp_key(Activate, false), Action::None);
+    panel_rows(&a);
+    assert_eq!(a.mcp_key(Activate, false), Action::None);
+    assert!(client.access(&id, true).is_err());
+    advance(&mut a);
+    a.mcp_key(Activate, true);
+    assert!(client.access(&id, true).is_err());
+    a.mcp_key(Activate, false);
+    assert_eq!(
+        client.access(&id, true).unwrap()["untrusted_output"],
+        "one\ntwo\nthree\nfour"
+    );
+    panel_rows(&a);
+    advance(&mut a);
+    a.mcp_key(Activate, false);
+    panel_rows(&a);
+    a.mcp_key(Activate, true);
+    a.mcp_key(Activate, false);
+    assert_eq!(a.tab().share.as_ref().unwrap().phase(), Phase::Paused);
+    assert!(a.escape());
+    assert!(keys.try_recv().is_err());
+}
+
+#[test]
+fn share_list_keeps_slots_stable_and_only_navigates_to_the_original_share() {
+    use crate::app::{Action, McpButton::*, OverlayKey::*, Target, tests::app};
+    let mut a = app();
+    a.height = 370;
+    a.width = 580;
+    a.spaces.clear();
+    for id in 1..=LIMIT {
+        let mut ws = app().spaces.remove(0);
+        ws.id = id;
+        ws.tabs[0].share =
+            Some(Share::start(id, 1, format!("sample {id}"), Arc::new(|| {})).unwrap());
+        a.spaces.push(ws);
+    }
+    let last = a.spaces[LIMIT - 1].tabs[0]
+        .share
+        .as_ref()
+        .unwrap()
+        .target
+        .clone();
+    let mut client = Bridge::default();
+    client.access(&last, false).unwrap();
+    let (x, y) = ((a.width - 480) / 2, (a.height - 328) / 2);
+    a.open_mcp();
+    panel_rows(&a);
+    assert_eq!(a.hit(x + 340, y + 25), Target::McpButton(Shares));
+    a.click(x + 340, y + 25);
+    assert!(panel_rows(&a).is_empty());
+    for i in 0..LIMIT {
+        assert_eq!(
+            a.hit(x + 50, y + 65 + i as i32 * 34),
+            Target::McpButton(Visit(i as u8))
+        );
+    }
+    assert!(a.escape());
+    panel_rows(&a);
+    a.click(x + 340, y + 25);
+    panel_rows(&a);
+    // 終了した行も、同じ ID のタブで共有をやり直した行も選ばない。
+    a.spaces[0].tabs[0].share = None;
+    a.spaces[1].tabs[0].share = Some(Share::start(2, 1, "other".into(), Arc::new(|| {})).unwrap());
+    assert_eq!(a.click(x + 50, y + 99), Action::None);
+    assert_eq!((a.workspace().id, a.tab().id), (1, 2));
+    panel_rows(&a);
+    assert_eq!(a.hit(x + 50, y + 65), Target::None);
+    assert_eq!(a.hit(x + 50, y + 99), Target::None);
+    assert_eq!(a.hit(x + 50, y + 133), Target::McpButton(Visit(2)));
+    a.mcp_key(Scroll(1), false);
+    panel_rows(&a);
+    assert_eq!(a.mcp_key(Activate, false), Action::None);
+    assert_eq!((a.workspace().id, a.tab().id), (LIMIT, 1));
+    assert!(a.first > 0 && a.current < a.first + a.visible());
+    assert_eq!(a.tab().share.as_ref().unwrap().target, last);
+    assert!(panel_rows(&a).is_empty());
+    assert_eq!(a.mcp_key(Activate, true), Action::None);
+    assert_eq!(a.mcp_key(Activate, false), Action::None);
+    assert!(client.access(&last, true).is_err());
+    assert_eq!(a.tab().share.as_ref().unwrap().phase(), Phase::Verify);
+    assert_eq!(a.hit(x + 40, y + 210), Target::McpButton(Approve));
+}
+
+#[test]
+fn local_preview_tracks_the_selected_revision_and_clears_on_stop() {
+    use crate::app::{Action, McpButton::*, OverlayKey::*, Target, tests::app};
+    let mut a = app();
+    let (x, y) = ((a.width - 480) / 2, (a.height - 328) / 2);
+    let text = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj";
+    let share = Share::start(1, 2, text.into(), Arc::new(|| {})).unwrap();
+    let id = share.target.clone();
+    a.spaces[0].tabs[1].share = Some(share);
+    a.open_mcp();
+    assert!(panel_rows(&a).is_empty());
+    assert_eq!(a.hit(x + 305, y + 120), Target::McpButton(Inspect));
+    a.click(x + 305, y + 120);
+    assert_eq!(panel_rows(&a), ["a", "b", "c", "d", "e", "f"]);
+    a.mcp_key(Page(-1), false);
+    assert_eq!(panel_rows(&a), ["e", "f", "g", "h", "i", "j"]);
+    a.mcp_key(Scroll(1), false);
+    assert_eq!(panel_rows(&a)[0], "d");
+    a.mcp_key(Home, false);
+    assert_eq!(panel_rows(&a)[0], "a");
+    let mut client = Bridge::default();
+    client.access(&id, false).unwrap();
+    assert!(client.access(&id, true).is_err());
+    panel_rows(&a);
+    assert_eq!(a.hit(x + 40, y + 210), Target::None);
+    assert_eq!(a.click(x + 260, y + 240), Action::None);
+    assert!(panel_rows(&a).is_empty());
+    assert!(client.access(&id, true).is_err());
+    a.click(x + 40, y + 210);
+    assert_eq!(client.access(&id, true).unwrap()["untrusted_output"], text);
+    panel_rows(&a);
+    a.click(x + 305, y + 120);
+    assert_eq!(panel_rows(&a)[0], "a");
+    let share = a.tab().share.as_ref().unwrap();
+    assert!(share.replace_selection(1, "new".into()));
+    assert!(panel_rows(&a).is_empty());
+    share.transition(Phase::Paused);
+    assert!(a.escape());
+    a.open_mcp();
+    panel_rows(&a);
+    a.click(x + 305, y + 120);
+    assert_eq!(panel_rows(&a), ["new"]);
+    assert!(client.access(&id, true).is_err());
+    a.click(x + 330, y + 290);
+    assert!(a.tab().share.is_none());
+    assert!(panel_rows(&a).is_empty());
+    assert!(client.access(&id, true).is_err());
 }
 
 fn proposal_call(bridge: &mut Bridge, args: &Value) -> Value {
@@ -396,6 +605,7 @@ fn panel_requires_a_complete_preview_and_only_copies_the_visible_command() {
         |app: &crate::app::App, c: &mut Preview| app.mcp_panel.as_ref().unwrap().draw(app, c);
     paint(&a, &mut Preview::default());
     let ask = |app: &mut crate::app::App| {
+        paint(app, &mut Preview::default());
         assert_eq!(app.click(x + 202, y + 298), Action::CopyMcp(Invite));
         let text = app.mcp_copy(Invite).unwrap();
         assert!(text.contains("workspace=1 tab=2"));
@@ -486,4 +696,59 @@ fn panel_requires_a_complete_preview_and_only_copies_the_visible_command() {
         assert_eq!(proposal_call(&mut bridge, &args)["result"]["isError"], true);
     }
     assert!(keys.try_recv().is_err());
+}
+
+#[test]
+fn output_menu_previews_only_the_visible_command_and_waits_for_each_approval() {
+    use crate::app::{Action, McpButton::*, OverlayKey::*, TOP, tests::app};
+    let mut a = app();
+    let (x, y) = ((a.width - 480) / 2, (a.height - 328) / 2);
+    let term = &mut a.spaces[0].tabs[1].term;
+    term.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07first --option\r\n\x1b]133;C\x07");
+    for n in 1..=1000 {
+        term.feed(format!("log {n}\r\n").as_bytes());
+    }
+    term.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07second\r\n\x1b]133;C\x07second result\r\n\x1b]133;D;0\x07");
+    a.sync_output();
+    assert_eq!(a.pinned_name(), Some("first"));
+    let first_row = a.tab().term.first_screen_line_id();
+    let expected = (first_row..=1000)
+        .map(|n| format!("log {n}\n"))
+        .collect::<String>();
+    let preview = |app: &mut crate::app::App| {
+        app.overlay_key(End, false);
+        assert_eq!(app.overlay_key(Activate, false), Action::None);
+        assert!(app.menu.is_none() && app.mcp_panel.is_some());
+    };
+    a.open_output_menu();
+    preview(&mut a);
+    assert!(a.tab().share.is_none());
+    assert_eq!(a.click(x + 300, y + 210), Action::None);
+    assert_eq!(panel_rows(&a), expected.lines().take(3).collect::<Vec<_>>());
+    assert_eq!(a.click(x + 300, y + 210), Action::CopyMcp(Address));
+    let id = a.tab().share.as_ref().unwrap().target.clone();
+    let mut client = Bridge::default();
+    client.access(&id, false).unwrap();
+    assert!(client.access(&id, true).is_err());
+    panel_rows(&a);
+    a.click(x + 40, y + 210);
+    assert_eq!(
+        client.access(&id, true).unwrap()["untrusted_output"],
+        expected
+    );
+    assert!(a.escape());
+
+    let row = (1000 - first_row + 1) as i32;
+    a.context(350, TOP + row * a.font.line_height() + 1);
+    preview(&mut a);
+    assert_eq!(panel_rows(&a)[0], "second result");
+    assert_eq!(
+        client.access(&id, true).unwrap()["untrusted_output"],
+        expected
+    );
+    a.spaces[0].tabs[1].term.feed(b"later output");
+    assert_eq!(a.click(x + 300, y + 250), Action::CopyMcp(Replace));
+    let reply = client.access(&id, true).unwrap();
+    assert_eq!(reply["revision"], 2);
+    assert_eq!(reply["untrusted_output"], "second result\n");
 }

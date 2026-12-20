@@ -36,6 +36,15 @@ use std::{
     sync::Arc,
 };
 
+fn mouse_modifiers(event: &NSEvent) -> MouseModifiers {
+    let flags = event.modifierFlags();
+    MouseModifiers {
+        local: flags.intersects(Mods::Shift | Mods::Command),
+        alt: flags.contains(Mods::Option),
+        control: flags.contains(Mods::Control),
+    }
+}
+
 define_class!(
     #[unsafe(super(NSScriptCommand))]
     #[name = "HayattyScriptCommand"]
@@ -626,12 +635,18 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn click(&self,event:&NSEvent){
             let (x,y)=self.coords(event);
+            if event.clickCount()>1 && self.ivars().borrow().mcp_panel.is_some() {
+                return;
+            }
+            if self.ivars().borrow_mut().mouse_down(x,y,MouseButton::Left,mouse_modifiers(event)){
+                return;
+            }
             let target=self.ivars().borrow().hit(x,y);
             if event.clickCount()==2 && self.ivars().borrow_mut().begin_rename(target){
                 self.setNeedsDisplay(true);
                 return;
             }
-            if self.ivars().borrow().hit(x,y)==Target::Caption{
+            if target==Target::Caption{
                 if let Some(window)=self.window(){
                     if event.clickCount()==2{window.zoom(None);}else{window.performWindowDragWithEvent(event);}
                 }
@@ -643,19 +658,49 @@ define_class!(
         #[unsafe(method(rightMouseDown:))]
         fn context(&self,event:&NSEvent){
             let (x,y)=self.coords(event);
+            if self.ivars().borrow_mut().mouse_down(x,y,MouseButton::Right,mouse_modifiers(event)){
+                return;
+            }
             self.ivars().borrow_mut().context(x,y);
             self.setNeedsDisplay(true);
         }
+        #[unsafe(method(rightMouseUp:))]
+        fn release_right(&self,event:&NSEvent){
+            let (x,y)=self.coords(event);
+            self.ivars().borrow_mut().mouse_up(x,y,MouseButton::Right);
+        }
+        #[unsafe(method(otherMouseDown:))]
+        fn middle(&self,event:&NSEvent){
+            if event.buttonNumber()==2 {
+                let (x,y)=self.coords(event);
+                self.ivars().borrow_mut().mouse_down(x,y,MouseButton::Middle,mouse_modifiers(event));
+            }
+        }
+        #[unsafe(method(otherMouseUp:))]
+        fn release_middle(&self,event:&NSEvent){
+            if event.buttonNumber()==2 {
+                let (x,y)=self.coords(event);
+                self.ivars().borrow_mut().mouse_up(x,y,MouseButton::Middle);
+            }
+        }
+        #[unsafe(method(rightMouseDragged:))]
+        fn drag_right(&self,event:&NSEvent){
+            self.mouse_drag(event,false);
+        }
+        #[unsafe(method(otherMouseDragged:))]
+        fn drag_middle(&self,event:&NSEvent){
+            if event.buttonNumber()==2 {self.mouse_drag(event,false);}
+        }
         #[unsafe(method(mouseDragged:))]
         fn drag(&self,event:&NSEvent){
-            let (x,y)=self.coords(event);
-            self.ivars().borrow_mut().drag(x,y);
-            self.setNeedsDisplay(true);
+            self.mouse_drag(event,true);
         }
         #[unsafe(method(mouseUp:))]
-        fn release_selection(&self,_event:&NSEvent){
+        fn release_selection(&self,event:&NSEvent){
+            let (x,y)=self.coords(event);
             let text = {
                 let mut app = self.ivars().borrow_mut();
+                if app.mouse_up(x,y,MouseButton::Left){ return; }
                 app.finish_selection().then(|| app.copy())
             };
             if let Some(text) = text {
@@ -667,19 +712,16 @@ define_class!(
             let (x,y)=self.coords(event);
             let mut app=self.ivars().borrow_mut();
             let target=app.hit(x,y);
+            if target==Target::Screen && app.wants_hover() {
+                app.mouse_moved(x,y,mouse_modifiers(event));
+            }
             if target!=app.hover{app.hover=target; self.setNeedsDisplay(true);}
         }
         #[unsafe(method(scrollWheel:))]
         fn scroll(&self,event:&NSEvent){
+            let (x,y)=self.coords(event);
             let mut app=self.ivars().borrow_mut();
-            let side=self.coords(event).0<app.left();
-            let dy=event.scrollingDeltaY();
-            let lines = if event.hasPreciseScrollingDeltas() {
-                dy / f64::from(if side { ITEM } else { app.font.line_height() })
-            } else {
-                dy * if side { 1.0 } else { 3.0 }
-            };
-            if app.wheel(side, lines) {
+            if app.pointer_wheel(x,y,event.scrollingDeltaY(),event.hasPreciseScrollingDeltas(),mouse_modifiers(event)) {
                 self.setNeedsDisplay(true);
             }
         }
@@ -746,6 +788,15 @@ impl View {
             window.makeKeyAndOrderFront(None);
         }
     }
+    fn mouse_drag(&self, event: &NSEvent, left: bool) {
+        let (x, y) = self.coords(event);
+        let mut app = self.ivars().borrow_mut();
+        if app.reporting_drag() {
+            app.mouse_moved(x, y, mouse_modifiers(event));
+        } else if left && app.drag(x, y) {
+            self.setNeedsDisplay(true);
+        }
+    }
     fn coords(&self, e: &NSEvent) -> (i32, i32) {
         let pos = self.convertPoint_fromView(e.locationInWindow(), None);
         (pos.x as i32, pos.y as i32)
@@ -797,8 +848,22 @@ impl View {
         let mut action = Action::None;
         let option = m.contains(Mods::Option);
         if event.keyCode() == 53 && a.marked.is_empty() && a.escape() {
-        } else if a.mcp_panel.is_some() {
-            return !cmd;
+        } else if a.overlay_active(matches!(event.keyCode(), 36 | 49 | 76), event.isARepeat()) {
+            if cmd || ctrl || option {
+                return !cmd;
+            }
+            let input = match event.keyCode() {
+                48 => OverlayKey::Tab { reverse: shift },
+                36 | 49 | 76 => OverlayKey::Activate,
+                126 => OverlayKey::Scroll(1),
+                125 => OverlayKey::Scroll(-1),
+                116 => OverlayKey::Page(1),
+                121 => OverlayKey::Page(-1),
+                115 => OverlayKey::Home,
+                119 => OverlayKey::End,
+                _ => return true,
+            };
+            action = a.overlay_key(input, event.isARepeat());
         } else if a.rename.is_some() {
             if !a.marked.is_empty() {
                 return false;
@@ -895,6 +960,8 @@ impl View {
             a.block_step(event.keyCode() == 126);
         } else if cmd {
             match key.as_str() {
+                "m" if shift && !option && !ctrl => a.open_mcp(),
+                "o" if shift && !option && !ctrl => a.open_output_menu(),
                 "n" if shift => {
                     let dir = a.tab().dir.clone();
                     if crate::preferences::read(crate::preferences::Setting::SingleWindow) {

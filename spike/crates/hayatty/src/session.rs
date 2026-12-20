@@ -143,7 +143,7 @@ mod tests {
                 .apply(&mut restored)
         );
         assert_eq!(restored.spaces.len(), 2);
-        assert_eq!(restored.workspace().name(), "開発");
+        assert_eq!(restored.workspace().display_name(), "開発");
         assert_eq!(restored.workspace().emoji, "🧑‍💻");
         assert_eq!(restored.tab().custom_name.as_deref(), Some("日本語"));
         assert_eq!(restored.tab().dir, app.tab().dir);

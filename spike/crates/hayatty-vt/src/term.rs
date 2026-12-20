@@ -123,6 +123,35 @@ pub struct Counters {
     pub audit_dropped: u64,
 }
 
+/// 端末内のアプリが要求したマウスイベント。座標の符号化（?1006）は独立に切り替える。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MouseTracking {
+    #[default]
+    Off,
+    /// ボタンとホイール（?1000）。
+    Buttons,
+    /// ボタンを押しながら移動したときも報告する（?1002）。
+    Drag,
+    /// ボタンを押していないときの移動も要求する（?1003）。
+    Any,
+}
+
+/// アプリが要求したマウス操作と座標形式。操作の途中でモードや画面が
+/// 切り替わり、同じ受信データ内で元に戻った場合も、比較すると異なる値になる。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MouseMode {
+    pub tracking: MouseTracking,
+    /// 座標を SGR 形式で報告する（?1006）。
+    pub sgr: bool,
+    generation: u32,
+}
+
+impl MouseMode {
+    pub(crate) fn cancel_gesture(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
 /// 入力と描画の側が見るモード。コアは、状態を持つだけである。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Modes {
@@ -250,6 +279,7 @@ pub struct Terminal {
     /// 文字を書く経路が、連なり 1 つにつき 1 回だけ書き込む。カーソルを動かしても、画面を消しても
     /// 変わらない。忘れるのは、端末を初期状態に戻したとき（RIS）だけである。
     pub(crate) last_printed: Option<char>,
+    pub(crate) mouse: MouseMode,
 }
 
 impl Terminal {
@@ -298,6 +328,7 @@ impl Terminal {
             saved_alt: SavedCursor::default(),
             pext: ParserExt::new(),
             last_printed: None,
+            mouse: MouseMode::default(),
         }
     }
 
@@ -335,6 +366,10 @@ impl Terminal {
     /// 入力と描画の側が見るモード。
     pub fn modes(&self) -> &Modes {
         &self.modes
+    }
+
+    pub fn mouse_mode(&self) -> MouseMode {
+        self.mouse
     }
 
     /// いまの表示属性。次に書く文字に付く。
@@ -769,22 +804,11 @@ impl Terminal {
     /// 行のクラスタの表から、どのセルも指していないものを取り除く。
     fn compact_row_clusters(&mut self, phys: usize) {
         let cols = self.cols;
-        let Some(old) = self.extras[phys].take() else {
-            return;
-        };
-        let mut fresh = RowExtra::default();
-        for c in &mut self.cells[phys * cols..(phys + 1) * cols] {
-            if c.is_cluster() {
-                let s = old.cluster(c.codepoint()).to_string();
-                *c = c.with_cluster(fresh.clusters.len() as u32);
-                fresh.clusters.push(s);
-            }
-        }
-        if fresh.clusters.is_empty() {
-            self.meta[phys].flags &= !row_flag::HAS_EXTRA;
-        } else {
-            self.extras[phys] = Some(Box::new(fresh));
-        }
+        compact_clusters(
+            &mut self.cells[phys * cols..(phys + 1) * cols],
+            &mut self.meta[phys],
+            &mut self.extras[phys],
+        );
     }
 
     /// 右端で保留していた折り返しを実行する。いまの行にソフトラップの印を付け、次の行の先頭へ移る。
@@ -990,6 +1014,7 @@ impl Terminal {
     /// 切り替えた先の画面の行とは、関係が無い。
     pub(crate) fn enter_alt_screen(&mut self) {
         if !self.alt_active {
+            self.mouse.cancel_gesture();
             self.swap_screens();
             self.alt_active = true;
             self.pending_wrap = false;
@@ -1001,6 +1026,7 @@ impl Terminal {
     /// 主画面へ戻る。すでに主画面なら、何もしない。切り替えたときは、折り返しの保留を解除する。
     pub(crate) fn leave_alt_screen(&mut self) {
         if self.alt_active {
+            self.mouse.cancel_gesture();
             self.swap_screens();
             self.alt_active = false;
             self.pending_wrap = false;
@@ -1044,6 +1070,9 @@ impl Terminal {
         self.saved = SavedCursor::default();
         self.saved_alt = SavedCursor::default();
         self.modes = Modes::default();
+        self.mouse.cancel_gesture();
+        self.mouse.tracking = MouseTracking::Off;
+        self.mouse.sgr = false;
         // 直前に書いた文字も忘れる。初期化の後の REP は、何も書かない。
         self.last_printed = None;
         self.cursor_to(0, 0);
@@ -1484,11 +1513,9 @@ impl Terminal {
             return;
         }
         if !self.alt_active {
+            // 次に代替画面に入るまで空の画面を持たない。
+            self.off = None;
             self.resize_primary(new_cols, new_rows);
-            // 表示していない代替画面は、中身を残さない。
-            if self.off.is_some() {
-                self.off = Some(Box::new(OffScreen::blank(new_cols, new_rows)));
-            }
             return;
         }
 
@@ -1497,6 +1524,7 @@ impl Terminal {
         // 2. 主画面へ戻して、折り返し直す。カーソルの位置には、主画面で保存した位置を使う。
         //    代替画面から戻るときに、その位置へ戻るからである。
         self.leave_alt_screen();
+        self.off = None;
         let s = self.saved;
         self.row = s.row.min(self.rows - 1);
         self.col = s.col.min(self.cols - 1);
@@ -1550,8 +1578,12 @@ impl Terminal {
                     }
                 }
             }
-            out.meta[r] = meta;
             out.extras[r] = self.extras[p].take();
+            // 切り落とした文字の結合文字列を、狭くなった画面に残さない。
+            if new_cols < old_cols && out.extras[r].is_some() {
+                compact_clusters(dst, &mut meta, &mut out.extras[r]);
+            }
+            out.meta[r] = meta;
         }
         let row = (self.row - shift).min(new_rows - 1);
         let col = self.col.min(new_cols - 1);
@@ -1563,258 +1595,79 @@ impl Terminal {
     fn resize_primary(&mut self, new_cols: usize, new_rows: usize) {
         let old_cols = self.cols;
 
-        // 1. 画面の中身を、論理行の並びとして集める。
-        //
-        // 結合文字つきのセルの文字列は、セルとは別に持つ（`clusters`）。値は、セルの並びでの位置と
-        // 文字列で、位置の小さい順に並ぶ。セルの番号の欄（21 ビット）には、番号を入れない。画面の
-        // 全体では、結合文字つきのセルが 2,097,152 個を超えることがあり、番号が欄からあふれて、
-        // 隣の欄（幅の種別、スタイル）を壊す。セルには、結合文字つきの印だけを残す。
-        let mut flat: Vec<Cell> = Vec::with_capacity(self.rows * old_cols + 64);
-        let mut clusters: Vec<(usize, String)> = Vec::new();
-        let mut line_ends: Vec<(usize, u16)> = Vec::with_capacity(self.rows + 1);
-        let mut line_start = 0usize;
-        let mut line_width: Option<u16> = None;
-
-        if let Some(open) = self.hist.take_open_line() {
-            self.cells_from_open_line(&open, &mut flat, &mut clusters);
-            line_width = Some(open.out_width);
-        }
-
-        // 中身のある最後の行まで。カーソルのある行は必ず含める。
+        // カーソルより下に残った空行で、先頭が履歴に押し出されないようにする。
         let mut last = self.row;
         for r in (self.row + 1..self.rows).rev() {
-            let p = self.phys(r);
-            let m = self.meta[p];
-            if m.is_wrapped() || row_take_len(&self.cells[p * old_cols..(p + 1) * old_cols], &m) > 0
-            {
+            let meta = self.row_meta(r);
+            if meta.is_wrapped() || row_take_len(self.row_cells(r), &meta) > 0 {
                 last = r;
                 break;
             }
         }
 
-        let mut cursor_line = 0usize;
-        let mut cursor_off = 0usize;
-        for r in 0..=last {
-            let p = self.phys(r);
-            let m = self.meta[p];
+        let open = self.hist.take_open_line();
+        let mut continued = open.is_some();
+        let mut out = Reflow::for_screen(
+            new_cols,
+            new_rows,
+            self.hist_on.then_some(&mut self.hist),
+            &mut self.styles,
+        );
+        if let Some(open) = open {
+            out.append_open_line(open);
+        }
+        let order = self.map[self.top..].iter().chain(&self.map[..self.top]);
+        for (r, &p) in order.take(last + 1).enumerate() {
+            let p = usize::from(p);
+            let meta = self.meta[p];
             let row = &self.cells[p * old_cols..(p + 1) * old_cols];
-            let n = row_take_len(row, &m);
-            if line_width.is_none() {
-                line_width = Some(if m.out_width == 0 {
+            let cells = &row[..row_take_len(row, &meta)];
+            if !continued {
+                out.begin_row(if meta.out_width == 0 {
                     old_cols as u16
                 } else {
-                    m.out_width
+                    meta.out_width
                 });
             }
+            // 先に読んだ行の長さを数え直さず、カーソル行に着いてから残りを数える。
             if r == self.row {
-                cursor_line = line_ends.len();
-                cursor_off = flat.len() - line_start + self.col + usize::from(self.pending_wrap);
+                out.to_cursor = Some(self.col + usize::from(self.pending_wrap));
             }
-            for &c in &row[..n] {
-                if c.kind() == WidthKind::WrapPad {
-                    continue;
-                }
-                if c.is_cluster() {
-                    let s = self.extras[p]
-                        .as_ref()
-                        .map_or("", |e| e.cluster(c.codepoint()));
-                    clusters.push((flat.len(), s.to_string()));
-                    flat.push(c.with_cluster(0));
-                } else {
-                    flat.push(c);
+            let mut extra = self.extras[p].take();
+            if !continued && !meta.is_wrapped() && cells.len() <= new_cols {
+                out.copy_complete_row(cells, meta.flags, extra);
+            } else {
+                out.append_cells(cells, extra.as_deref_mut());
+                if !meta.is_wrapped() || r == last {
+                    out.finish_line();
                 }
             }
-            if !m.is_wrapped() {
-                line_ends.push((flat.len(), line_width.take().unwrap_or(old_cols as u16)));
-                line_start = flat.len();
-            }
-        }
-        if let Some(w) = line_width {
-            // 最後の行が次へ続く印を持ったまま終わっている。
-            line_ends.push((flat.len(), w));
+            continued = meta.is_wrapped();
         }
 
-        // 2. 新しい幅で並べ直す。
-        let mut out = Reflow::new(new_cols);
-        let mut cursor = (0usize, 0usize, false);
-        let mut start = 0usize;
-        // 次に使う、結合文字つきのセルの文字列。セルを前から順に見るので、文字列も前から順に使う。
-        let mut next_cluster = 0usize;
-        for (li, &(end, out_width)) in line_ends.iter().enumerate() {
-            let cells = &flat[start..end];
-            out.begin_row(out_width);
-            let mut cursor_found = false;
-            let mut k = 0usize;
-            while k < cells.len() {
-                let c = cells[k];
-                let text = if c.is_cluster() {
-                    // 位置が合うものを取り出す。位置で照らすので、途中のセルを読み飛ばしても、
-                    // 文字列が別のセルへずれることは無い。
-                    let at = start + k;
-                    while clusters.get(next_cluster).is_some_and(|(i, _)| *i < at) {
-                        next_cluster += 1;
-                    }
-                    match clusters.get_mut(next_cluster) {
-                        Some((i, s)) if *i == at => {
-                            next_cluster += 1;
-                            Some(std::mem::take(s))
-                        }
-                        _ => {
-                            debug_assert!(false, "結合文字つきのセルに、文字列が無い");
-                            Some(String::new())
-                        }
-                    }
-                } else {
-                    None
-                };
-                let w = match c.kind() {
-                    WidthKind::WideLeft => 2,
-                    // 相手のいない右半分は捨てる。
-                    WidthKind::WideRight => {
-                        k += 1;
-                        continue;
-                    }
-                    _ => 1,
-                };
-                if out.col + w > new_cols {
-                    out.wrap_row(c, out_width);
-                }
-                if li == cursor_line
-                    && !cursor_found
-                    && (k == cursor_off || (w == 2 && k + 1 == cursor_off))
-                {
-                    cursor = (out.row_index(), out.col, false);
-                    cursor_found = true;
-                }
-                out.put(c, w, text);
-                k += if w == 2
-                    && cells
-                        .get(k + 1)
-                        .is_some_and(|n| n.kind() == WidthKind::WideRight)
-                {
-                    2
-                } else {
-                    1
-                };
-            }
-            if li == cursor_line && !cursor_found {
-                // カーソルが行の中身より右にある。
-                let beyond = cursor_off.saturating_sub(cells.len());
-                cursor = if beyond == 0 && out.col == new_cols {
-                    (out.row_index(), new_cols - 1, true)
-                } else {
-                    (out.row_index(), (out.col + beyond).min(new_cols - 1), false)
-                };
-            }
-            start = end;
-        }
-
-        // 3. 上にはみ出たぶんを履歴へ送り、残りを画面に置く。
-        let total = out.meta.len();
-        let overflow = total.saturating_sub(new_rows);
-        if self.hist_on {
-            for r in 0..overflow {
-                self.hist.push_row(
-                    &out.cells[r * new_cols..(r + 1) * new_cols],
-                    out.meta[r],
-                    out.extras[r].as_deref(),
-                    &self.styles,
-                );
-            }
-        }
+        let overflow = out.total.saturating_sub(new_rows);
+        let cursor = out.cursor;
         self.cols = new_cols;
         self.rows = new_rows;
-        self.cells = vec![Cell::EMPTY; new_cols * new_rows];
-        self.meta = vec![
-            RowMeta {
-                hw: 0,
-                out_width: 0,
-                flags: row_flag::DIRTY
-            };
-            new_rows
-        ];
-        self.extras = (0..new_rows).map(|_| None).collect();
-        for r in overflow..total {
-            let dst = r - overflow;
-            self.cells[dst * new_cols..(dst + 1) * new_cols]
-                .copy_from_slice(&out.cells[r * new_cols..(r + 1) * new_cols]);
-            self.meta[dst] = out.meta[r];
-            self.meta[dst].flags |= row_flag::DIRTY;
-            self.extras[dst] = out.extras[r].take();
+        self.cells = out.screen.cells;
+        self.meta = out.screen.meta;
+        self.extras = out.screen.extras;
+        self.map = out.screen.map;
+        self.top = out.screen.top;
+        for m in &mut self.meta {
+            m.flags |= row_flag::DIRTY;
         }
-        self.map = (0..new_rows as u16).collect();
-        self.top = 0;
         self.region_top = 0;
         self.region_bot = new_rows - 1;
         self.row = cursor.0.saturating_sub(overflow).min(new_rows - 1);
         self.col = cursor.1.min(new_cols - 1);
         self.pending_wrap = cursor.2 && self.autowrap;
-        self.cur_phys = self.row;
+        self.cur_phys = self.phys(self.row);
         for s in [&mut self.saved, &mut self.saved_alt] {
             s.row = s.row.min(new_rows - 1);
             s.col = s.col.min(new_cols - 1);
         }
         self.scrolled += 1;
-    }
-
-    /// 履歴から取り出した開いた行を、セルの並びに戻す。
-    ///
-    /// 結合文字つきのセルの文字列は、セルの並びでの位置と一緒に `clusters` へ足す（位置の小さい順）。
-    fn cells_from_open_line(
-        &mut self,
-        open: &OpenLine,
-        flat: &mut Vec<Cell>,
-        clusters: &mut Vec<(usize, String)>,
-    ) {
-        let mut spans = open.spans.iter();
-        let mut span_left = 0u32;
-        let mut style_id = 0u32;
-        for ch in open.text.chars() {
-            let w = u32::from(char_width(ch));
-            if w == 0 {
-                // 直前のセルに結び付ける。
-                let Some(i) = flat.iter().rposition(|c| c.kind() != WidthKind::WideRight) else {
-                    continue;
-                };
-                let cell = flat[i];
-                if cell.is_cluster() {
-                    // 直前のセルの文字列は、最後に足したものである。
-                    if let Some((at, s)) = clusters.last_mut()
-                        && *at == i
-                    {
-                        s.push(ch);
-                    }
-                } else {
-                    let mut s = String::new();
-                    s.push(char::from_u32(cell.codepoint()).unwrap_or(char::REPLACEMENT_CHARACTER));
-                    s.push(ch);
-                    flat[i] = cell.with_cluster(0);
-                    clusters.push((i, s));
-                }
-                continue;
-            }
-            if span_left == 0 {
-                match spans.next() {
-                    Some(&(style, len)) => {
-                        style_id = self.styles.intern(style);
-                        span_left = u32::from(len);
-                    }
-                    None => {
-                        // 区間が尽きた後は、既定のスタイルが続く。
-                        style_id = 0;
-                        span_left = u32::MAX;
-                    }
-                }
-            }
-            span_left = span_left.saturating_sub(w);
-            let style = u64::from(style_id) << Cell::STYLE_SHIFT;
-            if w == 2 {
-                flat.push(Cell(style | Cell::WIDE_LEFT | u64::from(ch as u32)));
-                flat.push(Cell(style | Cell::WIDE_RIGHT));
-            } else {
-                flat.push(Cell(style | u64::from(ch as u32)));
-            }
-        }
     }
 
     // ----- 文字列の取り出し -----
@@ -2172,72 +2025,266 @@ fn fix_wide(row: &mut [Cell], meta: &mut RowMeta, start: usize, end: usize) {
     }
 }
 
-/// 折り返し直しの出力先。行を 1 つずつ作る。
-struct Reflow {
-    cols: usize,
-    cells: Vec<Cell>,
-    meta: Vec<RowMeta>,
-    extras: Vec<Option<Box<RowExtra>>>,
-    col: usize,
+/// 参照されている文字列だけを、セルの並び順に残す。連番なら表ごと使う。
+/// 上書きで欠番がある場合も、文字列のバッファは複製しない。
+fn compact_clusters(cells: &mut [Cell], meta: &mut RowMeta, extra: &mut Option<Box<RowExtra>>) {
+    let Some(table) = extra.as_mut() else {
+        return;
+    };
+    let mut live = 0;
+    let mut ordered = true;
+    for cell in cells.iter().filter(|c| c.is_cluster()) {
+        ordered &= cell.codepoint() as usize == live;
+        live += 1;
+    }
+    if live == 0 {
+        *extra = None;
+        meta.flags &= !row_flag::HAS_EXTRA;
+        return;
+    }
+    meta.flags |= row_flag::HAS_EXTRA | row_flag::NON_ASCII;
+    if ordered {
+        table.clusters.truncate(live);
+        if table.clusters.capacity() > (2 * live).max(4) {
+            table.clusters.shrink_to_fit();
+        }
+        return;
+    }
+    let mut packed = Vec::with_capacity(live);
+    for cell in cells.iter_mut().filter(|c| c.is_cluster()) {
+        let from = cell.codepoint() as usize;
+        *cell = cell.with_cluster(packed.len() as u32);
+        packed.push(std::mem::take(&mut table.clusters[from]));
+    }
+    table.clusters = packed;
 }
 
-impl Reflow {
-    fn new(cols: usize) -> Self {
-        Reflow {
-            cols,
-            cells: Vec::new(),
-            meta: Vec::new(),
-            extras: Vec::new(),
-            col: 0,
-        }
-    }
+/// 新しい画面に直接、表示順に書く。画面が埋まった後にもう一行必要になったら、
+/// 先頭の行を履歴に送ってから、その場所を次の行に使う。
+struct Reflow<'a> {
+    cols: usize,
+    screen: OffScreen,
+    history: Option<&'a mut History>,
+    styles: &'a mut StyleTable,
+    total: usize,
+    phys: usize,
+    col: usize,
+    cursor: (usize, usize, bool),
+    /// 元のカーソル行の先頭から数え、まだ読み取っていないセル数。
+    to_cursor: Option<usize>,
+}
 
-    fn row_index(&self) -> usize {
-        self.meta.len() - 1
+impl<'a> Reflow<'a> {
+    fn for_screen(
+        cols: usize,
+        rows: usize,
+        history: Option<&'a mut History>,
+        styles: &'a mut StyleTable,
+    ) -> Self {
+        Self {
+            cols,
+            screen: OffScreen::blank(cols, rows),
+            history,
+            styles,
+            total: 0,
+            phys: 0,
+            col: 0,
+            cursor: (0, 0, false),
+            to_cursor: None,
+        }
     }
 
     fn begin_row(&mut self, out_width: u16) {
-        self.cells.resize(self.cells.len() + self.cols, Cell::EMPTY);
-        self.meta.push(RowMeta {
+        let screen = &mut self.screen;
+        let rows = screen.meta.len();
+        if self.total < rows {
+            self.phys = self.total;
+        } else {
+            let p = screen.top;
+            let row = &mut screen.cells[p * self.cols..(p + 1) * self.cols];
+            if let Some(hist) = &mut self.history {
+                hist.push_row(
+                    row,
+                    screen.meta[p],
+                    screen.extras[p].as_deref(),
+                    self.styles,
+                );
+            }
+            row[..usize::from(screen.meta[p].hw)].fill(Cell::EMPTY);
+            screen.extras[p] = None;
+            self.phys = p;
+            screen.top = if p + 1 == rows { 0 } else { p + 1 };
+        }
+        screen.meta[self.phys] = RowMeta {
             hw: 0,
             out_width,
             flags: 0,
-        });
-        self.extras.push(None);
+        };
+        self.total += 1;
         self.col = 0;
     }
 
-    /// いまの行を「次へ続く」として閉じ、次の行を始める。`next` は、入り切らなかったセル。
-    fn wrap_row(&mut self, next: Cell, out_width: u16) {
-        let r = self.row_index();
+    /// 履歴にある論理行の前半を、文字とスタイルの区間から直接並べ直す。
+    /// 行末はまだ閉じず、画面の先頭行に続ける。
+    fn append_open_line(&mut self, open: OpenLine) {
+        self.begin_row(open.out_width);
+        let mut spans = open.spans.into_iter();
+        let mut left = 0u32;
+        let mut style = 0;
+        let mut input = open
+            .text
+            .char_indices()
+            .map(|(i, c)| (i, c, char_width(c)))
+            .peekable();
+        while let Some((start, ch, width)) = input.next() {
+            if width == 0 {
+                continue;
+            }
+            if left == 0 {
+                (style, left) = match spans.next() {
+                    Some((st, len)) => (self.styles.intern(st), u32::from(len)),
+                    None => (0, u32::MAX),
+                };
+            }
+            left = left.saturating_sub(u32::from(width));
+            let mut cell = Cell::narrow(ch as u32, style);
+            if width == 2 {
+                cell.0 |= Cell::WIDE_LEFT;
+            }
+            let text = if matches!(input.peek(), Some((_, _, 0))) {
+                while input.next_if(|&(_, _, w)| w == 0).is_some() {}
+                let end = input.peek().map_or(open.text.len(), |&(i, _, _)| i);
+                Some(open.text[start..end].to_owned())
+            } else {
+                None
+            };
+            if self.col + width as usize > self.cols {
+                self.wrap_row(cell);
+            }
+            self.put(cell, width as usize, text);
+        }
+    }
+
+    /// 折り返しが要らない論理行を一度に移す。
+    fn copy_complete_row(&mut self, cells: &[Cell], flags: u16, extra: Option<Box<RowExtra>>) {
+        let base = self.phys * self.cols;
+        let dst = &mut self.screen.cells[base..base + cells.len()];
+        dst.copy_from_slice(cells);
+        let meta = &mut self.screen.meta[self.phys];
+        meta.hw = cells.len() as u16;
+        if extra.is_some() {
+            let slot = &mut self.screen.extras[self.phys];
+            *slot = extra;
+            compact_clusters(dst, meta, slot);
+        }
+        // 過去の上書きで残った印は引き継がず、通常の折り返しと同じ印を付ける。
+        if flags & (row_flag::NON_ASCII | row_flag::HAS_WIDE) != 0 {
+            let bits = cells.iter().fold(0, |bits, cell| bits | cell.0);
+            if bits & Cell::KIND_MASK != 0 {
+                meta.flags |= row_flag::HAS_WIDE | row_flag::NON_ASCII;
+            } else if bits & Cell::CP_MASK >= 0x80 {
+                meta.flags |= row_flag::NON_ASCII;
+            }
+        }
+        if let Some(off) = self.to_cursor.take() {
+            let right_half = cells
+                .get(off)
+                .is_some_and(|c| c.kind() == WidthKind::WideRight);
+            self.cursor = (
+                self.total - 1,
+                off.saturating_sub(usize::from(right_half))
+                    .min(self.cols - 1),
+                off == self.cols && cells.len() == self.cols,
+            );
+        }
+    }
+
+    /// 論理行の一部分。結合文字の番号は入力の一行の中だけで使い、
+    /// 文字列を移すときに出力先の行に合わせて振り直す。
+    fn append_cells(&mut self, cells: &[Cell], mut extra: Option<&mut RowExtra>) {
+        let mut k = 0;
+        while k < cells.len() {
+            let cell = cells[k];
+            let width = match cell.kind() {
+                WidthKind::WideLeft => 2,
+                WidthKind::WideRight | WidthKind::WrapPad => {
+                    k += 1;
+                    continue;
+                }
+                WidthKind::Narrow => 1,
+            };
+            if self.col + width > self.cols {
+                self.wrap_row(cell);
+            }
+            let consumed = if width == 2
+                && cells
+                    .get(k + 1)
+                    .is_some_and(|c| c.kind() == WidthKind::WideRight)
+            {
+                2
+            } else {
+                1
+            };
+            if let Some(left) = self.to_cursor {
+                if left < width {
+                    self.cursor = (self.total - 1, self.col, false);
+                    self.to_cursor = None;
+                } else {
+                    self.to_cursor = Some(left - consumed);
+                }
+            }
+            let text = if cell.is_cluster() {
+                let slot = extra
+                    .as_deref_mut()
+                    .and_then(|e| e.clusters.get_mut(cell.codepoint() as usize));
+                debug_assert!(slot.is_some());
+                Some(slot.map(std::mem::take).unwrap_or_default())
+            } else {
+                None
+            };
+            self.put(cell, width, text);
+            k += consumed;
+        }
+    }
+
+    fn finish_line(&mut self) {
+        if let Some(beyond) = self.to_cursor.take() {
+            self.cursor = (
+                self.total - 1,
+                (self.col + beyond).min(self.cols - 1),
+                beyond == 0 && self.col == self.cols,
+            );
+        }
+    }
+
+    fn wrap_row(&mut self, next: Cell) {
+        let meta = &mut self.screen.meta[self.phys];
         if self.col < self.cols {
             // 全角文字が入り切らない。最後の 1 セルを詰め物にする。
-            self.cells[r * self.cols + self.col] =
+            self.screen.cells[self.phys * self.cols + self.col] =
                 Cell((next.0 & Cell::STYLE_MASK) | Cell::WRAP_PAD);
-            self.meta[r].hw = self.cols as u16;
-            self.meta[r].flags |= row_flag::WIDE_PAD | row_flag::HAS_WIDE;
+            meta.hw = self.cols as u16;
+            meta.flags |= row_flag::WIDE_PAD | row_flag::HAS_WIDE;
         }
-        self.meta[r].flags |= row_flag::WRAPPED;
+        meta.flags |= row_flag::WRAPPED;
+        let out_width = meta.out_width;
         self.begin_row(out_width);
     }
 
-    /// セルを 1 つ置く。`text` は、結合文字つきのセルの文字列。
-    fn put(&mut self, cell: Cell, width: usize, text: Option<String>) {
-        let r = self.row_index();
-        let base = r * self.cols + self.col;
-        let meta = &mut self.meta[r];
-        let mut cell = cell;
+    fn put(&mut self, mut cell: Cell, width: usize, text: Option<String>) {
+        let base = self.phys * self.cols + self.col;
+        let meta = &mut self.screen.meta[self.phys];
         if let Some(s) = text {
-            let extra = self.extras[r].get_or_insert_with(Default::default);
+            let extra = self.screen.extras[self.phys].get_or_insert_with(Default::default);
             cell = cell.with_cluster(extra.clusters.len() as u32);
             extra.clusters.push(s);
             meta.flags |= row_flag::HAS_EXTRA | row_flag::NON_ASCII;
         } else if cell.codepoint() >= 0x80 {
             meta.flags |= row_flag::NON_ASCII;
         }
-        self.cells[base] = cell;
+        self.screen.cells[base] = cell;
         if width == 2 {
-            self.cells[base + 1] = Cell((cell.0 & Cell::STYLE_MASK) | Cell::WIDE_RIGHT);
+            self.screen.cells[base + 1] = Cell((cell.0 & Cell::STYLE_MASK) | Cell::WIDE_RIGHT);
             meta.flags |= row_flag::HAS_WIDE | row_flag::NON_ASCII;
         }
         self.col += width;

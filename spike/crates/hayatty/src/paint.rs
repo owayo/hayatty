@@ -1,6 +1,5 @@
 use crate::{
     app::*,
-    blocks::MENU,
     palette,
     preferences::{FONT_ROWS, PAGES, Page, SETTINGS, Setting},
     theme::{SwitchColors, THEMES},
@@ -116,18 +115,19 @@ fn color(c: Color, default: u32) -> u32 {
     component(n / 36) << 16 | component(n / 6 % 6) << 8 | component(n % 6)
 }
 
-fn truncate(s: &str, n: usize) -> String {
+fn truncate_cells(s: &str, n: usize) -> std::borrow::Cow<'_, str> {
     let mut used = 0;
     for (i, c) in s.char_indices() {
         used += hayatty_vt::width::char_width(c) as usize;
         if used > n {
-            return format!("{}…", &s[..i]);
+            return format!("{}…", &s[..i]).into();
         }
     }
-    s.to_owned()
+    s.into()
 }
 
 pub fn draw(app: &App, c: &mut impl Canvas) {
+    let mut names = NameBuffer::default();
     let ui = app.colors();
     let (w, h) = (app.width, app.height);
     let left = app.left();
@@ -174,14 +174,15 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
                     c.rect(23 + dx, y + 19 + dy, 6, 6, 1, ink);
                 }
             }
-            let name = fit_name(c, &space.name(), left - 90);
-            c.text(48, y + 5, Font::Body, ui.fg, &name);
+            let label = space.display_name();
+            let name = names.fit_name(c, &label, left - 90);
+            c.text(48, y + 5, Font::Body, ui.fg, name);
             c.text(
                 48,
                 y + 28,
                 Font::Small,
                 ui.muted,
-                &truncate(&space.tab().folder, 20),
+                &truncate_cells(&space.tab().folder, 20),
             );
             if hover || active {
                 c.text(
@@ -263,13 +264,14 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
                 ">_",
             );
         }
-        let name = fit_name(c, &t.display_name(), width - 74);
+        let label = t.display_name();
+        let name = names.fit_name(c, &label, width - 74);
         c.text(
             x + 38,
             BAR + 10,
             Font::Body,
             if active { ui.fg } else { ui.muted },
-            &name,
+            name,
         );
         if hover || active {
             c.text(
@@ -315,20 +317,66 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
         panel.draw(app, c);
     }
 }
-fn fit_name(c: &impl Canvas, text: &str, width: i32) -> String {
-    use unicode_segmentation::UnicodeSegmentation;
-    if c.text_width(Font::Body, text) <= width {
-        return text.to_owned();
+// 省略する名前があるときだけ、同じ描画中の候補と書記素の境界を使い回す。
+#[derive(Default)]
+struct NameBuffer {
+    ends: Vec<usize>,
+    candidate: String,
+}
+
+impl NameBuffer {
+    fn fit_name<'a>(&'a mut self, c: &impl Canvas, text: &'a str, width: i32) -> &'a str {
+        self.fit_prefix(text, |s| c.text_width(Font::Body, s) <= width)
     }
-    let mut out = String::new();
-    for g in text.graphemes(true) {
-        if c.text_width(Font::Body, &format!("{out}{g}…")) > width {
-            break;
+
+    fn fit_prefix<'a>(&'a mut self, text: &'a str, fits: impl Fn(&str) -> bool) -> &'a str {
+        use unicode_segmentation::UnicodeSegmentation;
+        if fits(text) {
+            return text;
         }
-        out.push_str(g);
+
+        let mut boundaries = text.grapheme_indices(true).map(|(i, g)| i + g.len());
+        self.ends.clear();
+        self.ends.push(0);
+        let mut probe = |end: usize| {
+            self.candidate.clear();
+            self.candidate.push_str(&text[..end]);
+            self.candidate.push('…');
+            fits(&self.candidate)
+        };
+        // 先頭から少ししか表示できないときは、末尾まで分割しない。
+        let mut low = 0;
+        let mut high = 8;
+        loop {
+            let count = high + 1 - self.ends.len();
+            self.ends.extend(boundaries.by_ref().take(count));
+            if self.ends.len() <= high || self.ends[high] == text.len() {
+                high = self.ends.len() - 1;
+                break;
+            }
+            if !probe(self.ends[high]) {
+                break;
+            }
+            low = high;
+            high *= 2;
+        }
+        // 字形によって幅が単調に増えなくても、実際に収まった候補だけを残す。
+        while low + 1 < high {
+            let mid = (low + high) / 2;
+            if probe(self.ends[mid]) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        if low == 0 && !fits("…") {
+            return "";
+        }
+        self.candidate.clear();
+        self.candidate.push_str(&text[..self.ends[low]]);
+        self.candidate.push('…');
+        &self.candidate
     }
-    out.push('…');
-    out
 }
 // U+2580..U+259F は比率と象限をセルの端から求める。隣の文字との間に余白を残さない。
 fn block_element(c: &mut impl Canvas, ch: char, x: i32, y: i32, w: i32, h: i32, ink: u32) {
@@ -816,13 +864,20 @@ fn status_bar(app: &App, c: &mut impl Canvas) {
         x += 22 + c.text_width(Font::Status, &branch) + 24;
     }
     if actions {
-        let label = if tab.selected.is_some() {
-            "選択したコマンド"
+        let label = if app.mouse_status().is_some() {
+            Some(if tab.mouse_paused {
+                "右のボタンで再開"
+            } else {
+                "Shift を押しながらドラッグで選択"
+            })
+        } else if app.filtering() || app.block().is_none() {
+            None
+        } else if tab.selected.is_some() {
+            Some("選択したコマンド")
         } else {
-            "直近のコマンド"
+            Some("直近のコマンド")
         };
-        if !app.filtering()
-            && app.block().is_some()
+        if let Some(label) = label
             && right - x >= c.text_width(Font::Status, label)
         {
             c.text(x, text_top, Font::Status, ui.muted, label);
@@ -958,6 +1013,7 @@ pub(crate) fn titlebar(app: &App, c: &mut impl Canvas) {
     }
 }
 fn overlays(app: &App, c: &mut impl Canvas) {
+    let mut names = NameBuffer::default();
     let ui = app.colors();
     if let Some(edit) = &app.rename {
         if let Some(picker) = &edit.picker {
@@ -971,26 +1027,8 @@ fn overlays(app: &App, c: &mut impl Canvas) {
         }
         return;
     }
-    if let Some((x, y)) = app.menu {
-        c.rect(x - 1, y - 1, 230, 204, 9, ui.border);
-        c.rect(x, y, 228, 202, 8, ui.panel);
-        for (i, (name, _)) in MENU.iter().enumerate() {
-            let y = y + 5 + 32 * i as i32;
-            if app.hover == Target::Menu(i) {
-                c.rect(x + 4, y, 220, 32, 5, ui.active);
-            }
-            c.text(
-                x + 15,
-                y + 5,
-                Font::Body,
-                if i == MENU.len() - 1 {
-                    ui.accent
-                } else {
-                    ui.fg
-                },
-                name,
-            );
-        }
+    if let Some(menu) = &app.menu {
+        menu.draw(app, c);
     }
     if app.settings {
         let (x, y) = app.settings_origin();
@@ -1054,7 +1092,7 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                     top + text_y,
                     Font::Body,
                     ui.fg,
-                    &fit_name(c, name, width - 47),
+                    names.fit_name(c, name, width - 47),
                 );
                 c.text(
                     x + 100 + width - 26,
@@ -1153,6 +1191,8 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 Setting::Case => Some("コマンド出力のフィルタに適用します。"),
                 Setting::CopyOnSelect => Some("端末でドラッグしてマウスを離すとコピーします。"),
                 Setting::CopyPrompt => Some("シェルに合わせて > や $ を付けます。"),
+                Setting::Mouse => Some("アプリが要求したときだけ送ります。Shift で選択できます。"),
+                Setting::MouseMotion => Some("移動先のセル位置は SSH の接続先にも届きます。"),
                 _ => None,
             };
             c.text(
@@ -1259,7 +1299,7 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                     } else {
                         ui.fg
                     },
-                    &fit_name(c, family, if index == 0 { 382 } else { 430 }),
+                    names.fit_name(c, family, if index == 0 { 382 } else { 430 }),
                 );
             }
             if menu.results.len() > FONT_ROWS {
@@ -1283,7 +1323,7 @@ fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
         x,
         TOP,
         (ui.accent, ui.base),
-        &truncate(&format!("> {}", f.command.replace('\n', " ")), cols - 4),
+        &truncate_cells(&format!("> {}", f.command.replace('\n', " ")), cols - 4),
     );
     c.text(w - 34, TOP, Font::Strong, ui.fg, "×");
     c.rect(x, TOP + 28, w - x - 128, 32, 6, ui.hover);
@@ -1327,7 +1367,7 @@ fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
         TOP + 69,
         Font::Small,
         ui.muted,
-        &format!("{} / {} 行    Esc で戻る", f.matched, f.total),
+        &format!("{} / {} 行    Esc で戻る", f.matched(), f.total),
     );
     for (i, line) in f.visible_rows(app.filter_rows()).enumerate() {
         terminal_line(
@@ -1345,6 +1385,44 @@ fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn names_fit_without_splitting_graphemes_or_overdrawing_a_narrow_tab() {
+        use unicode_segmentation::UnicodeSegmentation;
+        let mut names = NameBuffer::default();
+        let text = "e\u{301}🇯🇵👨‍👩‍👧‍👦.日本語 abc ".repeat(5);
+        let clusters = text.graphemes(true).collect::<Vec<_>>();
+        for width in 0..=clusters.len() + 1 {
+            let actual = names.fit_prefix(&text, |s| s.graphemes(true).count() <= width);
+            if width >= clusters.len() {
+                assert_eq!(actual.as_ptr(), text.as_ptr());
+                assert_eq!(actual, text);
+            } else if width == 0 {
+                assert_eq!(actual, "");
+            } else {
+                assert_eq!(actual, format!("{}…", clusters[..width - 1].concat()));
+            }
+        }
+        assert_eq!(names.fit_prefix("", |_| true), "");
+        assert_eq!(names.fit_prefix("abc", |s| matches!(s, "a…" | "…")), "a…");
+    }
+
+    #[test]
+    fn a_long_name_limits_both_measurements_and_temporary_storage() {
+        let mut names = NameBuffer::default();
+        let calls = std::cell::Cell::new(0);
+        let text = "a".repeat(100_000);
+        let actual = names.fit_prefix(&text, |s| {
+            calls.set(calls.get() + 1);
+            s.len() <= 43
+        });
+        assert_eq!(actual, format!("{}…", "a".repeat(40)));
+        assert!(calls.get() <= 12);
+        assert!(names.ends.len() <= 65);
+        let capacity = names.candidate.capacity();
+        assert_eq!(names.fit_prefix("abc", |s| s != "abc" && s != "a…"), "…");
+        assert_eq!(names.candidate.capacity(), capacity);
+    }
 
     #[derive(Default)]
     struct Grid {

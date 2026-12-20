@@ -14,8 +14,17 @@ use crate::cell::{Cell, WidthKind};
 use crate::row::row_flag;
 use crate::scan;
 use crate::style::{Color, Style, attr};
-use crate::term::Terminal;
+use crate::term::{MouseTracking, Terminal};
 use crate::width::char_width;
+
+fn mouse_tracking_mode(mode: u16) -> Option<MouseTracking> {
+    match mode {
+        1000 => Some(MouseTracking::Buttons),
+        1002 => Some(MouseTracking::Drag),
+        1003 => Some(MouseTracking::Any),
+        _ => None,
+    }
+}
 
 /// CSI のパラメータの数の上限。超えた CSI は、先頭のぶんだけを使わずに、指示の全体を捨てる。
 const MAX_PARAMS: usize = 32;
@@ -900,7 +909,9 @@ impl Terminal {
             7 => flag(self.autowrap),
             25 => flag(self.modes.cursor_visible),
             47 | 1047 | 1049 => flag(self.alt_active),
+            1000 | 1002 | 1003 => flag(mouse_tracking_mode(mode) == Some(self.mouse.tracking)),
             1004 => flag(self.modes.focus_events),
+            1006 => flag(self.mouse.sgr),
             2004 => flag(self.modes.bracketed_paste),
             2026 => flag(self.modes.sync_output),
             _ => 0,
@@ -1330,6 +1341,13 @@ impl Terminal {
     }
 
     fn set_private_mode(&mut self, mode: u16, on: bool) -> Outcome {
+        if let Some(tracking) = mouse_tracking_mode(mode) {
+            if on != (self.mouse.tracking == tracking) {
+                self.mouse.cancel_gesture();
+                self.mouse.tracking = if on { tracking } else { MouseTracking::Off };
+            }
+            return Outcome::Executed;
+        }
         match mode {
             1 => self.modes.app_cursor_keys = on,
             7 => {
@@ -1380,11 +1398,17 @@ impl Terminal {
                 }
             }
             1004 => self.modes.focus_events = on,
+            1006 => {
+                if self.mouse.sgr != on {
+                    self.mouse.cancel_gesture();
+                    self.mouse.sgr = on;
+                }
+            }
             2004 => self.modes.bracketed_paste = on,
             2026 => self.modes.sync_output = on,
-            // カーソルの点滅、マウスの報告、代替スクロール（1007。代替画面で、ホイールを矢印キーとして
+            // カーソルの点滅、その他の座標形式、代替スクロール（1007。代替画面で、ホイールを矢印キーとして
             // 送る）、Windows のキー入力の形式。描画と入力の側の話である。
-            12 | 1000 | 1002 | 1003 | 1005 | 1006 | 1007 | 1015 | 1016 | 9001 => {
+            12 | 1005 | 1007 | 1015 | 1016 | 9001 => {
                 return Outcome::Ignored;
             }
             // 原点モード、画面の反転、書記素クラスタのモードなど。

@@ -1,9 +1,11 @@
 use crate::shell::{Input, Launch, Output, PtyBytes, Shell, Wake};
 mod mcp_panel;
+mod mouse;
+mod output_menu;
 mod sync_output;
 pub use crate::{blocks::Part, preferences::confirm_close};
 use crate::{
-    blocks::{self, Filter, MENU},
+    blocks::{self, Filter},
     changes::Tracker,
     palette::{self, Control, Editor},
     preferences::{self, FONT_ROWS, FontTarget, PAGES, Page, SETTINGS, Setting, read_from, save},
@@ -12,6 +14,8 @@ use crate::{
 use hayatty_vt::CommandBlock;
 use hayatty_vt::{HistoryConfig, Terminal, TextPos, ViewPos, ViewRows, wrap::Wrap};
 pub use mcp_panel::McpButton;
+pub use mouse::{MouseButton, MouseModifiers};
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -31,6 +35,9 @@ struct OutputBudget {
 impl OutputBudget {
     const EVENTS: usize = 32;
     const BYTES: usize = 128 * 1024;
+    // 返事のないキー入力でも、背面を小分けにするのは通常の一枠分（4 件 × 8 回）まで。
+    const INPUT_EVENTS: usize = 4;
+    const INPUT_WAKES: u8 = (Self::EVENTS / Self::INPUT_EVENTS) as u8;
 
     fn new(slice: Option<Duration>) -> Self {
         Self {
@@ -61,6 +68,7 @@ struct TabUpdate {
     prompt: bool,
     repaint: bool,
     full_batch: bool,
+    received: bool,
 }
 
 pub const SIDEBAR: i32 = 228;
@@ -91,6 +99,7 @@ pub const PAGE_WIDTH: i32 = 460 / PAGES.len() as i32;
 pub struct Tab {
     pub id: usize,
     pub share: Option<Box<crate::mcp::Share>>,
+    pub mouse_paused: bool,
     pub custom_name: Option<String>,
     pub title: String,
     pub folder: String,
@@ -103,17 +112,17 @@ pub struct Tab {
     pub status: Option<String>,
     pub unread: bool,
     pub history: ViewRows,
+    // リサイズのたびに折り返しの先頭へ丸めると、元の幅に戻しても読んでいた位置に戻れない。
+    history_cell: u32,
 }
 
 impl Tab {
-    pub fn display_name(&self) -> String {
-        self.custom_name.clone().unwrap_or_else(|| {
-            if self.id == 1 {
-                self.title.clone()
-            } else {
-                format!("{} {}", self.title, self.id)
-            }
-        })
+    pub fn display_name(&self) -> Cow<'_, str> {
+        match self.custom_name.as_deref() {
+            Some(name) => name.into(),
+            None if self.id == 1 => self.title.as_str().into(),
+            None => format!("{} {}", self.title, self.id).into(),
+        }
     }
     pub fn send(&self, input: Input) {
         if let Some(shell) = &self.shell {
@@ -199,6 +208,7 @@ impl Tab {
                 break;
             }
         }
+        update.received = received != 0;
         update.full_batch = (received == limit || budget.exhausted()) && self.shell.is_some();
         if received > 0
             && let Some(top) = self.history.rows.first()
@@ -249,6 +259,7 @@ impl Tab {
             return false;
         }
         self.history = ViewRows::new();
+        self.history_cell = 0;
         self.term.history_mut().drop_cache();
         true
     }
@@ -292,12 +303,14 @@ impl Tab {
                     start.row = 0;
                 }
             }
-        } else if let Some(anchor) = self.history.rows.first() {
+        } else if self.history_cell == 0 {
+            start.row = 0;
+        } else {
             // 幅の変更後も元の先頭セルを含む行から読み始める。
             start.row = hist
                 .with_line(start.line, |l| {
                     Wrap::new(l.text, l.is_ascii(), width)
-                        .take_while(|seg| seg.cell_start <= anchor.cell_start)
+                        .take_while(|seg| seg.cell_start <= self.history_cell)
                         .count()
                         .saturating_sub(1) as u32
                 })
@@ -309,6 +322,12 @@ impl Tab {
         }
         self.history.clear();
         hist.rows_forward(start, width, rows, &mut self.history);
+        // 操作で移動したときと、履歴から元の行が消えたときにだけ基準を更新する。
+        match self.history.rows.first() {
+            Some(r) if delta != 0 || r.line != start.line => self.history_cell = r.cell_start,
+            None => self.history_cell = 0,
+            _ => {}
+        }
     }
 
     fn output_fills_page(&mut self, start: TextPos, end: TextPos) -> bool {
@@ -357,7 +376,17 @@ impl Tab {
                 cell: hist.cell_start + col.min(hist.cells as usize) as u32,
             }
         } else {
-            self.term.text_pos_of(row - self.history.rows.len(), col)
+            let screen = (row - self.history.rows.len()).min(self.term.rows() - 1);
+            // 右端の空き 1 セルを含めると、次の行に送った全角文字まで選ばれる。
+            let col = if col >= self.term.cols() && self.term.row_meta(screen).is_wrapped() {
+                hayatty_vt::row::row_take_len(
+                    self.term.row_cells(screen),
+                    &self.term.row_meta(screen),
+                )
+            } else {
+                col
+            };
+            self.term.text_pos_of(screen, col)
         }
     }
 
@@ -432,6 +461,7 @@ pub enum Target {
     Exclude,
     More(usize),
     Latest,
+    Mouse,
     PinnedOutput,
     PinnedFilter,
     PinnedMenu,
@@ -450,6 +480,14 @@ pub enum Action {
     CloseWorkspace(usize),
     Settings,
 }
+pub enum OverlayKey {
+    Tab { reverse: bool },
+    Activate,
+    Scroll(i32),
+    Page(i32),
+    Home,
+    End,
+}
 type Point = (usize, usize);
 
 pub struct Workspace {
@@ -462,10 +500,11 @@ pub struct Workspace {
     pub first: usize,
 }
 impl Workspace {
-    pub fn name(&self) -> String {
-        self.custom_name
-            .clone()
-            .unwrap_or_else(|| format!("ワークスペース {}", self.id))
+    pub fn display_name(&self) -> Cow<'_, str> {
+        match self.custom_name.as_deref() {
+            Some(name) => name.into(),
+            None => format!("ワークスペース {}", self.id).into(),
+        }
     }
     pub fn tab(&self) -> &Tab {
         &self.tabs[self.active]
@@ -488,6 +527,9 @@ pub struct App {
     copy_prompt: bool,
     copy_on_select: bool,
     selecting: bool,
+    mouse: mouse::MouseState,
+    mouse_enabled: bool,
+    mouse_motion_enabled: bool,
     #[cfg(windows)]
     pub maximized: bool,
     pub settings: bool,
@@ -496,7 +538,8 @@ pub struct App {
     pub appearance: Appearance,
     pub editor: Option<Editor>,
     pub font: crate::preferences::Fonts,
-    pub menu: Option<(i32, i32)>,
+    pub menu: Option<Box<output_menu::OutputMenu>>,
+    block_confirm_repeat: bool,
     pub options: Vec<bool>,
     pub message: Option<String>,
     pub width: i32,
@@ -515,6 +558,7 @@ pub struct App {
     wake: Wake,
     wake_pending: Arc<AtomicBool>,
     background_cursor: usize,
+    input_wakes_left: u8,
     presentation: Presentation,
     wheel_remainder: f64,
     wheel_sidebar: bool,
@@ -554,6 +598,9 @@ impl App {
             copy_prompt: read_from(&config, Setting::CopyPrompt),
             copy_on_select: read_from(&config, Setting::CopyOnSelect),
             selecting: false,
+            mouse: mouse::MouseState::default(),
+            mouse_enabled: read_from(&config, Setting::Mouse),
+            mouse_motion_enabled: read_from(&config, Setting::MouseMotion),
             #[cfg(windows)]
             maximized: false,
             settings: false,
@@ -563,6 +610,7 @@ impl App {
             editor: None,
             font: preferences::Fonts::load(&config),
             menu: None,
+            block_confirm_repeat: false,
             options: vec![],
             message: None,
             width,
@@ -580,6 +628,7 @@ impl App {
             wake,
             wake_pending,
             background_cursor: 0,
+            input_wakes_left: 0,
             presentation: Presentation::default(),
             wheel_remainder: 0.0,
             wheel_sidebar: false,
@@ -719,6 +768,7 @@ impl App {
         ws.tabs.push(Tab {
             id,
             share: None,
+            mouse_paused: false,
             custom_name: None,
             title,
             folder,
@@ -731,6 +781,7 @@ impl App {
             status: None,
             unread: false,
             history: ViewRows::new(),
+            history_cell: 0,
         });
         ws.active = ws.tabs.len() - 1;
         self.select(self.current);
@@ -760,6 +811,7 @@ impl App {
             return;
         }
         ws.active = i;
+        self.input_wakes_left = 0;
         self.presentation.clear();
         ws.tabs[i].term.cancel_sync_output();
         self.mcp_panel = None;
@@ -768,6 +820,7 @@ impl App {
             ws.tabs[i].refresh_filter();
         }
         self.sync_focus();
+        self.selecting = false;
         self.wheel_remainder = 0.0;
         self.reveal_tab();
         self.pinned = None;
@@ -780,6 +833,9 @@ impl App {
     }
     pub fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
+        if !focused {
+            self.selecting = false;
+        }
         self.changes.set_window_focus(focused);
         self.sync_focus();
     }
@@ -797,6 +853,9 @@ impl App {
             if visible {
                 self.tab_mut().refresh_filter();
                 self.refresh_pinned();
+            } else {
+                self.stop_mouse();
+                self.selecting = false;
             }
         }
     }
@@ -806,15 +865,18 @@ impl App {
         if self.focus_target == next {
             return;
         }
+        let mouse = std::mem::take(&mut self.mouse);
         if let Some((workspace, tab)) = self.focus_target
             && let Some(previous) = self
                 .spaces
                 .iter()
                 .find(|w| w.id == workspace)
                 .and_then(|w| w.tabs.iter().find(|t| t.id == tab))
-            && previous.term.modes().focus_events
         {
-            previous.send(Input::Write(PtyBytes::copy(b"\x1b[O")));
+            mouse.finish(previous);
+            if previous.term.modes().focus_events {
+                previous.send(Input::Write(PtyBytes::copy(b"\x1b[O")));
+            }
         }
         self.focus_target = next;
         if next.is_some() && self.tab().term.modes().focus_events {
@@ -857,7 +919,7 @@ impl App {
         let ws = &self.spaces[i];
         format!(
             "「{}」を閉じますか？\nこのワークスペースのタブ {} 個と実行中のプロセスを終了します。",
-            ws.name(),
+            ws.display_name(),
             ws.tabs.len()
         )
     }
@@ -881,6 +943,9 @@ impl App {
         let (cols, rows) = self.size();
         let visible = self.filter_rows();
         if (cols, rows) != (self.tab().term.cols(), self.tab().term.rows()) {
+            self.stop_mouse();
+            self.selection = None;
+            self.selecting = false;
             self.pinned = None;
             self.presentation.clear();
             self.tab_mut().term.cancel_sync_output();
@@ -896,13 +961,12 @@ impl App {
                 if width_changed {
                     f.reflow(cols, visible);
                 } else {
-                    f.offset = f.offset.min(f.row_count().saturating_sub(visible));
+                    f.fit(visible);
                 }
             }
         }
         // Resizing only changes which tabs fit. It must not re-select the
         // current tab, cancel composition or start a Git refresh on every pixel.
-        self.selection = None;
         self.reveal_workspace();
         self.reveal_tab();
         self.refresh_pinned();
@@ -918,6 +982,24 @@ impl App {
         // 外部コマンドは非表示のタブも参照する。予約済みの UI 通知は消費しない。
         self.drain_output(None);
     }
+    fn background_budget(&mut self, slice: Option<Duration>, received: bool) -> OutputBudget {
+        let mut budget = OutputBudget::new(slice);
+        // キーのエコーは、前面を読み終えた直後に届くことがある。
+        // 次の巡回までの背面処理を短くし、前面に届いた回も背面を 1 件は進める。
+        if slice.is_some() && self.input_wakes_left != 0 {
+            self.input_wakes_left -= 1;
+            budget.events_left = if received {
+                1
+            } else {
+                OutputBudget::INPUT_EVENTS
+            };
+            budget.bytes_left = 8 * 1024;
+        }
+        if received {
+            self.input_wakes_left = 0;
+        }
+        budget
+    }
     fn drain_output(&mut self, slice: Option<Duration>) -> bool {
         if slice.is_some() {
             // キューを読む前に解除し、処理中に届いた出力にも次の通知を保証する。
@@ -925,11 +1007,19 @@ impl App {
         }
         let expired = self.presentation.held() && self.expire_frame(Instant::now());
         let ws = &mut self.spaces[self.current];
-        let foreground = ws.tabs[ws.active].update(
+        let tab = &mut ws.tabs[ws.active];
+        let previous = tab.term.mouse_mode();
+        let foreground = tab.update(
             Some(&mut self.presentation),
             OutputBudget::EVENTS,
             &mut OutputBudget::new(slice),
         );
+        if tab.shell.is_none() || previous != tab.term.mouse_mode() {
+            if let Some(shell) = &tab.shell {
+                shell.discard_motion();
+            }
+            self.mouse = mouse::MouseState::default();
+        }
         let mut repaint = expired || foreground.repaint;
         let mut more = foreground.full_batch;
         let count = self.spaces.iter().map(|ws| ws.tabs.len()).sum::<usize>();
@@ -946,7 +1036,7 @@ impl App {
         // 背面全体の枠を使い切ったら、次の通知で未処理のタブから再開する。
         // 前回からタブが減っている場合も、現在の順序で一巡する。
         let start = self.background_cursor % count;
-        let mut budget = OutputBudget::new(slice);
+        let mut budget = self.background_budget(slice, foreground.received);
         'scan: for range in [start..count, 0..start] {
             for (index, t) in self
                 .spaces
@@ -1010,23 +1100,16 @@ impl App {
         let tab = self.tab_mut();
         if let Some(f) = &mut tab.filter {
             let bytes = data.as_ref();
-            let before = f.query.len();
             if bytes == b"\x08" || bytes == b"\x7f" {
                 use unicode_segmentation::UnicodeSegmentation;
                 if let Some((i, _)) = f.query.grapheme_indices(true).next_back() {
                     f.query.truncate(i);
+                    f.apply(tab.term.cols());
                 }
             } else if !bytes.starts_with(&[27])
                 && let Ok(text) = std::str::from_utf8(bytes)
             {
-                f.query.extend(
-                    text.chars()
-                        .filter(|c| !c.is_control())
-                        .take(512usize.saturating_sub(f.query.chars().count())),
-                );
-            }
-            if f.query.len() != before {
-                f.apply(tab.term.cols());
+                f.extend_query(text, tab.term.cols());
             }
             return;
         }
@@ -1037,6 +1120,9 @@ impl App {
         tab.selected = None;
         let moved = tab.latest();
         tab.send(Input::Write(bytes));
+        if tab.shell.is_some() {
+            self.input_wakes_left = OutputBudget::INPUT_WAKES;
+        }
         self.selection = None;
         if moved {
             self.refresh_pinned();
@@ -1063,13 +1149,9 @@ impl App {
         if self.settings || self.menu.is_some() {
             return;
         }
-        if self.filtering() {
-            self.write(
-                text.chars()
-                    .filter(|c| !c.is_control())
-                    .take(512)
-                    .collect::<String>(),
-            );
+        let tab = self.tab_mut();
+        if let Some(filter) = &mut tab.filter {
+            filter.extend_query(text, tab.term.cols());
             return;
         }
         let bracketed = self.tab().term.modes().bracketed_paste;
@@ -1149,12 +1231,10 @@ impl App {
                 .saturating_add_signed(-(lines as isize))
                 .min(self.spaces.len().saturating_sub(self.visible()));
         } else {
+            self.stop_mouse();
             self.selection = None;
             if let Some(f) = &mut self.tab_mut().filter {
-                f.offset = f
-                    .offset
-                    .saturating_add_signed(-(lines as isize))
-                    .min(f.row_count().saturating_sub(visible));
+                f.scroll_by(lines, visible);
             } else {
                 self.release_frame();
                 self.tab_mut().scroll(lines);
@@ -1223,20 +1303,21 @@ impl App {
     }
     pub fn pinned_actions(&self) -> impl Iterator<Item = (i32, i32, &'static str, Target)> {
         let em = self.font.size;
-        let reserve = if self
-            .changes
-            .value
-            .as_ref()
-            .is_some_and(|r| r.changes.is_some())
+        let mut right = self.width - CONTROLS - 12;
+        // 3 ボタンの余白と間隔で 70 px。狭い画面では差分の件数より出力の操作を優先する。
+        if right - PINNED_X >= 4 * em + 70 + 144
+            && self
+                .changes
+                .value
+                .as_ref()
+                .is_some_and(|r| r.changes.is_some())
         {
-            144
-        } else {
-            0
-        };
-        let mut right = self.width - CONTROLS - 12 - reserve;
+            right -= 144;
+        }
         let available = right - PINNED_X;
         let visible = self.pinned_name().is_some();
-        let full = available >= 10 * em + 72;
+        // コマンド名が「…」だけにならないように、名前に全角 4 文字分を残す。
+        let full = available >= 10 * em + 70 + 24 + 4 * em;
         let copy = if full { "出力をコピー" } else { "出力" };
         [
             ("⋮", Target::PinnedMenu),
@@ -1259,13 +1340,15 @@ impl App {
     // Text and hit testing share the same button bounds, from right to left.
     pub fn status_actions(&self) -> impl Iterator<Item = (i32, &'static str, Target)> {
         let em = self.font.size;
+        let mouse = self.mouse_status().map(|label| (label, Target::Mouse));
         let latest = (!self.filtering() && !self.tab().history.rows.is_empty())
             .then_some(("最新へ", Target::Latest));
         let compact = self.width - self.left()
             < 18 * em
                 + 64
                 + if self.changes.value.is_some() { 210 } else { 0 }
-                + if latest.is_some() { 3 * em + 18 } else { 0 };
+                + if latest.is_some() { 3 * em + 18 } else { 0 }
+                + if mouse.is_some() { 6 * em + 18 } else { 0 };
         let buttons: &[_] = if self.filtering() {
             &[("結果をコピー", Target::Copy(Part::Output))]
         } else if self.block().is_none() {
@@ -1286,11 +1369,13 @@ impl App {
         let mut x = self.width - 6;
         latest
             .into_iter()
+            .chain(mouse)
             .chain(buttons.iter().copied())
             .map(move |(text, target)| {
                 x -= text.chars().count() as i32 * em + 18;
                 (x, text, target)
             })
+            .take_while(|(start, _, _)| *start >= self.left())
     }
     pub fn hit(&self, x: i32, y: i32) -> Target {
         if let Some(panel) = &self.mcp_panel {
@@ -1393,14 +1478,8 @@ impl App {
                 Target::None
             };
         }
-        if let Some((mx, my)) = self.menu {
-            return if (mx..mx + 228).contains(&x)
-                && (my + 5..my + 5 + MENU.len() as i32 * 32).contains(&y)
-            {
-                Target::Menu(((y - my - 5) / 32) as usize)
-            } else {
-                Target::None
-            };
+        if let Some(menu) = &self.menu {
+            return menu.hit(self, x, y);
         }
         if y < BAR {
             if (5..BAR - 5).contains(&y)
@@ -1507,16 +1586,8 @@ impl App {
         if let Some(editor) = &mut self.editor {
             editor.drag = None;
         }
-        if self.menu.take().is_some() {
-            if let Target::Menu(i) = target {
-                if let Some(part) = MENU[i].1 {
-                    return Action::Copy(part);
-                }
-                self.toggle_filter();
-            } else {
-                self.tab_mut().selected = None;
-            }
-            return Action::None;
+        if self.menu.is_some() {
+            return self.finish_output_menu(target);
         }
         match target {
             #[cfg(windows)]
@@ -1524,6 +1595,11 @@ impl App {
             Target::Mcp(i) => self.show_mcp(i),
             Target::McpButton(button) => return self.mcp_action(button),
             Target::Filter => self.toggle_filter(),
+            Target::Mouse => {
+                self.stop_mouse();
+                let tab = self.tab_mut();
+                tab.mouse_paused = !tab.mouse_paused;
+            }
             Target::Latest => {
                 self.tab_mut().latest();
                 self.selection = None;
@@ -1539,7 +1615,7 @@ impl App {
                 match target {
                     Target::PinnedOutput => return Action::Copy(Part::Output),
                     Target::PinnedFilter => self.toggle_filter(),
-                    _ => self.menu = Some((x.min(self.width - 238), BAR)),
+                    _ => self.show_output_menu(x, BAR, prompt, "画面上端のコマンド"),
                 }
             }
             Target::Copy(part) => return Action::Copy(part),
@@ -1602,17 +1678,22 @@ impl App {
         }
         Action::None
     }
-    pub fn drag(&mut self, x: i32, y: i32) {
+    pub fn drag(&mut self, x: i32, y: i32) -> bool {
         let (sx, sy) = self.settings_origin();
         if let Some(editor) = &mut self.editor {
             editor.drag_to(x - sx, y - sy);
-            return;
+            return true;
         }
         if self.selecting
-            && let Some((a, _)) = self.selection
+            && let Some((a, end)) = self.selection
         {
-            self.selection = Some((a, self.point(x, y)));
+            let next = self.point(x, y);
+            if end != next {
+                self.selection = Some((a, next));
+                return true;
+            }
         }
+        false
     }
     // ドラッグの終了時に一度だけコピーする。選択なしで通常のコピーを
     // 呼ぶと、直近のコマンドと出力がクリップボードに入ってしまう。
@@ -1626,6 +1707,9 @@ impl App {
     }
     #[cfg(windows)]
     pub fn cancel_drag(&mut self) {
+        if self.reporting_drag() {
+            self.stop_mouse();
+        }
         self.selecting = false;
     }
     pub fn range(&self) -> Option<(Point, Point)> {
@@ -1677,6 +1761,8 @@ impl App {
         }
     }
     pub fn open_settings(&mut self) {
+        self.stop_mouse();
+        self.selecting = false;
         self.mcp_panel = None;
         self.settings = !self.settings;
         self.editor = None;
@@ -1772,7 +1858,7 @@ impl App {
         }
     }
     pub fn preference_height(&self) -> i32 {
-        45
+        if self.page == Page::Controls { 43 } else { 45 }
     }
     fn setting(&mut self, i: usize) -> Action {
         let key = SETTINGS[i].0;
@@ -1809,6 +1895,8 @@ impl App {
             Setting::Case => self.case_sensitive = on,
             Setting::CopyPrompt => self.copy_prompt = on,
             Setting::CopyOnSelect => self.copy_on_select = on,
+            Setting::Mouse => self.mouse_enabled = on,
+            Setting::MouseMotion => self.mouse_motion_enabled = on,
             _ => {}
         }
         Action::None
@@ -1854,9 +1942,26 @@ impl App {
         self.menu = None;
         let row = self.point(x, y).0;
         if let Some(pos) = self.block_at(row).map(|b| b.prompt) {
-            self.tab_mut().selected = Some(pos);
-            self.selection = None;
-            self.menu = Some((x.min(self.width - 238), y.min(self.height - 208)));
+            self.show_output_menu(x, y, pos, "選んだコマンド");
+        }
+    }
+    // Enter・空白の長押しでメニューが閉じても、同じ打鍵の続きをシェルへ渡さない。
+    pub fn overlay_active(&mut self, confirm: bool, repeat: bool) -> bool {
+        let active = self.menu.is_some() || self.mcp_panel.is_some();
+        if confirm {
+            if !repeat {
+                self.block_confirm_repeat = active;
+            }
+            return active || self.block_confirm_repeat;
+        }
+        active
+    }
+
+    pub fn overlay_key(&mut self, key: OverlayKey, repeat: bool) -> Action {
+        if self.menu.is_some() {
+            self.output_menu_key(key, repeat)
+        } else {
+            self.mcp_key(key, repeat)
         }
     }
     pub fn block_step(&mut self, previous: bool) {
@@ -1888,6 +1993,7 @@ impl App {
         self.selection = None;
     }
     pub fn toggle_filter(&mut self) {
+        self.stop_mouse();
         self.menu = None;
         if self.tab_mut().filter.take().is_some() {
             self.tab_mut().selected = None;
@@ -1904,7 +2010,10 @@ impl App {
         }
     }
     pub fn escape(&mut self) -> bool {
-        if self.mcp_panel.take().is_some() {
+        if let Some(panel) = &mut self.mcp_panel {
+            if !panel.back_to_main() {
+                self.mcp_panel = None;
+            }
             self.hover = Target::None;
             return true;
         }
@@ -1934,6 +2043,7 @@ impl App {
             self.settings = false;
         } else if self.menu.take().is_some() || self.tab_mut().filter.take().is_some() {
             self.tab_mut().selected = None;
+            self.hover = Target::None;
         } else {
             return self.tab_mut().selected.take().is_some();
         }
@@ -2009,6 +2119,7 @@ pub(crate) mod tests {
         let shell = |id| Tab {
             id,
             share: None,
+            mouse_paused: false,
             custom_name: None,
             title: "test".into(),
             dir: PathBuf::new(),
@@ -2021,6 +2132,7 @@ pub(crate) mod tests {
             status: None,
             unread: false,
             history: ViewRows::new(),
+            history_cell: 0,
         };
         app.spaces = vec![
             Workspace {
@@ -2150,6 +2262,10 @@ pub(crate) mod tests {
         });
         button(&a, Target::PinnedMenu);
         button(&a, Target::PinnedOutput);
+        a.width = 520;
+        button(&a, Target::PinnedMenu);
+        button(&a, Target::PinnedOutput);
+        button(&a, Target::PinnedFilter);
         a.scroll(false, 100);
         assert!(a.pinned_name().is_none());
         a.scroll(false, -1);
@@ -2477,6 +2593,19 @@ pub(crate) mod tests {
             new.cell_start <= old.cell_start
                 && old.cell_start < new.cell_start + u32::from(new.cells)
         );
+        for cols in [7, 9, 11, 10, 8] {
+            t.term.resize(cols, 3);
+            t.scroll(0);
+        }
+        assert_eq!(t.history.rows[0], old);
+        t.scroll(1);
+        let moved = t.history.rows[0];
+        assert_ne!(moved.cell_start, old.cell_start);
+        for cols in [13, 4, 8] {
+            t.term.resize(cols, 3);
+            t.scroll(0);
+        }
+        assert_eq!(t.history.rows[0], moved);
     }
     pub(crate) fn connect_output(tab: &mut Tab) -> std::sync::mpsc::Sender<Output> {
         let (tx, output) = std::sync::mpsc::channel();
@@ -2532,6 +2661,79 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_key_limits_background_work_until_the_first_foreground_packet() {
+        let mut a = app();
+        let active = connect_output(a.tab_mut());
+        let left = connect_output(&mut a.spaces[0].tabs[0]);
+        let right = connect_output(&mut a.spaces[1].tabs[0]);
+        for tx in [left, right] {
+            for byte in b"abcdefghij" {
+                tx.send(Output::from_bytes(&[*byte])).unwrap();
+            }
+            tx.send(Output::End("done".into())).unwrap();
+        }
+        a.write("x");
+        // 最初の通知は背面の出力。前面からはまだ返っていない。
+        assert!(a.drain_output(Some(Duration::MAX)));
+        assert_eq!(a.spaces[0].tabs[0].term.row_text(0), "abcd");
+        assert!(a.wake_pending.load(Ordering::Acquire));
+        active.send(Output::from_bytes(b"x")).unwrap();
+        assert!(a.drain_output(Some(Duration::MAX)));
+        assert_eq!(a.tab().term.row_text(0), "x");
+        assert_eq!(a.spaces[1].tabs[0].term.row_text(0), "a");
+        assert!(a.wake_pending.load(Ordering::Acquire));
+        a.drain_output(Some(Duration::MAX));
+        for tab in [&a.spaces[0].tabs[0], &a.spaces[1].tabs[0]] {
+            assert_eq!(tab.term.row_text(0), "abcdefghij");
+            assert_eq!(tab.status.as_deref(), Some("done"));
+        }
+    }
+
+    #[test]
+    fn a_silent_key_never_leaves_background_output_throttled() {
+        let mut a = app();
+        let _active = connect_output(a.tab_mut());
+        let bg = connect_output(&mut a.spaces[0].tabs[0]);
+        for i in 0..24 {
+            let mut packet = vec![0x7f; 4096];
+            packet[0] = b'a' + i;
+            bg.send(Output::Data(PtyBytes::Owned(packet))).unwrap();
+        }
+        a.write("x");
+        for i in 1..=8 {
+            a.drain_output(Some(Duration::MAX));
+            assert_eq!(a.spaces[0].tabs[0].term.cursor(), (0, 2 * i));
+            assert!(a.wake_pending.load(Ordering::Acquire));
+        }
+        a.drain_output(Some(Duration::MAX));
+        assert_eq!(a.spaces[0].tabs[0].term.cursor(), (0, 24));
+        assert!(!a.wake_pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn repeated_keys_advance_all_background_queues_and_do_not_follow_tab_switches() {
+        let mut a = app();
+        let active = connect_output(a.tab_mut());
+        let left = connect_output(&mut a.spaces[0].tabs[0]);
+        let right = connect_output(&mut a.spaces[1].tabs[0]);
+        for _ in 0..10 {
+            for tx in [&active, &left, &right] {
+                tx.send(Output::from_bytes(b"x")).unwrap();
+            }
+            a.write("x");
+            a.drain_output(Some(Duration::MAX));
+        }
+        assert_eq!(a.tab().term.cursor(), (0, 10));
+        assert_eq!(a.spaces[0].tabs[0].term.cursor(), (0, 5));
+        assert_eq!(a.spaces[1].tabs[0].term.cursor(), (0, 5));
+        a.write("y");
+        a.select_tab(0);
+        a.drain_output(Some(Duration::MAX));
+        assert_eq!(a.tab().term.cursor(), (0, 10));
+        assert_eq!(a.spaces[1].tabs[0].term.cursor(), (0, 10));
+    }
+
+    #[test]
     fn external_reads_have_a_full_queue_per_tab_and_keep_the_ui_wake() {
         let mut a = app();
         for tab in a.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
@@ -2540,6 +2742,7 @@ pub(crate) mod tests {
                 tx.send(Output::from_bytes(b"x")).unwrap();
             }
         }
+        a.write("x");
         (a.wake)();
         a.sync_output();
         for tab in a.spaces.iter().flat_map(|ws| &ws.tabs) {
@@ -2621,6 +2824,21 @@ pub(crate) mod tests {
                 Target::TerminalFontSize(delta)
             );
         }
+    }
+    #[test]
+    fn a_pixel_resize_keeps_the_selection_until_the_grid_changes() {
+        let mut a = app();
+        let w = a.left() + 2 * PAD + 80 * a.font.cell_width();
+        a.resize(w, 600);
+        a.tab_mut().term.feed("A日本語B".as_bytes());
+        let x = a.left() + PAD + a.font.cell_width();
+        a.click(x, TOP + 2);
+        a.drag(x + 6 * a.font.cell_width(), TOP + 2);
+        a.finish_selection();
+        a.resize(w + 1, 600);
+        assert_eq!(a.copy(), "日本語");
+        a.resize(w + a.font.cell_width(), 600);
+        assert!(a.range().is_none());
     }
     #[test]
     fn copy_on_select_requires_a_new_nonempty_drag_and_preserves_manual_copy() {

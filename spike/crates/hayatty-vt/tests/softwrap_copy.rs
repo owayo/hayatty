@@ -53,6 +53,65 @@ fn copy_decompresses_each_block_once_even_without_a_cache() {
     );
 }
 
+#[test]
+fn text_scan_borrows_cached_blocks_without_reordering_or_growing_the_cache() {
+    let mut t = Terminal::new(
+        24,
+        4,
+        HistoryConfig {
+            block_bytes: 512,
+            cache_blocks: 2,
+            ..Default::default()
+        },
+    );
+    let lines: Vec<_> = (0..300)
+        .map(|i| match i % 4 {
+            0 => format!("{i} 色付きの行"),
+            1 => String::new(),
+            2 => format!("{i} e\u{301} 結合文字と全角の長い行"),
+            _ => format!("{i} short"),
+        })
+        .collect();
+    for line in &lines {
+        t.feed(format!("\x1b[31m{line}\x1b[0m\r\n").as_bytes());
+    }
+    let start = TextPos { line: 0, cell: 0 };
+    let end = t.cursor_position();
+    let expected = lines.join("\n") + "\n";
+    assert!(t.history().memory().packed_blocks > 3);
+    assert!(t.history().memory().raw_blocks > 0);
+    assert_eq!(t.extract_text(start, end), expected);
+    assert_eq!(t.history().memory().cache, 0);
+    assert!(t.extract_text_bounded(start, end, 32 * 1024, 200).is_none());
+    assert_eq!(t.history().memory().cache, 0);
+
+    let read = |t: &mut Terminal, id| {
+        t.history_mut()
+            .with_line(id, |line| assert_eq!(line.text, lines[id as usize]))
+            .unwrap();
+    };
+    // スクロールで 70 行目、先頭の順に読んでおく。範囲の読み出しは逆順になる。
+    read(&mut t, 70);
+    read(&mut t, 0);
+    let before = *t.history().stats();
+    let memory = t.history().memory();
+    assert_eq!(t.extract_text(start, end), expected);
+    assert_eq!(t.history().stats().cache_hits - before.cache_hits, 2);
+    assert_eq!(
+        t.history().stats().unpacked - before.unpacked,
+        memory.packed_blocks as u64 - 2
+    );
+    assert_eq!(t.history().memory().cache, memory.cache);
+
+    // 140 行目を新たに読むと、先頭が残り、先に読んだ 70 行目が外れる。
+    let loads = t.history().stats().unpacked;
+    read(&mut t, 140);
+    read(&mut t, 0);
+    assert_eq!(t.history().stats().unpacked - loads, 1);
+    read(&mut t, 70);
+    assert_eq!(t.history().stats().unpacked - loads, 2);
+}
+
 /// 論理行の全体を取り出す。
 fn whole_line(t: &mut Terminal, line: u64) -> String {
     t.extract_text(

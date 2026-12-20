@@ -1,13 +1,19 @@
-use super::{Action, App, Target, Wrap};
-use crate::{
-    mcp::{LIMIT, Phase, Review, ReviewStatus, Share},
-    paint::{Canvas, Font, UiIcon},
+mod shares;
+mod view;
+
+use super::{Action, App, OverlayKey, Target, TextPos, Wrap};
+use crate::mcp::{LIMIT, Phase, Review, ReviewStatus, Share};
+use shares::SharedTab;
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    path::Path,
 };
-use std::{cell::Cell, ops::Range, path::Path};
 
 const WIDTH: i32 = 480;
 const HEIGHT: i32 = 328;
 const PREVIEW: usize = 3;
+const INSPECT_ROWS: usize = 6;
 const MAX_SELECTION_BYTES: usize = 32 * 1024;
 const MAX_SELECTION_LINES: usize = 200;
 const SELECTION_TOO_LARGE: &str = "200 行、32 KiB 以内の範囲を選び直してください";
@@ -17,6 +23,10 @@ pub enum McpButton {
     Codex,
     Claude,
     Address,
+    Inspect,
+    Shares,
+    Visit(u8),
+    Back,
     Start,
     Approve,
     Replace,
@@ -31,17 +41,58 @@ pub enum McpButton {
     Close,
 }
 
+struct Button {
+    id: McpButton,
+    x: i32,
+    y: i32,
+    width: i32,
+}
+
+// 接続や依頼の状態が入力イベントの直前に変わっても、まだ描いていない
+// ボタンは押せない。配置はパネルを開いている間だけ使い回す。
+#[derive(Default)]
+struct PanelFrame {
+    size: (i32, i32),
+    phase: Option<Phase>,
+    buttons: Vec<Button>,
+    focused: Option<McpButton>,
+}
+
+impl PanelFrame {
+    fn current(&self, app: &App) -> bool {
+        self.size == (app.width, app.height)
+            && self.phase == app.tab().share.as_ref().map(|s| s.phase())
+    }
+}
+
 pub struct Panel {
-    displayed: Cell<Option<Phase>>,
+    title: String,
+    frame: RefCell<PanelFrame>,
+    focus: Cell<Option<McpButton>>,
+    shares: Option<Vec<SharedTab>>,
+    inspecting: Option<(String, u64)>,
     replacement: Option<(String, u64)>,
     preview_drawn: Cell<Option<(i32, i32)>>,
     review: Option<Review>,
     command_drawn: Cell<Option<(i32, i32)>>,
     note_phase: Option<Phase>,
     selection: Option<String>,
+    visible_output: bool,
     preview: Vec<Range<usize>>,
     offset: usize,
     note: &'static str,
+}
+
+fn preview_rows(text: &str) -> Vec<Range<usize>> {
+    let mut rows = Vec::new();
+    let mut base = 0;
+    for line in text.split('\n') {
+        for row in Wrap::new(line, line.is_ascii(), 44) {
+            rows.push(base + row.byte_start as usize..base + row.byte_end as usize);
+        }
+        base += line.len() + 1;
+    }
+    rows
 }
 
 fn config(button: McpButton, exe: &Path) -> Option<String> {
@@ -101,37 +152,104 @@ fn command_preview(mut text: &str) -> Option<[&str; 3]> {
 }
 
 impl App {
+    pub fn open_mcp(&mut self) {
+        if self.mcp_panel.is_none()
+            && self.menu.is_none()
+            && self.rename.is_none()
+            && !self.settings
+            && !self.selecting
+            && !self.reporting_drag()
+        {
+            self.show_mcp(self.workspace().active);
+        }
+    }
+
+    pub fn mcp_key(&mut self, key: OverlayKey, repeat: bool) -> Action {
+        let Some(panel) = self.mcp_panel.as_mut() else {
+            return Action::None;
+        };
+        self.hover = Target::None;
+        match key {
+            OverlayKey::Tab { reverse } => panel.step_focus(reverse),
+            OverlayKey::Scroll(lines) if panel.shares.is_some() => panel.step_focus(lines > 0),
+            OverlayKey::Activate => {
+                if !repeat
+                    && let Some(button) = panel.focus.get()
+                    && panel.frame.get_mut().focused == Some(button)
+                {
+                    return self.mcp_action(button);
+                }
+            }
+            OverlayKey::Scroll(lines) => panel.scroll(lines),
+            OverlayKey::Page(pages) => panel.scroll(pages * panel.preview_lines() as i32),
+            OverlayKey::Home => panel.offset = 0,
+            OverlayKey::End => {
+                panel.offset = panel.preview.len().saturating_sub(panel.preview_lines())
+            }
+        }
+        Action::None
+    }
+
     pub(super) fn show_mcp(&mut self, i: usize) {
         if i != self.workspace().active {
             self.select_tab(i);
         }
+        let selection = self
+            .range()
+            .filter(|(a, b)| a != b)
+            .map(|(a, b)| (self.tab().pos(a), self.tab().pos(b)));
+        self.present_mcp(selection, false);
+    }
+
+    pub(super) fn preview_output(&mut self, visible: Option<(TextPos, TextPos)>) {
+        self.present_mcp(visible, true);
+    }
+
+    fn present_mcp(&mut self, selection: Option<(TextPos, TextPos)>, visible_output: bool) {
         self.marked.clear();
         self.hover = Target::None;
+        let (ws, tab) = (self.workspace().id, self.tab().id);
         let mut panel = Panel {
-            displayed: Cell::new(None),
+            title: if self.font.size > 14 || ws >= 100 || tab >= 100 {
+                format!("MCP    WS {ws}  /  タブ {tab}")
+            } else {
+                format!("MCP    ワークスペース {ws}  /  タブ {tab}")
+            },
+            frame: RefCell::default(),
+            focus: Cell::new(None),
+            shares: None,
+            inspecting: None,
             replacement: None,
             preview_drawn: Cell::new(None),
             review: None,
             command_drawn: Cell::new(None),
             note_phase: self.tab().share.as_ref().map(|s| s.phase()),
             selection: None,
+            visible_output,
             preview: vec![],
             offset: 0,
             note: "",
         };
-        let selection = self.range().filter(|(a, b)| a != b);
         if panel.note_phase.is_none()
-            || (panel.note_phase == Some(Phase::Connected) && selection.is_some())
+            || (panel.note_phase == Some(Phase::Connected)
+                && (visible_output || selection.is_some()))
         {
             if self.tab().status.is_some() {
                 panel.note = "終了したタブは共有できません";
             } else if self.filtering() || self.tab().term.alternate_screen() {
                 panel.note = "通常の端末画面で共有する範囲を選んでください";
-            } else if let Some((a, b)) = selection {
+            } else if self.presentation.held() {
+                panel.note = "描画の更新が終わってから開き直してください";
+            } else if let Some((start, end)) = selection {
                 let tab = self.tab_mut();
+                if start.line < tab.term.history().first_id() {
+                    panel.note = "履歴から消えた行があります。選び直してください";
+                    self.mcp_panel = Some(Box::new(panel));
+                    return;
+                }
                 let Some(text) = tab.term.extract_text_bounded(
-                    tab.pos(a),
-                    tab.pos(b),
+                    start,
+                    end,
                     MAX_SELECTION_BYTES,
                     MAX_SELECTION_LINES,
                 ) else {
@@ -145,17 +263,11 @@ impl App {
                     panel.replacement =
                         tab.share.as_ref().map(|s| (s.target.clone(), s.revision()));
                     panel.note = "許可から 15 分間有効です。渡した内容は取り消せません";
-                    let mut base = 0;
-                    for line in text.split('\n') {
-                        for row in Wrap::new(line, line.is_ascii(), 44) {
-                            panel
-                                .preview
-                                .push(base + row.byte_start as usize..base + row.byte_end as usize);
-                        }
-                        base += line.len() + 1;
-                    }
+                    panel.preview = preview_rows(&text);
                     panel.selection = Some(text);
                 }
+            } else if visible_output {
+                panel.note = "画面内に共有できる出力がありません";
             } else {
                 panel.note = "端末で共有したい部分をドラッグしてから開いてください";
             }
@@ -219,7 +331,7 @@ impl App {
                 (_, McpButton::Invite) => "",
                 (_, McpButton::CopyCommand) => {
                     panel.end_review();
-                    "改行なしでコピーしました。貼り付ける前に接続先を確認してください"
+                    "改行なしでコピー。貼り付け前に接続先を確認してください"
                 }
                 (_, McpButton::Address) => "宛先をコピーしました。AI の会話に貼り付けてください",
                 (_, McpButton::Codex) => "Codex 用の設定をコピーしました（config.toml）",
@@ -233,12 +345,49 @@ impl App {
         let Some(mut panel) = self.mcp_panel.take() else {
             return Action::None;
         };
+        if button != Close {
+            let frame = panel.frame.get_mut();
+            if !frame.current(self) || !frame.buttons.iter().any(|b| b.id == button) {
+                self.mcp_panel = Some(panel);
+                return Action::None;
+            }
+        }
+        panel.invalidate_frame();
         panel.note = "";
         self.hover = Target::None;
         let mut action = Action::None;
         match button {
             Close => return Action::None,
             Codex | Claude | Address | CopyCommand => action = Action::CopyMcp(button),
+            Shares => panel.shares = Some(SharedTab::collect_from(self)),
+            Visit(index) => {
+                if let Some((workspace, tab, _)) = panel
+                    .shares
+                    .as_ref()
+                    .and_then(|rows| rows.get(usize::from(index)))
+                    .and_then(|row| row.locate(self))
+                {
+                    self.current = workspace;
+                    self.reveal_workspace();
+                    self.select_tab(tab);
+                    self.show_mcp(tab);
+                    return Action::None;
+                }
+            }
+            Inspect => {
+                if let Some(share) = &self.tab().share
+                    && let Some((revision, text)) = share.local_snapshot()
+                {
+                    panel.inspecting = Some((share.target.clone(), revision));
+                    panel.preview = preview_rows(&text);
+                    panel.offset = 0;
+                } else {
+                    panel.note = "共有は終了しました";
+                }
+            }
+            Back => {
+                panel.back_to_main();
+            }
             Replace | Keep => {
                 if button == Keep {
                     panel.note = "共有内容は変更していません";
@@ -286,7 +435,7 @@ impl App {
                         Ok(share) => {
                             self.tab_mut().share = Some(share);
                             self.selection = None;
-                            panel.preview = Vec::new();
+                            panel.clear_selection();
                             action = Action::CopyMcp(Address);
                         }
                         Err(_) => panel.note = "共有を開始できませんでした。開き直してください",
@@ -312,7 +461,7 @@ impl App {
             }
             StopAll => {
                 panel.end_review();
-                if panel.replacement.is_some() {
+                if panel.replacement.is_some() || panel.inspecting.is_some() {
                     panel.clear_selection();
                 }
                 for t in self.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
@@ -328,9 +477,55 @@ impl App {
 }
 
 impl Panel {
+    pub(super) fn back_to_main(&mut self) -> bool {
+        if self.shares.take().is_none() && self.inspecting.is_none() {
+            return false;
+        }
+        self.clear_selection();
+        self.invalidate_frame();
+        true
+    }
+
+    fn invalidate_frame(&mut self) {
+        self.focus.set(None);
+        let frame = self.frame.get_mut();
+        frame.buttons.clear();
+        frame.focused = None;
+    }
+
+    fn step_focus(&self, reverse: bool) {
+        // Esc で閉じられるので、× は巡回対象にしない。
+        let frame = self.frame.borrow();
+        let mut actions = frame.buttons.iter().map(|b| b.id).filter(|&id| {
+            id != McpButton::Close && !(self.shares.is_some() && id == McpButton::Back)
+        });
+        let len = actions.clone().count();
+        if len == 0 {
+            return;
+        }
+        let previous = actions.clone().position(|id| self.focus.get() == Some(id));
+        let next = if reverse {
+            previous.unwrap_or(0).checked_sub(1).unwrap_or(len - 1)
+        } else {
+            previous.map_or(0, |index| (index + 1) % len)
+        };
+        self.focus.set(actions.nth(next));
+    }
+
+    fn preview_lines(&self) -> usize {
+        if self.inspecting.is_some() {
+            INSPECT_ROWS
+        } else {
+            PREVIEW
+        }
+    }
+
     fn clear_selection(&mut self) {
         self.selection = None;
+        self.visible_output = false;
         self.preview = Vec::new();
+        self.offset = 0;
+        self.inspecting = None;
         self.replacement = None;
         self.preview_drawn.set(None);
     }
@@ -352,6 +547,7 @@ impl Panel {
 
     pub(crate) fn end_review(&mut self) {
         if self.review.take().is_some() {
+            self.invalidate_frame();
             self.command_drawn.set(None);
             self.note = "";
         }
@@ -361,381 +557,69 @@ impl Panel {
         self.offset = self
             .offset
             .saturating_add_signed(-(lines as isize))
-            .min(self.preview.len().saturating_sub(PREVIEW));
-    }
-
-    fn origin(app: &App) -> (i32, i32) {
-        ((app.width - WIDTH) / 2, (app.height - HEIGHT) / 2)
-    }
-
-    // The paint and hit test use the same positions. Approval has a dedicated
-    // position, so a second click on "copy" cannot authorize a new connection.
-    fn buttons(&self, app: &App, mut add: impl FnMut(i32, i32, i32, McpButton, &'static str)) {
-        use McpButton::*;
-        add(428, 10, 36, Close, "×");
-        if app
-            .spaces
-            .iter()
-            .any(|ws| ws.tabs.iter().any(|t| t.share.is_some()))
-        {
-            add(20, 280, 134, StopAll, "すべて停止");
-        }
-        if app.tab().share.is_some() {
-            add(316, 280, 144, Stop, "このタブを停止");
-        }
-        if self.replacement.is_some() {
-            add(20, 237, 210, Keep, "変更しない");
-            if self.can_replace(app) {
-                add(240, 237, 220, Replace, "この範囲への更新を許可");
-            }
-            return;
-        }
-        if let Some(review) = &self.review {
-            // Offset this row so double-clicking Copy cannot immediately
-            // overwrite the clipboard with the address in the main panel.
-            add(20, 237, 210, Dismiss, "受け取りを終了");
-            match review.status() {
-                ReviewStatus::Waiting => add(130, 147, 220, Invite, "依頼をもう一度コピー"),
-                ReviewStatus::Ready(_)
-                    if self.command_drawn.get() == Some((app.width, app.height)) =>
-                {
-                    add(240, 237, 220, CopyCommand, "コマンドをコピー");
-                }
-                _ => {}
-            }
-            return;
-        }
-        add(20, 52, 211, Codex, "Codex 設定をコピー");
-        add(240, 52, 220, Claude, "Claude Code 設定をコピー");
-        if let Some(share) = &app.tab().share {
-            let phase = share.phase();
-            if matches!(phase, Phase::Waiting | Phase::Connected | Phase::Paused) {
-                add(240, 203, 220, Address, "宛先をコピー");
-            }
-            if self.displayed.get() == Some(phase) {
-                match phase {
-                    Phase::Verify => add(20, 203, 210, Approve, "番号の一致を確認して許可"),
-                    Phase::Connected => {
-                        add(20, 203, 210, Pause, "一時停止");
-                        add(162, 280, 146, Invite, "コマンド案を依頼");
-                    }
-                    Phase::Paused => add(20, 203, 210, Resume, "共有を再開"),
-                    _ => {}
-                }
-            }
-        } else if self.selection.is_some() && app.tab().status.is_none() {
-            add(240, 203, 220, Start, "共有を準備して宛先をコピー");
-        }
-    }
-
-    pub fn hit(&self, app: &App, x: i32, y: i32) -> Target {
-        let (left, top) = Self::origin(app);
-        let (x, y) = (x - left, y - top);
-        if !(0..WIDTH).contains(&x) || !(0..HEIGHT).contains(&y) {
-            return Target::McpButton(McpButton::Close);
-        }
-        let mut target = Target::None;
-        self.buttons(app, |bx, by, w, button, _| {
-            if (bx..bx + w).contains(&x) && (by..by + 32).contains(&y) {
-                target = Target::McpButton(button);
-            }
-        });
-        target
-    }
-
-    fn draw_review(&self, app: &App, c: &mut impl Canvas, review: &Review) -> &'static str {
-        let (x, y) = Self::origin(app);
-        let ui = app.colors();
-        self.command_drawn.set(None);
-        match review.status() {
-            ReviewStatus::Waiting => {
-                c.text(
-                    x + 20,
-                    y + 60,
-                    Font::Strong,
-                    ui.accent,
-                    "AI のコマンド案を 1 件だけ受け取ります",
-                );
-                c.text(
-                    x + 20,
-                    y + 90,
-                    Font::Small,
-                    ui.fg,
-                    "依頼を AI に貼り付け、対象ホストと目的を伝えてください",
-                );
-                c.text(
-                    x + 20,
-                    y + 113,
-                    Font::Small,
-                    ui.muted,
-                    "依頼から最長 2 分間有効です。この画面を閉じると終了します",
-                );
-                if self.note.is_empty() {
-                    "依頼をコピーしました。AI の会話に貼り付けてください"
-                } else {
-                    self.note
-                }
-            }
-            ReviewStatus::Ended => {
-                c.text(
-                    x + 20,
-                    y + 74,
-                    Font::Strong,
-                    ui.muted,
-                    "受け取りは終了しました",
-                );
-                c.text(
-                    x + 20,
-                    y + 107,
-                    Font::Small,
-                    ui.fg,
-                    "期限と接続状態を確認し、必要ならもう一度依頼してください",
-                );
-                ""
-            }
-            ReviewStatus::Ready(proposal) => {
-                let Some(lines) = command_preview(&proposal.command).filter(|lines| {
-                    app.width >= WIDTH
-                        && app.height >= HEIGHT
-                        && c.text_width(Font::UiMono, &proposal.intended_host) <= WIDTH - 40
-                        && lines
-                            .iter()
-                            .all(|line| c.text_width(Font::UiMono, line) <= WIDTH - 60)
-                }) else {
-                    c.text(
-                        x + 20,
-                        y + 82,
-                        Font::Strong,
-                        ui.warning,
-                        "全文を表示できないためコピーできません",
-                    );
-                    return "画面を広げるか、短いコマンド案を依頼してください";
-                };
-                c.text(
-                    x + 20,
-                    y + 47,
-                    Font::Small,
-                    ui.warning,
-                    "AI が想定したホスト（未確認）",
-                );
-                c.text(x + 20, y + 69, Font::UiMono, ui.fg, &proposal.intended_host);
-                c.rect(x + 20, y + 96, WIDTH - 40, 92, 6, ui.side);
-                for (i, line) in lines.into_iter().enumerate() {
-                    c.text(x + 30, y + 105 + i as i32 * 24, Font::UiMono, ui.fg, line);
-                }
-                self.command_drawn.set(Some((app.width, app.height)));
-                if self.note.is_empty() {
-                    "実行前に接続先と内容を確認してください。自動実行はしません"
-                } else {
-                    self.note
-                }
-            }
-        }
-    }
-
-    pub fn draw(&self, app: &App, c: &mut impl Canvas) {
-        let ui = app.colors();
-        let (x, y) = Self::origin(app);
-        c.rect(x, y, WIDTH, HEIGHT, 12, ui.border);
-        c.rect(x + 1, y + 1, WIDTH - 2, HEIGHT - 2, 11, ui.panel);
-        c.ui_icon(x + 20, y + 18, UiIcon::Mcp, ui.light);
-        c.text(
-            x + 46,
-            y + 15,
-            Font::Strong,
-            ui.fg,
-            &format!(
-                "MCP    ワークスペース {}  /  タブ {}",
-                app.workspace().id,
-                app.tab().id
-            ),
-        );
-        if self.review.is_none() {
-            c.rect(x + 20, y + 97, WIDTH - 40, 1, 0, ui.line);
-        }
-        let review_note = self
-            .review
-            .as_ref()
-            .map(|review| self.draw_review(app, c, review));
-        if let Some(note) = review_note {
-            c.text(x + 20, y + 202, Font::Small, ui.accent, note);
-        } else if let Some(s) = &app.tab().share
-            && self.replacement.is_none()
-        {
-            let phase = s.phase();
-            let (state, hint) = match phase {
-                Phase::Waiting => (
-                    "接続待ち（2 分間）",
-                    "AI に宛先を貼り、接続後に照合番号を確認します",
-                ),
-                Phase::Verify => (
-                    "許可待ち・許可から 15 分間",
-                    "AI が表示した番号と違う場合は停止してください",
-                ),
-                Phase::Connected => (
-                    "接続中・読み取り専用",
-                    "新しい出力を共有するには、範囲を選び直して MCP を開きます",
-                ),
-                Phase::Paused => ("一時停止中", "再開するまで AI は選択範囲を読み取れません"),
-                Phase::Closed => ("共有終了", "もう一度共有するには範囲を選び直してください"),
-            };
-            c.text(x + 20, y + 111, Font::Strong, ui.accent, state);
-            c.text(x + 20, y + 141, Font::Small, ui.fg, hint);
-            if phase == Phase::Verify {
-                c.text(
-                    x + 20,
-                    y + 170,
-                    Font::Strong,
-                    ui.fg,
-                    &format!("照合番号    {}", s.code),
-                );
-            } else if phase == Phase::Connected {
-                c.text(
-                    x + 20,
-                    y + 170,
-                    Font::Small,
-                    ui.muted,
-                    &format!("共有 #{}    照合番号 {}", s.revision(), s.code),
-                );
-            }
-            self.displayed.set(Some(phase));
-        } else if let Some(text) = &self.selection {
-            if self.replacement.is_some() {
-                self.preview_drawn.set(None);
-                if let Some(share) = self.replacement_share(app) {
-                    c.text(
-                        x + 20,
-                        y + 45,
-                        Font::Strong,
-                        ui.accent,
-                        &format!("照合番号 {} の相手に新しい選択範囲を共有", share.code),
-                    );
-                    if app.width >= WIDTH && app.height >= HEIGHT {
-                        self.preview_drawn.set(Some((app.width, app.height)));
-                        c.text(
-                            x + 20,
-                            y + 72,
-                            Font::Small,
-                            ui.fg,
-                            &format!(
-                                "共有 #{} を置き換えます。期限は変わりません",
-                                share.revision()
-                            ),
-                        );
-                    } else {
-                        c.text(
-                            x + 20,
-                            y + 72,
-                            Font::Small,
-                            ui.warning,
-                            "画面を広げて確認してください",
-                        );
-                    }
-                } else {
-                    c.text(
-                        x + 20,
-                        y + 57,
-                        Font::Strong,
-                        ui.warning,
-                        "接続状態が変わったため更新できません",
-                    );
-                }
-            }
-            c.text(
-                x + 20,
-                y + 107,
-                Font::Small,
-                ui.warning,
-                "選択範囲のみを共有します。秘密情報がないか確認してください",
-            );
-            for (i, r) in self
-                .preview
-                .iter()
-                .skip(self.offset)
-                .take(PREVIEW)
-                .enumerate()
-            {
-                c.text(
-                    x + 20,
-                    y + 131 + i as i32 * 21,
-                    Font::UiMono,
-                    ui.fg,
-                    &text[r.clone()],
-                );
-            }
-            let to = (self.offset + PREVIEW).min(self.preview.len());
-            c.text(
-                x + 20,
-                y + 210,
-                Font::Small,
-                ui.muted,
-                &format!(
-                    "表示 {}–{} / {} 行  ·  {} B",
-                    self.offset + 1,
-                    to,
-                    self.preview.len(),
-                    text.len()
-                ),
-            );
-        } else {
-            c.text(x + 20, y + 115, Font::Strong, ui.fg, "共有オフ");
-            c.text(
-                x + 20,
-                y + 148,
-                Font::Small,
-                ui.muted,
-                "初回は設定を AI クライアントに登録します",
-            );
-            c.text(
-                x + 20,
-                y + 172,
-                Font::Small,
-                ui.muted,
-                "端末で範囲を選び、もう一度 MCP を開いてください",
-            );
-        }
-        let phase = app.tab().share.as_ref().map(|s| s.phase());
-        let note = match phase {
-            _ if review_note.is_some() || self.replacement.is_some() => "",
-            _ if phase == self.note_phase && !self.note.is_empty() => self.note,
-            None if self.note_phase.is_some() => "このタブの共有は終了しました",
-            Some(Phase::Verify) => "許可すると選択範囲が読めます。渡した内容は取り消せません",
-            _ => "",
-        };
-        c.text(x + 20, y + 247, Font::Small, ui.accent, note);
-        self.buttons(app, |bx, by, w, button, label| {
-            let ink = match button {
-                McpButton::Stop | McpButton::StopAll => ui.negative,
-                McpButton::Start
-                | McpButton::Approve
-                | McpButton::Replace
-                | McpButton::Address
-                | McpButton::CopyCommand => ui.accent,
-                _ => ui.fg,
-            };
-            let hover = app.hover == Target::McpButton(button);
-            c.rect(
-                x + bx,
-                y + by,
-                w,
-                32,
-                6,
-                if hover { ui.hover } else { ui.side },
-            );
-            c.text(
-                x + bx + (w - c.text_width(Font::Small, label)) / 2,
-                y + by + 7,
-                Font::Small,
-                ink,
-                label,
-            );
-        });
+            .min(self.preview.len().saturating_sub(self.preview_lines()));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_wide_character_below_the_viewport_stays_out_of_copy_and_preview() {
+        let mut a = crate::app::tests::app();
+        let tab = a.tab_mut();
+        tab.term = hayatty_vt::Terminal::new(6, 4, Default::default());
+        tab.term.feed(
+            "\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07one\r\ntwo\r\n12345日z".as_bytes(),
+        );
+        a.scroll(false, 1);
+        assert_eq!(a.tab().history.rows.len(), 1);
+        a.selection = Some(((1, 0), (3, 6)));
+        let expected = "one\ntwo\n12345";
+        assert_eq!(a.copy(), expected);
+        a.open_mcp();
+        assert_eq!(
+            a.mcp_panel.as_ref().unwrap().selection.as_deref(),
+            Some(expected)
+        );
+        a.escape();
+        a.open_output_menu();
+        a.overlay_key(OverlayKey::End, false);
+        a.overlay_key(OverlayKey::Activate, false);
+        assert_eq!(
+            a.mcp_panel.as_ref().unwrap().selection.as_deref(),
+            Some(expected)
+        );
+        assert!(a.tab().share.is_none());
+    }
+
+    #[test]
+    fn output_menu_never_starts_sharing_if_the_visible_part_fails_validation() {
+        for (rows, body, note) in [
+            (204, "example\r\n".repeat(201), SELECTION_TOO_LARGE),
+            (
+                204,
+                format!("{}\r\n", "あ".repeat(11_000)),
+                SELECTION_TOO_LARGE,
+            ),
+            (4, "visible\u{202e}text\r\n".into(), "制御文字"),
+        ] {
+            let mut a = crate::app::tests::app();
+            let term = &mut a.tab_mut().term;
+            *term = hayatty_vt::Terminal::new(120, rows, Default::default());
+            term.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
+            term.feed(body.as_bytes());
+            term.feed(b"\x1b]133;D;0\x07");
+            a.open_output_menu();
+            a.overlay_key(OverlayKey::End, false);
+            a.overlay_key(OverlayKey::Activate, false);
+            let panel = a.mcp_panel.as_ref().unwrap();
+            assert!(panel.selection.is_none() && panel.preview.is_empty());
+            assert!(panel.note.contains(note), "{}", panel.note);
+            assert!(a.tab().share.is_none());
+        }
+    }
+
     #[test]
     fn command_preview_retains_all_spaces_and_wide_characters() {
         for text in [

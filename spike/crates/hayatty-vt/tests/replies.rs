@@ -56,6 +56,8 @@ fn mode_reports_tell_what_the_core_really_tracks() {
     assert_eq!(ask(&mut t, "\x1b[?7$p"), "\x1b[?7;1$y");
     assert_eq!(ask(&mut t, "\x1b[?25$p"), "\x1b[?25;1$y");
     assert_eq!(ask(&mut t, "\x1b[?1004$p"), "\x1b[?1004;2$y");
+    assert_eq!(ask(&mut t, "\x1b[?1000$p"), "\x1b[?1000;2$y");
+    assert_eq!(ask(&mut t, "\x1b[?1006$p"), "\x1b[?1006;2$y");
     assert_eq!(ask(&mut t, "\x1b[?2004$p"), "\x1b[?2004;2$y");
     assert_eq!(ask(&mut t, "\x1b[?2026$p"), "\x1b[?2026;2$y");
     assert_eq!(ask(&mut t, "\x1b[?1049$p"), "\x1b[?1049;2$y");
@@ -74,8 +76,8 @@ fn mode_reports_tell_what_the_core_really_tracks() {
     assert_eq!(ask(&mut t, "\x1b[?1049$p"), "\x1b[?1049;1$y");
     // 持っていないモードには、0（知らない）を答える。2 と答えると、設定できると言ったことになる。
     assert_eq!(ask(&mut t, "\x1b[?9001$p"), "\x1b[?9001;0$y");
-    assert_eq!(ask(&mut t, "\x1b[?1000$p"), "\x1b[?1000;0$y");
-    assert_eq!(ask(&mut t, "\x1b[?1006$p"), "\x1b[?1006;0$y");
+    assert_eq!(ask(&mut t, "\x1b[?1005$p"), "\x1b[?1005;0$y");
+    assert_eq!(ask(&mut t, "\x1b[?1016$p"), "\x1b[?1016;0$y");
     assert_eq!(ask(&mut t, "\x1b[?12345$p"), "\x1b[?12345;0$y");
     assert_eq!(ask(&mut t, "\x1b[?2027$p"), "\x1b[?2027;0$y");
     // ANSI のモード。
@@ -83,6 +85,54 @@ fn mode_reports_tell_what_the_core_really_tracks() {
     assert_eq!(ask(&mut t, "\x1b[20h\x1b[20$p"), "\x1b[20;1$y");
     assert_eq!(ask(&mut t, "\x1b[4$p"), "\x1b[4;0$y");
     assert_eq!(ask(&mut t, "\x1b[12$p"), "\x1b[12;0$y");
+}
+
+#[test]
+fn input_modes_preserve_the_public_iterators_auto_traits() {
+    use std::panic::{RefUnwindSafe, UnwindSafe};
+
+    fn check<T: Send + Sync + Unpin + UnwindSafe + RefUnwindSafe>(_: &T) {}
+    let t = term();
+    check(&t);
+    check(&t.mouse_mode());
+    check(&t.row_starts());
+    check(&t.unhandled().iter());
+}
+
+#[test]
+fn mouse_tracking_is_exclusive_and_encoding_is_independent() {
+    use hayatty_vt::MouseTracking::{Any, Buttons, Drag, Off};
+    let input = b"\x1b[?1000;1006h\x1b[?1002h\x1b[?1000l\x1b[?1000$p\x1b[?1002$p\x1b[?1006$p";
+    for split in 0..=input.len() {
+        let mut t = term();
+        t.feed(&input[..split]);
+        t.feed(&input[split..]);
+        assert_eq!(t.mouse_mode().tracking, Drag);
+        assert!(t.mouse_mode().sgr);
+        let before = t.mouse_mode();
+        t.feed(b"\x1b[?1002;1006h\x1b[?1000l");
+        assert_eq!(t.mouse_mode(), before);
+        t.feed(b"\x1b[?1002l\x1b[?1002h");
+        assert_ne!(t.mouse_mode(), before);
+        assert_eq!(
+            t.take_replies(),
+            b"\x1b[?1000;2$y\x1b[?1002;1$y\x1b[?1006;1$y"
+        );
+        assert_eq!(
+            ask(&mut t, "\x1b[?1006l\x1b[?1003h\x1b[?1003$p"),
+            "\x1b[?1003;1$y"
+        );
+        assert_eq!(t.mouse_mode().tracking, Any);
+        assert!(!t.mouse_mode().sgr);
+        t.feed(b"\x1b[?1003l");
+        assert_eq!(t.mouse_mode().tracking, Off);
+        t.feed(b"\x1b[?1000;1006h");
+        assert_eq!(t.mouse_mode().tracking, Buttons);
+        t.feed(b"\x1bc");
+        assert_eq!(t.mouse_mode().tracking, Off);
+        assert!(!t.mouse_mode().sgr);
+        assert_eq!(*t.modes(), Modes::default());
+    }
 }
 
 #[test]
@@ -275,7 +325,7 @@ fn the_reply_buffer_is_bounded() {
 fn sequences_that_are_not_executed_are_counted() {
     let mut t = term();
     t.feed(b"\x1b[1;5;31;53mx\x1b[5m\x1b[38;5m\x1b[4:3m\x1b[0m");
-    t.feed(b"\x1b[?25;9999h\x1b[?1000;1006h\x1b[?9999l\x1b[4h");
+    t.feed(b"\x1b[?25;9999h\x1b[?1000;1006h\x1b[?1005;1016h\x1b[?9999l\x1b[4h");
     t.feed(b"\x1b[1;10s\x1b]9999;x\x07\x1b]0;title\x07\x1b(0\x1b(B\x1b[2 q\x07\x07\x0e");
     t.feed(b"\x1b_Gf=24;AAAA\x1b\\\x1bPq#0\x1b\\\x1b^pm\x1b\\\x1b[1;2");
     t.feed(b"\x18\xff");
@@ -302,8 +352,10 @@ fn sequences_that_are_not_executed_are_counted() {
     // モード。指定ごとに数える。
     assert_eq!(c(SeqKey::mode(b'?', 9999, true), Outcome::Unsupported), 1);
     assert_eq!(c(SeqKey::mode(b'?', 9999, false), Outcome::Unsupported), 1);
-    assert_eq!(c(SeqKey::mode(b'?', 1000, true), Outcome::Ignored), 1);
-    assert_eq!(c(SeqKey::mode(b'?', 1006, true), Outcome::Ignored), 1);
+    assert_eq!(c(SeqKey::mode(b'?', 1000, true), Outcome::Ignored), 0);
+    assert_eq!(c(SeqKey::mode(b'?', 1006, true), Outcome::Ignored), 0);
+    assert_eq!(c(SeqKey::mode(b'?', 1005, true), Outcome::Ignored), 1);
+    assert_eq!(c(SeqKey::mode(b'?', 1016, true), Outcome::Ignored), 1);
     assert_eq!(c(SeqKey::mode(0, 4, true), Outcome::Unsupported), 1);
     assert_eq!(c(csi(b'?', [0; 2], b'h'), Outcome::Partly), 1);
     assert_eq!(c(csi(b'?', [0; 2], b'h'), Outcome::Ignored), 1);

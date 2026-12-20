@@ -204,7 +204,7 @@ impl Editor {
 impl App {
     pub fn begin_rename(&mut self, target: Target) -> bool {
         let (ws, tab, name) = match target {
-            Target::Workspace(i) => (i, None, self.spaces[i].name()),
+            Target::Workspace(i) => (i, None, self.spaces[i].display_name()),
             Target::Tab(i) => (
                 self.current,
                 Some(self.workspace().tabs[i].id),
@@ -216,7 +216,7 @@ impl App {
         self.rename = Some(Editor {
             workspace: space.id,
             tab,
-            name,
+            name: name.into_owned(),
             emoji: space.emoji.clone(),
             icon_field: false,
             selected: true,

@@ -16,6 +16,8 @@ pub enum Setting {
     Case,
     CopyOnSelect,
     CopyPrompt,
+    Mouse,
+    MouseMotion,
     #[cfg(windows)]
     Batch,
     #[cfg(windows)]
@@ -34,6 +36,8 @@ pub const SETTINGS: &[(Setting, &str)] = &[
         Setting::CopyPrompt,
         "コマンドのコピー時にプロンプト記号を付ける",
     ),
+    (Setting::Mouse, "端末内のアプリにマウス操作を送る"),
+    (Setting::MouseMotion, "ボタンを押していないときの移動も送る"),
     #[cfg(windows)]
     (Setting::Batch, ".bat と .cmd を Hayatty で開く"),
     #[cfg(windows)]
@@ -62,7 +66,11 @@ impl Setting {
         match self {
             Self::SingleWindow | Self::MatchFolder | Self::Restore | Self::Confirm => Page::General,
             Self::Sidebar | Self::Git => Page::Appearance,
-            Self::Case | Self::CopyOnSelect | Self::CopyPrompt => Page::Controls,
+            Self::Case
+            | Self::CopyOnSelect
+            | Self::CopyPrompt
+            | Self::Mouse
+            | Self::MouseMotion => Page::Controls,
             #[cfg(windows)]
             Self::Batch | Self::FolderMenu => Page::Windows,
         }
@@ -98,12 +106,17 @@ fn key_name(key: Setting) -> Option<&'static str> {
         Setting::Case => "case-sensitive",
         Setting::CopyOnSelect => "copy-on-select",
         Setting::CopyPrompt => "copy-prompt-symbol",
+        Setting::Mouse => "mouse-reporting",
+        Setting::MouseMotion => "mouse-motion",
         #[cfg(windows)]
         Setting::Batch | Setting::FolderMenu => return None,
     })
 }
 fn initial(key: Setting) -> bool {
-    !matches!(key, Setting::Case | Setting::MatchFolder | Setting::Restore)
+    !matches!(
+        key,
+        Setting::Case | Setting::MatchFolder | Setting::Restore | Setting::MouseMotion
+    )
 }
 const COLORS: [&str; 3] = ["custom-background", "custom-foreground", "custom-accent"];
 fn write_theme(doc: &mut DocumentMut, theme: Appearance) {
