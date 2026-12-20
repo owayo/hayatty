@@ -1,5 +1,11 @@
 //! Only the selected tab requests Git status. Never wait for Git on the UI thread.
 use crate::shell::Wake;
+#[cfg(windows)]
+#[path = "changes/windows.rs"]
+mod watch;
+#[cfg(target_os = "macos")]
+#[path = "changes/macos.rs"]
+mod watch;
 use std::{
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
@@ -168,7 +174,103 @@ fn git(path: &Path, args: &[&str]) -> Option<String> {
     ok.then_some(value)
 }
 
+#[derive(PartialEq)]
+struct RemoteKey {
+    config: PathBuf,
+    modified: Option<(std::time::SystemTime, u64)>,
+    branch: String,
+}
+
+#[derive(Default)]
+struct Monitor {
+    target: Option<Arc<Request>>,
+    roots: Vec<PathBuf>,
+    watches: Vec<watch::Watch>,
+    remote: Option<(RemoteKey, Option<&'static str>)>,
+}
+
+impl Monitor {
+    fn inspect(&mut self, request: &Arc<Request>, shared: &Arc<Shared>) -> Option<Repository> {
+        let value = read_status(request, |root, branch| {
+            let dot = root.join(".git");
+            // A linked worktree stores HEAD and index in the common repo's
+            // worktrees directory. Ask Git for the location only in that case.
+            let linked = dot.is_file();
+            let common = if linked {
+                git(
+                    &request.path,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                )
+                .map(PathBuf::from)
+                .filter(|p| local_path(p))
+                .unwrap_or(dot)
+            } else {
+                dot
+            };
+            let mut roots = vec![root.to_owned()];
+            if !common.starts_with(root) {
+                roots.push(common.clone());
+            }
+            if self.roots != roots
+                || self.watches.is_empty()
+                || !self
+                    .target
+                    .as_ref()
+                    .is_some_and(|t| Arc::ptr_eq(t, request))
+            {
+                self.watches.clear();
+                self.roots = roots;
+                self.target = Some(request.clone());
+                self.watches.extend(
+                    self.roots
+                        .iter()
+                        .filter_map(|p| watch::Watch::new(p, shared, request)),
+                );
+            }
+            let config = common.join("config");
+            let modified = config
+                .metadata()
+                .ok()
+                .and_then(|m| Some((m.modified().ok()?, m.len())));
+            let key = RemoteKey {
+                config,
+                modified,
+                branch: branch.to_owned(),
+            };
+            if !linked
+                && key.modified.is_some()
+                && let Some((previous, host)) = &self.remote
+                && previous == &key
+            {
+                return *host;
+            }
+            // --get-url resolves insteadOf locally and never contacts the server.
+            let host = git(&request.path, &["ls-remote", "--get-url"])
+                .as_deref()
+                .and_then(remote_host);
+            self.remote = Some((key, host));
+            host
+        });
+        if value.is_none() {
+            *self = Self::default();
+        }
+        value
+    }
+}
+
+#[cfg(test)]
 fn read(request: &Request) -> Option<Repository> {
+    read_status(request, |_, _| {
+        git(&request.path, &["ls-remote", "--get-url"])
+            .as_deref()
+            .and_then(remote_host)
+    })
+}
+
+fn read_status(
+    request: &Request,
+    host_for: impl FnOnce(&Path, &str) -> Option<&'static str>,
+) -> Option<Repository> {
     let path = &request.path;
     let (committed, info) = git_line(
         path,
@@ -203,11 +305,7 @@ fn read(request: &Request) -> Option<Repository> {
         )
     };
     let name = Path::new(root).file_name()?.to_string_lossy().into_owned();
-    // Git resolves the default fetch remote and insteadOf rules locally. --get-url
-    // exits before opening a connection, even when there is no configured remote.
-    let host = git(path, &["ls-remote", "--get-url"])
-        .as_deref()
-        .and_then(remote_host);
+    let host = host_for(Path::new(root), &branch);
     let changes = if request.diff && committed {
         run_git(
             path,
@@ -236,8 +334,7 @@ fn read(request: &Request) -> Option<Repository> {
     })
 }
 
-const POLL: Duration = Duration::from_secs(5);
-const SLOW_POLL: Duration = Duration::from_secs(30);
+const FILE_INTERVAL: Duration = Duration::from_secs(2);
 const MIN_INTERVAL: Duration = Duration::from_millis(250);
 
 // 通知が重なっても、今のタブについて次に調べる時刻と最後の結果だけを持つ。
@@ -245,6 +342,7 @@ struct Schedule {
     target: Option<Arc<Request>>,
     due: Option<Instant>,
     earliest: Option<Instant>,
+    next_file: Option<Instant>,
     result: Option<Repository>,
     visible: bool,
     focused: bool,
@@ -257,6 +355,7 @@ impl Schedule {
             target: None,
             due: None,
             earliest: None,
+            next_file: None,
             result: None,
             visible: true,
             focused: true,
@@ -273,6 +372,7 @@ impl Schedule {
         self.target = target;
         self.result = None;
         self.earliest = None;
+        self.next_file = None;
         self.refresh(now);
     }
 
@@ -280,8 +380,20 @@ impl Schedule {
         self.focused = focused;
         if focused {
             self.refresh(now);
-        } else if self.due.is_some() {
-            self.due = Some(now + SLOW_POLL);
+        }
+    }
+
+    fn files_changed(&mut self, request: &Arc<Request>, now: Instant) {
+        if self.visible
+            && !self.closed
+            && self.due.is_none()
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(t, request))
+        {
+            let due = now + MIN_INTERVAL;
+            self.due = Some(self.next_file.unwrap_or(due).max(due));
         }
     }
 
@@ -302,15 +414,9 @@ impl Schedule {
             return false;
         }
         self.earliest = Some(now + MIN_INTERVAL);
-        let delay = if self.focused && self.due.is_some() {
-            // Git の実行中にプロンプトが戻った。最新の状態をもう一度だけ確認する。
-            MIN_INTERVAL
-        } else if !self.focused || value.is_none() {
-            SLOW_POLL
-        } else {
-            POLL
-        };
-        self.due = Some(now + delay);
+        self.next_file = Some(now + FILE_INTERVAL);
+        // Keep one pending notification received while Git was running.
+        self.due = self.due.map(|due| due.max(now + MIN_INTERVAL));
         if self.result == value {
             return false;
         }
@@ -320,16 +426,43 @@ impl Schedule {
 }
 
 struct Shared {
+    #[cfg(windows)]
+    signal: Option<std::os::windows::io::OwnedHandle>,
     state: Mutex<Schedule>,
     changed: Condvar,
     ready: AtomicBool,
 }
 
 impl Shared {
-    fn monitor(&self, wake: Wake) {
+    fn notify(&self) {
+        self.changed.notify_one();
+        #[cfg(windows)]
+        watch::signal(self);
+    }
+
+    fn monitor(self: Arc<Self>, wake: Wake) {
+        let mut monitor = Monitor::default();
         let mut state = self.state.lock().unwrap();
         while !state.closed {
+            if monitor.target.is_some() && (!state.visible || state.target.is_none()) {
+                drop(state);
+                monitor = Monitor::default();
+                state = self.state.lock().unwrap();
+                continue;
+            }
             let Some(due) = state.due else {
+                #[cfg(windows)]
+                if let Some(event) = &self.signal
+                    && !monitor.watches.is_empty()
+                {
+                    drop(state);
+                    let changed = watch::wait(event, &mut monitor.watches);
+                    state = self.state.lock().unwrap();
+                    if changed && let Some(target) = &monitor.target {
+                        state.files_changed(target, Instant::now());
+                    }
+                    continue;
+                }
                 state = self.changed.wait(state).unwrap();
                 continue;
             };
@@ -343,7 +476,9 @@ impl Shared {
                 continue;
             };
             drop(state);
-            let value = read(&request);
+            #[cfg(windows)]
+            watch::rearm(&mut monitor.watches);
+            let value = monitor.inspect(&request, &self);
             state = self.state.lock().unwrap();
             if state.complete(&request, value, Instant::now()) {
                 self.ready.store(true, Ordering::Release);
@@ -366,6 +501,8 @@ impl Tracker {
     pub fn new(wake: Wake) -> Self {
         Self {
             shared: Arc::new(Shared {
+                #[cfg(windows)]
+                signal: watch::new_signal(),
                 state: Mutex::new(Schedule::new()),
                 changed: Condvar::new(),
                 ready: AtomicBool::new(false),
@@ -395,8 +532,8 @@ impl Tracker {
             {
                 self.wake = None;
             }
-        } else if previous != due {
-            self.shared.changed.notify_one();
+        } else if previous != due || due.is_none() {
+            self.shared.notify();
         }
     }
 
@@ -436,7 +573,7 @@ impl Tracker {
         } else if refresh {
             self.schedule(|state| {
                 let now = Instant::now();
-                if state.visible && state.focused && state.due.is_none_or(|due| due > now) {
+                if state.visible && state.due.is_none_or(|due| due > now) {
                     state.refresh(now);
                 }
             });
@@ -457,7 +594,7 @@ impl Tracker {
 impl Drop for Tracker {
     fn drop(&mut self) {
         self.shared.state.lock().unwrap().closed = true;
-        self.shared.changed.notify_one();
+        self.shared.notify();
     }
 }
 
@@ -672,15 +809,17 @@ mod tests {
         assert!(s.result.is_none());
         assert_eq!(s.due.take(), Some(now));
         assert!(s.complete(&latest, Some(sample()), now));
-        assert_eq!(s.due.take(), Some(now + POLL));
-        assert!(!s.complete(&latest, Some(sample()), now + POLL));
+        assert_eq!(s.due, None);
+        s.files_changed(&old, now);
+        assert_eq!(s.due, None);
+        assert!(!s.complete(&latest, Some(sample()), now + FILE_INTERVAL));
         s.retarget(None, now);
         assert_eq!(s.due, None);
         assert!(s.result.is_none());
     }
 
     #[test]
-    fn prompt_bursts_share_a_deadline_and_inactive_windows_poll_less_often() {
+    fn prompts_coalesce_and_idle_windows_do_not_poll() {
         let mut s = Schedule::new();
         let now = Instant::now();
         let dir = request("Work");
@@ -695,14 +834,84 @@ mod tests {
             assert_eq!(s.due, Some(now + MIN_INTERVAL));
         }
         s.focus(false, now);
-        assert_eq!(s.due.take(), Some(now + SLOW_POLL));
-        assert!(!s.complete(&dir, Some(sample()), now + SLOW_POLL));
-        assert_eq!(s.due, Some(now + 2 * SLOW_POLL));
-        let later = now + SLOW_POLL + Duration::from_secs(1);
+        assert_eq!(s.due.take(), Some(now + MIN_INTERVAL));
+        assert!(!s.complete(&dir, Some(sample()), now + MIN_INTERVAL));
+        assert_eq!(s.due, None);
+        for _ in 0..100 {
+            s.files_changed(&dir, now + MIN_INTERVAL);
+        }
+        assert_eq!(s.due.take(), Some(now + MIN_INTERVAL + FILE_INTERVAL));
+        let later = now + FILE_INTERVAL + Duration::from_secs(1);
         s.focus(true, later);
         assert_eq!(s.due.take(), Some(later));
         assert!(s.complete(&dir, None, later));
-        assert_eq!(s.due, Some(later + SLOW_POLL));
+        assert_eq!(s.due, None);
+    }
+
+    #[test]
+    fn external_edits_and_ref_changes_wake_the_selected_repo() {
+        let root = std::env::temp_dir().join(format!("hayatty-events-{}", std::process::id()));
+        let sub = root.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        git(&root, &["init", "-b", "main"]).unwrap();
+        let file = root.join("file.txt");
+        std::fs::write(&file, "one\n").unwrap();
+        git(
+            &root,
+            &["-c", "core.hooksPath=.disabled", "add", "-f", "file.txt"],
+        )
+        .unwrap();
+        git(
+            &root,
+            &[
+                "-c",
+                "core.hooksPath=.disabled",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                "initial",
+            ],
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut tracker = Tracker::new(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        tracker.switch(&sub, true, true);
+        let next = |tracker: &mut Tracker| {
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("change notification");
+            assert!(tracker.switch(&sub, true, false));
+            tracker.value.clone().unwrap()
+        };
+        assert_eq!(next(&mut tracker).branch, "main");
+        tracker.set_window_focus(false);
+        std::fs::write(&file, "one\ntwo\n").unwrap();
+        assert_eq!(next(&mut tracker).changes.unwrap().added, 1);
+        git(
+            &root,
+            &[
+                "-c",
+                "core.hooksPath=.disabled",
+                "checkout",
+                "-b",
+                "external",
+            ],
+        )
+        .unwrap();
+        assert_eq!(next(&mut tracker).branch, "external");
+        git(
+            &root,
+            &["remote", "add", "origin", "https://github.com/team/example"],
+        )
+        .unwrap();
+        assert_eq!(next(&mut tracker).host, Some("github.com"));
+        drop(tracker);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -78,7 +78,7 @@ The status bar shows the repository name and current branch for the active tab, 
 
 If Git’s default fetch remote points to `github.com` or `gitlab.com`, the host appears to the right of the repository name. Hayatty checks the local Git configuration without contacting the server. It omits the host when it cannot identify it or when all three labels would not fit.
 
-Hayatty checks Git less often while you work in another window. Minimizing the window pauses periodic checks. Restoring it refreshes the Git status. Commands keep running and the terminal continues to receive their output while minimized.
+Hayatty refreshes Git status when you switch tabs or directories, return to the prompt or refocus the window. On filesystems with change notifications, edits made in other apps appear within a few seconds. Minimizing the window pauses Git monitoring. Commands keep running and the terminal continues to receive output.
 
 ## Inline suggestions
 
