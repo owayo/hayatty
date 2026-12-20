@@ -103,6 +103,8 @@ fn forward_folder(class: &[u16], dir: &std::path::Path) -> bool {
 
 #[path = "windows/frames.rs"]
 mod frames;
+#[path = "windows/repaint.rs"]
+mod repaint;
 const DATA: u32 = WM_APP + 1;
 const SYNC_TIMER: usize = 0x48594652;
 const UNICODE_TEXT: u32 = 13;
@@ -205,6 +207,7 @@ struct GdiFonts {
 }
 
 struct Surface<'a> {
+    origin: (i32, i32),
     drew_emoji: bool,
     emoji_renderer: &'a mut EmojiRenderer,
     dc: HDC,
@@ -316,11 +319,11 @@ pub fn terminal_faces() -> (&'static str, &'static str) {
 
 impl<'a> Surface<'a> {
     fn wide_left(&self, x: i32, advance: i32) -> i32 {
-        let left = self.px(x);
+        let left = self.x(x);
         if advance <= 0 {
             return left;
         }
-        let width = self.px(x + 2 * self.cell.0) - left;
+        let width = self.x(x + 2 * self.cell.0) - left;
         left + (width - advance).max(0) / 2
     }
 
@@ -364,13 +367,19 @@ impl<'a> Surface<'a> {
             drawn
         }
     }
+    fn x(&self, n: i32) -> i32 {
+        self.px(n) - self.origin.0
+    }
+    fn y(&self, n: i32) -> i32 {
+        self.px(n) - self.origin.1
+    }
     fn px(&self, n: i32) -> i32 {
         (self.dpi * n as f32).round() as i32
     }
     // The matching face must already be selected in the DC.
     fn text_origin(&mut self, index: usize, y: i32) -> (i32, i32) {
-        let top = self.px(y);
-        let height = self.px(y + self.cell.1) - top;
+        let top = self.y(y);
+        let height = self.y(y + self.cell.1) - top;
         let slot = index - Font::Mono as usize;
         let metrics = self.terminal_metrics[slot].get_or_insert_with(|| {
             font_metrics(self.dc, if slot >= 2 { '水' } else { 'H' }, height)
@@ -408,6 +417,7 @@ impl<'a> Surface<'a> {
             dpi,
             emoji_renderer: &mut resources.emoji,
             drew_emoji: false,
+            origin: (0, 0),
             symbol: &mut set.symbol,
             cell: (ui.cell_width(), ui.line_height()),
             terminal_metrics: &mut set.terminal_metrics,
@@ -577,7 +587,7 @@ impl Canvas for Surface<'_> {
         let index = font as usize;
         let mut glyphs = [0; paint::MAX_RUN];
         let mut dx = [0; paint::MAX_RUN];
-        let left = self.px(x);
+        let left = self.x(x);
         let mut previous = left;
         // SAFETY: this window owns the DC and fonts. Both buffers passed to
         // ExtTextOutW contain exactly one entry for every glyph in the run.
@@ -607,7 +617,7 @@ impl Canvas for Surface<'_> {
                 }
                 glyphs[i] = glyph;
                 // Round the absolute position before subtraction, including at fractional DPI.
-                let next = self.px(x + (i + 1) as i32 * self.cell.0);
+                let next = self.x(x + (i + 1) as i32 * self.cell.0);
                 dx[i] = next - previous;
                 previous = next;
             }
@@ -645,8 +655,8 @@ impl Canvas for Surface<'_> {
         unsafe {
             SetDIBitsToDevice(
                 self.dc,
-                self.px(x),
-                self.px(y),
+                self.x(x),
+                self.y(y),
                 w as u32,
                 h as u32,
                 0,
@@ -689,8 +699,8 @@ impl Canvas for Surface<'_> {
         unsafe {
             DrawIconEx(
                 self.dc,
-                self.px(x),
-                self.px(y),
+                self.x(x),
+                self.y(y),
                 icon(id, size),
                 size,
                 size,
@@ -713,10 +723,10 @@ impl Canvas for Surface<'_> {
         let size = cell_size.unwrap_or(24);
         let units: Vec<u16> = text.encode_utf16().collect();
         let bounds = RECT {
-            left: self.px(x),
-            top: self.px(y),
-            right: self.px(x + size),
-            bottom: self.px(y + size),
+            left: self.x(x),
+            top: self.y(y),
+            right: self.x(x + size),
+            bottom: self.y(y + size),
         };
         // SAFETY: the native renderer binds this DC only for the duration
         // of the draw. The UTF-16 slice and rectangle remain live throughout.
@@ -758,7 +768,7 @@ impl Canvas for Surface<'_> {
         unsafe {
             let brush = GetStockObject(DC_BRUSH);
             SetDCBrushColor(self.dc, rgb(color));
-            let (l, t, right, bottom) = (self.px(x), self.px(y), self.px(x + w), self.px(y + h));
+            let (l, t, right, bottom) = (self.x(x), self.y(y), self.x(x + w), self.y(y + h));
             if r == 0 {
                 FillRect(
                     self.dc,
@@ -790,7 +800,7 @@ impl Canvas for Surface<'_> {
             SetTextColor(self.dc, rgb(color));
             TextOutW(
                 self.dc,
-                self.px(x),
+                self.x(x),
                 top,
                 units.as_ptr(),
                 units.len() as i32 - 1,
@@ -831,10 +841,10 @@ impl Canvas for Surface<'_> {
                 );
                 if glyph == 0xffff || glyph == 0 {
                     let bounds = RECT {
-                        left: self.px(x),
-                        top: self.px(y),
-                        right: self.px(x + self.cell.0),
-                        bottom: self.px(y + self.cell.1),
+                        left: self.x(x),
+                        top: self.y(y),
+                        right: self.x(x + self.cell.0),
+                        bottom: self.y(y + self.cell.1),
                     };
                     let height = self.px(self.cell.1 * 3 / 4);
                     let symbol = *self.symbol.get_or_insert_with(|| {
@@ -873,7 +883,7 @@ impl Canvas for Surface<'_> {
                     }
                 }
             }
-            let (mut left, mut top) = (self.px(x), self.px(y));
+            let (mut left, mut top) = (self.x(x), self.y(y));
             if terminal {
                 // 同じ書体では小文字や句読点も必ず同じベースラインに置く。
                 let (origin, advance) = self.text_origin(index, y);
@@ -893,6 +903,7 @@ impl Canvas for Surface<'_> {
 struct State {
     app: App,
     frames: frames::Frames,
+    repaint: repaint::Repaint,
     resources: RenderResources,
     surrogate: Option<u16>,
     composing: bool,
@@ -906,26 +917,10 @@ fn state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     state(|s| f(&mut s.app))
 }
-fn paint(hwnd: HWND, app: &App, resources: &mut RenderResources) {
-    // SAFETY: paired DC and bitmap lifetimes. The old objects are restored before disposal.
-    unsafe {
-        let mut ps = PAINTSTRUCT::default();
-        let dst = BeginPaint(hwnd, &mut ps);
-        let mut bounds = RECT::default();
-        GetClientRect(hwnd, &mut bounds);
-        let dc = CreateCompatibleDC(dst);
-        let bitmap = CreateCompatibleBitmap(dst, bounds.right, bounds.bottom);
-        let old = SelectObject(dc, bitmap);
-        let saved = SaveDC(dc);
-        SetBkMode(dc, TRANSPARENT as i32);
-        let mut canvas = Surface::new(dc, scale(hwnd), &app.font, resources);
-        paint::draw(app, &mut canvas);
-        RestoreDC(dc, saved);
-        BitBlt(dst, 0, 0, bounds.right, bounds.bottom, dc, 0, 0, SRCCOPY);
-        SelectObject(dc, old);
-        DeleteObject(bitmap);
-        DeleteDC(dc);
-        EndPaint(hwnd, &ps);
+impl State {
+    fn request_output(&mut self, hwnd: HWND, timer: bool) {
+        self.frames
+            .request(hwnd, timer, || self.repaint.invalidate(hwnd, &self.app));
     }
 }
 fn clipboard(hwnd: HWND, copy: bool, part: Option<Part>) {
@@ -1691,7 +1686,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             WM_PAINT => {
                 if state(|s| {
                     s.frames.painting(hwnd);
-                    paint(hwnd, &s.app, &mut s.resources);
+                    s.repaint.paint(hwnd, &mut s.app, &mut s.resources);
                 })
                 .is_some()
                 {
@@ -1724,6 +1719,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 if w as u32 == SIZE_MINIMIZED {
                     state(|s| {
                         s.frames.reset(hwnd);
+                        s.repaint.release(hwnd);
                         s.app.change_visibility(false);
                     });
                     return 0;
@@ -1872,8 +1868,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     }
                 });
             }
+            WM_TIMER if w == repaint::RELEASE => {
+                state(|s| s.repaint.release(hwnd));
+                return 0;
+            }
             WM_TIMER if w == frames::TIMER => {
-                state(|s| s.frames.request(hwnd, true));
+                state(|s| s.request_output(hwnd, true));
                 return 0;
             }
             DATA | WM_TIMER if msg == DATA || w == SYNC_TIMER => {
@@ -1886,7 +1886,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         let ms = delay.as_nanos().div_ceil(1_000_000) as u32;
                         SetTimer(hwnd, SYNC_TIMER, ms, None) != 0
                     }) {
-                        s.frames.request(hwnd, false);
+                        s.request_output(hwnd, false);
                     }
                 })
                 .is_none()
@@ -2027,6 +2027,7 @@ pub fn run(launch: Launch) -> ExitCode {
             *s.borrow_mut() = Some(State {
                 app,
                 frames: frames::Frames::new(),
+                repaint: repaint::Repaint::default(),
                 surrogate: None,
                 composing: false,
                 resources: RenderResources::default(),

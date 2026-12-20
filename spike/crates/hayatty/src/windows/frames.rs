@@ -41,6 +41,11 @@ impl Frames {
     }
 
     pub(super) fn painting(&mut self, hwnd: HWND) {
+        if self.deadline.is_some() {
+            // An unrelated update may expose only a few pixels. Include the
+            // deferred output before BeginPaint consumes the update region.
+            unsafe { InvalidateRect(hwnd, null(), 0) };
+        }
         self.cancel(hwnd);
         self.last = Some(Instant::now());
         self.requested = false;
@@ -59,8 +64,13 @@ impl Frames {
         Duration::ZERO
     }
 
-    pub(super) fn request(&mut self, hwnd: HWND, timer: bool) {
-        if self.requested || (timer && self.deadline.is_none()) {
+    pub(super) fn request(&mut self, hwnd: HWND, timer: bool, invalidate: impl FnOnce() -> bool) {
+        if timer && self.deadline.is_none() {
+            return;
+        }
+        if self.requested {
+            // Output may have touched additional rows before WM_PAINT arrived.
+            invalidate();
             return;
         }
         let now = Instant::now();
@@ -88,7 +98,7 @@ impl Frames {
             {
                 self.deadline = Some(now + delay);
             } else {
-                self.requested = InvalidateRect(hwnd, null(), 0) != 0;
+                self.requested = invalidate();
             }
         }
     }

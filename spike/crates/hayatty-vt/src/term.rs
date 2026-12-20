@@ -549,6 +549,13 @@ impl Terminal {
         out
     }
 
+    /// 描画側が行の印を直接調べた場合は、行番号の配列を作らずに印を消す。
+    pub fn clear_dirty_rows(&mut self) {
+        for meta in &mut self.meta {
+            meta.flags &= !row_flag::DIRTY;
+        }
+    }
+
     /// 変更の印が付いた行の一覧を返し、印を消す。
     pub fn take_dirty_rows(&mut self) -> Vec<usize> {
         let mut out = Vec::new();

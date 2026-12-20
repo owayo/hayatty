@@ -654,6 +654,8 @@ pub struct App {
     background_cursor: usize,
     input_wakes_left: u8,
     presentation: Presentation,
+    #[cfg(windows)]
+    pub(crate) chrome_dirty: bool,
     wheel_remainder: f64,
     wheel_sidebar: bool,
     pinned: Option<PinnedOutput>,
@@ -726,6 +728,8 @@ impl App {
             background_cursor: 0,
             input_wakes_left: 0,
             presentation: Presentation::default(),
+            #[cfg(windows)]
+            chrome_dirty: true,
             wheel_remainder: 0.0,
             wheel_sidebar: false,
             pinned: None,
@@ -752,7 +756,7 @@ impl App {
     pub fn tab(&self) -> &Tab {
         self.workspace().tab()
     }
-    fn tab_mut(&mut self) -> &mut Tab {
+    pub(crate) fn tab_mut(&mut self) -> &mut Tab {
         let ws = &mut self.spaces[self.current];
         &mut ws.tabs[ws.active]
     }
@@ -1124,6 +1128,10 @@ impl App {
     pub fn handle_wake(&mut self) -> bool {
         self.drain_output(Some(Duration::from_millis(2)))
     }
+    #[cfg(windows)]
+    pub(crate) fn holding_frame(&self) -> bool {
+        self.presentation.held()
+    }
     pub fn sync_output(&mut self) {
         // 外部コマンドは非表示のタブも参照する。予約済みの UI 通知は消費しない。
         self.drain_output(None);
@@ -1201,11 +1209,20 @@ impl App {
                     break 'scan;
                 }
                 let background = t.update(None, limit, &mut budget);
+                #[cfg(windows)]
+                {
+                    self.chrome_dirty |= background.repaint;
+                }
                 repaint |= background.repaint;
                 more |= background.full_batch;
             }
         }
-        repaint |= self.refresh_git(foreground.prompt);
+        let git_changed = self.refresh_git(foreground.prompt);
+        #[cfg(windows)]
+        {
+            self.chrome_dirty |= git_changed || foreground.prompt;
+        }
+        repaint |= git_changed;
         if self.presentation.held() && self.selection.is_some() {
             repaint |= self.release_frame();
         }
