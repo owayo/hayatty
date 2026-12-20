@@ -240,6 +240,31 @@ pub fn load_sizes() -> Option<Vec<(i32, i32)>> {
     window_sizes(&config().ok()?)
 }
 
+#[derive(Clone, Copy)]
+pub struct Scrollback {
+    pub per_terminal: usize,
+    pub total: usize,
+}
+
+pub fn scrollback(doc: &DocumentMut) -> Scrollback {
+    let bytes = |name: &str| {
+        doc.get("scrollback")?
+            .get(name)?
+            .as_str()?
+            .strip_suffix("MiB")?
+            .trim()
+            .parse::<usize>()
+            .ok()?
+            .checked_mul(1024 * 1024)
+            .filter(|n| *n > 0)
+    };
+    Scrollback {
+        per_terminal: bytes("limit-per-terminal")
+            .unwrap_or(hayatty_vt::history::DEFAULT_BUDGET_BYTES),
+        total: bytes("limit-total").unwrap_or(256 * 1024 * 1024),
+    }
+}
+
 fn set_sizes(doc: &mut DocumentMut, sizes: &[(i32, i32)]) {
     let mut list = toml_edit::Array::new();
     for (cols, rows) in sizes {

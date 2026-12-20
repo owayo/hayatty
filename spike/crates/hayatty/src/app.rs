@@ -4,6 +4,7 @@ mod grid_size;
 mod keyboard;
 mod mcp_panel;
 mod mouse;
+mod scrollback;
 mod sync_output;
 pub use crate::{blocks::Part, preferences::confirm_close};
 use crate::{
@@ -68,6 +69,7 @@ impl OutputBudget {
 
 #[derive(Default)]
 struct TabUpdate {
+    history_changed: bool,
     prompt: bool,
     repaint: bool,
     full_batch: bool,
@@ -125,6 +127,7 @@ pub struct Tab {
     pub shell: Option<Shell>,
     // A shell that exited must never be restarted just by selecting its tab.
     deferred: bool,
+    trim_after: Option<Instant>,
     pub status: Option<String>,
     pub unread: bool,
     pub history: ViewRows,
@@ -230,6 +233,13 @@ impl Tab {
             }
         }
         update.received = received != 0;
+        update.history_changed = pushed != self.term.history().stats().pushed_rows;
+        if update.received && (update.prompt || self.shell.is_none()) {
+            self.term.history_mut().trim();
+            self.trim_after = None;
+        } else if update.history_changed && self.term.history().stats().sealed_blocks > 0 {
+            self.trim_after = Some(Instant::now() + sync_output::HOLD);
+        }
         update.full_batch = (received == limit || budget.exhausted()) && self.shell.is_some();
         if received > 0
             && let Some(top) = self.history.rows.first()
@@ -615,6 +625,7 @@ struct PinnedOutput {
 }
 
 pub struct App {
+    scrollback: preferences::Scrollback,
     pub grid_picker: Option<Box<grid_size::Picker>>,
     // The status font is measured by the native canvas. Only the drawn label is clickable.
     pub grid_button: std::cell::Cell<Option<(i32, i32)>>,
@@ -692,6 +703,7 @@ impl App {
         });
         Self {
             transient: false,
+            scrollback: preferences::scrollback(&config),
             grid_picker: None,
             grid_button: std::cell::Cell::new(None),
             mcp_panel: None,
@@ -889,7 +901,12 @@ impl App {
             filter: None,
             shell,
             deferred,
-            term: Terminal::new(cols, rows, HistoryConfig::default()),
+            trim_after: None,
+            term: Terminal::new(
+                cols,
+                rows,
+                HistoryConfig::with_budget(self.scrollback.per_terminal),
+            ),
             status: None,
             unread: false,
             history: ViewRows::new(),
@@ -910,7 +927,11 @@ impl App {
             tab.dir.clone_from(&launch.dir);
             tab.folder = folder_name(&tab.dir);
         }
-        tab.term = Terminal::new(cols, rows, HistoryConfig::default());
+        tab.term = Terminal::new(
+            cols,
+            rows,
+            HistoryConfig::with_budget(self.scrollback.per_terminal),
+        );
         tab.shell = Some(Shell::open(
             launch,
             cols as u16,
@@ -1149,6 +1170,7 @@ impl App {
                 }
             }
         }
+        self.enforce_scrollback();
         // Resizing only changes which tabs fit. It must not re-select the
         // current tab, cancel composition or start a Git refresh on every pixel.
         self.reveal_workspace();
@@ -1210,6 +1232,7 @@ impl App {
         }
         let mut repaint = expired || foreground.repaint;
         let mut more = foreground.full_batch;
+        let mut history_changed = foreground.history_changed;
         let count = self.spaces.iter().map(|ws| ws.tabs.len()).sum::<usize>();
         let active = self.spaces[..self.current]
             .iter()
@@ -1248,8 +1271,12 @@ impl App {
                     self.chrome_dirty |= background.repaint;
                 }
                 repaint |= background.repaint;
+                history_changed |= background.history_changed;
                 more |= background.full_batch;
             }
+        }
+        if history_changed {
+            repaint |= self.enforce_scrollback();
         }
         let git_changed = self.refresh_git(foreground.prompt);
         #[cfg(windows)]
@@ -2397,6 +2424,7 @@ pub(crate) mod tests {
             term: Terminal::new(72, 20, Default::default()),
             shell: None,
             deferred: false,
+            trim_after: None,
             status: None,
             unread: false,
             history: ViewRows::new(),

@@ -144,6 +144,14 @@ Choose **表示中の出力を MCP へ…** to preview only the part of that com
 
 New output leaves your reading position in the history intact. Use `Shift` + `Page Up` and `Shift` + `Page Down` to move by page and **最新へ** at the bottom to jump to the latest output.
 
+Scrollback defaults to 16 MiB per tab and 256 MiB across all tabs in a window. When the total exceeds the limit, Hayatty discards the oldest block from the tab using the most memory. To change the limits, add these settings to `config.toml` with positive integers followed by `MiB`, then restart Hayatty.
+
+```toml
+[scrollback]
+limit-per-terminal = "16MiB"
+limit-total = "256MiB"
+```
+
 If you resize the window while reading a long line in history or filtered output, Hayatty keeps the part you were reading in view. Your text selection stays in place as long as the terminal keeps the same number of rows and columns.
 
 By default, copying a command with or without its output adds the last prompt symbol (`>`, `$`, `%` or `#`) once before the command. For example, `PS C:\work> git status` becomes `> git status`. If the symbol is unclear, Hayatty uses `>` for PowerShell and `$` for Unix shells. Turn off **コマンドのコピー時にプロンプト記号を付ける** in Settings to copy commands for execution. Copying output or a text selection preserves the original text.
