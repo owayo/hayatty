@@ -136,9 +136,15 @@ fn colon_subparameters_are_accepted_only_by_sgr() {
     t.feed(b"\x1b[>4:2m\x1b[1:2 q");
     assert_eq!(malformed(&t, csi(b'>', b'm')), 1);
     assert_eq!(malformed(&t, SeqKey::csi(0, [b' ', 0], b'q')), 1);
-    // 副引数の無い同じ指示は、これまでどおりに扱う（どちらも、分かったうえで無視する）。
+    // modifyOtherKeys はセミコロンで区切った場合だけ有効になる。
+    assert_eq!(t.modify_other_keys(), 0);
     t.feed(b"\x1b[>4;2m\x1b[2 q");
-    assert_eq!(t.unhandled().count(csi(b'>', b'm'), Outcome::Ignored), 1);
+    assert_eq!(t.modify_other_keys(), 2);
+    assert_eq!(
+        t.unhandled()
+            .count(SeqKey::csi(0, [b' ', 0], b'q'), Outcome::Ignored),
+        1
+    );
 
     // 応答の要る問い合わせも、答えない。
     let mut t = term(20, 6);

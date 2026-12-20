@@ -908,6 +908,7 @@ impl Terminal {
             1 => flag(self.modes.app_cursor_keys),
             7 => flag(self.autowrap),
             25 => flag(self.modes.cursor_visible),
+            66 => flag(self.modes.app_keypad),
             47 | 1047 | 1049 => flag(self.alt_active),
             1000 | 1002 | 1003 => flag(mouse_tracking_mode(mode) == Some(self.mouse.tracking)),
             1004 => flag(self.modes.focus_events),
@@ -1262,8 +1263,15 @@ impl Terminal {
                 }
                 _ => Outcome::Unsupported,
             },
-            // Kitty のキーボードの問い合わせ。対応していない端末は、黙っている決まりである。
-            // キーの符号化の問い合わせ（XTQMODKEYS）も、入力の側の話なので答えない。
+            // 応答の CSI ? flags u を問い直さない。
+            b'u' if n == 0 => {
+                let flags = u8::from(self.disambiguate_keys());
+                self.reply_fmt(format_args!("\x1b[?{flags}u"))
+            }
+            b'm' if n == 1 && mode == 4 => {
+                let level = self.modify_other_keys;
+                self.reply_fmt(format_args!("\x1b[>4;{level}m"))
+            }
             b'u' | b'm' => Outcome::Ignored,
             _ => Outcome::Unsupported,
         }
@@ -1284,8 +1292,36 @@ impl Terminal {
                 "\x1bP>|hayatty-vt {}\x1b\\",
                 env!("CARGO_PKG_VERSION")
             )),
-            // キーの符号化の指定（modifyOtherKeys、Kitty のキーボード）。入力の側の話である。
-            (b'>', b'm' | b'n' | b'u') | (b'<' | b'=', b'u') => Outcome::Ignored,
+            (b'>', b'm' | b'n') if mode == 4 => {
+                let level = match (final_byte, self.parser.nparams) {
+                    (_, 1) => 0,
+                    (b'm', 2) if self.parser.params[1] <= 2 => self.parser.params[1] as u8,
+                    _ => return Outcome::Ignored,
+                };
+                self.modify_other_keys = level;
+                Outcome::Executed
+            }
+            (b'>', b'm' | b'n') => Outcome::Ignored,
+            (b'>' | b'<' | b'=', b'u') => {
+                let stack = &mut self.keyboard_stack[self.alt_active as usize];
+                // 実装しているフラグ 1 だけを受け入れる。満杯なら最古の値が落ちる。
+                let flag = mode & 1;
+                match (private, self.parser.nparams) {
+                    (b'>', 0..=1) => *stack = (*stack << 1) | flag,
+                    (b'<', 0..=1) => {
+                        *stack = stack.checked_shr(u32::from(mode.max(1))).unwrap_or(0)
+                    }
+                    (b'=', 1) => *stack = (*stack & !1) | flag,
+                    (b'=', 2) => match self.parser.params[1] {
+                        1 => *stack = (*stack & !1) | flag,
+                        2 => *stack |= flag,
+                        3 => *stack &= !flag,
+                        _ => return Outcome::Ignored,
+                    },
+                    _ => return Outcome::Ignored,
+                }
+                Outcome::Executed
+            }
             _ => Outcome::Unsupported,
         }
     }
@@ -1350,6 +1386,7 @@ impl Terminal {
         }
         match mode {
             1 => self.modes.app_cursor_keys = on,
+            66 => self.modes.app_keypad = on,
             7 => {
                 self.autowrap = on;
                 if !on {

@@ -837,6 +837,7 @@ struct State {
     app: App,
     resources: RenderResources,
     surrogate: Option<u16>,
+    composing: bool,
 }
 thread_local! {static STATE:RefCell<Option<State>>=const{RefCell::new(None)};}
 
@@ -883,6 +884,7 @@ fn clipboard(hwnd: HWND, copy: bool, part: Option<Part>) {
         if OpenClipboard(hwnd) == 0 {
             return;
         }
+        let mut result = None;
         {
             let mem = GetClipboardData(UNICODE_TEXT);
             if !mem.is_null() {
@@ -892,11 +894,22 @@ fn clipboard(hwnd: HWND, copy: bool, part: Option<Part>) {
                     let end = buf.iter().position(|v| *v == 0).unwrap_or(buf.len());
                     let text = String::from_utf16_lossy(&buf[..end]);
                     GlobalUnlock(mem);
-                    with_app(|a| a.paste(&text));
+                    result = with_app(|a| a.paste(&text));
                 }
             }
         }
         CloseClipboard();
+        // クリップボードとアプリの借用を解放してからダイアログを開く。
+        if let Some(PasteResult::Confirm(pending)) = result
+            && MessageBoxW(
+                hwnd,
+                wide(PendingPaste::WARNING).as_ptr(),
+                w!("Hayatty"),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+            ) == IDYES
+        {
+            with_app(|a| pending.accept(a));
+        }
     }
 }
 
@@ -1138,11 +1151,14 @@ fn act(hwnd: HWND, action: Action) {
 // WM_CHAR として端末へ渡さない。lParam のビット 30 は押し続けているキーを示す。
 fn dispatch_key(msg: &MSG) -> bool {
     let k = msg.wParam as u16;
+    if matches!(k, VK_PROCESSKEY | VK_PACKET) || state(|s| s.composing) == Some(true) {
+        return false;
+    }
     let repeat = msg.lParam & (1 << 30) != 0;
     if k == VK_ESCAPE
         || with_app(|a| a.overlay_active(matches!(k, VK_RETURN | VK_SPACE), repeat)) != Some(true)
     {
-        return key(msg.hwnd, k);
+        return dispatch_app_key(msg);
     }
     let down = |v: u16| unsafe { GetKeyState(v as i32) < 0 };
     if down(VK_MENU) {
@@ -1186,10 +1202,61 @@ fn dispatch_key(msg: &MSG) -> bool {
     true
 }
 
-fn key(hwnd: HWND, k: u16) -> bool {
+// 物理位置から US 配列を推定しない。Ctrl / Alt だけを外して現在の配列で読む。
+fn shortcut_character(k: u16, shift: bool) -> Option<char> {
+    let mut keys = [0u8; 256];
+    keys[VK_SHIFT as usize] = if shift { 0x80 } else { 0 };
+    let mut text = [0; 4];
+    // SAFETY: 256 バイトのキー配列と書き込み先の長さを渡す。フラグ 4 は
+    // TranslateMessage が必要とするデッドキーの状態を変更しない。
+    let n = unsafe {
+        let scan = MapVirtualKeyW(k.into(), MAPVK_VK_TO_VSC);
+        ToUnicode(
+            k.into(),
+            scan,
+            keys.as_ptr(),
+            text.as_mut_ptr(),
+            text.len() as i32,
+            4,
+        )
+    };
+    let ch = char::from_u32(text[0].into())?;
+    (n == 1 && (ch.is_ascii_graphic() || ch == ' ' || ch == '¥')).then_some(ch)
+}
+
+fn special_key(k: u16, extended: bool) -> Option<TerminalKey> {
+    use TerminalKey::*;
+    Some(match k {
+        VK_RETURN if extended => Keypad(b'\r'),
+        VK_RETURN => Enter,
+        VK_BACK => Backspace,
+        VK_ESCAPE => Escape,
+        VK_TAB => Tab,
+        VK_INSERT => Insert,
+        VK_DELETE => Delete,
+        VK_PRIOR => PageUp,
+        VK_NEXT => PageDown,
+        VK_F1..=VK_F24 => Function((k - VK_F1 + 1) as u8),
+        VK_NUMPAD0..=VK_NUMPAD9 => Keypad(b'0' + (k - VK_NUMPAD0) as u8),
+        VK_DIVIDE => Keypad(b'/'),
+        VK_MULTIPLY => Keypad(b'*'),
+        VK_SUBTRACT => Keypad(b'-'),
+        VK_ADD => Keypad(b'+'),
+        VK_DECIMAL => Keypad(b'.'),
+        VK_SEPARATOR => Keypad(b','),
+        _ => return None,
+    })
+}
+
+fn dispatch_app_key(msg: &MSG) -> bool {
+    let hwnd = msg.hwnd;
+    let k = msg.wParam as u16;
     let down = |v: u16| unsafe { GetKeyState(v as i32) < 0 };
     let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
-    if alt && k == VK_F4 {
+    // AltGr は Ctrl + 右 Alt に見える。文字変換と OS の予約キーは Windows に任せる。
+    if (ctrl && down(VK_RMENU))
+        || (alt && !ctrl && matches!(k, VK_F4 | VK_SPACE | VK_TAB | VK_NUMPAD0..=VK_NUMPAD9))
+    {
         return false;
     }
     if k == VK_ESCAPE && with_app(App::escape) == Some(true) {
@@ -1275,6 +1342,7 @@ fn key(hwnd: HWND, k: u16) -> bool {
         return true;
     }
     let action = with_app(|a| {
+        let mods = KeyModifiers { shift, alt, ctrl };
         match k {
             VK_UP | VK_DOWN if ctrl && shift && !a.tab().term.alternate_screen() => {
                 a.block_step(k == VK_UP)
@@ -1289,16 +1357,17 @@ fn key(hwnd: HWND, k: u16) -> bool {
             VK_OEM_COMMA if ctrl && shift => return Some(Action::Settings),
             VK_OEM_4 | VK_OEM_6 if ctrl && alt => a.cycle_space(k == VK_OEM_4),
             VK_OEM_4 | VK_OEM_6 if ctrl && shift => a.cycle(k == VK_OEM_4),
-            VK_1..=VK_9 if ctrl && !alt => a.select_tab((k - VK_1) as usize),
+            VK_1..=VK_9 if ctrl && !alt && !shift => a.select_tab((k - VK_1) as usize),
             VK_W if ctrl && shift && alt => return Some(a.close_workspace(a.current)),
             VK_B if ctrl && shift => a.toggle(),
             VK_W if ctrl && shift => return Some(a.close(a.workspace().active)),
             VK_TAB if ctrl => a.cycle(shift),
             VK_1..=VK_9 if ctrl && alt => a.select((k - VK_1) as usize),
-            VK_PRIOR | VK_NEXT if shift && !a.tab().term.alternate_screen() => a.scroll(
-                false,
-                a.size().1 as i32 * if k == VK_PRIOR { 1 } else { -1 },
-            ),
+            VK_PRIOR | VK_NEXT if shift && !ctrl && !alt && !a.tab().term.alternate_screen() => a
+                .scroll(
+                    false,
+                    a.size().1 as i32 * if k == VK_PRIOR { 1 } else { -1 },
+                ),
             VK_UP | VK_DOWN | VK_RIGHT | VK_LEFT | VK_HOME | VK_END => {
                 let code = match k {
                     VK_UP => 'A',
@@ -1311,19 +1380,38 @@ fn key(hwnd: HWND, k: u16) -> bool {
                 if a.navigate(code) {
                     return Some(Action::None);
                 }
-                a.arrow(code, KeyModifiers { shift, alt, ctrl });
+                a.send_key(TerminalKey::Cursor(code), mods);
             }
-            VK_DELETE => a.write(b"\x1b[3~"),
-            VK_INSERT => a.write(b"\x1b[2~"),
-            VK_PRIOR => a.write(b"\x1b[5~"),
-            VK_NEXT => a.write(b"\x1b[6~"),
-            VK_TAB if shift => a.write(b"\x1b[Z"),
-            VK_F1..=VK_F4 => a.write([27, b'O', b'P' + (k - VK_F1) as u8]),
-            VK_F5..=VK_F12 => {
-                let n = [15, 17, 18, 19, 20, 21, 23, 24][(k - VK_F5) as usize];
-                a.write([27, b'[', b'0' + n / 10, b'0' + n % 10, b'~']);
+            // 通常の Backspace は従来どおり ConPTY に WM_CHAR の BS を渡す。
+            VK_BACK
+                if !alt
+                    && !a.tab().term.disambiguate_keys()
+                    && a.tab().term.modify_other_keys() == 0 =>
+            {
+                return None;
             }
-            _ => return None,
+            _ => {
+                let term = &a.tab().term;
+                // テンキーの Enter は VK_RETURN と同じ値で届く。拡張キービットで区別する。
+                let extended = msg.lParam & (1 << 24) != 0;
+                let key = if let Some(special) = special_key(k, extended) {
+                    if matches!(special, TerminalKey::Keypad(ch) if ch != b'\r')
+                        && !term.modes().app_keypad
+                        && !term.disambiguate_keys()
+                    {
+                        return None;
+                    }
+                    special
+                } else if ctrl || alt {
+                    TerminalKey::Character(shortcut_character(
+                        k,
+                        shift && !term.disambiguate_keys(),
+                    )?)
+                } else {
+                    return None;
+                };
+                a.send_key(key, mods);
+            }
         }
         Some(Action::None)
     })
@@ -1678,11 +1766,20 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     return 0;
                 }
             }
-            WM_IME_STARTCOMPOSITION => {
-                ime(hwnd);
+            WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION => {
+                state(|s| s.composing = msg == WM_IME_STARTCOMPOSITION);
+                if msg == WM_IME_STARTCOMPOSITION {
+                    ime(hwnd);
+                }
                 return DefWindowProcW(hwnd, msg, w, l);
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
+                if msg == WM_KILLFOCUS {
+                    state(|s| {
+                        s.composing = false;
+                        s.surrogate = None;
+                    });
+                }
                 with_app(|a| a.set_focused(msg == WM_SETFOCUS));
             }
             WM_CHAR => {
@@ -1855,6 +1952,7 @@ pub fn run(launch: Launch) -> ExitCode {
             *s.borrow_mut() = Some(State {
                 app,
                 surrogate: None,
+                composing: false,
                 resources: RenderResources::default(),
             })
         });
@@ -1945,6 +2043,33 @@ mod tests {
         // SAFETY: a null module selects this executable. Both identifiers are resource IDs.
         let manifest = unsafe { FindResourceW(null_mut(), id, RT_MANIFEST) };
         assert!(!manifest.is_null());
+    }
+
+    #[test]
+    fn win32_special_keys_distinguish_extended_enter_and_avoid_layout_dependent_keys() {
+        assert!(matches!(
+            special_key(VK_RETURN, false),
+            Some(TerminalKey::Enter)
+        ));
+        assert!(matches!(
+            special_key(VK_RETURN, true),
+            Some(TerminalKey::Keypad(b'\r'))
+        ));
+        assert!(matches!(
+            special_key(VK_F12, false),
+            Some(TerminalKey::Function(12))
+        ));
+        assert!(matches!(
+            special_key(VK_DELETE, true),
+            Some(TerminalKey::Delete)
+        ));
+        assert!(matches!(
+            special_key(VK_NUMPAD7, false),
+            Some(TerminalKey::Keypad(b'7'))
+        ));
+        for k in [VK_PROCESSKEY, VK_PACKET, VK_OEM_1, VK_A] {
+            assert!(special_key(k, false).is_none());
+        }
     }
 
     #[test]

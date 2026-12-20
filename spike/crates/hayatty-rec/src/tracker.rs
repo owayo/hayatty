@@ -184,7 +184,7 @@ fn classify_written(text: &str) -> Result<ReplyKind, &'static str> {
         return Err("other");
     };
     match (rest.first(), last) {
-        // Kitty のキーボードの問い合わせには答えない。対応していない端末は、黙っている決まりである。
+        // Alacritty を使う記録では、キーボードの拡張を通知しない。
         (Some(b'?'), b'u') => Err("kitty-keyboard"),
         (Some(b'?'), b'c') => Ok(ReplyKind::PrimaryAttributes),
         (Some(b'>'), b'c') => Ok(ReplyKind::SecondaryAttributes),
@@ -658,6 +658,16 @@ mod tests {
                 ReplyKind::Version,
                 ReplyKind::ColorScheme,
                 ReplyKind::Invalid,
+                ReplyKind::Other,
+            ]
+        );
+        // 記録形式にキーボード専用の番号はない。Other として応答をそのまま残す。
+        assert_eq!(got[14].1, "\x1b[?0u");
+        assert_eq!(
+            replies(&mut t, b"\x1b[>1u\x1b[?u\x1b[>4;2m\x1b[?4m"),
+            [
+                (ReplyKind::Other, "\x1b[?1u".into()),
+                (ReplyKind::Other, "\x1b[>4;2m".into())
             ]
         );
         assert_eq!(got[8].1, "\x1b]11;rgb:1e1e/1e1e/1e1e\x07");

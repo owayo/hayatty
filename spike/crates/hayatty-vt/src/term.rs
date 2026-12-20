@@ -254,6 +254,9 @@ pub struct Terminal {
     pub(crate) counters: Counters,
 
     pub(crate) modes: Modes,
+    // Kitty のフラグ 1 を画面ごとに保持する。最下位が現在値で、1 ビットが 1 段。
+    pub(crate) keyboard_stack: [u16; 2],
+    pub(crate) modify_other_keys: u8,
     pub(crate) reply_config: ReplyConfig,
     /// 端末への問い合わせに対する応答。解釈した順にたまる。
     pub(crate) replies: Vec<u8>,
@@ -317,6 +320,8 @@ impl Terminal {
             scrolled: 0,
             counters: Counters::default(),
             modes: Modes::default(),
+            keyboard_stack: [0; 2],
+            modify_other_keys: 0,
             reply_config: ReplyConfig::default(),
             replies: Vec::new(),
             unhandled: Unhandled::default(),
@@ -366,6 +371,21 @@ impl Terminal {
     /// 入力と描画の側が見るモード。
     pub fn modes(&self) -> &Modes {
         &self.modes
+    }
+
+    /// 前面の画面で Kitty の曖昧なキーを区別するモードが有効か。
+    pub fn disambiguate_keys(&self) -> bool {
+        self.keyboard_stack[self.alt_active as usize] & 1 != 0
+    }
+
+    /// xterm の modifyOtherKeys。0 は無効、1 と 2 は修飾キーの報告レベル。
+    pub fn modify_other_keys(&self) -> u8 {
+        self.modify_other_keys
+    }
+
+    /// LNM では Return が CR と LF を送る。
+    pub fn newline_mode(&self) -> bool {
+        self.newline_mode
     }
 
     pub fn mouse_mode(&self) -> MouseMode {
@@ -1070,6 +1090,8 @@ impl Terminal {
         self.saved = SavedCursor::default();
         self.saved_alt = SavedCursor::default();
         self.modes = Modes::default();
+        self.keyboard_stack = [0; 2];
+        self.modify_other_keys = 0;
         self.mouse.cancel_gesture();
         self.mouse.tracking = MouseTracking::Off;
         self.mouse.sgr = false;
@@ -1925,6 +1947,13 @@ impl Terminal {
     pub fn debug_dump(&mut self) -> String {
         use std::fmt::Write as _;
         let mut s = String::new();
+        if self.keyboard_stack != [0; 2] || self.modify_other_keys != 0 {
+            let _ = writeln!(
+                s,
+                "keyboard={:?} modifyOtherKeys={}",
+                self.keyboard_stack, self.modify_other_keys
+            );
+        }
         let _ = writeln!(
             s,
             "size={}x{} cursor=({},{}) pending={} autowrap={} lnm={} region={}..={} alt={} modes={:?} sgr={:?} last={:?}",

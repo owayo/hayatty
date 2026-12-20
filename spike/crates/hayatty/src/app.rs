@@ -1,6 +1,7 @@
 use crate::shell::{Input, Launch, Output, PtyBytes, Shell, Wake};
 mod context_menu;
 mod grid_size;
+mod keyboard;
 mod mcp_panel;
 mod mouse;
 mod sync_output;
@@ -14,6 +15,7 @@ use crate::{
 };
 use hayatty_vt::CommandBlock;
 use hayatty_vt::{HistoryConfig, Terminal, TextPos, ViewPos, ViewRows, wrap::Wrap};
+pub use keyboard::TerminalKey;
 pub use mcp_panel::McpButton;
 pub use mouse::{MouseButton, MouseModifiers};
 use std::borrow::Cow;
@@ -526,6 +528,39 @@ pub struct KeyModifiers {
     pub shift: bool,
     pub alt: bool,
     pub ctrl: bool,
+}
+
+pub enum PasteResult {
+    Done,
+    Confirm(PendingPaste),
+}
+
+pub struct PendingPaste {
+    workspace: usize,
+    tab: usize,
+    bytes: Vec<u8>,
+}
+
+impl PendingPaste {
+    pub const WARNING: &'static str = "貼り付け先で改行が Enter として扱われ、コマンドが実行される可能性があります。複数行を貼り付けますか？";
+
+    pub fn accept(self, app: &mut App) {
+        // 確認中も Apple イベントや端末の出力が届く。別のタブや入力欄には送らない。
+        if app.workspace().id == self.workspace
+            && app.tab().id == self.tab
+            && !app.tab().term.modes().bracketed_paste
+            && !app.filtering()
+            && !app.settings
+            && app.editor.is_none()
+            && app.font.menu.is_none()
+            && app.rename.is_none()
+            && app.menu.is_none()
+            && app.grid_picker.is_none()
+            && app.mcp_panel.is_none()
+        {
+            app.write_terminal(PtyBytes::Owned(self.bytes));
+        }
+    }
 }
 
 type Point = (usize, usize);
@@ -1227,66 +1262,72 @@ impl App {
             self.refresh_pinned();
         }
     }
-    pub fn paste(&mut self, text: &str) {
+    pub fn paste(&mut self, text: &str) -> PasteResult {
         if self.mcp_panel.is_some() {
-            return;
+            return PasteResult::Done;
         }
         if self.font.menu.is_some() || self.grid_picker.is_some() {
             self.write(text);
-            return;
+            return PasteResult::Done;
         }
         if let Some(editor) = &mut self.rename {
             editor.input(text);
-            return;
+            return PasteResult::Done;
         }
         if let Some(editor) = &mut self.editor {
             if crate::theme::parse_rgb(text).is_some() {
                 editor.input(text);
             }
-            return;
+            return PasteResult::Done;
         }
         if self.settings || self.menu.is_some() {
-            return;
+            return PasteResult::Done;
         }
         let tab = self.tab_mut();
         if let Some(filter) = &mut tab.filter {
             filter.extend_query(text, tab.term.cols());
-            return;
+            return PasteResult::Done;
         }
         let bracketed = self.tab().term.modes().bracketed_paste;
         let mut bytes = Vec::with_capacity(text.len() + if bracketed { 12 } else { 0 });
         if bracketed {
             bytes.extend_from_slice(b"\x1b[200~");
         }
-        let mut cr = false;
-        for byte in text.bytes() {
-            match byte {
-                b'\n' if cr => {}
-                b'\n' => bytes.push(b'\r'),
-                0 | 0x1b => {}
-                _ => bytes.push(byte),
+        let start = bytes.len();
+        // C0・DEL・C1 は貼り付けの中でも制御として解釈され得る。
+        // UTF-8 の継続バイトを誤って消さないよう文字単位で扱う。
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\r' | '\n' => {
+                    if ch == '\r' {
+                        chars.next_if_eq(&'\n');
+                    }
+                    bytes.push(b'\r');
+                }
+                '\t' => bytes.push(b'\t'),
+                _ if ch.is_control() => {}
+                _ => bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes()),
             }
-            cr = byte == b'\r';
+        }
+        if !bracketed && let Some(first) = bytes.iter().position(|&b| b == b'\r') {
+            if first + 1 != bytes.len() {
+                return PasteResult::Confirm(PendingPaste {
+                    workspace: self.workspace().id,
+                    tab: self.tab().id,
+                    bytes,
+                });
+            }
+            bytes.pop();
+        }
+        if bytes.len() == start {
+            return PasteResult::Done;
         }
         if bracketed {
             bytes.extend_from_slice(b"\x1b[201~");
         }
         self.write_terminal(PtyBytes::Owned(bytes));
-    }
-    pub fn arrow(&mut self, code: char, mods: KeyModifiers) {
-        debug_assert!(code.is_ascii());
-        // 修飾付きの矢印・Home・End はアプリケーションカーソルモードでも CSI を使う。
-        if mods.shift || mods.alt || mods.ctrl {
-            let modifier = b'1' + mods.shift as u8 + 2 * mods.alt as u8 + 4 * mods.ctrl as u8;
-            self.write([27, b'[', b'1', b';', modifier, code as u8]);
-            return;
-        }
-        let prefix = if self.tab().term.modes().app_cursor_keys {
-            b'O'
-        } else {
-            b'['
-        };
-        self.write([27, prefix, code as u8]);
+        PasteResult::Done
     }
     pub fn wheel(&mut self, sidebar: bool, lines: f64) -> bool {
         if !lines.is_finite() || lines == 0.0 {
@@ -2587,9 +2628,9 @@ pub(crate) mod tests {
         assert!(!a.tab().history.rows.is_empty());
         a.write("日本");
         assert!(a.tab().history.rows.is_empty());
-        a.arrow('C', KeyModifiers::default());
+        a.send_key(TerminalKey::Cursor('C'), KeyModifiers::default());
         a.tab_mut().term.feed(b"\x1b[?1h");
-        a.arrow('A', KeyModifiers::default());
+        a.send_key(TerminalKey::Cursor('A'), KeyModifiers::default());
         for expected in ["日本", "\x1b[C", "\x1bOA"] {
             let Input::Write(bytes) = keys.try_recv().unwrap() else {
                 panic!()
@@ -2632,7 +2673,7 @@ pub(crate) mod tests {
                 ('H', ctrl, b"\x1b[1;5H"),
                 ('F', all, b"\x1b[1;8F"),
             ] {
-                a.arrow(code, mods);
+                a.send_key(TerminalKey::Cursor(code), mods);
                 let Input::Write(bytes) = keys.try_recv().unwrap() else {
                     panic!()
                 };
@@ -2652,11 +2693,20 @@ pub(crate) mod tests {
             if bracketed {
                 a.tab_mut().term.feed(b"\x1b[?2004h");
             }
-            a.paste("日\r\n本\n語\r\r\n\x1b[201~\0tail");
+            a.paste("\0\x03\x1b\x7f\u{9b}");
+            assert!(keys.try_recv().is_err());
+            let result = a.paste("日\r\n本\n語\r\r\n\x1b[201~\0tail\t\x03\x04\x08\x7f\u{9b}👩‍💻");
+            if !bracketed {
+                assert!(keys.try_recv().is_err());
+                let PasteResult::Confirm(pending) = result else {
+                    panic!()
+                };
+                pending.accept(&mut a);
+            }
             let Input::Write(bytes) = keys.try_recv().unwrap() else {
                 panic!()
             };
-            let body = "日\r本\r語\r\r[201~tail";
+            let body = "日\r本\r語\r\r[201~tail\t👩‍💻";
             if bracketed {
                 assert_eq!(
                     bytes.as_slice(),
@@ -2675,6 +2725,37 @@ pub(crate) mod tests {
         a.write(b"\x7f");
         assert_eq!(a.tab().filter.as_ref().unwrap().query, "ab");
         assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn paste_never_submits_a_single_line_or_sends_after_a_target_change() {
+        let mut a = app();
+        let (tx, input) = std::sync::mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(tx, std::sync::mpsc::channel().1));
+        for end in ["\n", "\r", "\r\n", "\n\x03"] {
+            a.paste(&format!("test{end}"));
+            let Input::Write(bytes) = input.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(bytes.as_slice(), b"test");
+        }
+        let PasteResult::Confirm(pending) = a.paste("one\r\ntwo") else {
+            panic!()
+        };
+        a.tab_mut().id += 1;
+        pending.accept(&mut a);
+        assert!(input.try_recv().is_err());
+        let PasteResult::Confirm(pending) = a.paste("one\ntwo") else {
+            panic!()
+        };
+        a.tab_mut().term.feed(b"\x1b[?2004h");
+        pending.accept(&mut a);
+        assert!(input.try_recv().is_err());
+        a.paste("one\r\ntwo\n");
+        let Input::Write(bytes) = input.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(bytes.as_slice(), b"\x1b[200~one\rtwo\r\x1b[201~");
     }
 
     #[test]

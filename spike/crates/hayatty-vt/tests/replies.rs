@@ -205,19 +205,64 @@ fn colour_queries_are_answered_with_the_terminator_that_was_used() {
 }
 
 #[test]
+fn keyboard_modes_are_negotiated_per_screen_and_survive_split_reads() {
+    let mut t = term();
+    for b in b"\x1b[?u\x1b[c\x1b[>31u\x1b[?u" {
+        t.feed(&[*b]);
+    }
+    let replies = String::from_utf8(t.take_replies()).unwrap();
+    assert!(replies.starts_with("\x1b[?0u\x1b[?"));
+    assert!(replies.ends_with("c\x1b[?1u"));
+    assert!(t.disambiguate_keys());
+    assert_eq!(ask(&mut t, "\x1b[?1u\x1b[?0u"), "");
+    assert_eq!(ask(&mut t, "\x1b[?1049h\x1b[?u"), "\x1b[?0u");
+    assert_eq!(ask(&mut t, "\x1b[>1u\x1b[>u\x1b[?u"), "\x1b[?0u");
+    t.resize(72, 18);
+    assert_eq!(ask(&mut t, "\x1b[<u\x1b[?u"), "\x1b[?1u");
+    assert_eq!(ask(&mut t, "\x1b[=1;3u\x1b[?u"), "\x1b[?0u");
+    assert_eq!(ask(&mut t, "\x1b[?1049l\x1b[?u"), "\x1b[?1u");
+    assert_eq!(ask(&mut t, "\x1b[>0u\x1b[<2u\x1b[?u"), "\x1b[?0u");
+    assert_eq!(ask(&mut t, "\x1b[=1;2u\x1b[?u"), "\x1b[?1u");
+    t.feed(&b"\x1b[>1u".repeat(64));
+    assert_eq!(ask(&mut t, "\x1b[<15u\x1b[?u"), "\x1b[?1u");
+    assert_eq!(ask(&mut t, "\x1b[<65535u\x1b[?u"), "\x1b[?0u");
+    assert_eq!(
+        ask(
+            &mut t,
+            "\x1b[=1u\x1b[?1049h\x1b[=1u\x1bc\x1b[?u\x1b[?1049h\x1b[?u"
+        ),
+        "\x1b[?0u\x1b[?0u"
+    );
+}
+
+#[test]
+fn xterm_keyboard_options_can_be_queried_and_reset() {
+    let mut t = term();
+    for level in [1, 2, 0] {
+        let set = format!("\x1b[>4;{level}m");
+        assert_eq!(ask(&mut t, &format!("{set}\x1b[?4m")), set);
+        assert_eq!(t.modify_other_keys(), level);
+    }
+    assert_eq!(ask(&mut t, "\x1b[>4;2m\x1b[>4n\x1b[?4m"), "\x1b[>4;0m");
+    assert_eq!(ask(&mut t, "\x1b[?66h\x1b[?66$p"), "\x1b[?66;1$y");
+    assert!(t.modes().app_keypad);
+    t.feed(b"\x1b[20h\x1b[>4;2m\x1b>");
+    assert!(!t.modes().app_keypad);
+    assert!(t.newline_mode());
+    t.feed(b"\x1bc");
+    assert!(!t.newline_mode());
+    assert_eq!(t.modify_other_keys(), 0);
+    assert_eq!(*t.modes(), Modes::default());
+}
+
+#[test]
 fn some_queries_are_never_answered() {
     let mut t = term();
-    // Kitty のキーボードの問い合わせ。対応していない端末は、黙っている。
-    assert_eq!(ask(&mut t, "\x1b[?u"), "");
     // クリップボードの読み出しと、タイトルの報告。画面の外の情報を、入力として返さない。
     assert_eq!(ask(&mut t, "\x1b]52;c;?\x07"), "");
     assert_eq!(ask(&mut t, "\x1b]0;title\x07\x1b[21t\x1b[20t"), "");
     // 答えなかったことは、件数に残る。
     let u = t.unhandled();
-    assert_eq!(
-        u.count(SeqKey::csi(b'?', [0; 2], b'u'), Outcome::Ignored),
-        1
-    );
     assert_eq!(u.count(SeqKey::osc(52), Outcome::Ignored), 1);
     assert_eq!(u.count(SeqKey::csi(0, [0; 2], b't'), Outcome::Ignored), 2);
 }

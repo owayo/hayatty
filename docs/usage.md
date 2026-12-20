@@ -109,6 +109,14 @@ Windows uses PSReadLine with inline predictions. Older versions without predicti
 
 Workspace and tab shortcuts follow [cmux](https://cmux.com/docs/keyboard-shortcuts). Block actions follow [Warp](https://docs.warp.dev/terminal/blocks/block-actions/).
 
+## Send keys and paste text in terminal apps
+
+When Codex CLI shows “⇧← to answer”, press `Shift` + `←` to open the answer field and `Shift` + `→` to return to the prompt. Apps that enable extended keyboard input can distinguish `Shift` + `Enter` from `Enter`. By default, both send Enter.
+
+On a Japanese JIS keyboard on macOS, press `¥` for a backslash (`\`) and `Option` + `¥` for a yen sign.
+
+When the receiving app has bracketed paste turned off, a pasted newline can run a command. Hayatty removes the trailing newline from a single line and asks for confirmation before pasting multiple lines.
+
 ## Use the mouse in terminal apps
 
 When you enable mouse support in Vim or tmux, **マウス送信中** appears in the bottom right. Hayatty sends clicks, wheel events and drags as requested by the app. Hold `Shift` before dragging to select text in Hayatty or hold `Shift` and right-click a command to open its menu. Hayatty keeps pointer positions local while you browse scrollback or filter output.

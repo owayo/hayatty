@@ -1,0 +1,385 @@
+//! 端末に渡すキーだけをここで符号化する。IME の確定文字列は直接 App::write に渡す。
+use super::{App, KeyModifiers};
+use std::io::Write;
+
+#[derive(Clone, Copy, Debug)]
+pub enum TerminalKey {
+    Cursor(char),
+    Insert,
+    Delete,
+    PageUp,
+    PageDown,
+    Function(u8),
+    Enter,
+    Escape,
+    Backspace,
+    Tab,
+    Keypad(u8),
+    // Ctrl / Alt と組み合わせた、配列に従う文字。大文字・記号は Shift 適用後。
+    Character(char),
+}
+
+impl KeyModifiers {
+    fn parameter(self) -> u8 {
+        1 + self.shift as u8 + 2 * self.alt as u8 + 4 * self.ctrl as u8
+    }
+}
+
+// JIS と US のどちらでも、キーの位置ではなく刻印の文字で決める。
+fn control(ch: char) -> Option<u8> {
+    match ch {
+        'a'..='z' | '@'..='_' => Some(ch as u8 & 31),
+        ' ' | '2' | '`' => Some(0),
+        '3' => Some(27),
+        '4' | '¥' => Some(28),
+        '5' => Some(29),
+        '6' | '~' => Some(30),
+        '7' | '/' | '-' => Some(31),
+        '8' | '?' => Some(127),
+        _ => None,
+    }
+}
+
+// DECKPAM の SS3 終端と、Kitty のテンキー専用番号。
+fn keypad(key: u8) -> (u8, u16) {
+    match key {
+        b'0'..=b'9' => (b'p' + (key - b'0'), 57399 + u16::from(key - b'0')),
+        b'.' => (b'n', 57409),
+        b'/' => (b'o', 57410),
+        b'*' => (b'j', 57411),
+        b'-' => (b'm', 57412),
+        b'+' => (b'k', 57413),
+        b'\r' => (b'M', 57414),
+        b'=' => (b'X', 57415),
+        b',' => (b'l', 57416),
+        _ => unreachable!("unknown keypad key"),
+    }
+}
+
+impl App {
+    // 数値を含む最長のキーも PTY キューに直接収まる。途中で別の打鍵を挟まない。
+    fn write_key_sequence(&mut self, args: std::fmt::Arguments<'_>) {
+        let mut bytes = [0; 15];
+        let mut dst = &mut bytes[..];
+        dst.write_fmt(args).expect("terminal key fits inline");
+        let remaining = dst.len();
+        self.write(&bytes[..bytes.len() - remaining]);
+    }
+
+    pub fn send_key(&mut self, key: TerminalKey, mods: KeyModifiers) {
+        use TerminalKey::*;
+        let term = &self.tab().term;
+        let modes = *term.modes();
+        let kitty = term.disambiguate_keys();
+        let modifier = mods.parameter();
+        let modified = modifier != 1;
+        let extended = |a: &mut App, code: u32| {
+            if modified {
+                a.write_key_sequence(format_args!("\x1b[{code};{modifier}u"));
+            } else {
+                a.write_key_sequence(format_args!("\x1b[{code}u"));
+            }
+        };
+        let tilde = |a: &mut App, code: u8| {
+            if modified {
+                a.write_key_sequence(format_args!("\x1b[{code};{modifier}~"));
+            } else {
+                a.write_key_sequence(format_args!("\x1b[{code}~"));
+            }
+        };
+        match key {
+            Cursor(_) | Function(1..=4) => {
+                let (end, ss3) = match key {
+                    Cursor(code) => (code as u8, modes.app_cursor_keys && !kitty),
+                    Function(3) if kitty => return tilde(self, 13),
+                    Function(n) => (b'P' + (n - 1), !kitty),
+                    _ => unreachable!(),
+                };
+                if modified {
+                    self.write([27, b'[', b'1', b';', b'0' + modifier, end]);
+                } else {
+                    self.write([27, if ss3 { b'O' } else { b'[' }, end]);
+                }
+            }
+            Function(n @ 5..=12) => {
+                tilde(self, [15, 17, 18, 19, 20, 21, 23, 24][usize::from(n - 5)])
+            }
+            // xterm-256color の kf13..kf24 は Shift + F1..F12 と同じ。
+            Function(n @ 13..=24) if !kitty => {
+                self.send_key(
+                    Function(n - 12),
+                    KeyModifiers {
+                        shift: true,
+                        ..mods
+                    },
+                );
+            }
+            Function(n) => extended(self, 57363 + u32::from(n)),
+            Insert => tilde(self, 2),
+            Delete => tilde(self, 3),
+            PageUp => tilde(self, 5),
+            PageDown => tilde(self, 6),
+            Keypad(k) if kitty => extended(self, u32::from(keypad(k).1)),
+            Keypad(k) if modes.app_keypad => {
+                let end = keypad(k).0;
+                if modified {
+                    self.write([27, b'O', b'0' + modifier, end]);
+                } else {
+                    self.write([27, b'O', end]);
+                }
+            }
+            Keypad(b'\r') => self.send_key(Enter, mods),
+            Keypad(k) => self.send_key(Character(char::from(k)), mods),
+            Enter | Escape | Backspace | Tab | Character(_) => {
+                let ch = match key {
+                    Enter => '\r',
+                    Escape => '\x1b',
+                    Backspace => '\x7f',
+                    Tab => '\t',
+                    Character(ch) => ch,
+                    _ => unreachable!(),
+                };
+                if kitty && (modified || matches!(key, Escape)) {
+                    return extended(self, ch.to_ascii_lowercase() as u32);
+                }
+                // レベル 1 は Ctrl+C、Shift+Tab、Alt+文字などの従来の操作を残す。
+                let modify = match term.modify_other_keys() {
+                    1 => match key {
+                        Enter => mods.shift || mods.ctrl,
+                        Tab | Escape => mods.ctrl,
+                        Character(_) => mods.ctrl && (mods.shift || control(ch).is_none()),
+                        _ => false,
+                    },
+                    2 => modified,
+                    _ => false,
+                };
+                if modify {
+                    let code = ch as u32;
+                    return self.write_key_sequence(format_args!("\x1b[27;{modifier};{code}~"));
+                }
+                if matches!(key, Tab) && mods.shift {
+                    return self.write(if mods.alt {
+                        &b"\x1b\x1b[Z"[..]
+                    } else {
+                        b"\x1b[Z"
+                    });
+                }
+                if matches!(key, Enter) && term.newline_mode() {
+                    return self.write(if mods.alt { &b"\x1b\r\n"[..] } else { b"\r\n" });
+                }
+                let ch = if mods.ctrl {
+                    if matches!(key, Backspace) {
+                        '\x08'
+                    } else {
+                        control(ch).map_or(ch, char::from)
+                    }
+                } else {
+                    ch
+                };
+                let mut bytes = [27; 5];
+                let start = usize::from(mods.alt);
+                let len = ch.encode_utf8(&mut bytes[start..]).len();
+                self.write(&bytes[..start + len]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Input, PtyBytes, Shell, tests::app};
+    use super::{KeyModifiers, TerminalKey::*};
+    use std::sync::mpsc;
+
+    const PLAIN: KeyModifiers = KeyModifiers {
+        shift: false,
+        alt: false,
+        ctrl: false,
+    };
+    const SHIFT: KeyModifiers = KeyModifiers {
+        shift: true,
+        ..PLAIN
+    };
+    const ALT: KeyModifiers = KeyModifiers { alt: true, ..PLAIN };
+    const CTRL: KeyModifiers = KeyModifiers {
+        ctrl: true,
+        ..PLAIN
+    };
+
+    fn check(mode: &[u8], cases: &[(super::TerminalKey, KeyModifiers, &str)]) {
+        let mut a = app();
+        let (tx, input) = mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(tx, mpsc::channel().1));
+        a.tab_mut().term.feed(mode);
+        for &(key, mods, expected) in cases {
+            a.send_key(key, mods);
+            let Input::Write(bytes) = input.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(
+                bytes.as_slice(),
+                expected.as_bytes(),
+                "{key:?} {expected:?}"
+            );
+            assert!(matches!(bytes, PtyBytes::Inline { .. }));
+            assert!(input.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn xterm_function_and_editing_keys_preserve_modifiers() {
+        // xterm-256color の kf1..kf12 と kIC / kDC / kPRV / kNXT。
+        let codes = [
+            "\x1bOP", "\x1bOQ", "\x1bOR", "\x1bOS", "\x1b[15~", "\x1b[17~", "\x1b[18~", "\x1b[19~",
+            "\x1b[20~", "\x1b[21~", "\x1b[23~", "\x1b[24~",
+        ];
+        for (i, code) in codes.into_iter().enumerate() {
+            check(b"", &[(Function(i as u8 + 1), PLAIN, code)]);
+        }
+        check(
+            b"\x1b[?1h",
+            &[
+                (Function(1), SHIFT, "\x1b[1;2P"),
+                (Function(3), CTRL, "\x1b[1;5R"),
+                (Function(4), ALT, "\x1b[1;3S"),
+                (
+                    Function(5),
+                    KeyModifiers {
+                        shift: true,
+                        ..CTRL
+                    },
+                    "\x1b[15;6~",
+                ),
+                (Function(12), SHIFT, "\x1b[24;2~"),
+                (Insert, SHIFT, "\x1b[2;2~"),
+                (Delete, CTRL, "\x1b[3;5~"),
+                (PageUp, ALT, "\x1b[5;3~"),
+                (PageDown, KeyModifiers { ctrl: true, ..ALT }, "\x1b[6;7~"),
+                (Enter, ALT, "\x1b\r"),
+                (Backspace, ALT, "\x1b\x7f"),
+                (Backspace, CTRL, "\x08"),
+                (Tab, SHIFT, "\x1b[Z"),
+                (Character('b'), ALT, "\x1bb"),
+            ],
+        );
+    }
+
+    #[test]
+    fn upper_function_keys_use_terminfo_until_kitty_is_enabled() {
+        let codes = [
+            "\x1b[1;2P",
+            "\x1b[1;2Q",
+            "\x1b[1;2R",
+            "\x1b[1;2S",
+            "\x1b[15;2~",
+            "\x1b[17;2~",
+            "\x1b[18;2~",
+            "\x1b[19;2~",
+            "\x1b[20;2~",
+            "\x1b[21;2~",
+            "\x1b[23;2~",
+            "\x1b[24;2~",
+        ];
+        for (i, code) in codes.into_iter().enumerate() {
+            let n = i as u8;
+            check(
+                b"",
+                &[
+                    (Function(n + 13), PLAIN, code),
+                    (Function(n + 1), SHIFT, code),
+                ],
+            );
+        }
+        check(
+            b"\x1b[>1u",
+            &[
+                (Function(13), PLAIN, "\x1b[57376u"),
+                (Function(24), CTRL, "\x1b[57387;5u"),
+            ],
+        );
+    }
+
+    #[test]
+    fn legacy_controls_follow_the_character_on_jis_and_us_layouts() {
+        for (i, ch) in ('a'..='z').enumerate() {
+            assert_eq!(super::control(ch), Some(i as u8 + 1));
+            assert_eq!(super::control(ch.to_ascii_uppercase()), Some(i as u8 + 1));
+        }
+        check(
+            b"",
+            &[
+                (Character(' '), CTRL, "\0"),
+                (Character('@'), CTRL, "\0"),
+                (Character('['), CTRL, "\x1b"),
+                (Character('\\'), CTRL, "\x1c"),
+                (Character('¥'), CTRL, "\x1c"),
+                (Character(']'), CTRL, "\x1d"),
+                (Character('^'), CTRL, "\x1e"),
+                (Character('~'), CTRL, "\x1e"),
+                (Character('_'), CTRL, "\x1f"),
+                (Character('/'), CTRL, "\x1f"),
+                (Character(':'), CTRL, ":"),
+            ],
+        );
+    }
+
+    #[test]
+    fn keyboard_negotiation_distinguishes_newline_submit_and_interrupt() {
+        check(
+            b"\x1b[>1u",
+            &[
+                (Enter, PLAIN, "\r"),
+                (Tab, PLAIN, "\t"),
+                (Backspace, PLAIN, "\x7f"),
+                (Enter, SHIFT, "\x1b[13;2u"),
+                (Tab, SHIFT, "\x1b[9;2u"),
+                (Escape, PLAIN, "\x1b[27u"),
+                (Character('c'), CTRL, "\x1b[99;5u"),
+                (Character('j'), CTRL, "\x1b[106;5u"),
+                (Character('i'), CTRL, "\x1b[105;5u"),
+                (Character('b'), ALT, "\x1b[98;3u"),
+                (Character(' '), CTRL, "\x1b[32;5u"),
+                (Cursor('D'), SHIFT, "\x1b[1;2D"),
+                (Function(3), PLAIN, "\x1b[13~"),
+                (Keypad(b'\r'), PLAIN, "\x1b[57414u"),
+            ],
+        );
+        check(
+            b"\x1b[>4;1m",
+            &[
+                (Enter, SHIFT, "\x1b[27;2;13~"),
+                (Enter, CTRL, "\x1b[27;5;13~"),
+                (Tab, SHIFT, "\x1b[Z"),
+                (Character('c'), CTRL, "\x03"),
+                (Character('b'), ALT, "\x1bb"),
+                (Character(' '), CTRL, "\0"),
+                (Character(':'), CTRL, "\x1b[27;5;58~"),
+            ],
+        );
+        check(
+            b"\x1b[>4;2m",
+            &[
+                (Enter, SHIFT, "\x1b[27;2;13~"),
+                (Tab, SHIFT, "\x1b[27;2;9~"),
+                (Character('c'), CTRL, "\x1b[27;5;99~"),
+            ],
+        );
+        check(
+            b"\x1b[>1u\x1b[<u",
+            &[
+                (Enter, PLAIN, "\r"),
+                (Escape, PLAIN, "\x1b"),
+                (Character('c'), CTRL, "\x03"),
+            ],
+        );
+        check(
+            b"\x1b=\x1b[20h",
+            &[
+                (Enter, PLAIN, "\r\n"),
+                (Keypad(b'5'), PLAIN, "\x1bOu"),
+                (Keypad(b'\r'), PLAIN, "\x1bOM"),
+                (Keypad(b'+'), PLAIN, "\x1bOk"),
+            ],
+        );
+    }
+}

@@ -36,6 +36,44 @@ use std::{
     sync::Arc,
 };
 
+// キーコードが配列に依存しない特殊キーだけをここで変換する。
+fn special_key(code: u16) -> Option<TerminalKey> {
+    use TerminalKey::*;
+    Some(match code {
+        36 => Enter,
+        48 => Tab,
+        51 => Backspace,
+        53 => Escape,
+        114 => Insert,
+        115 => Cursor('H'),
+        116 => PageUp,
+        117 => Delete,
+        119 => Cursor('F'),
+        121 => PageDown,
+        123 => Cursor('D'),
+        124 => Cursor('C'),
+        125 => Cursor('B'),
+        126 => Cursor('A'),
+        65 => Keypad(b'.'),
+        67 => Keypad(b'*'),
+        69 => Keypad(b'+'),
+        75 => Keypad(b'/'),
+        76 => Keypad(b'\r'),
+        78 => Keypad(b'-'),
+        81 => Keypad(b'='),
+        82..=89 => Keypad(b'0' + (code - 82) as u8),
+        91..=92 => Keypad(b'8' + (code - 91) as u8),
+        95 => Keypad(b','),
+        _ => {
+            const F_KEYS: [u16; 20] = [
+                122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79,
+                80, 90,
+            ];
+            Function(1 + F_KEYS.iter().position(|k| *k == code)? as u8)
+        }
+    })
+}
+
 fn mouse_modifiers(event: &NSEvent) -> MouseModifiers {
     let flags = event.modifierFlags();
     MouseModifiers {
@@ -895,6 +933,9 @@ impl View {
         let mut a = self.ivars().borrow_mut();
         let mut action = Action::None;
         let option = m.contains(Mods::Option);
+        if !cmd && !a.marked.is_empty() {
+            return false;
+        }
         if event.keyCode() == 53 && a.marked.is_empty() && a.escape() {
         } else if a.overlay_active(matches!(event.keyCode(), 36 | 49 | 76), event.isARepeat()) {
             if a.grid_picker.is_some() {
@@ -1056,8 +1097,20 @@ impl View {
                 "v" => {
                     if let Some(s) = NSPasteboard::generalPasteboard()
                         .stringForType(unsafe { NSPasteboardTypeString })
+                        && let PasteResult::Confirm(pending) = a.paste(&s.to_string())
                     {
-                        a.paste(&s.to_string());
+                        drop(a);
+                        let alert = NSAlert::new(self.mtm());
+                        alert.setMessageText(&NSString::from_str(PendingPaste::WARNING));
+                        let cancel = alert.addButtonWithTitle(ns_string!("キャンセル"));
+                        alert.addButtonWithTitle(ns_string!("貼り付け"));
+                        cancel.setKeyEquivalent(ns_string!("\r"));
+                        alert.window().setInitialFirstResponder(Some(&cancel));
+                        if alert.runModal() == objc2_app_kit::NSAlertSecondButtonReturn {
+                            pending.accept(&mut self.ivars().borrow_mut());
+                        }
+                        self.setNeedsDisplay(true);
+                        return true;
                     }
                 }
                 "[" | "]" | "{" | "}" if ctrl => a.cycle_space(matches!(key.as_str(), "[" | "{")),
@@ -1070,8 +1123,6 @@ impl View {
                     }
                 }
             }
-        } else if !a.marked.is_empty() {
-            return false;
         } else if a.filtering() && matches!(event.keyCode(), 115 | 116 | 119 | 121 | 123..=126) {
             a.navigate(match event.keyCode() {
                 115 => 'H',
@@ -1092,7 +1143,11 @@ impl View {
         {
             let page = a.size().1 as i32;
             a.scroll(false, if event.keyCode() == 116 { page } else { -page });
-        } else if ctrl && let Some(i) = key.parse::<usize>().ok().filter(|i| (1..=9).contains(i)) {
+        } else if ctrl
+            && !shift
+            && !option
+            && let Some(i) = key.parse::<usize>().ok().filter(|i| (1..=9).contains(i))
+        {
             a.select_tab(i - 1);
         } else {
             let mods = KeyModifiers {
@@ -1100,27 +1155,56 @@ impl View {
                 alt: option,
                 ctrl,
             };
-            match event.keyCode() {
-                36 | 76 => a.write(b"\r"),
-                51 => a.write(b"\x7f"),
-                53 => a.write(b"\x1b"),
-                48 if shift => a.write(b"\x1b[Z"),
-                48 => a.write(b"\t"),
-                123 => a.arrow('D', mods),
-                124 => a.arrow('C', mods),
-                125 => a.arrow('B', mods),
-                126 => a.arrow('A', mods),
-                115 => a.arrow('H', mods),
-                119 => a.arrow('F', mods),
-                117 => a.write(b"\x1b[3~"),
-                116 => a.write(b"\x1b[5~"),
-                121 => a.write(b"\x1b[6~"),
-                _ if ctrl => {
-                    if let Some(text) = event.characters() {
-                        a.write(text.to_string());
+            let code = event.keyCode();
+            if let Some(special) = special_key(code) {
+                if matches!(special, TerminalKey::Keypad(k) if k != b'\r')
+                    && !a.tab().term.modes().app_keypad
+                    && !a.tab().term.disambiguate_keys()
+                    && !ctrl
+                    && !option
+                {
+                    // 小数点などは現在の入力ソースの文字を使う。
+                    return false;
+                }
+                a.send_key(special, mods);
+            } else if code == 93 && !shift && !ctrl {
+                // JIS の円記号キー。確定文字列や貼り付けの円記号は置換しない。
+                a.write(if option { "¥" } else { "\\" });
+            } else if (ctrl || option) && !matches!(code, 102 | 104) {
+                let kitty = a.tab().term.disambiguate_keys();
+                if option && !ctrl {
+                    // デッドキーと通常モードの Option による記号入力は AppKit に任せる。
+                    let text = event
+                        .characters()
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    if text.is_empty() || (!kitty && !text.is_ascii()) {
+                        return false;
                     }
                 }
-                _ => return false,
+                let base = if kitty && shift {
+                    event
+                        .charactersByApplyingModifiers(Mods::empty())
+                        .map(|s| s.to_string())
+                } else {
+                    None
+                };
+                let mut chars = base.as_deref().unwrap_or(&key).chars();
+                let Some(mut ch) = chars.next() else {
+                    return false;
+                };
+                if chars.next().is_some() || !(ch.is_ascii() || ch == '¥') {
+                    return false;
+                }
+                if ch == '¥' {
+                    ch = '\\';
+                }
+                if shift && !kitty {
+                    ch = ch.to_ascii_uppercase();
+                }
+                a.send_key(TerminalKey::Character(ch), mods);
+            } else {
+                return false;
             }
         }
         drop(a);
@@ -1248,6 +1332,26 @@ pub fn run(launch: Launch) -> ExitCode {
 mod tests {
     use super::*;
     use objc2_core_graphics::{CGBitmapContextCreate, CGBitmapContextGetData, CGColorSpace};
+
+    #[test]
+    fn mac_key_codes_cover_functions_keypad_and_editing_but_leave_ime_keys_alone() {
+        for (i, code) in [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                matches!(special_key(code), Some(TerminalKey::Function(n)) if n == i as u8 + 1)
+            );
+        }
+        assert!(matches!(special_key(123), Some(TerminalKey::Cursor('D'))));
+        assert!(matches!(special_key(114), Some(TerminalKey::Insert)));
+        assert!(matches!(special_key(117), Some(TerminalKey::Delete)));
+        assert!(matches!(special_key(36), Some(TerminalKey::Enter)));
+        assert!(matches!(special_key(76), Some(TerminalKey::Keypad(b'\r'))));
+        for code in [0, 93, 102, 104] {
+            assert!(special_key(code).is_none());
+        }
+    }
 
     // Render both paths to the same flipped, synthetic surface. Exercise a capital
     // with a distinct top and a descender to catch mirrored or shifted glyphs.
