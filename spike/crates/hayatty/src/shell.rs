@@ -345,6 +345,9 @@ impl Sink {
 pub struct Shell {
     input: Sender<Input>,
     motion: Cell<Option<Motion>>,
+    #[cfg(windows)]
+    ready: Option<Arc<InputEvent>>,
+    #[cfg(target_os = "macos")]
     ready: Option<InputEvent>,
     pub output: Receiver<Output>,
 }
@@ -433,24 +436,29 @@ impl Drop for Shell {
 }
 
 #[cfg(windows)]
-#[derive(Clone)]
-struct InputEvent(Arc<hayatty_pty::OwnedHandle>);
+struct InputEvent {
+    handle: hayatty_pty::OwnedHandle,
+    child_pid: std::sync::atomic::AtomicU32,
+}
 
 #[cfg(windows)]
 impl InputEvent {
-    fn new() -> io::Result<Self> {
+    fn new() -> io::Result<Arc<Self>> {
         use std::ptr::null;
         use windows_sys::Win32::System::Threading::CreateEventW;
         // SAFETY: 名前なしで継承しない自動リセットイベント。所有権を一度だけ移す。
         let event =
             unsafe { hayatty_pty::OwnedHandle::from_raw(CreateEventW(null(), 0, 0, null())) };
-        Ok(Self(Arc::new(event.ok_or_else(io::Error::last_os_error)?)))
+        Ok(Arc::new(Self {
+            handle: event.ok_or_else(io::Error::last_os_error)?,
+            child_pid: Default::default(),
+        }))
     }
 
     fn signal(&self) -> io::Result<()> {
         use windows_sys::Win32::System::Threading::SetEvent;
         // SAFETY: 呼び出し中は Arc がイベントを保持する。
-        if unsafe { SetEvent(self.0.as_raw()) } == 0 {
+        if unsafe { SetEvent(self.handle.as_raw()) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -462,7 +470,7 @@ impl InputEvent {
             System::Threading::{INFINITE, WaitForMultipleObjects},
         };
         // 同時に通知されたら、終了した子プロセスに入力を書き込まないよう終了を優先する。
-        let handles = [child.as_raw(), self.0.as_raw()];
+        let handles = [child.as_raw(), self.handle.as_raw()];
         // SAFETY: 子プロセスとイベントを借用し、どちらも待ち終わるまで閉じない。
         match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) } {
             WAIT_OBJECT_0 => Ok(false),
@@ -483,6 +491,9 @@ impl hayatty_pty::OutputSink for Sink {
 
 #[cfg(all(windows, test))]
 mod conpty_tests;
+
+#[cfg(windows)]
+pub mod paste_mode;
 
 #[cfg(windows)]
 fn write_conpty_input(session: &hayatty_pty::Session, bytes: &PtyBytes) -> io::Result<()> {
@@ -512,7 +523,7 @@ fn run_conpty(
     rows: u16,
     commands: Receiver<Input>,
     sink: Sink,
-    ready: InputEvent,
+    ready: Arc<InputEvent>,
 ) -> io::Result<()> {
     use hayatty_pty::{Backend, EnvPlan, Session, SessionOptions, command_line};
     use std::time::Duration;
@@ -539,6 +550,9 @@ fn run_conpty(
     options.cols = cols;
     options.rows = rows;
     let session = Session::start_with_sink(&options, Some(Box::new(sink.clone())))?;
+    ready
+        .child_pid
+        .store(session.child().pid(), std::sync::atomic::Ordering::Relaxed);
     while ready.wait_for_input(session.child().handle())? {
         // 自動リセットイベントでは複数の送信が一つの通知にまとまる。
         let mut deferred = None;
@@ -673,7 +687,7 @@ mod tests {
             ready: Some(ready.clone()),
         };
         // SAFETY: ready がハンドルを所有している。テストでは通知を待たずに判定する。
-        let poll = || unsafe { WaitForSingleObject(ready.0.as_raw(), 0) };
+        let poll = || unsafe { WaitForSingleObject(ready.handle.as_raw(), 0) };
         assert_eq!(poll(), WAIT_TIMEOUT);
         shell.send(Input::Resize(80, 25)).unwrap();
         shell.send(Input::Write(PtyBytes::copy(b"x"))).unwrap();
@@ -688,8 +702,8 @@ mod tests {
         let exited = InputEvent::new().unwrap();
         exited.signal().unwrap();
         ready.signal().unwrap();
-        assert!(!ready.wait_for_input(&exited.0).unwrap());
-        assert!(ready.wait_for_input(&exited.0).unwrap());
+        assert!(!ready.wait_for_input(&exited.handle).unwrap());
+        assert!(ready.wait_for_input(&exited.handle).unwrap());
     }
 
     #[test]

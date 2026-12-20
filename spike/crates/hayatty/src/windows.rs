@@ -884,7 +884,7 @@ fn clipboard(hwnd: HWND, copy: bool, part: Option<Part>) {
         if OpenClipboard(hwnd) == 0 {
             return;
         }
-        let mut result = None;
+        let mut text = None;
         {
             let mem = GetClipboardData(UNICODE_TEXT);
             if !mem.is_null() {
@@ -892,14 +892,14 @@ fn clipboard(hwnd: HWND, copy: bool, part: Option<Part>) {
                 if !p.is_null() {
                     let buf = std::slice::from_raw_parts(p, GlobalSize(mem) / 2);
                     let end = buf.iter().position(|v| *v == 0).unwrap_or(buf.len());
-                    let text = String::from_utf16_lossy(&buf[..end]);
+                    text = Some(String::from_utf16_lossy(&buf[..end]));
                     GlobalUnlock(mem);
-                    result = with_app(|a| a.paste(&text));
                 }
             }
         }
         CloseClipboard();
-        // クリップボードとアプリの借用を解放してからダイアログを開く。
+        // 入力モードの確認中も、他のアプリがクリップボードを使えるようにする。
+        let result = text.and_then(|text| with_app(|a| a.paste(&text)));
         if let Some(PasteResult::Confirm(pending)) = result
             && MessageBoxW(
                 hwnd,

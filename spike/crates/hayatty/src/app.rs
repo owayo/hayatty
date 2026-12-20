@@ -128,6 +128,15 @@ pub struct Tab {
 }
 
 impl Tab {
+    fn can_bracket_paste(&self, _has_newline: bool) -> bool {
+        #[cfg(windows)]
+        if _has_newline {
+            return self.term.modes().bracketed_paste
+                && self.shell.as_ref().is_some_and(Shell::vt_input_enabled);
+        }
+        self.term.modes().bracketed_paste
+    }
+
     pub fn display_name(&self) -> Cow<'_, str> {
         match self.custom_name.as_deref() {
             Some(name) => name.into(),
@@ -538,6 +547,7 @@ pub enum PasteResult {
 pub struct PendingPaste {
     workspace: usize,
     tab: usize,
+    bracketed_requested: bool,
     bytes: Vec<u8>,
 }
 
@@ -548,7 +558,7 @@ impl PendingPaste {
         // 確認中も Apple イベントや端末の出力が届く。別のタブや入力欄には送らない。
         if app.workspace().id == self.workspace
             && app.tab().id == self.tab
-            && !app.tab().term.modes().bracketed_paste
+            && app.tab().term.modes().bracketed_paste == self.bracketed_requested
             && !app.filtering()
             && !app.settings
             && app.editor.is_none()
@@ -557,6 +567,7 @@ impl PendingPaste {
             && app.menu.is_none()
             && app.grid_picker.is_none()
             && app.mcp_panel.is_none()
+            && !app.tab().can_bracket_paste(true)
         {
             app.write_terminal(PtyBytes::Owned(self.bytes));
         }
@@ -1288,7 +1299,7 @@ impl App {
             filter.extend_query(text, tab.term.cols());
             return PasteResult::Done;
         }
-        let bracketed = self.tab().term.modes().bracketed_paste;
+        let bracketed = tab.can_bracket_paste(text.contains(['\r', '\n']));
         let mut bytes = Vec::with_capacity(text.len() + if bracketed { 12 } else { 0 });
         if bracketed {
             bytes.extend_from_slice(b"\x1b[200~");
@@ -1315,6 +1326,7 @@ impl App {
                 return PasteResult::Confirm(PendingPaste {
                     workspace: self.workspace().id,
                     tab: self.tab().id,
+                    bracketed_requested: self.tab().term.modes().bracketed_paste,
                     bytes,
                 });
             }

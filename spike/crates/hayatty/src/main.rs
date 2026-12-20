@@ -95,6 +95,10 @@ fn main() -> ExitCode {
     match args.as_slice() {
         [] => return platform::run(shell::Launch::shell()),
         [flag] if flag == "--mcp" => return mcp::run(),
+        #[cfg(windows)]
+        [flag, pid] if flag == "--check-vt-input" => {
+            return shell::paste_mode::check(pid);
+        }
         [flag, path] if flag == "--directory" => match shell::Launch::directory(path.into()) {
             Ok(launch) => return platform::run(launch),
             Err(err) => {

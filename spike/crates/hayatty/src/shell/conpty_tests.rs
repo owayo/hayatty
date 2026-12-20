@@ -1,6 +1,6 @@
 //! テスト実行ファイル自身をコンソールの子にして、ConPTY が渡した入力を調べる。
 use super::*;
-use crate::app::{App, KeyModifiers, TerminalKey, tests::app};
+use crate::app::{App, KeyModifiers, PasteResult, TerminalKey, tests::app};
 use hayatty_pty::{
     Backend, EnvPlan, ReaderEvent, Session, SessionOptions, command_line,
     console::{Std, std_handle},
@@ -79,7 +79,13 @@ fn send(test: &str, mode: u32, input: impl FnOnce(&mut App)) {
     }
     let (tx, rx) = mpsc::channel();
     let mut a = app();
-    a.spaces[0].tabs[1].shell = Some(Shell::mock(tx, mpsc::channel().1));
+    let mut shell = Shell::mock(tx, mpsc::channel().1);
+    let ready = InputEvent::new().unwrap();
+    ready
+        .child_pid
+        .store(session.child().pid(), std::sync::atomic::Ordering::Relaxed);
+    shell.ready = Some(ready);
+    a.spaces[0].tabs[1].shell = Some(shell);
     input(&mut a);
     for event in rx.try_iter() {
         let Input::Write(bytes) = event else { panic!() };
@@ -144,6 +150,53 @@ fn extended_keys_reach_the_console() {
                 a.spaces[0].tabs[1].term.feed(b"\x1b[>4;2m");
                 a.send_key(TerminalKey::Enter, shift);
                 a.send_key(TerminalKey::Character('i'), ctrl);
+            },
+        );
+    }
+}
+
+#[test]
+fn paste_checks_the_receiving_console() {
+    if let Ok(mode) = std::env::var(CHILD_MODE) {
+        let mode = mode.parse().unwrap();
+        let bytes = receive(mode);
+        if mode == 0 {
+            assert_eq!(bytes, b"CA\rB");
+        } else {
+            assert_eq!(bytes, b"\x1b[200~C\r\x1b[201~\x1b[200~A\rB\x1b[201~");
+        }
+        return;
+    }
+    for mode in [0, ENABLE_VIRTUAL_TERMINAL_INPUT] {
+        send(
+            "shell::conpty_tests::paste_checks_the_receiving_console",
+            mode,
+            |a| {
+                a.spaces[0].tabs[1].term.feed(b"\x1b[?2004h");
+                assert!(matches!(a.paste("C\r\n"), PasteResult::Done));
+                if mode == 0 {
+                    // 確認を取り消した操作は、子に何も送らない。
+                    assert!(matches!(a.paste("D\nE"), PasteResult::Confirm(_)));
+                    let PasteResult::Confirm(pending) = a.paste("A\r\nB") else {
+                        panic!()
+                    };
+                    pending.accept(a);
+                } else {
+                    // 起動直後などで PID が不明なら、確認を出す。確認中に VT 入力が
+                    // 有効だと分かった場合も、保護なしのデータを送らない。
+                    let ready = a.tab().shell.as_ref().unwrap().ready.clone().unwrap();
+                    let pid = ready
+                        .child_pid
+                        .swap(0, std::sync::atomic::Ordering::Relaxed);
+                    let PasteResult::Confirm(pending) = a.paste("F\nG") else {
+                        panic!()
+                    };
+                    ready
+                        .child_pid
+                        .store(pid, std::sync::atomic::Ordering::Relaxed);
+                    pending.accept(a);
+                    assert!(matches!(a.paste("A\r\nB"), PasteResult::Done));
+                }
             },
         );
     }

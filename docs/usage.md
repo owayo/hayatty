@@ -115,7 +115,7 @@ When Codex CLI shows “⇧← to answer”, press `Shift` + `←` to open the a
 
 On a Japanese JIS keyboard on macOS, press `¥` for a backslash (`\`) and `Option` + `¥` for a yen sign.
 
-When the receiving app has bracketed paste turned off, a pasted newline can run a command. Hayatty removes the trailing newline from a single line and asks for confirmation before pasting multiple lines.
+When the receiving app has bracketed paste turned off, a pasted newline can run a command. Hayatty removes the trailing newline from a single line and asks for confirmation before pasting multiple lines. On Windows, Hayatty takes the same precautions when VT input is off or its status is unknown.
 
 ## Use the mouse in terminal apps
 
