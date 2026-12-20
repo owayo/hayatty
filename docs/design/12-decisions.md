@@ -737,6 +737,8 @@ Shift、Alt（macOS では Option）、Ctrl のいずれかを押していると
 
 Kitty のフラグは通常画面と代替画面で別々に 16 段まで保持し、問い合わせには現在の画面の実効値を返す。端末のリセット（RIS）で両画面と modifyOtherKeys の指定を消す。記録ツールでは既存のファイル形式を保ち、キーボード設定の応答を `Other` に分類してバイト列をそのまま記録する。
 
+Windows では、子が VT 入力を無効にすると、OS 標準の ConPTY が Kitty の `CSI … u` と modifyOtherKeys の `CSI 27 ; … ~` を読み捨てる。そこで、この 2 種類だけは送信直前に先頭の ESC を [win32-input-mode の文字イベント](https://github.com/microsoft/terminal/blob/main/src/terminal/parser/InputStateMachineEngine.cpp) に置き換える。子は VT 入力の設定にかかわらず、元の ESC と後続の文字を受け取れる。Enter や修飾付き矢印は従来どおり ConPTY に解釈させる。
+
 ## ADR-61 改行でコマンドが実行され得る貼り付けは送信前に確認する
 
 貼り付けの本文からタブと改行を除く制御文字を取り除く。ブラケットペーストが有効なら改行を保ち、開始と終了の印を含めて一度に送る。無効なら 1 行の末尾の改行を取り除く。複数行の場合はキャンセルを既定にして確認する。確認中に別のタブや入力欄へ移った場合や、ブラケットペーストが有効になった場合は送信しない。
