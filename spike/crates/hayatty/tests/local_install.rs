@@ -67,6 +67,7 @@ fn installs_updates_and_removes_only_the_managed_binary() {
         }
         let output = command.output().unwrap();
         assert_eq!(output.status.success(), success, "{action}: {output:?}");
+        output
     };
 
     // A same-named executable without a receipt is not ours to replace.
@@ -83,6 +84,36 @@ fn installs_updates_and_removes_only_the_managed_binary() {
         #[cfg(target_os = "macos")]
         assert!(app.join("Contents/Resources/app.icns").is_file());
         run("verify", true);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::{os::unix::fs::MetadataExt, process::Stdio};
+
+        // Hold the installed executable open without launching a GUI or a shell.
+        let mut child = Command::new(&bin)
+            .arg("--mcp")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let identity = || {
+            [app.as_path(), &bin, &root.join(".hayatty.sha256")]
+                .map(|path| fs::metadata(path).unwrap().ino())
+        };
+        let original = identity();
+        for action in ["install", "uninstall"] {
+            let output = run(action, false);
+            let reason = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                reason.contains("終了") && reason.contains("再実行"),
+                "{reason}"
+            );
+            assert!(child.try_wait().unwrap().is_none());
+            assert_eq!(identity(), original);
+        }
+        run("verify", true);
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        run("install", true);
     }
     let saved = root.join("saved");
     fs::rename(&bin, &saved).unwrap();

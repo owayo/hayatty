@@ -50,6 +50,8 @@ Hayattyの名前は、**疾風（はやて）** と端末を表す **tty** に�
 
 `<version>` は先頭の `v` を除いたリリース番号です。ポータブル版の ZIP（Windows）と tar.gz（macOS）も配布しています。各ファイルの SHA-256 は `SHA256SUMS-<version>.txt` で確認できます。
 
+Mac で更新するときは、作業を保存して Hayatty を終了してからアプリを入れ替えてください。
+
 ### macOS のアクセス権
 
 「システム設定」→[「プライバシーとセキュリティ」](https://support.apple.com/ja-jp/guide/mac-help/mchl211c911f/mac)で、作業に必要な権限だけを許可してください。

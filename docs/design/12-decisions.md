@@ -348,7 +348,9 @@ Windows の和文は BIZ UDゴシックを優先し、未導入時は游ゴシ�
 
 自作のコードには [MIT ライセンス](../../LICENSE) を適用する。CI の対象は Windows x64 と macOS（Apple silicon のみ）とする。Intel Mac 向けのビルドは作らない。配布は端末アプリの完成後に始める。GitHub Releases 用に Windows x64 の NSIS セットアップと ZIP、Apple silicon の DMG（推奨）、PKG と tar.gz を作る。インストール検証後に各配布ファイルの名前へバージョンを付け、`SHA256SUMS-<version>.txt` に SHA-256 を記録する。
 
-macOS の `make install` は配布用 PKG と同じ `/Applications/Hayatty.app` を既定の場所とする。更新時はこの場所で起動中のアプリを終了し、置き換えたアプリの検証後に開く。`INSTALL_DIR` で別の場所を指定すれば、自動起動せずに導入と検証ができる。
+macOS の `make install` は配布用 PKG と同じ `/Applications/Hayatty.app` を既定の場所とする。置き換えたアプリの検証後に開く。`INSTALL_DIR` で別の場所を指定すれば、自動起動せずに導入と検証ができる。
+
+起動中にバンドルを置き換えると、macOS が古いプロセスの実行ファイルを特定できず、Apple Events を拒否することがある。ローカルインストーラーは置換や削除の直前に `lsof` で対象の実行ファイルの使用状況を確認する。同じバンドル ID の別コピーとは区別し、ウィンドウを持たない MCP サーバーも対象にする。使用中はプロセスを終了させず、作業を保存して終了後に再試行するよう案内する。旧インストール先からの移行にも同じ手順を適用する。
 
 次の項目は未決である。
 

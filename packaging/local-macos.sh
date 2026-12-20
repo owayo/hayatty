@@ -23,6 +23,18 @@ managed_copy() {
         codesign --verify --strict "$bundle"
 }
 
+require_stopped() {
+    local bundle="$1" result
+    # Match the executable itself, including non-GUI clients and paths through
+    # symlinks. A different installation can have the same bundle identifier.
+    if result=$(/usr/sbin/lsof -nP -a -d txt -F p -- "$bundle/Contents/MacOS/hayatty" 2>&1); then
+        fail "$bundle は使用中です。作業を保存し、Hayatty と接続中の MCP クライアントを終了してから再実行してください。"
+    else
+        # lsof exits with 1 and no output when there are no matching processes.
+        [[ $? == 1 && -z "$result" ]] || fail "$bundle の使用状況を確認できませんでした。"
+    fi
+}
+
 if [[ "$action" == install ]]; then mkdir -p "$root"; fi
 if [[ -d "$root" ]]; then
     exec 9<"$root"
@@ -40,6 +52,7 @@ case "$action" in
         ;;
     uninstall)
         if "$managed"; then
+            require_stopped "$app"
             rm -rf "$app"
             rm "$receipt"
             echo "Removed $app"
@@ -65,14 +78,11 @@ if [[ "$root" -ef /Applications && -d "$HOME/Applications/Hayatty.app" && ! "$HO
     lock_directory <&8
     if managed_copy "$HOME/Applications"; then legacy="$HOME/Applications"; fi
 fi
-# The installer may itself be running in a terminal in the app being replaced.
-trap '' HUP
-if "$managed" || [[ -n "$legacy" ]]; then
-    targets=("$app")
-    if [[ -n "$legacy" ]]; then targets+=("$legacy/Hayatty.app"); fi
-    /usr/bin/osascript -l JavaScript "$(dirname "$0")/stop-macos-apps.js" "${targets[@]}"
+if [[ -n "$legacy" ]]; then require_stopped "$legacy/Hayatty.app"; fi
+if "$managed"; then
+    require_stopped "$app"
+    mv "$app" "$stage/previous.app"
 fi
-if "$managed"; then mv "$app" "$stage/previous.app"; fi
 mv "$stage/Hayatty.app" "$app"
 if ! "$binary" --check > "$stage/check.log" 2>&1 || ! mv -f "$stage/sha256" "$receipt"; then
     mv "$app" "$stage/Hayatty.app"
@@ -80,6 +90,7 @@ if ! "$binary" --check > "$stage/check.log" 2>&1 || ! mv -f "$stage/sha256" "$re
     exit 1
 fi
 if [[ -n "$legacy" ]]; then
+    require_stopped "$legacy/Hayatty.app"
     rm -rf "$legacy/Hayatty.app"
     rm "$legacy/.hayatty.sha256"
 fi

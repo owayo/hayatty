@@ -50,6 +50,8 @@ Download the installer for your system from **Assets** on the [latest GitHub rel
 
 `<version>` is the release number without the leading `v`. Each release also includes portable ZIP (Windows) and tar.gz (macOS) archives and SHA-256 checksums in `SHA256SUMS-<version>.txt`.
 
+When updating on Mac, save your work and quit Hayatty before replacing the app.
+
 ### macOS permissions
 
 Open **System Settings** → [**Privacy & Security**](https://support.apple.com/en-us/guide/mac-help/mchl211c911f/mac) and grant only the permissions you need.

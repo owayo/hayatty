@@ -22,7 +22,9 @@ Review [mise.toml](../mise.toml) and run `mise trust` from the repository root o
 
 Both scripts run `mise install` and `mise exec -- make install`. They build the app and run its installed `--check` command. Run the same command again to update. The scripts leave your PATH unchanged.
 
-On Mac, the default install stops the running app, replaces it, and opens the verified build. It also removes a verified copy from the old default location (`~/Applications`) after migration.
+On Mac, updates and removals stop if the selected installation is in use. Save your work, quit that copy of Hayatty and any clients using its MCP server, then retry from another terminal.
+
+The default install opens the new app after verification. After migration, it also removes a verified copy from the old default location (`~/Applications`) once it confirms that copy is no longer in use.
 
 Windows uses the same setup program as a release. Open Hayatty from the Start menu. The desktop shortcut is selected by default and the installer remembers your choice when updating. To omit it from a local build, run `mise exec -- make install DESKTOP_SHORTCUT=0`. Use `1` to re-enable it.
 
