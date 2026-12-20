@@ -1,12 +1,19 @@
 //! One local, single-client endpoint per explicitly shared selection.
 mod proposal;
 use crate::shell::Wake;
-use interprocess::{
-    ConnectWaitMode,
-    local_socket::{
-        ConnectOptions, ListenerNonblockingMode, ListenerOptions, Name, Stream, prelude::*,
-    },
+use interprocess::ConnectWaitMode;
+#[cfg(unix)]
+use interprocess::local_socket::{
+    ConnectOptions, GenericFilePath, ListenerNonblockingMode, ListenerOptions, Name, Stream,
+    prelude::*,
 };
+#[cfg(windows)]
+use interprocess::os::windows::{
+    named_pipe::{DuplexPipeStream, PipeListenerOptions, pipe_mode::Bytes},
+    security_descriptor::SecurityDescriptor,
+};
+#[cfg(windows)]
+type Stream = DuplexPipeStream<Bytes>;
 use proposal::Inbox;
 pub use proposal::{COMMAND_LIMIT, HOST_LIMIT, Proposal, Review, ReviewStatus};
 use serde_json::{Value, json};
@@ -17,6 +24,7 @@ use std::os::{
 };
 use std::{
     io::{self, ErrorKind, Read, Write},
+    path::PathBuf,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -36,14 +44,19 @@ pub fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+#[cfg(unix)]
 fn endpoint(id: &str) -> io::Result<Name<'static>> {
+    endpoint_path(id)?.to_fs_name::<GenericFilePath>()
+}
+
+fn endpoint_path(id: &str) -> io::Result<PathBuf> {
     if !valid_id(id) {
         return Err(ErrorKind::InvalidInput.into());
     }
     #[cfg(unix)]
     {
+        use std::fs;
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-        use std::{fs, path::PathBuf};
         // SAFETY: geteuid takes no arguments and always succeeds.
         let uid = unsafe { libc::geteuid() };
         let dir = PathBuf::from(format!("/tmp/hayatty-mcp-{uid}"));
@@ -56,12 +69,11 @@ fn endpoint(id: &str) -> io::Result<Name<'static>> {
         if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        dir.join(id)
-            .to_fs_name::<interprocess::local_socket::GenericFilePath>()
+        Ok(dir.join(id))
     }
     #[cfg(windows)]
     {
-        format!("hayatty-mcp-{id}").to_ns_name::<interprocess::local_socket::GenericNamespaced>()
+        Ok(PathBuf::from(format!(r"\\.\pipe\hayatty-mcp-{id}")))
     }
 }
 
@@ -194,19 +206,23 @@ impl Share {
             "{:06}",
             u32::from_be_bytes(random[16..].try_into().unwrap()) % 1_000_000
         );
-        let opts = ListenerOptions::new()
+        #[cfg(unix)]
+        let listener = ListenerOptions::new()
             .name(endpoint(&target)?)
-            .nonblocking(ListenerNonblockingMode::Both);
+            .nonblocking(ListenerNonblockingMode::Both)
+            .create_sync()?;
         #[cfg(windows)]
-        let opts = {
-            use interprocess::os::windows::{
-                local_socket::ListenerOptionsExt, security_descriptor::SecurityDescriptor,
-            };
-            opts.security_descriptor(SecurityDescriptor::deserialize(widestring::u16cstr!(
-                "D:P(A;;GA;;;OW)"
-            ))?)
-        };
-        let listener = opts.create_sync()?;
+        let listener = PipeListenerOptions::new()
+            .path(endpoint_path(&target)?)
+            .nonblocking(true)
+            .security_descriptor(Some(SecurityDescriptor::deserialize(
+                widestring::u16cstr!("D:P(A;;GA;;;OW)"),
+            )?))
+            // Fit a framed proposal and several reply chunks. With the 512-byte
+            // defaults a full selection can spend its deadline in retry sleeps.
+            .input_buffer_size_hint(1024)
+            .output_buffer_size_hint(16 * 1024)
+            .create_duplex::<Bytes>()?;
         let state = Arc::new(Mutex::new(State {
             phase: Phase::Waiting,
             deadline: Instant::now() + VERIFY_TIME,
@@ -270,7 +286,7 @@ impl Share {
                             }
                         }
                         let mut request = [0];
-                        match stream.read(&mut request) {
+                        match SocketReader(&stream).read(&mut request) {
                             Ok(1) if matches!(request[0], b'S' | b'R' | b'P') => {}
                             Err(e) if pending(&e) => {
                                 #[cfg(unix)]
@@ -285,8 +301,11 @@ impl Share {
                             _ => return Ok(()),
                         }
                         let proposal = if request[0] == b'P' {
-                            let bytes =
-                                read_frame(&mut stream, MAX_PROPOSAL, Instant::now() + IO_TIME)?;
+                            let bytes = read_frame(
+                                &mut SocketReader(&stream),
+                                MAX_PROPOSAL,
+                                Instant::now() + IO_TIME,
+                            )?;
                             Some(serde_json::from_slice::<Proposal>(&bytes)?)
                         } else {
                             None
@@ -466,11 +485,23 @@ pub struct Connection {
 
 impl Connection {
     pub fn open(id: &str) -> io::Result<Self> {
+        #[cfg(unix)]
         let stream = ConnectOptions::new()
             .name(endpoint(id)?)
             .nonblocking_stream(true)
             .wait_mode(ConnectWaitMode::Timeout(IO_TIME))
             .connect_sync()?;
+        #[cfg(windows)]
+        let stream = {
+            // The local socket adapter in interprocess 2.4.11 ignores wait_mode.
+            // A busy single-client pipe will never accept a second client.
+            let pipe = Stream::connect_by_path_with_wait_mode(
+                endpoint_path(id)?,
+                ConnectWaitMode::Timeout(Duration::ZERO),
+            )?;
+            pipe.set_nonblocking(true)?;
+            pipe
+        };
         Ok(Self {
             id: id.into(),
             stream,
@@ -496,11 +527,46 @@ impl Connection {
     fn exchange(&mut self, request: &[u8]) -> io::Result<Value> {
         let deadline = Instant::now() + IO_TIME;
         self.stream.write_all(request)?;
-        let bytes = read_frame(&mut self.stream, MAX_REPLY, deadline)?;
+        let bytes = read_frame(&mut SocketReader(&self.stream), MAX_REPLY, deadline)?;
         let mut response: Value = serde_json::from_slice(&bytes)?;
         let object = response.as_object_mut().ok_or(ErrorKind::InvalidData)?;
         object.insert("target_id".into(), json!(self.id));
         Ok(response)
+    }
+}
+
+struct SocketReader<'a>(&'a Stream);
+
+impl Read for SocketReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        #[cfg(windows)]
+        if n == 0 && !buf.is_empty() {
+            use std::{
+                os::windows::io::{AsHandle, AsRawHandle},
+                ptr::null_mut,
+            };
+            use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+            // interprocess maps both ERROR_NO_DATA and a broken pipe to EOF.
+            // A successful peek means the pipe is still open. The caller will
+            // retry under its normal deadline, even if data just arrived.
+            // SAFETY: the stream owns the handle and all output pointers are optional.
+            let connected = unsafe {
+                PeekNamedPipe(
+                    self.0.as_handle().as_raw_handle(),
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            if connected != 0 {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+        }
+        Ok(n)
     }
 }
 
@@ -533,6 +599,43 @@ fn read_frame(stream: &mut impl Read, limit: usize, deadline: Instant) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_endpoint_rejects_a_second_client_without_waiting_for_the_first() {
+        let share = Share::start(1, 1, "text".into(), Arc::new(|| {})).unwrap();
+        let mut client = Connection::open(&share.target).unwrap();
+        assert_eq!(client.request(false).unwrap()["status"], "verify");
+        share.transition(Phase::Connected);
+        let id = share.target.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(Connection::open(&id).is_err());
+        });
+        assert!(rx.recv_timeout(IO_TIME).unwrap());
+        assert_eq!(client.request(true).unwrap()["untrusted_output"], "text");
+    }
+
+    #[test]
+    fn idle_connection_can_send_its_first_request_then_disconnect() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let share = Share::start(
+            1,
+            1,
+            "text".into(),
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        let mut client = Connection::open(&share.target).unwrap();
+        rx.recv_timeout(IO_TIME).unwrap();
+        let mut reader = SocketReader(&client.stream);
+        assert!(pending(&reader.read(&mut [0]).unwrap_err()));
+        assert_eq!(client.request(false).unwrap()["status"], "verify");
+        drop(client);
+        rx.recv_timeout(IO_TIME).unwrap();
+        assert_eq!(share.phase(), Phase::Closed);
+    }
 
     #[test]
     fn review_times_out_while_client_is_idle_without_stopping_the_share() {
