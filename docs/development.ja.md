@@ -63,6 +63,7 @@ Windows でソースから導入するときや、導入テスト、配布物の
 | `make release` | リリース用にビルドする |
 | `make icons` | README、Windows、macOS 用のアイコンを書き出す |
 | `make run` | デバッグ版を直接実行する（引数は `ARGS="..."` で指定） |
+| `make measure-ui` | リリース版で起動・入力・描画・待機中の負荷を測り、JSON に保存する |
 | `make installer` | `dist` にインストーラーとポータブル版を作成する |
 | `make install` | リリース版のアプリを `INSTALL_DIR` に入れて検証する |
 | `make dev` | デバッグ版のアプリを `INSTALL_DIR` に入れて検証する |
@@ -112,6 +113,28 @@ mise exec -- cargo test --locked --manifest-path spike/Cargo.toml -p hayatty-ben
 ```
 
 [差分テスト](../spike/crates/hayatty-bench/tests/editing_differential.rs)では、Hayatty と Alacritty に同じ入力を与えます。想定外の違いがあればテストは失敗します。どちらのテストも試験用に作ったデータで動きます。
+
+### 起動、入力、再描画、待機中の負荷を比べる
+
+Windows x64 または Apple silicon のデスクトップで、ほかの負荷が落ち着いてからリポジトリのルートで実行します。準備、テスト、CI には計測を含めていません。
+
+```sh
+make measure-ui
+```
+
+一時設定と空の Git リポジトリでウィンドウが開きます。閉じるまで手前に表示したまま、入力やサイズ変更を控えてください。試験用のスレッドが文字をそのまま返すので、シェルや PTY の処理時間は含みません。画面や端末の内容は保存しません。
+
+結果は毎回 `spike/target/hayatty-ui-<時刻>-<PID>.json` に残ります。出力先を変えるには `CARGO_TARGET_DIR` を指定します。変更前後で同じマシン、倍率、画面の更新頻度を使って数回ずつ測り、初回と 2 回目以降を分けて比べてください。`head` は計測時の Git の HEAD です。未コミットの差分は含みません。
+
+| 項目 | 読み方 |
+|---|---|
+| `process_to_first_paint_ms` | OS が記録したプロセスの開始から最初の描画処理が戻るまで。`launch_to_first_paint_ms` は親が起動を要求した時点から測ります。 |
+| `typing` | 40 回の文字入力。受け取りからエコーを反映した描画までの時間が `echo_ms`、余分な描画を含む 1 打鍵あたりの回数が `paints_per_key` です。 |
+| `output` | 4 ms 間隔を目安に 400 行流した間の描画頻度。`events` は描画の回数と合計時間、まとめて送った UI 通知の回数、Git の起動数です。 |
+| `idle` | 2 秒待ってから 10 秒間のプロセス CPU 時間、起床、描画、Git の起動数を測ります。子プロセスはこの条件で本体が起動する Git だけを数えます。Windows は `GetMessageW` が戻った回数、macOS はプロセスの割り込みによる起床です。 |
+| `offscreen` | プロンプト、ASCII、色付き、日本語、コマンドの範囲線付きの 5 種類を 3 サイズで描きます。倍率 1 のビットマップを再利用し、初回を除いた 31 回の中央値と 99% 点を `draw_ms` に残します。 |
+
+`budgets` は[性能目標](design/11-performance.md)です。描画の終点は画面に表示される前です。入力の目標は最小構成アプリとの差なので、`echo_ms` 単独では合否を判定できません。起床の数え方も OS ごとに異なります。
 
 ### Windows で記録ツールの使い方を調べる
 

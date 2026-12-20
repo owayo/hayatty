@@ -397,6 +397,16 @@ impl Shell {
         let (input, commands) = mpsc::channel();
         let (tx, output) = mpsc::sync_channel(32);
         let sink = Sink { output: tx, wake };
+        #[cfg(feature = "measure-ui")]
+        if crate::measure::active() {
+            std::thread::spawn(move || crate::measure::echo(commands, |event| sink.send(event)));
+            return Self {
+                input,
+                output,
+                motion: Cell::new(None),
+                ready: None,
+            };
+        }
         let event = InputEvent::new();
         let ready = event.as_ref().ok().cloned();
         let worker = Worker::start();

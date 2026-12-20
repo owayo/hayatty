@@ -189,6 +189,8 @@ impl Tab {
             let bytes = match event {
                 Output::Data(bytes) => {
                     let bytes = bytes.as_slice();
+                    #[cfg(feature = "measure-ui")]
+                    crate::measure::received(bytes);
                     if let Some(screen) = &mut display {
                         update.repaint |= screen.feed(self, bytes);
                     } else {
@@ -698,6 +700,8 @@ impl App {
         let pending = wake_pending.clone();
         let wake: Wake = Arc::new(move || {
             if !pending.swap(true, Ordering::AcqRel) {
+                #[cfg(feature = "measure-ui")]
+                crate::measure::notification();
                 wake();
             }
         });

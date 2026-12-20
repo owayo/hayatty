@@ -1,0 +1,397 @@
+//! Opt-in desktop measurements. Only the trial process substitutes a synthetic
+//! echo worker for the shell. Neither the input nor terminal contents are saved.
+use crate::{
+    app::App,
+    platform,
+    shell::{Input, Launch, Output},
+};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::Path,
+    process::{Command, ExitCode},
+    sync::{Condvar, Mutex, OnceLock, mpsc::Receiver},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const KEYS: usize = 40;
+const BURST: usize = 400;
+const TIMEOUT: Duration = Duration::from_secs(10);
+const STAMP: &str = "HAYATTY_MEASURE_START_NS";
+const END: &[u8] = b"\r\ndone";
+
+fn now_ns() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+
+pub fn run(target: &Path) -> ExitCode {
+    let id = format!("hayatty-ui-{}-{}", now_ns(), std::process::id());
+    let root = env::temp_dir().join(&id);
+    let report = target.join(format!("{id}.json"));
+    let result = fs::create_dir(&root).and_then(|_| {
+        let result = launch(&root, &report);
+        // This invocation created the unique directory above.
+        let cleanup = fs::remove_dir_all(&root);
+        result.and(cleanup)
+    });
+    match result {
+        Ok(()) => {
+            println!("{}", report.display());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("UI measurement failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn launch(root: &Path, report: &Path) -> io::Result<()> {
+    let config = root.join("hayatty");
+    fs::create_dir(&config)?;
+    fs::write(
+        config.join("config.toml"),
+        "single-window = false\nconfirm-workspace-close = false\nshow-git-diff = true\n",
+    )?;
+    let mut git = Command::new("git");
+    let mut child = Command::new(env::current_exe()?);
+    for cmd in [&mut git, &mut child] {
+        cmd.current_dir(root)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR");
+    }
+    if !git
+        .args(["init", "--quiet", "--template=", "repo"])
+        .status()?
+        .success()
+    {
+        return Err(io::Error::other("git init failed"));
+    }
+    child.arg("--measure-ui-trial").env("XDG_CONFIG_HOME", root);
+    if !child.env(STAMP, now_ns().to_string()).status()?.success() {
+        return Err(io::Error::other(
+            "trial did not complete; keep the window visible and untouched",
+        ));
+    }
+    let mut data: Value = serde_json::from_slice(&fs::read(root.join("report.json"))?)?;
+    if let Ok(head) = Command::new("git")
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .output()
+        && head.status.success()
+    {
+        data["head"] = Value::String(String::from_utf8_lossy(&head.stdout).trim().to_owned());
+    }
+    fs::File::create_new(report)?.write_all(&serde_json::to_vec_pretty(&data)?)
+}
+
+#[derive(Default, Copy, Clone)]
+struct Counts {
+    paints: u64,
+    paint_time: Duration,
+    notifications: u64,
+    git: u64,
+}
+
+impl Counts {
+    fn delta(self, before: Self) -> Value {
+        json!({
+            "paints": self.paints - before.paints,
+            "paint_ms": (self.paint_time - before.paint_time).as_secs_f64() * 1000.,
+            "output_notifications": self.notifications - before.notifications,
+            "git_children": self.git - before.git,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Samples {
+    counts: Counts,
+    first_ns: Option<u128>,
+    pending: Option<Instant>,
+    echoed: bool,
+    end_received: bool,
+    end_painted: bool,
+    keys: Vec<Duration>,
+    report: Option<Value>,
+}
+
+static START: OnceLock<u128> = OnceLock::new();
+static SAMPLES: OnceLock<Mutex<Samples>> = OnceLock::new();
+static CHANGED: Condvar = Condvar::new();
+
+fn samples() -> std::sync::MutexGuard<'static, Samples> {
+    SAMPLES.get_or_init(Default::default).lock().unwrap()
+}
+
+pub fn active() -> bool {
+    START.get().is_some()
+}
+
+pub fn trial() -> ExitCode {
+    let Some(start) = env::var(STAMP).ok().and_then(|s| s.parse().ok()) else {
+        return ExitCode::FAILURE;
+    };
+    let Ok(cwd) = env::current_dir() else {
+        return ExitCode::FAILURE;
+    };
+    if !cwd
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with("hayatty-ui-"))
+        || env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .and_then(|p| p.canonicalize().ok())
+            != cwd.canonicalize().ok()
+    {
+        return ExitCode::FAILURE;
+    }
+    let Ok(launch) = Launch::directory("repo".into()) else {
+        return ExitCode::FAILURE;
+    };
+    START.set(start).unwrap();
+    if platform::run(launch) != ExitCode::SUCCESS {
+        return ExitCode::FAILURE;
+    }
+    let Some(report) = samples().report.take() else {
+        return ExitCode::FAILURE;
+    };
+    if fs::File::create_new("report.json")
+        .and_then(|mut f| f.write_all(&serde_json::to_vec_pretty(&report)?))
+        .is_err()
+    {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
+    send(Output::from_bytes(b"$ "));
+    for command in input {
+        let Input::Write(bytes) = command else {
+            continue;
+        };
+        match bytes.as_slice() {
+            b"x" => {
+                send(Output::from_bytes(b"x"));
+            }
+            b"!" => {
+                for _ in 0..BURST {
+                    if !send(Output::from_bytes(b"\r\noutput 0123456789")) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(4));
+                }
+                send(Output::from_bytes(END));
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn git_started() {
+    if active() {
+        samples().counts.git += 1;
+    }
+}
+
+pub fn notification() {
+    if active() {
+        samples().counts.notifications += 1;
+    }
+}
+
+pub fn key() {
+    if active() {
+        samples().pending = Some(Instant::now());
+    }
+}
+
+pub fn received(bytes: &[u8]) {
+    if active() {
+        let mut s = samples();
+        s.echoed |= bytes == b"x";
+        s.end_received |= bytes == END;
+    }
+}
+
+pub fn painted(begin: Instant) {
+    if !active() {
+        return;
+    }
+    let end = Instant::now();
+    let mut s = samples();
+    s.counts.paints += 1;
+    s.counts.paint_time += end.duration_since(begin);
+    s.first_ns.get_or_insert_with(now_ns);
+    if s.echoed
+        && let Some(key) = s.pending.take()
+    {
+        s.keys.push(end.duration_since(key));
+        s.echoed = false;
+    }
+    s.end_painted = s.end_received;
+    CHANGED.notify_one();
+}
+
+fn wait(condition: impl Fn(&Samples) -> bool) -> Option<Counts> {
+    let (s, _) = CHANGED
+        .wait_timeout_while(samples(), TIMEOUT, |s| !condition(s))
+        .unwrap();
+    condition(&s).then_some(s.counts)
+}
+
+pub fn drive(post: impl Fn(Option<u8>) + Send + 'static) {
+    if active() {
+        thread::spawn(move || {
+            let result = session(&post);
+            samples().report = result;
+            post(None);
+        });
+    }
+}
+
+fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
+    wait(|s| s.first_ns.is_some())?;
+    let first = samples().first_ns?;
+    let process = platform::process_start_ns()?;
+    thread::sleep(Duration::from_secs(2));
+    let initial = samples().counts;
+    if initial.git == 0 {
+        return None;
+    }
+    for i in 1..=KEYS {
+        post(Some(b'x'));
+        wait(|s| s.keys.len() >= i)?;
+        thread::sleep(Duration::from_millis(35 + (i * 13 % 31) as u64));
+    }
+    let before = samples().counts;
+    let start = Instant::now();
+    post(Some(b'!'));
+    let after = wait(|s| s.end_painted)?;
+    let burst_s = start.elapsed().as_secs_f64();
+    // Let the paint buffer and history timers expire before the idle sample.
+    thread::sleep(Duration::from_secs(2));
+    let idle = samples().counts;
+    let (cpu, wakes) = platform::usage()?;
+    let start = Instant::now();
+    thread::sleep(Duration::from_secs(10));
+    let elapsed = start.elapsed().as_secs_f64();
+    let (cpu_end, wake_end) = platform::usage()?;
+    let s = samples();
+    if s.keys.len() != KEYS {
+        return None;
+    }
+    Some(json!({
+        "schema": 1,
+        "os": env::consts::OS, "arch": env::consts::ARCH, "version": crate::version(),
+        "budgets": { "first_ms": if cfg!(windows) {100} else {60}, "idle_wakes_per_s": 1,
+                     "median_delta_to_minimal_app_ms": if cfg!(windows) {5} else {3} },
+        "launch_to_first_paint_ms": first.checked_sub(*START.get()?)? as f64 / 1e6,
+        "process_to_first_paint_ms": first.checked_sub(process)? as f64 / 1e6,
+        "initial_git_children": initial.git,
+        "typing": { "count": KEYS, "echo_ms": distribution(s.keys.clone()),
+            "paints_per_key": (before.paints - initial.paints) as f64 / KEYS as f64,
+            "events": before.delta(initial) },
+        "output": { "lines": BURST, "seconds": burst_s,
+            "paints_per_s": (after.paints - before.paints) as f64 / burst_s,
+            "events": after.delta(before) },
+        "idle": { "seconds": elapsed, "cpu_ms": cpu_end - cpu, "wakes": wake_end - wakes,
+            "source": if cfg!(windows) {"GetMessageW"} else {"ri_interrupt_wkups"},
+            "wakes_per_s": (wake_end - wakes) as f64 / elapsed, "events": s.counts.delta(idle) }
+    }))
+}
+
+fn distribution(mut durations: Vec<Duration>) -> Value {
+    durations.sort_unstable();
+    let ms = |i: usize| durations[i].as_secs_f64() * 1000.;
+    let n = durations.len();
+    json!({"p50": (ms((n - 1) / 2) + ms(n / 2)) / 2., "p99": ms((n * 99).div_ceil(100) - 1)})
+}
+
+pub fn offscreen(app: &mut App) {
+    if !active() || samples().report.is_none() {
+        return;
+    }
+    let mut cases = Vec::new();
+    for (w, h) in [(1120, 710), (1920, 1080), (3840, 2160)] {
+        app.resize(w, h);
+        let cols = app.tab().term.cols();
+        let rows = app.tab().term.rows();
+        for scene in ["prompt", "ascii", "color", "japanese", "markers"] {
+            let mut term = hayatty_vt::Terminal::new(cols, rows, Default::default());
+            let width = cols * 4 / 5;
+            let line = match scene {
+                "prompt" => "$ ".to_owned(),
+                "color" => "\x1b[31mabcd\x1b[32mefgh\x1b[0m".repeat(width / 8),
+                "japanese" => "日本語".repeat(width / 6),
+                _ => "a".repeat(width),
+            };
+            if scene == "markers" {
+                term.feed(b"\x1b]133;A\x07\x1b]133;B\x07a\x1b]133;C\x07\r");
+            }
+            term.feed(
+                vec![line; if scene == "prompt" { 1 } else { rows }]
+                    .join("\r\n")
+                    .as_bytes(),
+            );
+            app.tab_mut().term = term;
+            let markers = app.visible_blocks().filter(Option::is_some).count();
+            assert_eq!(markers, if scene == "markers" { rows } else { 0 });
+            let durations = platform::draw_samples(app);
+            cases.push(json!({ "width": w, "height": h, "cols": cols, "rows": rows,
+                "scene": scene, "count": durations.len(), "draw_ms": distribution(durations) }));
+        }
+    }
+    if let Some(report) = samples().report.as_mut() {
+        report["offscreen"] = Value::Array(cases);
+    }
+}
+
+pub fn timed(mut draw: impl FnMut()) -> Vec<Duration> {
+    draw();
+    (0..31)
+        .map(|_| {
+            let start = Instant::now();
+            draw();
+            start.elapsed()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_use_milliseconds_and_keep_the_slowest_of_forty_keys() {
+        for (n, median) in [(31, 16.), (40, 20.5)] {
+            let times = (1..=n).rev().map(Duration::from_millis).collect();
+            assert_eq!(distribution(times), json!({"p50": median, "p99": n as f64}));
+        }
+    }
+
+    #[test]
+    fn idle_counts_exclude_startup_work() {
+        let start = Counts {
+            paints: 1,
+            git: 3,
+            notifications: 2,
+            paint_time: Duration::from_millis(10),
+        };
+        let idle = Counts {
+            paints: 2,
+            paint_time: Duration::from_millis(11),
+            ..start
+        };
+        assert_eq!(
+            idle.delta(start),
+            json!({"paints":1, "git_children":0, "output_notifications":0, "paint_ms":1.0})
+        );
+    }
+}

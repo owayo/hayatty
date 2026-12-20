@@ -27,7 +27,7 @@ else
 RUN := $(MISE) exec --
 endif
 
-.PHONY: setup build release icons run install installer dev verify-install test-install uninstall test lint fmt fmt-check check ci help
+.PHONY: setup build release icons run measure-ui install installer dev verify-install test-install uninstall test lint fmt fmt-check check ci help
 
 setup: ## Install the toolchain (mise) and dependencies
 ifneq ($(SYSTEM_TOOLS),1)
@@ -46,6 +46,9 @@ icons: ## Export the README, Windows and macOS icons
 
 run: ## Run the debug binary (arguments via ARGS="...")
 	$(RUN) cargo run $(CLI_FLAGS) -- $(ARGS)
+
+measure-ui: ## Measure a synthetic desktop session and write a timestamped JSON report
+	$(RUN) cargo run $(CLI_FLAGS) --release --features measure-ui -- --measure-ui "$(CLI_TARGET)"
 
 installer: ## Build the desktop installers and portable archive in dist
 	$(RUN) cargo build $(CLI_FLAGS) --release --target-dir "$(CLI_TARGET)"
@@ -76,7 +79,7 @@ test: ## Run the tests
 	$(RUN) cargo test $(CARGO_FLAGS) --workspace --manifest-path $(MANIFEST)
 
 lint: ## Run clippy with warnings as errors
-	$(RUN) cargo clippy $(CARGO_FLAGS) --workspace --all-targets --manifest-path $(MANIFEST) -- -D warnings
+	$(RUN) cargo clippy $(CARGO_FLAGS) --workspace --all-targets --features hayatty/measure-ui --manifest-path $(MANIFEST) -- -D warnings
 
 fmt: ## Format the code (rewrites files)
 	$(RUN) cargo fmt --manifest-path $(MANIFEST) --all

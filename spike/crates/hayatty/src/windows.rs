@@ -1745,8 +1745,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             WM_ERASEBKGND => return 1,
             WM_PAINT => {
                 if state(|s| {
+                    #[cfg(feature = "measure-ui")]
+                    let begin = Instant::now();
                     s.frames.painting(hwnd);
                     s.repaint.paint(hwnd, &mut s.app, &mut s.resources);
+                    #[cfg(feature = "measure-ui")]
+                    crate::measure::painted(begin);
                 })
                 .is_some()
                 {
@@ -1920,6 +1924,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 with_app(|a| a.set_focused(msg == WM_SETFOCUS));
             }
             WM_CHAR => {
+                #[cfg(feature = "measure-ui")]
+                if w == b'x' as usize {
+                    crate::measure::key();
+                }
                 if state(|s| {
                     let mut buf = [0; 8];
                     let bytes = char_input(&mut s.surrogate, w as u16, &mut buf);
@@ -1993,7 +2001,10 @@ fn next_message(msg: &mut MSG) -> bool {
         if msg.message == DATA && PeekMessageW(msg, null_mut(), 0, WM_USER - 1, PM_REMOVE) != 0 {
             return msg.message != WM_QUIT;
         }
-        GetMessageW(msg, null_mut(), 0, 0) > 0
+        let received = GetMessageW(msg, null_mut(), 0, 0) > 0;
+        #[cfg(feature = "measure-ui")]
+        MESSAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        received
     }
 }
 
@@ -2106,6 +2117,15 @@ pub fn run(launch: Launch) -> ExitCode {
         });
         ShowWindow(hwnd, SW_SHOW);
         drop(lock);
+        #[cfg(feature = "measure-ui")]
+        crate::measure::drive(move |key| {
+            let mut pid = 0;
+            GetWindowThreadProcessId(addr as HWND, &mut pid);
+            if pid == std::process::id() {
+                let msg = if key.is_some() { WM_CHAR } else { WM_CLOSE };
+                PostMessageW(addr as HWND, msg, key.unwrap_or_default() as usize, 0);
+            }
+        });
         let mut msg = MSG::default();
         while next_message(&mut msg) {
             let mut repaint = true;
@@ -2124,11 +2144,68 @@ pub fn run(launch: Launch) -> ExitCode {
         if let Some(Err(err)) = with_app(|app| crate::session::save(app)) {
             error(&err.to_string());
         }
+        #[cfg(feature = "measure-ui")]
+        with_app(crate::measure::offscreen);
         STATE.with(|s| s.borrow_mut().take());
         crate::shell::wait_for_shutdown();
     }
     ExitCode::SUCCESS
 }
+#[cfg(feature = "measure-ui")]
+static MESSAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "measure-ui")]
+fn process_times() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: the pseudo-handle refers to this process and each output is writable.
+    if unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut start,
+            &mut end,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+    Some((ticks(start), ticks(kernel) + ticks(user)))
+}
+
+#[cfg(feature = "measure-ui")]
+pub fn process_start_ns() -> Option<u128> {
+    // FILETIME counts 100 ns ticks since 1601, SystemTime uses the Unix epoch.
+    Some((process_times()?.0 as u128 - 116_444_736_000_000_000) * 100)
+}
+
+#[cfg(feature = "measure-ui")]
+pub fn usage() -> Option<(f64, u64)> {
+    Some((
+        process_times()?.1 as f64 / 10_000.,
+        MESSAGES.load(std::sync::atomic::Ordering::Relaxed),
+    ))
+}
+
+#[cfg(feature = "measure-ui")]
+pub fn draw_samples(app: &App) -> Vec<Duration> {
+    // SAFETY: the screen DC is only used to select a compatible pixel format.
+    unsafe {
+        let screen = GetDC(null_mut());
+        assert!(!screen.is_null());
+        let buffer = repaint::Buffer::new(screen, app.width, app.height);
+        ReleaseDC(null_mut(), screen);
+        let buffer = buffer.expect("offscreen bitmap");
+        let mut resources = RenderResources::default();
+        crate::measure::timed(|| {
+            repaint::draw_full(buffer.dc, &mut resources, app);
+            GdiFlush();
+        })
+    }
+}
+
 pub fn fonts(target: FontTarget) -> Vec<String> {
     // SAFETY: GDI calls this synchronously with the LOGFONTW and collector supplied below.
     unsafe extern "system" fn collect(
