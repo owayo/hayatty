@@ -1,5 +1,9 @@
 # Hayatty
 
+Hayatty is designed to be a **fast, lightweight terminal**. Keep startup fast, typing and tab switching responsive even under heavy output, and memory use low.
+
+If a proposed feature conflicts with these goals, explain the expected impact and ask the user whether to proceed. Wait for explicit approval before implementing it.
+
 - The Rust workspace under `spike/` contains the native Hayatty desktop app, custom terminal core and verification tools. Start the app with `make run` or run the headless checks with `make run ARGS=--check`.
 - Run `make help` at the repository root for development commands. Tool versions are pinned in the root `mise.toml`.
 - Run `make setup` before the first build and `make ci` before submitting changes. Windows x64 and Apple silicon are the CI targets.
