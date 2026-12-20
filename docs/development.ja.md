@@ -46,6 +46,8 @@ mise exec -- make uninstall INSTALL_DIR="spike/target/local bin"
 
 別の `INSTALL_DIR` を指定した Windows 版は、ショートカットや「インストールされているアプリ」への登録を省きます。この場合と Mac へのローカル導入では、インストール先に SHA-256 を記録します。照合できないファイルは上書きも削除もしません。更新後の検証に失敗した場合は、元の実行ファイルを復元します。
 
+Windows でソースから導入するときや、導入テスト、配布物の作成では、初回に NuGet から `Microsoft.Windows.Console.ConPTY` 1.25.261109001 を取得します。完成したセットアップ EXE と ZIP にはファイルが入っています。オフラインでビルドする場合は `spike/target/conpty-pkg/microsoft.windows.console.conpty.1.25.261109001.nupkg` に置きます。`packaging/conpty.ps1` はパッケージと x64 用の 2 ファイルの SHA-256 を照合し、MIT ライセンスとともに `ConPTY` に配置します。
+
 インストーラーの **右クリックに「Hayatty で開く」を追加** は初回はオンです。インストール後も「設定」で変更でき、更新時にはその選択を引き継ぎます。ローカルでは `mise exec -- make install EXPLORER_MENU=0` でオフに、`1` でオンにできます。
 
 ## 開発

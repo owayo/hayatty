@@ -4,12 +4,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-# A parent pwsh session can pass its own module search path through mise.
-Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1" -Force
 if ([string]::IsNullOrWhiteSpace($env:INSTALL_DIR)) { throw 'Set INSTALL_DIR to a directory.' }
 $root = [IO.Path]::GetFullPath($env:INSTALL_DIR).TrimEnd('\', '/')
 $binary = Join-Path $root 'hayatty.exe'
 $receipt = Join-Path $root '.hayatty.exe.sha256'
+. "$PSScriptRoot\conpty.ps1"
+$bundle = Join-Path $root 'ConPTY'
 
 function Invoke-CoreCheck([string] $Path) {
     & $Path --check | Out-Host
@@ -139,6 +139,7 @@ if ($root -eq (Join-Path $env:LOCALAPPDATA 'Programs\Hayatty')) {
         -not (Test-Path -LiteralPath $uninstaller -PathType Leaf) -or -not (Test-Path -LiteralPath $shortcut -PathType Leaf)) {
         throw "Incomplete GUI installation in $root"
     }
+    Assert-HayattyConPty $bundle
     Invoke-CoreCheck $binary
     exit 0
 }
@@ -157,6 +158,11 @@ if ($managed) {
     }
 }
 
+$hasBundle = Test-Path -LiteralPath $bundle
+if ($hasBundle) {
+    if (-not $managed) { throw "Unrecognized directory: $bundle" }
+    Assert-HayattyConPty $bundle
+}
 switch ($Action) {
     'uninstall' {
         if ($managed) {
@@ -164,6 +170,7 @@ switch ($Action) {
             if ($LASTEXITCODE -notin @(0, 2)) { throw 'Cannot remove Explorer folder menu.' }
             & $binary --remove-batch-handler | Out-Null
             if ($LASTEXITCODE -ne 0) { throw 'Cannot restore Explorer associations.' }
+            if ($hasBundle) { Remove-HayattyConPty $bundle }
             Remove-Item -LiteralPath $binary
             Remove-Item -LiteralPath $receipt
             Write-Output "Removed $binary"
@@ -172,6 +179,7 @@ switch ($Action) {
     }
     'verify' {
         if (-not $managed) { throw "No local installation in $root" }
+        if (-not $hasBundle) { throw "Missing $bundle" }
         Invoke-CoreCheck $binary
         exit 0
     }
@@ -184,9 +192,14 @@ $stage = Join-Path $root ('.hayatty-' + [guid]::NewGuid().ToString('N'))
 $candidate = "$stage.exe"
 $digest = "$stage.sha256"
 $backup = "$stage.old"
+$createdBundle = $false
 try {
     [IO.File]::Copy($sourcePath, $candidate)
     [IO.File]::WriteAllText($digest, (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash)
+    if (-not $hasBundle) {
+        New-HayattyConPty $bundle
+        $createdBundle = $true
+    }
     if ($managed) {
         Invoke-CoreCheck $candidate
         Stop-HayattyForUpdate $binary
@@ -209,12 +222,14 @@ try {
         }
         throw
     }
+    $createdBundle = $false
     if ($managed) {
         Remove-HayattyBackup $backup
         Remove-HayattyBackup "$stage.previous"
     }
     Write-Output "Installed $binary"
 } finally {
+    if ($createdBundle) { Remove-HayattyConPty $bundle }
     foreach ($path in @($candidate, $digest)) {
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
     }
