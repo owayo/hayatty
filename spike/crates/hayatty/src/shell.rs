@@ -481,6 +481,30 @@ impl hayatty_pty::OutputSink for Sink {
     fn end(self: Box<Self>, _: i64) {}
 }
 
+#[cfg(all(windows, test))]
+mod conpty_tests;
+
+#[cfg(windows)]
+fn write_conpty_input(session: &hayatty_pty::Session, bytes: &PtyBytes) -> io::Result<()> {
+    let data = bytes.as_slice();
+    if matches!(bytes, PtyBytes::Inline { .. })
+        && matches!(
+            data,
+            [27, b'[', .., b'u'] | [27, b'[', b'2', b'7', b';', .., b'~']
+        )
+    {
+        // VT 入力が無効だと ConPTY が未対応の CSI を消費する。先頭の ESC だけを
+        // win32-input-mode の文字イベントにして、後続を CSI として解釈させない。
+        const ESC: &[u8] = b"\x1b[0;0;27;1;0;1_";
+        let mut buf = [0; ESC.len() + INLINE - 1];
+        let len = ESC.len() + data.len() - 1;
+        buf[..ESC.len()].copy_from_slice(ESC);
+        buf[ESC.len()..len].copy_from_slice(&data[1..]);
+        return session.write(&buf[..len]);
+    }
+    session.write(data)
+}
+
 #[cfg(windows)]
 fn run_conpty(
     launch: Launch,
@@ -520,7 +544,7 @@ fn run_conpty(
         let mut deferred = None;
         while let Some(input) = deferred.take().or_else(|| commands.try_recv().ok()) {
             match input {
-                Input::Write(bytes) => session.write(bytes.as_slice())?,
+                Input::Write(bytes) => write_conpty_input(&session, &bytes)?,
                 Input::Motion(motion) => {
                     if let Some(bytes) = motion.take() {
                         session.write(bytes.as_slice())?;
