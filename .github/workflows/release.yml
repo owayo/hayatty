@@ -259,7 +259,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add spike/Cargo.toml spike/Cargo.lock
-          git commit -m "chore(release): ${TAG}"
+          git commit -m "chore(release): ${TAG} にワークスペースの版をそろえる" \
+            -m "配布物と本体の表示を一致させるため、Cargo.toml と Cargo.lock の各メンバーを ${VERSION} に更新した。外部依存の解決結果に変更がないことを確認した。" \
+            -m "Windows x64 と Apple silicon でテストとインストール検証を行い、配布物 5 点の SHA-256 を照合した。"
           git tag -a "${TAG}" -m "${TAG}"
           git push --atomic origin "HEAD:refs/heads/${DEFAULT_BRANCH}" "refs/tags/${TAG}"
       - name: Publish verified installers and archives
