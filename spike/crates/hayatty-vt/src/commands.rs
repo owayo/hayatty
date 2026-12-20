@@ -20,6 +20,28 @@ pub(crate) struct Commands {
     generation: u64,
 }
 
+fn decode_cwd(info: &str) -> Option<String> {
+    // zsh sends a literal path. Only the explicit PowerShell format escapes '%'.
+    let path = if let Some(path) = info.strip_prefix("cwd=") {
+        path.to_owned()
+    } else {
+        let encoded = info.strip_prefix("cwd-uri=")?;
+        let mut bytes = encoded.bytes();
+        let mut decoded = Vec::with_capacity(encoded.len());
+        while let Some(byte) = bytes.next() {
+            decoded.push(if byte == b'%' {
+                let high = char::from(bytes.next()?).to_digit(16)?;
+                let low = char::from(bytes.next()?).to_digit(16)?;
+                (high * 16 + low) as u8
+            } else {
+                byte
+            });
+        }
+        String::from_utf8(decoded).ok()?
+    };
+    (!path.chars().any(char::is_control)).then_some(path)
+}
+
 impl Terminal {
     pub fn commands(&self) -> &VecDeque<CommandBlock> {
         &self.commands.blocks
@@ -60,10 +82,8 @@ impl Terminal {
         }
         match mark {
             "A" => {
-                if let Some(path) = info.strip_prefix("cwd=")
-                    && !path.chars().any(char::is_control)
-                {
-                    c.cwd = path.to_owned();
+                if let Some(path) = decode_cwd(info) {
+                    c.cwd = path;
                 }
                 c.generation = c.generation.wrapping_add(1);
                 c.prompt = Some(at);
@@ -101,6 +121,23 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn escaped_shell_directory_preserves_windows_paths_and_literal_percent() {
+        let mut t = Terminal::new(80, 2, Default::default());
+        let path = r"C:\日本語 & 100%;%20";
+        for b in b"\x1b]133;A;cwd-uri=C%3A%5C%E6%97%A5%E6%9C%AC%E8%AA%9E%20%26%20100%25%3B%2520\x07"
+        {
+            t.feed(&[*b]);
+        }
+        assert_eq!(t.shell_directory(), (path, 1));
+        for invalid in ["%", "%G0", "%ff", "%00", "%1b"] {
+            t.feed(format!("\x1b]133;A;cwd-uri=lost{invalid}\x07").as_bytes());
+            assert_eq!(t.shell_directory().0, path);
+        }
+        t.feed(b"\x1b]133;A;cwd=/tmp/%20\x07");
+        assert_eq!(t.shell_directory().0, "/tmp/%20");
+    }
+
     #[test]
     fn marks_span_wraps_and_scrollback_without_capturing_alternate_screen() {
         let mut t = Terminal::new(12, 3, Default::default());
