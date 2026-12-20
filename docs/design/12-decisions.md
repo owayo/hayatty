@@ -334,7 +334,7 @@ Windows の和文は BIZ UDゴシックを優先し、未導入時は游ゴシ�
 
 ## ADR-18 ライセンス、配布、署名
 
-自作のコードには [MIT ライセンス](../../LICENSE) を適用する。CI の対象は Windows x64 と macOS（Apple silicon のみ）とする。Intel Mac 向けのビルドは作らない。配布は端末アプリの完成後に始める。GitHub Releases 用に Windows x64 の NSIS セットアップと ZIP、Apple silicon の PKG と tar.gz を作る。
+自作のコードには [MIT ライセンス](../../LICENSE) を適用する。CI の対象は Windows x64 と macOS（Apple silicon のみ）とする。Intel Mac 向けのビルドは作らない。配布は端末アプリの完成後に始める。GitHub Releases 用に Windows x64 の NSIS セットアップと ZIP、Apple silicon の DMG（推奨）、PKG と tar.gz を作る。インストール検証後に各配布ファイルの名前へバージョンを付け、`SHA256SUMS-<version>.txt` に SHA-256 を記録する。
 
 macOS の `make install` は配布用 PKG と同じ `/Applications/Hayatty.app` を既定の場所とする。更新時はこの場所で起動中のアプリを終了し、置き換えたアプリの検証後に開く。`INSTALL_DIR` で別の場所を指定すれば、自動起動せずに導入と検証ができる。
 

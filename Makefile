@@ -11,6 +11,11 @@ INSTALL_DIR ?= $(LOCALAPPDATA)/Programs/Hayatty
 INSTALLER = $(RUN) powershell.exe -NoProfile -NonInteractive -File packaging/local-windows.ps1
 EXE := .exe
 else
+ifeq ($(shell uname -s),Darwin)
+ifneq ($(shell uname -m),arm64)
+$(error Hayatty requires Apple silicon on macOS)
+endif
+endif
 INSTALL_DIR ?= /Applications
 INSTALLER := bash packaging/local-macos.sh
 EXE :=
@@ -42,7 +47,7 @@ icons: ## Export the README, Windows and macOS icons
 run: ## Run the debug binary (arguments via ARGS="...")
 	$(RUN) cargo run $(CLI_FLAGS) -- $(ARGS)
 
-installer: ## Build the desktop installer and portable archive in dist
+installer: ## Build the desktop installers and portable archive in dist
 	$(RUN) cargo build $(CLI_FLAGS) --release --target-dir "$(CLI_TARGET)"
 ifeq ($(OS),Windows_NT)
 	$(RUN) powershell.exe -NoProfile -NonInteractive -File packaging/package-windows.ps1 "$(CLI_TARGET)/release/hayatty.exe"

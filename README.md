@@ -44,8 +44,11 @@ Hayattyの名前は、**疾風（はやて）** と端末を表す **tty** に�
 
 | OS | ファイル | インストールと起動 |
 |---|---|---|
-| Windows | `hayatty-windows-x64-setup.exe` | インストーラーを実行し、スタートメニューから「Hayatty」を開きます。 |
-| macOS | `hayatty-macos-arm64.pkg` | パッケージを開いて画面の案内に従い、「アプリケーション」から「Hayatty」を開きます。 |
+| Windows | `hayatty-<version>-windows-x64-setup.exe` | インストーラーを実行し、スタートメニューから「Hayatty」を開きます。 |
+| macOS（推奨） | `hayatty-<version>-macos-arm64.dmg` | DMG を開き、Hayatty を「アプリケーション」へドラッグします。 |
+| macOS | `hayatty-<version>-macos-arm64.pkg` | パッケージを開いて画面の案内に従い、「アプリケーション」から「Hayatty」を開きます。 |
+
+`<version>` は先頭の `v` を除いたリリース番号です。ポータブル版の ZIP（Windows）と tar.gz（macOS）も配布しています。各ファイルの SHA-256 は `SHA256SUMS-<version>.txt` で確認できます。
 
 ### macOS のアクセス権
 

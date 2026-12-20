@@ -44,8 +44,11 @@ Download the installer for your system from **Assets** on the [latest GitHub rel
 
 | OS | File | Install and launch |
 |---|---|---|
-| Windows | `hayatty-windows-x64-setup.exe` | Run the installer, then open Hayatty from the Start menu. |
-| macOS | `hayatty-macos-arm64.pkg` | Open the package and follow the prompts, then launch Hayatty from Applications. |
+| Windows | `hayatty-<version>-windows-x64-setup.exe` | Run the installer, then open Hayatty from the Start menu. |
+| macOS (recommended) | `hayatty-<version>-macos-arm64.dmg` | Open the DMG and drag Hayatty to Applications. |
+| macOS | `hayatty-<version>-macos-arm64.pkg` | Open the package and follow the prompts, then launch Hayatty from Applications. |
+
+`<version>` is the release number without the leading `v`. Each release also includes portable ZIP (Windows) and tar.gz (macOS) archives and SHA-256 checksums in `SHA256SUMS-<version>.txt`.
 
 ### macOS permissions
 

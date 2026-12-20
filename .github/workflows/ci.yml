@@ -82,6 +82,7 @@ jobs:
         if: runner.os == 'Windows'
         env:
           INSTALL_DIR: ${{ runner.temp }}/Hayatty App
+        shell: pwsh
         run: .\install.bat
       - name: Install and verify the app (Apple silicon)
         if: runner.os == 'macOS'
