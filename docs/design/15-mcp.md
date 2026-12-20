@@ -45,7 +45,7 @@
 
 AI クライアントは [stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio) で `hayatty --mcp` を起動する。[従来の初期化](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) と [リクエストごとのバージョン指定](https://modelcontextprotocol.io/specification/2026-07-28/basic/lifecycle) を受け付ける。中継はシェルもウィンドウも開かない。[一般の CLI](10-cli-ipc.md) や AppleScript の実行機能にはつながない。
 
-本体が専用のスレッドと待ち受けを作るのは「接続を受け付ける」を押したときだけ。1 タブに 1 接続、本体と中継の上限はそれぞれ 8 接続とする。macOS では所有者だけが使えるディレクトリに Unix ドメインソケットを置き、相手のユーザー ID を確認する。接続、入力、停止、期限まで `poll` で待つ。Windows では所有者にアクセスを許可したローカルの名前付きパイプを使う。共有中だけ待ち受けは 200 ms、受信は 100 ms ごとに確認する。
+本体が専用のスレッドと待ち受けを作るのは「接続を受け付ける」を押したときだけ。1 タブに 1 接続、本体と中継の上限はそれぞれ 8 接続とする。macOS では所有者だけが使えるディレクトリに Unix ドメインソケットを置き、相手のユーザー ID を確認する。接続、入力、停止、期限まで `poll` で待つ。Windows では所有者にアクセスを許可したローカルの名前付きパイプを使う。接続と入出力には重ね合わせ I/O を使い、完了または停止の通知が届くまで、共有と提案の期限を上限に待つ。
 
 ## 画面の取得とコマンド送信
 
