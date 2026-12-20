@@ -59,6 +59,8 @@ The right side shows added and deleted lines for the repository in the active ta
 
 The status bar shows the repository name and current branch for the active tab, even when Git line counts are off. With a detached `HEAD`, it shows the short commit ID. Both icons disappear outside a Git working tree. The status bar follows the UI font size. On Windows, it uses Segoe UI with the default settings and respects a custom UI font.
 
+If Git’s default fetch remote points to `github.com` or `gitlab.com`, the host appears to the right of the repository name. Hayatty checks the local Git configuration without contacting the server. It omits the host when it cannot identify it or when all three labels would not fit.
+
 Hayatty checks Git less often while you work in another window. Minimizing the window pauses periodic checks. Restoring it refreshes the Git status. Commands keep running and the terminal continues to receive their output while minimized.
 
 ## Inline suggestions

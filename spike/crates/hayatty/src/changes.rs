@@ -49,8 +49,48 @@ fn numstat(mut input: impl BufRead) -> Option<Changes> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Repository {
     pub name: String,
+    pub host: Option<&'static str>,
     pub branch: String,
     pub changes: Option<Changes>,
+}
+
+// Only return fixed labels. A remote can contain credentials or a private hostname.
+fn remote_host(url: &str) -> Option<&'static str> {
+    if url.contains(['\r', '\n', '\\']) {
+        return None;
+    }
+    let (authority, path) = if let Some((scheme, rest)) = url.split_once("://") {
+        if !["https", "http", "ssh", "git", "git+ssh", "ssh+git"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+        {
+            return None;
+        }
+        rest.split_once('/')?
+    } else {
+        // Git also accepts [user@]host:path when no slash precedes the colon.
+        url.split_once(':')?
+    };
+    if path.is_empty() || authority.contains(['/', '?', '#']) {
+        return None;
+    }
+    let host_port = authority.rsplit('@').next()?;
+    let host = match host_port.split_once(':') {
+        Some((host, port)) => {
+            port.parse::<u16>().ok()?;
+            host
+        }
+        None => host_port,
+    };
+    if host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("ssh.github.com") {
+        Some("github.com")
+    } else if host.eq_ignore_ascii_case("gitlab.com")
+        || host.eq_ignore_ascii_case("altssh.gitlab.com")
+    {
+        Some("gitlab.com")
+    } else {
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -163,6 +203,11 @@ fn read(request: &Request) -> Option<Repository> {
         )
     };
     let name = Path::new(root).file_name()?.to_string_lossy().into_owned();
+    // Git resolves the default fetch remote and insteadOf rules locally. --get-url
+    // exits before opening a connection, even when there is no configured remote.
+    let host = git(path, &["ls-remote", "--get-url"])
+        .as_deref()
+        .and_then(remote_host);
     let changes = if request.diff && committed {
         run_git(
             path,
@@ -185,6 +230,7 @@ fn read(request: &Request) -> Option<Repository> {
     };
     Some(Repository {
         name,
+        host,
         branch,
         changes,
     })
@@ -420,6 +466,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remote_labels_use_only_known_hosts() {
+        for url in [
+            "https://user:example@GitHub.COM:443/team/project.git",
+            "git@github.com:team/project",
+            "ssh://git@ssh.github.com:443/team/project",
+        ] {
+            assert_eq!(remote_host(url), Some("github.com"));
+        }
+        for url in [
+            "https://gitlab.com/group/subgroup/project",
+            "gitlab.com:group/project.git",
+            "ssh://git@altssh.gitlab.com:443/group/project",
+        ] {
+            assert_eq!(remote_host(url), Some("gitlab.com"));
+        }
+        for url in [
+            "https://github.com.example.org/team/project",
+            "https://github.com@example.org/team/project",
+            "https://example.org?user=@github.com/team/project",
+            "https://example.org/gitlab.com/project",
+            "git@gitlab.example.org:group/project",
+            "file://github.com/share/project",
+            "/tmp/git@github.com:team/project",
+            r"C:\gitlab.com\project",
+            ".",
+            "https://github.com:bad/project",
+            "github.com:",
+            "git@github.com:team/project\nextra",
+        ] {
+            assert_eq!(remote_host(url), None, "{url:?}");
+        }
+    }
+
+    #[test]
     fn repository_tracks_subdirectories_unborn_and_detached_head() {
         let root = std::env::temp_dir().join(format!("hayatty-git-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
@@ -435,6 +515,7 @@ mod tests {
         std::fs::write(request.path.join("HEAD"), "untracked").unwrap();
         let unborn = read(&request).unwrap();
         assert_eq!(unborn.name, "テスト project");
+        assert_eq!(unborn.host, None);
         assert_eq!(unborn.branch, "feature/日本語");
         assert_eq!(unborn.changes, None);
         git(
@@ -457,6 +538,21 @@ mod tests {
         assert_eq!(read(&request).unwrap().changes, Some(Changes::default()));
         request.diff = false;
         assert_eq!(read(&request).unwrap(), unborn);
+        git(
+            &repo,
+            &["remote", "add", "origin", "https://github.com/team/project"],
+        )
+        .unwrap();
+        assert_eq!(read(&request).unwrap().host, Some("github.com"));
+        git(&repo, &["remote", "add", "source", "sample:group/project"]).unwrap();
+        git(&repo, &["config", "branch.feature/日本語.remote", "source"]).unwrap();
+        assert_eq!(read(&request).unwrap().host, None);
+        git(
+            &repo,
+            &["config", "url.git@gitlab.com:.insteadOf", "sample:"],
+        )
+        .unwrap();
+        assert_eq!(read(&request).unwrap().host, Some("gitlab.com"));
         git(
             &repo,
             &["-c", "core.hooksPath=.disabled", "checkout", "--detach"],
@@ -493,6 +589,7 @@ mod tests {
             })
         );
         assert_eq!(detached.branch, format!("HEAD · {hash}"));
+        assert_eq!(detached.host, Some("github.com"));
         let other = root.join("Work");
         git(
             &repo,
@@ -512,6 +609,7 @@ mod tests {
         let linked = read(&request).unwrap();
         assert_eq!(linked.branch, "feature/other");
         assert_eq!(linked.name, "Work");
+        assert_eq!(linked.host, Some("github.com"));
         assert_eq!(linked.changes, Some(Changes::default()));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -554,6 +652,7 @@ mod tests {
     fn sample() -> Repository {
         Repository {
             name: "Work".into(),
+            host: None,
             branch: "main".into(),
             changes: None,
         }

@@ -552,6 +552,10 @@ macOS ではウィンドウが他の画面に覆われたときなどに届く[�
 
 通常のブランチでは [git rev-parse](https://git-scm.com/docs/git-rev-parse) でリポジトリのルートと参照名を一緒に読む。初回コミット前はルートだけが出力されるので、ブランチ名を別に調べる。ブランチを離れている場合は短いコミット ID を取得する。
 
+既定の取得元は [git ls-remote --get-url](https://git-scm.com/docs/git-ls-remote) で調べる。通信せずに、ブランチごとのリモート設定と `insteadOf` による URL の書き換えを反映できる。URL には認証情報が含まれることがあるため、画面に渡すのは `github.com` または `gitlab.com` の固定文字列だけとする。SSH 用の `ssh.github.com` と `altssh.gitlab.com` もそれぞれのサービスのドメイン名にそろえる。判別できない場合や表示幅が足りない場合はホスト名を省く。
+
+[GitHub](https://brand.github.com/foundations/logo#legal) と [GitLab](https://handbook.gitlab.com/handbook/marketing/brand-experience/trademark-guidelines/) はロゴの使用条件を定めている。各社のロゴは同梱せず、[既存の Octicons](../development.md#アプリアイコン) のリポジトリアイコンとホスト名を併記する。
+
 行数の表示が有効でコミットがある場合は [git diff --numstat -z](https://git-scm.com/docs/git-diff) の出力をパイプから順に集計する。改名の前後のパスやバイナリの行を区別し、ファイル名を保存しない。サブフォルダに移動しても集計対象はリポジトリ全体とする。
 
 ## ADR-38 MCP でコマンド案を依頼ごとに受け取り、出力の更新は都度許可する

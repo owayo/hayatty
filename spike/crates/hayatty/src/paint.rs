@@ -858,7 +858,19 @@ fn status_bar(app: &App, c: &mut impl Canvas) {
         let branch = fit_label(c, &repo.branch, available - name_width);
         c.ui_icon(x, y + 8, UiIcon::Repo, ui.light);
         c.text(x + 22, text_top, Font::Status, ui.fg, &name);
-        x += 22 + name_width + 18;
+        x += 22 + name_width;
+        // Only use space left over after both Git labels fit in full.
+        if let Some(host) = repo.host
+            && name == repo.name
+            && branch == repo.branch
+        {
+            let host_width = c.text_width(Font::Status, host);
+            if name_width + 8 + host_width + branch_width <= available {
+                c.text(x + 8, text_top, Font::Status, ui.muted, host);
+                x += 8 + host_width;
+            }
+        }
+        x += 18;
         c.ui_icon(x, y + 8, UiIcon::Branch, ui.light);
         c.text(x + 22, text_top, Font::Status, ui.accent, &branch);
         x += 22 + c.text_width(Font::Status, &branch) + 24;

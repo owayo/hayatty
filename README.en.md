@@ -30,7 +30,7 @@ Hayatty combines **hayate** (疾風, a swift wind) with **tty**, a term for a te
 
 - **Workspaces** group tabs by project. Give each workspace a name and an emoji.
 - **Copy and filter** commands and output. The controls stay at the top while you scroll through long output. Open **⋮** to preview the visible part of a command’s output before sharing it over MCP. Copying a wrapped line preserves the original text.
-- **Git status** shows the active tab’s repository and branch at the bottom and the number of added and deleted lines at the top.
+- **Git status** shows the active tab’s repository and branch at the bottom and the number of added and deleted lines at the top. If Git fetches from `github.com` or `gitlab.com`, the host appears beside the repository name.
 - **[MCP sharing](docs/usage.en.md#share-a-selection-over-mcp)** lets an AI client read selected output. You can request, review and copy one command suggestion at a time. Use **MCP** on the tab bar to copy the Codex or Claude Code configuration and the target for your chat. Open **共有一覧** to switch to a shared tab in another workspace and review its selection.
 
 ## Requirements
