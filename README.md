@@ -25,7 +25,7 @@
 Hayattyの名前は、**疾風（はやて）** と端末を表す **tty** に由来します。複数のシェルで大量のログを扱っていても、文字入力やタブの切り替えが軽快なターミナルを目指しています。
 
 <p align="center">
-  <img src="docs/images/screenshot-windows.png" width="800" alt="Windows 版 Hayatty で左にワークスペース、右に PowerShell のタブを表示した画面">
+  <img src="docs/images/screenshot-windows.png" width="800" alt="Windows 版 Hayatty で PowerShell を開き、ステータスバーにリポジトリ名 hayatty、取得元 github.com、ブランチ main を表示した画面">
 </p>
 
 ## 機能
