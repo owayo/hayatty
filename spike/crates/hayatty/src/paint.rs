@@ -86,6 +86,10 @@ pub trait Canvas {
     fn ascii_run(&mut self, _x: i32, _y: i32, _font: Font, _color: u32, _bytes: &[u8]) -> bool {
         false
     }
+    // One BMP character per two cells, no combining marks or selectors.
+    fn wide_run(&mut self, _x: i32, _y: i32, _font: Font, _color: u32, _text: &str) -> bool {
+        false
+    }
     fn title_text(&mut self, x: i32, font: Font, size: i32, color: u32, text: &str) {
         self.text(x, (BAR - size - 4) / 2, font, color, text);
     }
@@ -559,19 +563,25 @@ fn terminal_line(
     ascii(c, x, &text[start..])
 }
 
-struct AsciiRun {
-    bytes: [u8; MAX_RUN],
+struct CellRun {
+    bytes: [u8; 3 * MAX_RUN],
     start: usize,
     len: usize,
+    wide: bool,
     style: Style,
     selected: bool,
 }
 
-impl AsciiRun {
-    fn flush(&mut self, draw: &mut impl FnMut(usize, usize, Style, &str)) {
+impl CellRun {
+    fn cells(&self) -> usize {
+        self.len * if self.wide { 2 } else { 1 }
+    }
+
+    fn flush(&mut self, draw: &mut impl FnMut(usize, usize, Style, &str, bool)) {
         if self.len > 0 {
-            let text = std::str::from_utf8(&self.bytes[..self.len]).expect("ASCII cells");
-            draw(self.start, self.len, self.style, text);
+            let end = self.len * if self.wide { 3 } else { 1 };
+            let text = std::str::from_utf8(&self.bytes[..end]).expect("complete cells");
+            draw(self.start, self.cells(), self.style, text, self.wide);
             self.len = 0;
         }
     }
@@ -585,10 +595,11 @@ fn terminal(app: &App, c: &mut impl Canvas) {
     let x0 = left + PAD;
     let selection = app.range();
     let (cw, lh) = (app.font.cell_width(), app.font.line_height());
-    let mut run = AsciiRun {
-        bytes: [0; MAX_RUN],
+    let mut run = CellRun {
+        bytes: [0; 3 * MAX_RUN],
         start: 0,
         len: 0,
+        wide: false,
         style: Style::default(),
         selected: false,
     };
@@ -633,7 +644,7 @@ fn terminal(app: &App, c: &mut impl Canvas) {
         previous = block.map(|b| b.prompt);
         let selected =
             |col| selection.is_some_and(|(start, end)| (row, col) >= start && (row, col) < end);
-        let mut draw = |col: usize, cells: usize, s: Style, text: &str| {
+        let mut draw = |col: usize, cells: usize, s: Style, text: &str, wide: bool| {
             let x = x0 + col as i32 * cw;
             let width = cells as i32 * cw;
             let (mut fg, mut bg) = (color(s.fg, ui.fg), color(s.bg, ui.base));
@@ -660,7 +671,19 @@ fn terminal(app: &App, c: &mut impl Canvas) {
                 } else {
                     Font::Mono
                 };
-                if text.len() > 1 && text.is_ascii() {
+                if wide {
+                    if cells == 2 || !c.wide_run(x, y, font, fg, text) {
+                        for (i, ch) in text.chars().enumerate() {
+                            c.text(
+                                x + i as i32 * 2 * cw,
+                                y,
+                                font,
+                                fg,
+                                ch.encode_utf8(&mut [0; 4]),
+                            );
+                        }
+                    }
+                } else if text.len() > 1 && text.is_ascii() {
                     ascii_text(c, x, y, cw, font, fg, text);
                 } else {
                     terminal_text(app, c, x, y, font, (fg, bg), text);
@@ -674,12 +697,17 @@ fn terminal(app: &App, c: &mut impl Canvas) {
             }
         };
         let mut paint_cell = |col: usize, cells: usize, style: Style, text: &str| {
-            if let [byte @ b' '..=b'~'] = text.as_bytes()
-                && cells == 1
-            {
+            let wide = cells == 2
+                && text.len() == 3
+                && matches!(
+                    text.chars().next(),
+                    Some('\u{2e80}'..='\u{d7ff}' | '\u{f900}'..='\u{ffef}')
+                );
+            if wide || (cells == 1 && matches!(text.as_bytes(), [b' '..=b'~'])) {
                 let in_selection = selected(col);
                 if run.len == MAX_RUN
-                    || run.start + run.len != col
+                    || run.wide != wide
+                    || run.start + run.cells() != col
                     || run.style != style
                     || run.selected != in_selection
                 {
@@ -687,14 +715,16 @@ fn terminal(app: &App, c: &mut impl Canvas) {
                 }
                 if run.len == 0 {
                     run.start = col;
+                    run.wide = wide;
                     run.style = style;
                     run.selected = in_selection;
                 }
-                run.bytes[run.len] = *byte;
+                let offset = run.len * text.len();
+                run.bytes[offset..offset + text.len()].copy_from_slice(text.as_bytes());
                 run.len += 1;
             } else {
                 run.flush(&mut draw);
-                draw(col, cells, style, text);
+                draw(col, cells, style, text, false);
             }
         };
         if row < tab.history.rows.len() {
@@ -1518,6 +1548,18 @@ mod tests {
             self.calls += 1;
             self.glyphs.push((x, y, font as usize, ink, s.into()));
         }
+        fn wide_run(&mut self, x: i32, y: i32, font: Font, ink: u32, text: &str) -> bool {
+            if self.cw == 0 {
+                return false;
+            }
+            assert!((2..=MAX_RUN).contains(&text.chars().count()));
+            self.calls += 1;
+            for (i, ch) in text.chars().enumerate() {
+                self.glyphs
+                    .push((x + 2 * i as i32 * self.cw, y, font as usize, ink, ch.into()));
+            }
+            true
+        }
         fn ascii_run(&mut self, x: i32, y: i32, font: Font, ink: u32, bytes: &[u8]) -> bool {
             if self.cw == 0 {
                 return false;
@@ -1669,6 +1711,38 @@ mod tests {
         assert_eq!(fallback.calls, 4800);
         assert_eq!(c.calls, 40);
         assert_eq!(c.glyphs, fallback.glyphs);
+    }
+
+    #[test]
+    fn wide_grid_keeps_cell_origins_across_style_selection_and_history() {
+        let mut a = crate::app::tests::app();
+        let t = &mut a.spaces[0].tabs[1].term;
+        *t = hayatty_vt::Terminal::new(280, 3, Default::default());
+        t.feed("日本語漢字列\x1b[1;4m東京\x1b[0mか\u{3099}。𠮷ＡＢ".as_bytes());
+        let check = |a: &mut App| {
+            a.selection = Some(((0, 4), (0, 8)));
+            let mut grid = Grid {
+                cw: a.font.cell_width(),
+                ..Default::default()
+            };
+            terminal(a, &mut grid);
+            assert_eq!(grid.calls, 8);
+            for (i, g) in grid.glyphs.iter().enumerate() {
+                assert_eq!(g.0, a.left() + PAD + i as i32 * 2 * grid.cw);
+            }
+            assert_eq!(grid.glyphs[6].2, Font::Bold as usize);
+            assert_eq!(grid.glyphs[8].4, "か\u{3099}");
+            assert_eq!(grid.glyphs[10].4, "𠮷");
+            assert!(
+                grid.rects
+                    .iter()
+                    .any(|r| r.2 == 4 * grid.cw && r.4 == a.colors().selection)
+            );
+        };
+        check(&mut a);
+        a.spaces[0].tabs[1].term.feed(b"\r\n\r\n\r\n");
+        a.scroll(false, 1);
+        check(&mut a);
     }
 
     #[test]
