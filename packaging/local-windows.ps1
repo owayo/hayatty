@@ -144,18 +144,24 @@ if ($root -eq (Join-Path $env:LOCALAPPDATA 'Programs\Hayatty')) {
     exit 0
 }
 
-# Never replace or delete an unrelated app, even if its name matches.
-$managed = (Test-Path -LiteralPath $binary) -or (Test-Path -LiteralPath $receipt)
-if ($managed) {
+function Get-HayattyInstallHash {
     foreach ($path in @($binary, $receipt)) {
         $item = Get-Item -LiteralPath $path -Force
         if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw "Expected a regular file: $path"
         }
     }
-    if ((Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash -ne [IO.File]::ReadAllText($receipt).Trim()) {
+    $expected = [IO.File]::ReadAllText($receipt).Trim()
+    if (-not $expected -or (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash -ne $expected) {
         throw "The installed file has changed. Refusing to modify or run $binary"
     }
+    return $expected
+}
+
+# Never replace or delete an unrelated app, even if its name matches.
+$managed = (Test-Path -LiteralPath $binary) -or (Test-Path -LiteralPath $receipt)
+if ($managed) {
+    $installedHash = Get-HayattyInstallHash
 }
 
 $hasBundle = Test-Path -LiteralPath $bundle
@@ -203,7 +209,27 @@ try {
     if ($managed) {
         Invoke-CoreCheck $candidate
         Stop-HayattyForUpdate $binary
-        [IO.File]::Replace($candidate, $binary, $backup)
+        # WaitForExit can return before Windows releases the image mapping.
+        # Retry ERROR_SHARING_VIOLATION only, with the original ownership proof.
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $waiting = $false
+        while ($true) {
+            if ((Get-HayattyInstallHash) -ne $installedHash) {
+                throw "Another update changed $binary"
+            }
+            try {
+                [IO.File]::Replace($candidate, $binary, $backup)
+                break
+            } catch [IO.IOException] {
+                if ($_.Exception.GetBaseException().HResult -ne 0x80070020 -or
+                    $timer.ElapsedMilliseconds -ge 5000) { throw }
+                if (-not $waiting) {
+                    Write-Output "Waiting for file release: $binary"
+                    $waiting = $true
+                }
+                Start-Sleep -Milliseconds 100
+            }
+        }
     } else {
         [IO.File]::Move($candidate, $binary)
     }

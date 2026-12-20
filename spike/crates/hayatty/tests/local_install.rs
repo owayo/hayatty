@@ -46,7 +46,7 @@ fn installs_updates_and_removes_only_the_managed_binary() {
     let other = root.join("keep.txt");
     fs::write(&other, "keep").unwrap();
 
-    let run = |action: &str, success: bool| {
+    let installer = |action: &str| {
         let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packaging");
         #[cfg(windows)]
         let mut command = {
@@ -65,7 +65,10 @@ fn installs_updates_and_removes_only_the_managed_binary() {
         if action == "install" {
             command.arg(CLI);
         }
-        let output = command.output().unwrap();
+        command
+    };
+    let run = |action: &str, success: bool| {
+        let output = installer(action).output().unwrap();
         assert_eq!(output.status.success(), success, "{action}: {output:?}");
         output
     };
@@ -101,6 +104,46 @@ fn installs_updates_and_removes_only_the_managed_binary() {
             assert_eq!(fs::read(&dll).unwrap(), b"changed");
         }
         fs::write(&dll, original).unwrap();
+
+        // Reproduce the short interval when an exiting process still prevents
+        // replacement. Wait for the first sharing violation, not a fixed delay.
+        use std::io::{BufRead, BufReader};
+        use std::os::windows::fs::OpenOptionsExt;
+        for (release, changed) in [(true, false), (false, false), (true, true)] {
+            let lock = fs::File::options()
+                .read(true)
+                .share_mode(3)
+                .open(&bin)
+                .unwrap();
+            let mut child = installer("install")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let mut line = Vec::new();
+            let mut blocked = false;
+            while stdout.read_until(b'\n', &mut line).unwrap() != 0 {
+                if line.starts_with(b"Waiting for file release") {
+                    blocked = true;
+                    break;
+                }
+                line.clear();
+            }
+            if changed {
+                fs::write(&bin, b"changed during update").unwrap();
+            }
+            let held = (!release).then_some(lock);
+            let result = child.wait_with_output().unwrap();
+            drop(held);
+            assert!(blocked, "{result:?}");
+            assert_eq!(result.status.success(), release && !changed, "{result:?}");
+            if changed {
+                assert_eq!(fs::read(&bin).unwrap(), b"changed during update");
+                fs::copy(CLI, &bin).unwrap();
+            }
+            run("verify", true);
+        }
 
         let start_bridge = |path: &Path| {
             Command::new(path)
