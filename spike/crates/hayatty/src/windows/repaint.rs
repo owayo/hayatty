@@ -109,7 +109,8 @@ impl Repaint {
         app.tab_mut().term.clear_dirty_rows();
     }
 
-    pub(super) fn release(&mut self, hwnd: HWND) {
+    pub(super) fn release(&mut self, hwnd: HWND, resources: &mut RenderResources) {
+        resources.marks = Vec::new();
         unsafe { KillTimer(hwnd, RELEASE) };
         self.buffer = None;
     }
@@ -146,7 +147,7 @@ impl Repaint {
                     draw(buffer.dc, resources, app, dpi, band.as_ref());
                     copied = BitBlt(dst, rect.left, rect.top, w, h, buffer.dc, 0, 0, SRCCOPY) != 0;
                     if SetTimer(hwnd, RELEASE, 1000, None) == 0 {
-                        self.release(hwnd);
+                        self.release(hwnd, resources);
                     }
                 }
                 if !copied {
@@ -183,8 +184,8 @@ fn draw(dc: HDC, resources: &mut RenderResources, app: &App, dpi: f32, band: Opt
     }
 }
 
-struct Buffer {
-    dc: HDC,
+pub(super) struct Buffer {
+    pub(super) dc: HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
     width: i32,
@@ -192,7 +193,7 @@ struct Buffer {
 }
 
 impl Buffer {
-    fn new(dst: HDC, width: i32, height: i32) -> Option<Self> {
+    pub(super) fn new(dst: HDC, width: i32, height: i32) -> Option<Self> {
         // SAFETY: select the bitmap only into its own memory DC. On failure,
         // release each object already created before drawing directly.
         unsafe {
