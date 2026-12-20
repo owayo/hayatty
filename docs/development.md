@@ -11,6 +11,8 @@
 
 Install [mise](https://mise.jdx.dev/) to use the versions in [mise.toml](../mise.toml). The ConPTY tools and live recording require Windows.
 
+CI and release builds use the tools recorded in [mise.lock](../mise.lock). When changing a tool version, run `mise lock -p windows-x64 -p macos-arm64 -p linux-x64` at the repository root and commit the updated lockfile.
+
 ## Installation
 
 Review [mise.toml](../mise.toml) and run `mise trust` from the repository root on first use. Choose the command for your OS.

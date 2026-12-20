@@ -11,6 +11,8 @@
 
 [mise](https://mise.jdx.dev/) を使って [mise.toml](../mise.toml) に指定した版のツールを用意します。ConPTY の操作と端末出力の記録には Windows が必要です。
 
+CI とリリースでは [mise.lock](../mise.lock) に記録されたツールを使います。ツールの版を変更したときは、リポジトリ直下で `mise lock -p windows-x64 -p macos-arm64 -p linux-x64` を実行し、更新したロックファイルもコミットしてください。
+
 ## インストール
 
 初回は [mise.toml](../mise.toml) の内容を確認し、リポジトリ直下で `mise trust` を実行します。次に、使っている OS に合わせて下のコマンドを実行します。
