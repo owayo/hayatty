@@ -1,0 +1,535 @@
+//! 文字と行の挿入・削除、繰り返し、タブ位置の移動、代替画面。
+//!
+//! 実際のセッションの記録を流して、画面が合わなくなる原因になっていたものを足した。
+
+use hayatty_vt::{Color, HistoryConfig, Outcome, SeqKey, Terminal, WidthKind};
+
+fn term(cols: usize, rows: usize) -> Terminal {
+    Terminal::new(cols, rows, HistoryConfig::default())
+}
+
+fn rows_of(t: &Terminal) -> Vec<String> {
+    (0..t.rows()).map(|r| t.row_text(r)).collect()
+}
+
+#[test]
+fn insert_characters_shifts_the_rest_of_the_line() {
+    let mut t = term(10, 3);
+    t.feed(b"abcdef\x1b[1;3H\x1b[2@");
+    assert_eq!(t.row_text(0), "ab  cdef");
+    assert_eq!(t.cursor(), (0, 2));
+    // 入れた所は、何も書かれていないセルになる。
+    assert!(t.row_cells(0)[2].is_unwritten());
+    // 右端から出たぶんは捨てる。
+    t.feed(b"\r\n0123456789\x1b[2;4H\x1b[3@");
+    assert_eq!(t.row_text(1), "012   3456");
+    // 数が多すぎても、行末までで止まる。
+    t.feed(b"\x1b[2;8H\x1b[99@");
+    assert_eq!(t.row_text(1), "012   3");
+    // カーソルより右に何も無ければ、何も変わらない。
+    t.feed(b"\x1b[3;5H\x1b[2@");
+    assert_eq!(t.row_text(2), "");
+    // 背景色があれば、入れたセルにその色が付く。
+    t.feed(b"\x1b[1;1H\x1b[44m\x1b[1@\x1b[0m");
+    assert_eq!(t.row_text(0), " ab  cdef");
+    assert_eq!(t.style_of(t.row_cells(0)[0]).bg, Color::indexed(4));
+}
+
+#[test]
+fn delete_characters_pulls_the_rest_of_the_line() {
+    let mut t = term(10, 3);
+    t.feed(b"abcdef\x1b[1;2H\x1b[2P");
+    assert_eq!(t.row_text(0), "adef");
+    assert_eq!(t.cursor(), (0, 1));
+    t.feed(b"\x1b[99P");
+    assert_eq!(t.row_text(0), "a");
+    // 右端まで書いた行から消すと、右端に空のセルが入る。
+    t.feed(b"\r\n0123456789\x1b[2;1H\x1b[3P");
+    assert_eq!(t.row_text(1), "3456789");
+    assert!(t.row_cells(1)[7].is_unwritten());
+    // 背景色があれば、右端に入るセルにその色が付く。
+    t.feed(b"\x1b[41m\x1b[1P\x1b[0m");
+    // 色だけを持つセルは「書かれていない」セルなので、行末では文字列に入らない。
+    assert_eq!(t.row_text(1), "456789");
+    assert_eq!(t.style_of(t.row_cells(1)[9]).bg, Color::indexed(1));
+    assert_eq!(t.row_meta(1).hw, 10);
+}
+
+#[test]
+fn inserting_and_deleting_never_leaves_half_of_a_wide_character() {
+    // 全角文字の右半分にカーソルがあるときに入れると、その文字は消える。
+    let mut t = term(6, 2);
+    t.feed("日本語\x1b[1;2H\x1b[1@".as_bytes());
+    assert_eq!(t.row_text(0), "   本");
+    for (col, cell) in t.row_cells(0).iter().enumerate() {
+        match cell.kind() {
+            WidthKind::WideLeft => {
+                assert_eq!(t.row_cells(0)[col + 1].kind(), WidthKind::WideRight);
+            }
+            WidthKind::WideRight => {
+                assert_eq!(t.row_cells(0)[col - 1].kind(), WidthKind::WideLeft);
+            }
+            _ => {}
+        }
+    }
+    // 消す範囲の端で割れる全角文字は、残る半分が空白になる。
+    let mut t = term(8, 2);
+    t.feed("a日本b\x1b[1;3H\x1b[1P".as_bytes());
+    assert_eq!(t.row_text(0), "a 本b");
+    let mut t = term(8, 2);
+    t.feed("a日本b\x1b[1;3H\x1b[2P".as_bytes());
+    assert_eq!(t.row_text(0), "a  b");
+    // 右端に入り切らずに折り返した行。詰め物は、左へずれると空白になる。
+    let mut t = term(5, 3);
+    t.feed("abcd日".as_bytes());
+    assert!(t.row_meta(0).has_wide_pad());
+    t.feed(b"\x1b[1;1H\x1b[1P");
+    assert!(!t.row_meta(0).has_wide_pad());
+    assert!(
+        t.row_cells(0)
+            .iter()
+            .all(|c| c.kind() != WidthKind::WrapPad)
+    );
+}
+
+#[test]
+fn insert_and_delete_lines_work_inside_the_scroll_region() {
+    let fill = |t: &mut Terminal| t.feed(b"1\r\n2\r\n3\r\n4\r\n5");
+    let mut t = term(10, 5);
+    fill(&mut t);
+    t.feed(b"\x1b[2;3H\x1b[2L");
+    assert_eq!(rows_of(&t), ["1", "", "", "2", "3"]);
+    // カーソルは、行の先頭へ移る。
+    assert_eq!(t.cursor(), (1, 0));
+
+    let mut t = term(10, 5);
+    fill(&mut t);
+    t.feed(b"\x1b[2;3H\x1b[2M");
+    assert_eq!(rows_of(&t), ["1", "4", "5", "", ""]);
+    assert_eq!(t.cursor(), (1, 0));
+    t.feed(b"\x1b[99M");
+    assert_eq!(rows_of(&t), ["1", "", "", "", ""]);
+
+    // スクロール領域の外の行は動かない。
+    let mut t = term(10, 5);
+    fill(&mut t);
+    t.feed(b"\x1b[2;4r\x1b[3;1H\x1b[1L");
+    assert_eq!(rows_of(&t), ["1", "2", "", "3", "5"]);
+    t.feed(b"\x1b[2;1H\x1b[1M");
+    assert_eq!(rows_of(&t), ["1", "", "3", "", "5"]);
+    // カーソルが領域の外にあれば、何もしない。
+    t.feed(b"\x1b[5;4H\x1b[1L\x1b[1M");
+    assert_eq!(rows_of(&t), ["1", "", "3", "", "5"]);
+    assert_eq!(t.cursor(), (4, 3));
+    t.feed(b"\x1b[1;1H\x1b[3M");
+    assert_eq!(rows_of(&t), ["1", "", "3", "", "5"]);
+}
+
+#[test]
+fn deleting_lines_at_the_top_of_the_screen_moves_them_to_history() {
+    // 先頭の行での行の削除は、スクロールと同じ扱いになる。
+    let mut t = term(10, 4);
+    t.feed(b"one\r\ntwo\r\nthree\r\nfour\x1b[1;1H\x1b[2M");
+    assert_eq!(rows_of(&t), ["three", "four", "", ""]);
+    assert_eq!(t.history().line_count(), 2);
+    assert_eq!(t.history_mut().line_text(0).as_deref(), Some("one"));
+    assert_eq!(t.history_mut().line_text(1).as_deref(), Some("two"));
+    // 2 行目からの削除は、履歴へ送らない。
+    t.feed(b"\x1b[2;1H\x1b[1M");
+    assert_eq!(rows_of(&t), ["three", "", "", ""]);
+    assert_eq!(t.history().line_count(), 2);
+}
+
+#[test]
+fn repeat_writes_the_previous_character_again() {
+    let mut t = term(10, 3);
+    t.feed(b"ab\x1b[3b");
+    assert_eq!(t.row_text(0), "abbbb");
+    assert_eq!(t.cursor(), (0, 5));
+    // 右端では、文字を書いたときと同じように折り返す。
+    t.feed(b"\x1b[8b");
+    assert_eq!(t.row_text(0), "abbbbbbbbb");
+    assert_eq!(t.row_text(1), "bbb");
+    assert!(t.row_meta(0).is_wrapped());
+    // 全角文字と、色の付いた文字。
+    t.feed("\r\n\x1b[31m日\x1b[2b".as_bytes());
+    assert_eq!(t.row_text(2), "日日日");
+    assert_eq!(t.style_of(t.row_cells(2)[4]).fg, Color::indexed(1));
+    // まだ何も書いていなければ、繰り返す文字が無い。
+    let mut t = term(10, 2);
+    t.feed(b"\x1b[5b");
+    assert_eq!(t.row_text(0), "");
+    assert_eq!(t.cursor(), (0, 0));
+}
+
+#[test]
+fn repeat_uses_the_character_the_terminal_remembers() {
+    // 繰り返す文字は、端末が覚えている。カーソルのまわりのセルからは読まない。
+    //
+    // 折り返さないモードで、右端の 1 つ前まで書く。カーソルは右端にいるが、右端のセルは空である。
+    // 繰り返すのは、最後に書いた c である。
+    let mut t = term(4, 3);
+    t.feed(b"\x1b[?7labc\x1b[b");
+    assert_eq!(t.row_text(0), "abcc");
+    assert_eq!(t.cursor(), (0, 3));
+
+    // カーソルを動かした後でも、覚えている文字を繰り返す。
+    let mut t = term(10, 3);
+    t.feed(b"ab\x1b[3;1H\x1b[3b");
+    assert_eq!(rows_of(&t), ["ab", "", "bbb"]);
+    // 画面を消した後でも同じ。
+    let mut t = term(10, 3);
+    t.feed(b"ab\x1b[2J\x1b[2b");
+    assert_eq!(t.row_text(0), "  bb");
+    // 行頭に戻った後でも同じ（カーソルの左にセルが無い）。
+    let mut t = term(10, 3);
+    t.feed(b"ab\r\n\x1b[2b");
+    assert_eq!(rows_of(&t), ["ab", "bb", ""]);
+
+    // 繰り返すのは、基底の 1 文字である。結び付いた結合文字は、繰り返さない。
+    let mut t = term(10, 2);
+    t.feed("e\u{301}\x1b[2b".as_bytes());
+    assert_eq!(t.row_text(0), "e\u{301}ee");
+    assert!(t.row_cells(0)[0].is_cluster());
+    assert!(!t.row_cells(0)[1].is_cluster());
+    assert!(!t.row_cells(0)[2].is_cluster());
+
+    // 文字を書く経路ごとに、最後の文字を覚えている。
+    // ASCII の連なりの、最後の 1 バイト。
+    let mut t = term(10, 2);
+    t.feed("日ab\x1b[2b".as_bytes());
+    assert_eq!(t.row_text(0), "日abbb");
+    // 3 バイトの文字の連なり（まとめて書く経路）の、最後の文字。全角と、幅 1 の文字。
+    let mut t = term(10, 2);
+    t.feed("日本\x1b[b".as_bytes());
+    assert_eq!(t.row_text(0), "日本本");
+    let mut t = term(10, 2);
+    t.feed("日ｱ\x1b[2b".as_bytes());
+    assert_eq!(t.row_text(0), "日ｱｱｱ");
+    // 1 文字ずつ書く経路（2 バイトの文字、4 バイトの文字、置き換えの文字）。
+    let mut t = term(10, 2);
+    t.feed("é\x1b[2b".as_bytes());
+    assert_eq!(t.row_text(0), "ééé");
+    let mut t = term(10, 2);
+    t.feed("\u{1F600}\x1b[b".as_bytes());
+    assert_eq!(t.row_text(0), "\u{1F600}\u{1F600}");
+    let mut t = term(10, 2);
+    t.feed(b"a\xff\x1b[b");
+    assert_eq!(t.row_text(0), "a\u{FFFD}\u{FFFD}");
+
+    // 代替画面への出入りでは、忘れない。覚えているのは端末で、画面ではない。
+    let mut t = term(10, 2);
+    t.feed(b"z\x1b[?1049h\x1b[H\x1b[2b");
+    assert_eq!(t.row_text(0), "zz");
+    // 端末を初期化すると、忘れる。
+    let mut t = term(10, 2);
+    t.feed(b"ab\x1bc\x1b[3b");
+    assert_eq!(t.row_text(0), "");
+    assert_eq!(t.cursor(), (0, 0));
+}
+
+#[test]
+fn repeating_many_times_is_the_same_as_writing_the_characters() {
+    // 回数が多くても、同じ文字を 1 つずつ書いた場合と、画面も履歴も同じになる。
+    for prefix in ["", "\x1b[?7l", "\x1b[2;4r", "\x1b[31m"] {
+        for count in [1usize, 63, 64, 65, 200, 1000] {
+            let mut a = term(7, 4);
+            a.feed(format!("{prefix}x\x1b[{count}b").as_bytes());
+            let mut b = term(7, 4);
+            b.feed(format!("{prefix}{}", "x".repeat(count + 1)).as_bytes());
+            assert!(
+                a.debug_dump() == b.debug_dump(),
+                "prefix={prefix:?} count={count}"
+            );
+        }
+        // 全角文字。
+        let mut a = term(7, 4);
+        a.feed(format!("{prefix}日\x1b[40b").as_bytes());
+        let mut b = term(7, 4);
+        b.feed(format!("{prefix}{}", "日".repeat(41)).as_bytes());
+        assert!(a.debug_dump() == b.debug_dump(), "prefix={prefix:?}");
+    }
+}
+
+#[test]
+fn the_remembered_character_does_not_depend_on_how_the_input_is_split() {
+    for input in [
+        "ab日\x1b[2b",
+        "日本語\x1b[3;1H\x1b[2b",
+        "e\u{301}\x1b[2b",
+        "\u{1F600}x\u{1F600}\x1b[b",
+        "abc\r\n\x1b[5b\x1bc\x1b[2b",
+    ] {
+        let input = input.as_bytes();
+        let mut whole = term(10, 4);
+        whole.feed(input);
+        let expected = whole.debug_dump();
+        for cut in 0..=input.len() {
+            let mut t = term(10, 4);
+            t.feed(&input[..cut]);
+            t.feed(&input[cut..]);
+            assert!(t.debug_dump() == expected, "cut={cut}");
+        }
+    }
+}
+
+#[test]
+fn an_invalid_scroll_region_changes_nothing() {
+    let mut t = term(10, 6);
+    t.feed(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\x1b[2;4r\x1b[3;5H");
+    assert_eq!(t.scroll_region(), (1, 3));
+    assert_eq!(t.cursor(), (2, 4));
+    // 上下が逆のもの、同じもの。下端は画面の行数に収めるので、9;9 は 9;6 と同じで、逆になる。
+    // どれも、領域もカーソルも変えない（xterm と同じ）。
+    let bad = [
+        "\x1b[4;2r",
+        "\x1b[3;3r",
+        "\x1b[6;6r",
+        "\x1b[9;9r",
+        "\x1b[5;1r",
+    ];
+    for seq in bad {
+        t.feed(seq.as_bytes());
+        assert_eq!(t.scroll_region(), (1, 3), "{seq:?}");
+        assert_eq!(t.cursor(), (2, 4), "{seq:?}");
+    }
+    // 記録には「形が正しくない」として残る。
+    assert_eq!(
+        t.unhandled()
+            .count(SeqKey::csi(0, [0; 2], b'r'), Outcome::Malformed),
+        bad.len() as u64
+    );
+    // 領域が残っているので、行の挿入は、領域の中だけを動かす。
+    t.feed(b"\x1b[3;1H\x1b[L");
+    assert_eq!(rows_of(&t), ["1", "2", "", "3", "5", "6"]);
+
+    // 正しい指定は、領域を変えて、カーソルを左上へ移す。下端は、画面の行数に収める。
+    t.feed(b"\x1b[3;99r");
+    assert_eq!(t.scroll_region(), (2, 5));
+    assert_eq!(t.cursor(), (0, 0));
+    // 引数の無い指定は、全画面に戻す。
+    t.feed(b"\x1b[4;4H\x1b[r");
+    assert_eq!(t.scroll_region(), (0, 5));
+    assert_eq!(t.cursor(), (0, 0));
+    // 1 行だけの画面では、どの指定も上下が同じになる。
+    let mut t = term(10, 1);
+    t.feed(b"abc\x1b[r\x1b[1;1r");
+    assert_eq!(t.scroll_region(), (0, 0));
+    assert_eq!(t.cursor(), (0, 3));
+}
+
+#[test]
+fn tab_stops_can_be_walked_in_both_directions() {
+    let mut t = term(40, 2);
+    t.feed(b"\x1b[2I");
+    assert_eq!(t.cursor(), (0, 16));
+    t.feed(b"x\x1b[Z");
+    assert_eq!(t.cursor(), (0, 16));
+    t.feed(b"\x1b[Z");
+    assert_eq!(t.cursor(), (0, 8));
+    t.feed(b"\x1b[5Z");
+    assert_eq!(t.cursor(), (0, 0));
+    // 右端より先へは進まない。
+    t.feed(b"\x1b[99I");
+    assert_eq!(t.cursor(), (0, 39));
+}
+
+#[test]
+fn the_alternate_screen_keeps_the_primary_screen_intact() {
+    let mut t = term(20, 4);
+    t.feed(b"line one\r\nline two\x1b[31m");
+    assert!(!t.alternate_screen());
+    t.feed(b"\x1b[?1049h");
+    assert!(t.alternate_screen());
+    // 入った直後の代替画面は空で、カーソルの位置は変わらない。
+    assert_eq!(rows_of(&t), ["", "", "", ""]);
+    assert_eq!(t.cursor(), (1, 8));
+    // 代替画面でいくらスクロールしても、履歴は増えない。
+    for i in 0..50 {
+        t.feed(format!("\x1b[0malt {i}\r\n").as_bytes());
+    }
+    assert_eq!(t.history().line_count(), 0);
+    assert_eq!(t.row_text(2), "alt 49");
+    t.feed(b"\x1b[?1049l");
+    assert!(!t.alternate_screen());
+    assert_eq!(rows_of(&t), ["line one", "line two", "", ""]);
+    // カーソルと表示属性は、入る前のものに戻る。
+    assert_eq!(t.cursor(), (1, 8));
+    assert_eq!(t.current_style().fg, Color::indexed(1));
+    // 主画面では、また履歴へ移る。
+    t.feed(b"\r\n3\r\n4\r\n5");
+    assert_eq!(t.history().line_count(), 1);
+    // もう一度入ると、前の中身は残っていない。
+    t.feed(b"\x1b[?1049h");
+    assert_eq!(rows_of(&t), ["", "", "", ""]);
+    // 2 回続けて出ても、何も起きない。
+    t.feed(b"\x1b[?1049l\x1b[?1049l");
+    assert!(!t.alternate_screen());
+    assert_eq!(t.row_text(3), "5");
+}
+
+#[test]
+fn the_older_alternate_screen_modes() {
+    // 47 は、切り替えるだけ。消さないし、カーソルも保存しない。
+    let mut t = term(10, 3);
+    t.feed(b"main\x1b[?47h");
+    assert_eq!(t.row_text(0), "");
+    t.feed(b"\x1b[2;1Halt\x1b[?47l");
+    assert_eq!(rows_of(&t), ["main", "", ""]);
+    assert_eq!(t.cursor(), (1, 3));
+    t.feed(b"\x1b[?47h");
+    assert_eq!(rows_of(&t), ["", "alt", ""]);
+    // 1047 は、入るときは切り替えるだけ（xterm と同じ）。47 で書いた中身が、そのまま見える。
+    t.feed(b"\x1b[?47l\x1b[?1047h");
+    assert!(t.alternate_screen());
+    assert_eq!(rows_of(&t), ["", "alt", ""]);
+    // 出るときに、代替画面を消してから、主画面へ戻る。主画面の中身は変わらない。
+    t.feed(b"again\x1b[?1047l");
+    assert!(!t.alternate_screen());
+    assert_eq!(rows_of(&t), ["main", "", ""]);
+    t.feed(b"\x1b[?47h");
+    assert_eq!(rows_of(&t), ["", "", ""]);
+    t.feed(b"\x1b[?47l");
+    // 主画面にいるときの 1047 の解除は、何も消さない。
+    t.feed(b"\x1b[?1047l");
+    assert_eq!(rows_of(&t), ["main", "", ""]);
+    // 1049 は、入るときに消す。47 で書いた中身は、残らない。
+    t.feed(b"\x1b[?47h\x1b[2;1Hkept\x1b[?47l\x1b[?1049h");
+    assert_eq!(rows_of(&t), ["", "", ""]);
+    t.feed(b"\x1b[?1049l");
+    // 1048 は、カーソルの保存と復元だけ。
+    t.feed(b"\x1b[3;5H\x1b[?1048h\x1b[1;1H\x1b[?1048l");
+    assert_eq!(t.cursor(), (2, 4));
+    assert!(!t.alternate_screen());
+}
+
+#[test]
+fn each_screen_has_its_own_saved_cursor() {
+    let mut t = term(20, 10);
+    t.feed(b"\x1b[3;4H\x1b7\x1b[?47h\x1b[6;7H\x1b7\x1b[1;1H\x1b8");
+    assert_eq!(t.cursor(), (5, 6));
+    t.feed(b"\x1b[?47l\x1b[1;1H\x1b8");
+    assert_eq!(t.cursor(), (2, 3));
+}
+
+#[test]
+fn a_full_reset_returns_to_the_primary_screen() {
+    let mut t = term(10, 3);
+    t.feed(b"main\x1b[?1049h\x1b[?25l\x1b[2;4r alt\x1bc");
+    assert!(!t.alternate_screen());
+    assert!(t.modes().cursor_visible);
+    assert_eq!(t.scroll_region(), (0, 2));
+    assert_eq!(t.cursor(), (0, 0));
+    assert_eq!(rows_of(&t), ["", "", ""]);
+}
+
+#[test]
+fn a_full_reset_clears_the_history() {
+    let mut t = term(10, 3);
+    for i in 0..10 {
+        t.feed(format!("line {i}\r\n").as_bytes());
+    }
+    assert_eq!(t.history().line_count(), 8);
+    t.feed(b"\x1bc");
+    assert_eq!(t.history().line_count(), 0);
+    assert_eq!(rows_of(&t), ["", "", ""]);
+    // 消した後も、行の通し番号は続きから振る。
+    t.feed(b"a\r\nb\r\nc\r\nd");
+    assert_eq!(t.history().line_count(), 1);
+    assert_eq!(t.history().first_id(), 8);
+    assert_eq!(t.history_mut().line_text(8).as_deref(), Some("a"));
+}
+
+#[test]
+fn resizing_on_the_alternate_screen_reflows_the_primary_screen_behind_it() {
+    let primary = "first line\r\nこの行は長いので、幅を狭くすると折り返す。0123456789\r\nlast";
+    // 代替画面にいる間に幅を変えた場合と、主画面のままで変えた場合とで、主画面が同じになる。
+    let mut a = term(60, 8);
+    a.feed(primary.as_bytes());
+    a.feed(b"\x1b[?1049h\x1b[2;3Halt screen\x1b[5;1Hbottom");
+    a.resize(24, 6);
+    assert!(a.alternate_screen());
+    a.feed(b"\x1b[?1049l");
+
+    let mut b = term(60, 8);
+    b.feed(primary.as_bytes());
+    b.resize(24, 6);
+    assert_eq!(rows_of(&a), rows_of(&b));
+    assert_eq!(a.cursor(), b.cursor());
+    assert_eq!(a.history().line_count(), b.history().line_count());
+    // 端末は、最後に書いた文字を覚えている（REP が使う）。代替画面で書いたぶんだけ違うので、
+    // 同じ文字を書いて、そろえてから比べる。
+    a.feed(b"!");
+    b.feed(b"!");
+    assert!(a.debug_dump() == b.debug_dump());
+
+    // 広げた場合も同じ。
+    a.feed(b"\x1b[?1049h");
+    a.resize(80, 10);
+    a.feed(b"\x1b[?1049l");
+    b.resize(80, 10);
+    assert!(a.debug_dump() == b.debug_dump());
+}
+
+#[test]
+fn the_alternate_screen_is_cropped_not_reflowed() {
+    let mut t = term(20, 6);
+    t.feed(b"\x1b[?1049h");
+    for r in 0..6 {
+        t.feed(format!("\x1b[{};1Hrow{r} 0123456789abcd", r + 1).as_bytes());
+    }
+    // 行数を減らす。カーソルが最下行にあるので、上の行を捨てて、カーソルの行を残す。
+    t.resize(20, 4);
+    assert_eq!(
+        rows_of(&t),
+        [
+            "row2 0123456789abcd",
+            "row3 0123456789abcd",
+            "row4 0123456789abcd",
+            "row5 0123456789abcd"
+        ]
+    );
+    assert_eq!(t.cursor(), (3, 19));
+    // 幅を減らす。右にはみ出たぶんは捨てる。折り返さない。
+    t.resize(8, 4);
+    assert_eq!(
+        rows_of(&t),
+        ["row2 012", "row3 012", "row4 012", "row5 012"]
+    );
+    assert_eq!(t.cursor(), (3, 7));
+    assert!((0..4).all(|r| !t.row_meta(r).is_wrapped()));
+    // 広げると、右と下に空きができる。
+    t.resize(12, 6);
+    assert_eq!(
+        rows_of(&t),
+        ["row2 012", "row3 012", "row4 012", "row5 012", "", ""]
+    );
+    // 全角文字が右端で切れるときは、残る半分を空白にする。
+    let mut t = term(10, 2);
+    t.feed("\x1b[?1049hab日本".as_bytes());
+    t.resize(5, 2);
+    assert_eq!(t.row_text(0), "ab日");
+    assert!(
+        t.row_cells(0)
+            .iter()
+            .all(|c| c.kind() != WidthKind::WideLeft || c.codepoint() == '日' as u32)
+    );
+}
+
+#[test]
+fn compacting_the_style_table_keeps_the_hidden_screen_valid() {
+    let mut t = term(20, 4);
+    t.feed(b"\x1b[38;5;196mred\x1b[0m\x1b[?47h");
+    // 代替画面で、スタイルを大量に作る。表が詰め直される。
+    for i in 0..3000u32 {
+        t.feed(format!("\x1b[1;1H\x1b[38;2;{};{};{}mx", i % 256, (i / 256) % 256, 7).as_bytes());
+    }
+    assert!(t.counters().style_compactions > 0);
+    t.feed(b"\x1b[0m\x1b[?47l");
+    // 主画面のセルは、詰め直しの後も、正しいスタイルを指している。
+    assert_eq!(t.row_text(0), "red");
+    for col in 0..3 {
+        assert_eq!(t.style_of(t.row_cells(0)[col]).fg, Color::indexed(196));
+    }
+    assert_eq!(t.style_of(t.row_cells(0)[3]).fg, Color::DEFAULT);
+}

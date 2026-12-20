@@ -1,0 +1,62 @@
+[package]
+name = "hayatty"
+description = "縦タブと自作の端末コアを備えた Windows・macOS 用ターミナル"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+getrandom = "0.4.4"
+interprocess = "2.4.11"
+hayatty-vt = { path = "../hayatty-vt" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml_edit = "0.25.21"
+unicode-segmentation = "1.14.0"
+
+[target.'cfg(windows)'.dependencies]
+widestring = "1.2"
+hayatty-pty = { path = "../hayatty-pty" }
+winreg = "0.56"
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus",
+    "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_LibraryLoader",
+    "Win32_Security", "Win32_System_Pipes", "Win32_System_Threading",
+    "Win32_System_Memory", "Win32_UI_HiDpi", "Win32_UI_Input_Ime",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3.1"
+libc = "0.2.191"
+objc2 = "0.6.5"
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGContext", "CGAffineTransform"] }
+objc2-core-text = { version = "0.3.2", default-features = false, features = ["CTFont", "objc2-core-graphics"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std", "NSString", "NSGeometry", "NSRange", "NSObject", "NSAttributedString", "NSDictionary",
+    "NSArray", "NSData", "NSAffineTransform", "NSAppleEventDescriptor", "NSScriptCommand", "NSValue", "objc2-core-services",
+    "NSError", "NSTask", "NSURL",
+] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "NSApplication", "NSWindow", "NSView", "NSResponder", "NSEvent", "NSColor", "NSFontManager",
+    "NSBezierPath", "NSFont", "NSFontDescriptor", "NSLayoutManager", "NSPasteboard", "NSRunningApplication", "NSImage", "NSImageRep",
+    "NSStringDrawing", "NSAttributedString", "NSAffineTransform", "NSGraphics", "NSGraphicsContext", "NSMenu", "NSMenuItem",
+    "objc2-core-foundation", "NSTextInputClient", "NSAppearance", "NSAlert", "NSButton", "NSControl",
+    "objc2-core-graphics", "objc2-core-text",
+] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGBitmapContext", "CGColorSpace", "CGImage"] }
+
+[build-dependencies]
+emojis = "0.9.1"
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default"] }
+
+[target.'cfg(windows)'.build-dependencies]
+cc = "1.14.0"
+embed-resource = "3.0.12"

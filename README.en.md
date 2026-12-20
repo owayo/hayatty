@@ -1,0 +1,98 @@
+<p align="center">
+  <img src="docs/images/app.png" width="128" alt="Hayatty">
+</p>
+
+<h1 align="center">Hayatty (疾風)</h1>
+
+<p align="center">
+  A terminal for Windows and macOS designed for speed and low memory use, with a custom Rust core and workspaces for coding agents
+</p>
+
+<!-- standard:badges:start -->
+<h3 align="center">Supported Platforms</h3>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/macOS-000000?logo=apple&amp;logoColor=white" alt="macOS">
+  <img src="https://img.shields.io/badge/Windows-0078D6" alt="Windows">
+</p>
+
+<p align="center">
+  <a href="README.en.md">English</a> |
+  <a href="README.md">日本語</a>
+</p>
+<!-- standard:badges:end -->
+
+---
+
+Hayatty combines **hayate** (疾風, a swift wind) with **tty**, a term for a terminal. The goal is to keep typing and switching tabs fast even when several shells are streaming logs.
+
+## Features
+
+- **Workspaces** group tabs by project. Give each workspace a name and an emoji.
+- **Copy and filter** commands and output. The controls stay at the top while you scroll through long output. Open **⋮** to preview the visible part of a command’s output before sharing it over MCP. Copying a wrapped line preserves the original text.
+- **Git status** shows the active tab’s repository and branch at the bottom and the number of added and deleted lines at the top.
+- **[MCP sharing](docs/usage.en.md#share-a-selection-over-mcp)** lets an AI client read selected output. You can request, review and copy one command suggestion at a time. Use **MCP** on the tab bar to copy the Codex or Claude Code configuration and the target for your chat. Open **共有一覧** to switch to a shared tab in another workspace and review its selection.
+
+## Requirements
+
+- Windows 11 (x64)
+- macOS 14 or later on a Mac with Apple silicon
+
+## Installation
+
+Download the installer for your system from **Assets** on the [latest GitHub release](https://github.com/owayo/hayatty/releases/latest).
+
+| OS | File | Install and launch |
+|---|---|---|
+| Windows | `hayatty-<version>-windows-x64-setup.exe` | Run the installer, then open Hayatty from the Start menu. |
+| macOS (recommended) | `hayatty-<version>-macos-arm64.dmg` | Open the DMG and drag Hayatty to Applications. |
+| macOS | `hayatty-<version>-macos-arm64.pkg` | Open the package and follow the prompts, then launch Hayatty from Applications. |
+
+`<version>` is the release number without the leading `v`. Each release also includes portable ZIP (Windows) and tar.gz (macOS) archives and SHA-256 checksums in `SHA256SUMS-<version>.txt`.
+
+When updating on Mac, save your work and quit Hayatty before replacing the app.
+
+### macOS permissions
+
+Open **System Settings** → [**Privacy & Security**](https://support.apple.com/en-us/guide/mac-help/mchl211c911f/mac) and grant only the permissions you need.
+
+- To work with files in Desktop, Documents or Downloads, open **Files & Folders**, expand Hayatty and enable the folders you use.
+- Commands and coding agents may need **Full Disk Access** to read protected data such as Mail messages. To grant access, turn on Hayatty in the list, then quit and reopen it. If Hayatty isn't listed, click **+** to add `/Applications/Hayatty.app`.
+- To control Hayatty with AppleScript, open **Automation**, expand the app that runs the script and turn on Hayatty.
+
+## Usage
+
+Choose **新規ワークスペース** in the sidebar, then use **＋** to add a shell. Double-click a workspace or tab name to rename it. You can also give a workspace an emoji. Try searching for `うれしなき`, `いいね` or `deploy`.
+
+Drag to select text and release to copy it. In PowerShell and zsh, right-click a result to copy the command, its output or both.
+
+When an app such as Vim captures the mouse, hold `Shift` and drag to copy text. Click **マウス送信中** in the bottom right to pause mouse reporting for that tab.
+
+When PowerShell or zsh suggests `git status --short` after you type `git st`, press `Tab` to fill in the whole command. Press `→` once for `git status` and again to add `--short`. Press `Enter` to run it.
+
+### Keyboard shortcuts
+
+| Action | Windows | macOS |
+|---|---|---|
+| Accept the whole suggestion | `Tab` | `Tab` |
+| Accept the next word or path segment | `→` | `→` |
+| New workspace | `Ctrl+Shift+N` | `⌘N` |
+| New window (workspace in single-window mode) | — | `⇧⌘N` |
+| Select workspace | `Ctrl+Alt+1…9` | `⌘1…9` |
+| Previous or next workspace | `Ctrl+Alt+[` / `Ctrl+Alt+]` | `⌃⌘[` / `⌃⌘]` |
+| Close workspace | `Ctrl+Shift+Alt+W` | `⇧⌘W` |
+| New or close tab | `Ctrl+Shift+T` / `Ctrl+Shift+W` | `⌘T` / `⌘W` |
+| Select tab | `Ctrl+1…9` | `⌃1…9` |
+| Next or previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` | `⌃Tab` / `⌃⇧Tab` |
+| Toggle sidebar | `Ctrl+Shift+B` | `⌘B` |
+| Settings | `Ctrl+Shift+,` | `⌘,` |
+| Copy or paste | `Ctrl+Shift+C` / `Ctrl+Shift+V` | `⌘C` / `⌘V` |
+| Copy output | `Ctrl+Alt+Shift+C` | `⌥⇧⌘C` |
+| Filter output | `Alt+Shift+F` | `⌥⇧F` |
+| Previous or next command | `Ctrl+Shift+↑` / `Ctrl+Shift+↓` | `⌘↑` / `⌘↓` |
+
+Open **設定** on the left of the title bar to change themes, fonts, automatic copying and session restoration. The [user guide](docs/usage.en.md) covers shortcuts, Windows Explorer integration and AppleScript on Mac.
+
+## License
+
+Hayatty is available under the [MIT License](LICENSE). The same file includes the terms for the icons and emoji dictionaries.

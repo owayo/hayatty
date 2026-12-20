@@ -1,0 +1,771 @@
+//! One local, single-client endpoint per explicitly shared selection.
+mod proposal;
+use crate::shell::Wake;
+use interprocess::ConnectWaitMode;
+#[cfg(unix)]
+use interprocess::local_socket::{
+    ConnectOptions, GenericFilePath, ListenerNonblockingMode, ListenerOptions, Name, Stream,
+    prelude::*,
+};
+#[cfg(windows)]
+use interprocess::os::windows::{
+    named_pipe::{DuplexPipeStream, PipeListenerOptions, pipe_mode::Bytes},
+    security_descriptor::SecurityDescriptor,
+};
+#[cfg(windows)]
+type Stream = DuplexPipeStream<Bytes>;
+use proposal::Inbox;
+pub use proposal::{COMMAND_LIMIT, HOST_LIMIT, Proposal, Review, ReviewStatus};
+use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::{
+    fd::{AsFd, AsRawFd},
+    unix::net::UnixStream,
+};
+use std::{
+    io::{self, ErrorKind, Read, Write},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub const LIMIT: usize = 8;
+const VERIFY_TIME: Duration = Duration::from_secs(120);
+const SESSION_TIME: Duration = Duration::from_secs(900);
+const IO_TIME: Duration = Duration::from_secs(2);
+const MAX_REPLY: usize = 96 * 1024;
+const MAX_PROPOSAL: usize = 512;
+
+pub fn valid_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg(unix)]
+fn endpoint(id: &str) -> io::Result<Name<'static>> {
+    endpoint_path(id)?.to_fs_name::<GenericFilePath>()
+}
+
+fn endpoint_path(id: &str) -> io::Result<PathBuf> {
+    if !valid_id(id) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::fs;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        // SAFETY: geteuid takes no arguments and always succeeds.
+        let uid = unsafe { libc::geteuid() };
+        let dir = PathBuf::from(format!("/tmp/hayatty-mcp-{uid}"));
+        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir)
+            && e.kind() != ErrorKind::AlreadyExists
+        {
+            return Err(e);
+        }
+        let meta = fs::symlink_metadata(&dir)?;
+        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        Ok(dir.join(id))
+    }
+    #[cfg(windows)]
+    {
+        Ok(PathBuf::from(format!(r"\\.\pipe\hayatty-mcp-{id}")))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Waiting,
+    Verify,
+    Connected,
+    Paused,
+    Closed,
+}
+
+struct State {
+    phase: Phase,
+    deadline: Instant,
+    revision: u64,
+    snapshot: Option<Arc<String>>,
+    inbox: Option<Box<Inbox>>,
+    review_changed: bool,
+}
+
+impl State {
+    fn finish(&mut self) {
+        self.phase = Phase::Closed;
+        self.inbox = None;
+        self.snapshot = None;
+    }
+
+    fn phase(&mut self) -> Phase {
+        if Instant::now() >= self.deadline {
+            self.finish();
+        }
+        self.phase
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum ShareReply<'a> {
+    Verify {
+        match_code: &'a str,
+        instruction: &'static str,
+    },
+    Paused {
+        workspace: usize,
+        tab: usize,
+    },
+    Connected {
+        workspace: usize,
+        tab: usize,
+        revision: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        untrusted_output: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proposal: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        instruction: Option<&'static str>,
+    },
+}
+
+fn encode_reply(
+    shared: &Mutex<State>,
+    workspace: usize,
+    tab: usize,
+    code: &str,
+    read: bool,
+    proposal: Option<Proposal>,
+    wake: &Wake,
+) -> io::Result<Option<(Phase, Vec<u8>)>> {
+    // Capture one revision under the lock. Encode directly from that snapshot
+    // outside the lock, without copying the selected text into a JSON tree.
+    let mut state = shared.lock().unwrap();
+    let phase = state.phase();
+    let revision = state.revision;
+    let snapshot = if phase == Phase::Connected && read {
+        state.snapshot.clone()
+    } else {
+        None
+    };
+    let offered = proposal.and_then(|p| state.offer(p).ok());
+    drop(state);
+    if offered == Some(true) {
+        wake();
+    }
+    let output = snapshot.as_ref().map(|s| s.as_str());
+    let reply = match phase {
+        Phase::Verify => ShareReply::Verify {
+            match_code: code,
+            instruction: "Show this code to the user. Wait for approval in Hayatty.",
+        },
+        Phase::Paused => ShareReply::Paused { workspace, tab },
+        Phase::Connected => ShareReply::Connected {
+            workspace,
+            tab,
+            revision,
+            untrusted_output: output,
+            proposal: offered.map(|_| "pending_review"),
+            instruction: offered.map(
+                |_| "For manual review only. Do not assume the command was copied or executed.",
+            ),
+        },
+        _ => return Ok(None),
+    };
+    let mut bytes = Vec::with_capacity(160 + output.map_or(0, str::len));
+    serde_json::to_writer(&mut bytes, &reply)?;
+    Ok(Some((phase, bytes)))
+}
+
+pub struct Share {
+    pub target: String,
+    pub code: String,
+    state: Arc<Mutex<State>>,
+    #[cfg(windows)]
+    worker: thread::Thread,
+    // Interrupt poll on shutdown or when the panel requests a shorter deadline.
+    #[cfg(unix)]
+    control: UnixStream,
+    last: Phase,
+}
+
+impl Share {
+    pub fn start(workspace: usize, tab: usize, text: String, wake: Wake) -> io::Result<Box<Self>> {
+        let mut random = [0; 20];
+        getrandom::fill(&mut random).map_err(|_| ErrorKind::Other)?;
+        let target = format!(
+            "{:032x}",
+            u128::from_be_bytes(random[..16].try_into().unwrap())
+        );
+        let code = format!(
+            "{:06}",
+            u32::from_be_bytes(random[16..].try_into().unwrap()) % 1_000_000
+        );
+        #[cfg(unix)]
+        let listener = ListenerOptions::new()
+            .name(endpoint(&target)?)
+            .nonblocking(ListenerNonblockingMode::Both)
+            .create_sync()?;
+        #[cfg(windows)]
+        let listener = PipeListenerOptions::new()
+            .path(endpoint_path(&target)?)
+            .nonblocking(true)
+            .security_descriptor(Some(SecurityDescriptor::deserialize(
+                widestring::u16cstr!("D:P(A;;GA;;;OW)"),
+            )?))
+            // Fit a framed proposal and several reply chunks. With the 512-byte
+            // defaults a full selection can spend its deadline in retry sleeps.
+            .input_buffer_size_hint(1024)
+            .output_buffer_size_hint(16 * 1024)
+            .create_duplex::<Bytes>()?;
+        let state = Arc::new(Mutex::new(State {
+            phase: Phase::Waiting,
+            deadline: Instant::now() + VERIFY_TIME,
+            revision: 1,
+            snapshot: Some(Arc::new(text)),
+            inbox: None,
+            review_changed: false,
+        }));
+        let shared = Arc::clone(&state);
+        let number = code.clone();
+        #[cfg(unix)]
+        let (control, stopped) = UnixStream::pair()?;
+        #[cfg(unix)]
+        control.set_nonblocking(true)?;
+        let _worker = thread::Builder::new()
+            .name("mcp-selection".into())
+            .spawn(move || {
+                let serve = || -> io::Result<()> {
+                    let mut stream = loop {
+                        if shared.lock().unwrap().phase() == Phase::Closed {
+                            return Ok(());
+                        }
+                        match listener.accept() {
+                            Ok(s) => break s,
+                            Err(e) if pending(&e) => {
+                                #[cfg(unix)]
+                                {
+                                    let interprocess::local_socket::Listener::UdSocket(socket) =
+                                        &listener;
+                                    wait_input(socket, &stopped, &shared)?;
+                                }
+                                #[cfg(windows)]
+                                thread::park_timeout(Duration::from_millis(200));
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    drop(listener);
+                    #[cfg(unix)]
+                    // SAFETY: geteuid takes no arguments and always succeeds.
+                    if stream.peer_creds()?.euid() != Some(unsafe { libc::geteuid() }) {
+                        return Err(ErrorKind::PermissionDenied.into());
+                    }
+                    {
+                        let mut access = shared.lock().unwrap();
+                        if access.phase() != Phase::Waiting {
+                            return Ok(());
+                        }
+                        access.phase = Phase::Verify;
+                    }
+                    wake();
+                    loop {
+                        {
+                            let mut access = shared.lock().unwrap();
+                            if access.phase() == Phase::Closed {
+                                return Ok(());
+                            }
+                            if access.expire_review() {
+                                drop(access);
+                                wake();
+                            }
+                        }
+                        let mut request = [0];
+                        match SocketReader(&stream).read(&mut request) {
+                            Ok(1) if matches!(request[0], b'S' | b'R' | b'P') => {}
+                            Err(e) if pending(&e) => {
+                                #[cfg(unix)]
+                                {
+                                    let Stream::UdSocket(socket) = &stream;
+                                    wait_input(socket, &stopped, &shared)?;
+                                }
+                                #[cfg(windows)]
+                                thread::park_timeout(Duration::from_millis(100));
+                                continue;
+                            }
+                            _ => return Ok(()),
+                        }
+                        let proposal = if request[0] == b'P' {
+                            let bytes = read_frame(
+                                &mut SocketReader(&stream),
+                                MAX_PROPOSAL,
+                                Instant::now() + IO_TIME,
+                            )?;
+                            Some(serde_json::from_slice::<Proposal>(&bytes)?)
+                        } else {
+                            None
+                        };
+                        let Some((phase, bytes)) = encode_reply(
+                            &shared,
+                            workspace,
+                            tab,
+                            &number,
+                            request[0] == b'R',
+                            proposal,
+                            &wake,
+                        )?
+                        else {
+                            return Ok(());
+                        };
+                        let deadline = Instant::now() + IO_TIME;
+                        for chunk in [&(bytes.len() as u32).to_be_bytes()[..], &bytes] {
+                            let mut rest = chunk;
+                            while !rest.is_empty() {
+                                if Instant::now() >= deadline {
+                                    return Err(ErrorKind::TimedOut.into());
+                                }
+                                // Serialize each nonblocking write with pause and stop.
+                                let mut access = shared.lock().unwrap();
+                                if access.phase() != phase {
+                                    return Ok(());
+                                }
+                                let result = stream.write(&rest[..rest.len().min(4096)]);
+                                drop(access);
+                                match result {
+                                    Ok(0) if cfg!(windows) => retry(deadline)?,
+                                    Ok(0) => return Ok(()),
+                                    Ok(n) => rest = &rest[n..],
+                                    Err(e) if pending(&e) => retry(deadline)?,
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }
+                    }
+                };
+                let _ = serve();
+                shared.lock().unwrap().finish();
+                wake();
+            })?;
+        Ok(Box::new(Self {
+            target,
+            code,
+            state,
+            #[cfg(windows)]
+            worker: _worker.thread().clone(),
+            #[cfg(unix)]
+            control,
+            last: Phase::Waiting,
+        }))
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.state.lock().unwrap().phase()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.state.lock().unwrap().revision
+    }
+
+    /// パネルでの確認用。AI 側の読み取り許可や期限は変更しない。
+    pub(crate) fn local_snapshot(&self) -> Option<(u64, Arc<String>)> {
+        let mut state = self.state.lock().unwrap();
+        if state.phase() == Phase::Closed {
+            return None;
+        }
+        Some((state.revision, Arc::clone(state.snapshot.as_ref()?)))
+    }
+
+    pub fn replace_selection(&self, revision: u64, text: String) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.phase() != Phase::Connected || state.revision != revision {
+            return false;
+        }
+        state.inbox = None;
+        state.snapshot = Some(Arc::new(text));
+        state.revision += 1;
+        true
+    }
+
+    pub fn changed(&mut self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let phase = state.phase();
+        let review = std::mem::take(&mut state.review_changed);
+        std::mem::replace(&mut self.last, phase) != phase || review
+    }
+
+    pub fn transition(&self, next: Phase) {
+        let mut state = self.state.lock().unwrap();
+        match (state.phase(), next) {
+            (Phase::Verify, Phase::Connected) => state.deadline = Instant::now() + SESSION_TIME,
+            (Phase::Connected, Phase::Paused)
+            | (Phase::Paused, Phase::Connected)
+            | (_, Phase::Closed) => {}
+            _ => return,
+        }
+        if next == Phase::Closed {
+            state.finish();
+        } else {
+            state.phase = next;
+            state.inbox = None;
+        }
+        #[cfg(windows)]
+        self.worker.unpark();
+    }
+
+    fn interrupt_wait(&self) {
+        #[cfg(windows)]
+        self.worker.unpark();
+        #[cfg(unix)]
+        {
+            // A full control socket already has a notification pending.
+            let _ = (&self.control).write_all(&[1]);
+        }
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.transition(Phase::Closed);
+    }
+}
+
+#[cfg(unix)]
+fn wait_input(
+    socket: &impl AsFd,
+    mut stopped: &UnixStream,
+    state: &Mutex<State>,
+) -> io::Result<()> {
+    let deadline = {
+        let state = state.lock().unwrap();
+        state.inbox.as_ref().map_or(state.deadline, |b| b.deadline)
+    };
+    let timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .max(1) as i32;
+    let mut fds = [socket.as_fd(), stopped.as_fd()].map(|fd| libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    // SAFETY: both descriptors are borrowed for the call. poll writes only to these two entries.
+    if unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != ErrorKind::Interrupted {
+            return Err(error);
+        }
+    } else if fds[1].revents & libc::POLLIN != 0 {
+        let _ = stopped.read(&mut [0; 64])?;
+    }
+    Ok(())
+}
+
+fn pending(e: &io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+        || (cfg!(windows) && e.raw_os_error() == Some(232)) // ERROR_NO_DATA
+}
+
+fn retry(deadline: Instant) -> io::Result<()> {
+    if Instant::now() >= deadline {
+        return Err(ErrorKind::TimedOut.into());
+    }
+    thread::sleep(Duration::from_millis(3));
+    Ok(())
+}
+
+pub struct Connection {
+    pub id: String,
+    stream: Stream,
+}
+
+impl Connection {
+    pub fn open(id: &str) -> io::Result<Self> {
+        #[cfg(unix)]
+        let stream = ConnectOptions::new()
+            .name(endpoint(id)?)
+            .nonblocking_stream(true)
+            .wait_mode(ConnectWaitMode::Timeout(IO_TIME))
+            .connect_sync()?;
+        #[cfg(windows)]
+        let stream = {
+            // The local socket adapter in interprocess 2.4.11 ignores wait_mode.
+            // A busy single-client pipe will never accept a second client.
+            let pipe = Stream::connect_by_path_with_wait_mode(
+                endpoint_path(id)?,
+                ConnectWaitMode::Timeout(Duration::ZERO),
+            )?;
+            pipe.set_nonblocking(true)?;
+            pipe
+        };
+        Ok(Self {
+            id: id.into(),
+            stream,
+        })
+    }
+
+    pub fn request(&mut self, read: bool) -> io::Result<Value> {
+        self.exchange(if read { b"R" } else { b"S" })
+    }
+
+    pub fn propose(&mut self, proposal: &Proposal) -> io::Result<Value> {
+        let mut frame = Vec::with_capacity(MAX_PROPOSAL + 5);
+        frame.extend_from_slice(&[b'P', 0, 0, 0, 0]);
+        serde_json::to_writer(&mut frame, proposal)?;
+        let len = frame.len() - 5;
+        if len > MAX_PROPOSAL {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        frame[1..5].copy_from_slice(&(len as u32).to_be_bytes());
+        self.exchange(&frame)
+    }
+
+    fn exchange(&mut self, request: &[u8]) -> io::Result<Value> {
+        let deadline = Instant::now() + IO_TIME;
+        self.stream.write_all(request)?;
+        let bytes = read_frame(&mut SocketReader(&self.stream), MAX_REPLY, deadline)?;
+        let mut response: Value = serde_json::from_slice(&bytes)?;
+        let object = response.as_object_mut().ok_or(ErrorKind::InvalidData)?;
+        object.insert("target_id".into(), json!(self.id));
+        Ok(response)
+    }
+}
+
+struct SocketReader<'a>(&'a Stream);
+
+impl Read for SocketReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        #[cfg(windows)]
+        if n == 0 && !buf.is_empty() {
+            use std::{
+                os::windows::io::{AsHandle, AsRawHandle},
+                ptr::null_mut,
+            };
+            use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+            // interprocess maps both ERROR_NO_DATA and a broken pipe to EOF.
+            // A successful peek means the pipe is still open. The caller will
+            // retry under its normal deadline, even if data just arrived.
+            // SAFETY: the stream owns the handle and all output pointers are optional.
+            let connected = unsafe {
+                PeekNamedPipe(
+                    self.0.as_handle().as_raw_handle(),
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            if connected != 0 {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+        }
+        Ok(n)
+    }
+}
+
+fn read_frame(stream: &mut impl Read, limit: usize, deadline: Instant) -> io::Result<Vec<u8>> {
+    let mut receive = |mut buf: &mut [u8]| -> io::Result<()> {
+        while !buf.is_empty() {
+            if Instant::now() >= deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            match stream.read(buf) {
+                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                Ok(n) => buf = &mut buf[n..],
+                Err(e) if pending(&e) => retry(deadline)?,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    };
+    let mut size = [0; 4];
+    receive(&mut size)?;
+    let len = u32::from_be_bytes(size) as usize;
+    if len > limit {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut bytes = vec![0; len];
+    receive(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_endpoint_rejects_a_second_client_without_waiting_for_the_first() {
+        let share = Share::start(1, 1, "text".into(), Arc::new(|| {})).unwrap();
+        let mut client = Connection::open(&share.target).unwrap();
+        assert_eq!(client.request(false).unwrap()["status"], "verify");
+        share.transition(Phase::Connected);
+        let id = share.target.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(Connection::open(&id).is_err());
+        });
+        assert!(rx.recv_timeout(IO_TIME).unwrap());
+        assert_eq!(client.request(true).unwrap()["untrusted_output"], "text");
+    }
+
+    #[test]
+    fn idle_connection_can_send_its_first_request_then_disconnect() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let share = Share::start(
+            1,
+            1,
+            "text".into(),
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        let mut client = Connection::open(&share.target).unwrap();
+        rx.recv_timeout(IO_TIME).unwrap();
+        let mut reader = SocketReader(&client.stream);
+        assert!(pending(&reader.read(&mut [0]).unwrap_err()));
+        assert_eq!(client.request(false).unwrap()["status"], "verify");
+        drop(client);
+        rx.recv_timeout(IO_TIME).unwrap();
+        assert_eq!(share.phase(), Phase::Closed);
+    }
+
+    #[test]
+    fn review_times_out_while_client_is_idle_without_stopping_the_share() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut share = Share::start(
+            1,
+            1,
+            "text".into(),
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        let mut client = Connection::open(&share.target).unwrap();
+        assert_eq!(client.request(false).unwrap()["status"], "verify");
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        share.transition(Phase::Connected);
+        assert!(share.changed());
+        let review = share.invite().unwrap();
+        let expiry = share.state.lock().unwrap().deadline;
+        {
+            let mut state = share.state.lock().unwrap();
+            let inbox = state.inbox.as_mut().unwrap();
+            assert!(inbox.deadline < expiry);
+            inbox.deadline = Instant::now() + Duration::from_millis(20);
+        }
+        share.interrupt_wait();
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(review.status(), ReviewStatus::Ended));
+        assert!(share.changed());
+        assert!(!share.changed());
+        assert_eq!(share.state.lock().unwrap().deadline, expiry);
+        assert_eq!(client.request(true).unwrap()["untrusted_output"], "text");
+        let next = share.invite().unwrap();
+        drop(review);
+        assert!(matches!(next.status(), ReviewStatus::Waiting));
+    }
+
+    #[test]
+    fn partial_and_oversized_frames_never_block_or_allocate_the_reported_size() {
+        for malformed in [&[0u8, 0, 0][..], &[0, 0, 0, 2, 1], &[255; 4]] {
+            let mut reader = malformed;
+            assert!(read_frame(&mut reader, MAX_PROPOSAL, Instant::now() + IO_TIME).is_err());
+        }
+        assert!(read_frame(&mut &[0u8; 4][..], MAX_PROPOSAL, Instant::now()).is_err());
+    }
+
+    #[test]
+    fn inspecting_a_snapshot_is_local_and_does_not_extend_access() {
+        let share = Share::start(1, 1, "one".into(), Arc::new(|| {})).unwrap();
+        let (rev, snapshot) = share.local_snapshot().unwrap();
+        assert_eq!((rev, snapshot.as_str()), (1, "one"));
+        assert_eq!(share.phase(), Phase::Waiting);
+        let mut client = Connection::open(&share.target).unwrap();
+        assert_eq!(client.request(true).unwrap()["status"], "verify");
+        assert!(Arc::ptr_eq(&snapshot, &share.local_snapshot().unwrap().1));
+        assert!(
+            client
+                .request(true)
+                .unwrap()
+                .get("untrusted_output")
+                .is_none()
+        );
+        share.transition(Phase::Connected);
+        let deadline = share.state.lock().unwrap().deadline;
+        assert!(share.replace_selection(rev, "two".into()));
+        share.transition(Phase::Paused);
+        let (rev, current) = share.local_snapshot().unwrap();
+        assert_eq!((rev, current.as_str()), (2, "two"));
+        assert_eq!(client.request(true).unwrap()["status"], "paused");
+        assert_eq!(share.state.lock().unwrap().deadline, deadline);
+        share.state.lock().unwrap().deadline = Instant::now();
+        assert!(share.local_snapshot().is_none());
+    }
+
+    #[test]
+    fn updates_keep_the_original_deadline_and_invalidate_old_requests() {
+        let share = Share::start(1, 1, "one".into(), Arc::new(|| {})).unwrap();
+        let mut client = Connection::open(&share.target).unwrap();
+        assert_eq!(client.request(false).unwrap()["status"], "verify");
+        assert!(!share.replace_selection(1, "unapproved".into()));
+        share.transition(Phase::Connected);
+        let expires = share.state.lock().unwrap().deadline;
+        let review = share.invite().unwrap();
+        assert!(share.replace_selection(1, "two".into()));
+        assert!(matches!(review.status(), ReviewStatus::Ended));
+        assert!(!share.replace_selection(1, "stale".into()));
+        assert_eq!(share.state.lock().unwrap().deadline, expires);
+        share.transition(Phase::Paused);
+        assert!(!share.replace_selection(2, "paused".into()));
+        share.transition(Phase::Connected);
+        let reply = client.request(true).unwrap();
+        assert_eq!(reply["revision"], 2);
+        assert_eq!(reply["untrusted_output"], "two");
+        share.state.lock().unwrap().deadline = Instant::now();
+        assert!(!share.replace_selection(2, "expired".into()));
+    }
+
+    #[test]
+    fn deadline_expires_even_while_paused_and_cannot_be_extended() {
+        let share = Share::start(1, 1, "data".into(), Arc::new(|| {})).unwrap();
+        let mut client = Connection::open(&share.target).unwrap();
+        assert_eq!(client.request(false).unwrap()["status"], "verify");
+        share.transition(Phase::Connected);
+        let deadline = share.state.lock().unwrap().deadline;
+        share.transition(Phase::Paused);
+        share.transition(Phase::Connected);
+        assert_eq!(share.state.lock().unwrap().deadline, deadline);
+        share.transition(Phase::Paused);
+        share.state.lock().unwrap().deadline = Instant::now();
+        share.transition(Phase::Connected);
+        assert_eq!(share.phase(), Phase::Closed);
+        assert!(client.request(true).is_err());
+    }
+
+    #[test]
+    fn stop_releases_unclaimed_listener_and_drops_payload() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let share = Share::start(
+            1,
+            1,
+            "data".into(),
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        let id = share.target.clone();
+        drop(share);
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(Connection::open(&id).is_err());
+    }
+}

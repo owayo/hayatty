@@ -1,0 +1,84 @@
+# PowerShell（PSReadLine）を、台本で操作する。読むだけのコマンドしか打たない。
+wait-text "PS " 30000
+wait-quiet 500 10000
+
+# ふつうのコマンド
+type "Get-ChildItem" 35
+key Enter
+wait-quiet 500 15000
+
+# Tab での補完（候補を順に切り替える）
+type "Get-Ch" 60
+key Tab
+sleep 300
+key Tab
+sleep 300
+key Esc
+sleep 300
+
+# 日本語のファイルを表示する
+type "Get-Content docs/design/01-concept.md -TotalCount 30" 20
+key Enter
+wait-quiet 600 15000
+
+# 失敗するコマンド
+type "Get-Item C:/no-such-file-hayatty" 25
+key Enter
+wait-quiet 600 15000
+
+# 長い日本語のコマンド。折り返した行の中でカーソルを動かし、途中で画面の大きさを変える
+type "Write-Output '日本語の長いコマンドを入力して、行の折り返しの中でカーソルを動かす。端末の幅を超えるまで文字を続けて書き、編集の動きを記録する。'" 25
+sleep 300
+key Left 12
+sleep 200
+key Home
+sleep 200
+key Right 8
+sleep 200
+resize 90 30
+sleep 600
+type "x" 40
+key Backspace
+key End
+resize 120 40
+sleep 600
+key Enter
+wait-quiet 600 15000
+
+# 補完のメニューを開いて、動かして、閉じる
+type "Get-Con" 60
+key Ctrl+Space
+sleep 700
+key Right
+sleep 200
+key Down
+sleep 200
+key Left
+sleep 200
+key Esc
+sleep 300
+key Esc
+sleep 300
+
+# 履歴の検索
+key Ctrl+r
+sleep 300
+type "Child" 80
+sleep 400
+key Enter
+wait-quiet 600 15000
+
+# 履歴を呼び出して、書き換えて実行する
+key Up
+sleep 150
+key Up
+sleep 300
+key Down
+sleep 300
+key Backspace 2
+type "5" 60
+key Enter
+wait-quiet 600 15000
+
+type "exit" 40
+key Enter

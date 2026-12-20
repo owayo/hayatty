@@ -1,0 +1,3066 @@
+use crate::shell::{Input, Launch, Output, PtyBytes, Shell, Wake};
+mod mcp_panel;
+mod mouse;
+mod output_menu;
+mod sync_output;
+pub use crate::{blocks::Part, preferences::confirm_close};
+use crate::{
+    blocks::{self, Filter},
+    changes::Tracker,
+    palette::{self, Control, Editor},
+    preferences::{self, FONT_ROWS, FontTarget, PAGES, Page, SETTINGS, Setting, read_from, save},
+    theme::{Appearance, THEMES, Theme},
+};
+use hayatty_vt::CommandBlock;
+use hayatty_vt::{HistoryConfig, Terminal, TextPos, ViewPos, ViewRows, wrap::Wrap};
+pub use mcp_panel::McpButton;
+pub use mouse::{MouseButton, MouseModifiers};
+use std::borrow::Cow;
+use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+use sync_output::Presentation;
+
+// 通常の通知では、前面と背面全体にそれぞれ一枠ずつ割り当てる。
+// 受信した塊を最後まで処理してから、次を読むか決める。
+struct OutputBudget {
+    timer: Option<(Instant, Duration)>,
+    bytes_left: usize,
+    events_left: usize,
+}
+
+impl OutputBudget {
+    const EVENTS: usize = 32;
+    const BYTES: usize = 128 * 1024;
+    // 返事のないキー入力でも、背面を小分けにするのは通常の一枠分（4 件 × 8 回）まで。
+    const INPUT_EVENTS: usize = 4;
+    const INPUT_WAKES: u8 = (Self::EVENTS / Self::INPUT_EVENTS) as u8;
+
+    fn new(slice: Option<Duration>) -> Self {
+        Self {
+            timer: slice.map(|limit| (Instant::now(), limit)),
+            bytes_left: Self::BYTES,
+            events_left: Self::EVENTS,
+        }
+    }
+
+    fn spend(&mut self, bytes: usize) {
+        let Some((start, limit)) = self.timer else {
+            return;
+        };
+        self.bytes_left = self.bytes_left.saturating_sub(bytes);
+        self.events_left -= 1;
+        if self.bytes_left == 0 || start.elapsed() >= limit {
+            self.events_left = 0;
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.events_left == 0
+    }
+}
+
+#[derive(Default)]
+struct TabUpdate {
+    prompt: bool,
+    repaint: bool,
+    full_batch: bool,
+    received: bool,
+}
+
+pub const SIDEBAR: i32 = 228;
+pub const PAD: i32 = 18;
+pub const BAR: i32 = 40;
+pub const MCP_WIDTH: i32 = 66;
+pub const PINNED_X: i32 = TOGGLE_X + 132;
+pub const TOGGLE_X: i32 = if cfg!(windows) { 44 } else { 116 };
+pub const CONTROLS: i32 = if cfg!(windows) { 138 } else { 0 };
+pub const TOP: i32 = BAR + 54;
+pub const BOTTOM: i32 = 31;
+pub const LIST: i32 = BAR + 50;
+pub const ITEM: i32 = 58;
+pub const UI_FONT_Y: i32 = 99;
+pub const TERMINAL_FONT_Y: i32 = UI_FONT_Y + 52;
+pub const FONT_FIELDS: [(FontTarget, i32, i32); 3] = [
+    (FontTarget::Ui, UI_FONT_Y, 250),
+    (FontTarget::Japanese, TERMINAL_FONT_Y + 42, 376),
+    (FontTarget::Latin, TERMINAL_FONT_Y + 84, 376),
+];
+pub const FONT_MENU_Y: i32 = 137;
+pub const FONT_MENU_ROW: i32 = 26;
+pub const THEME_Y: i32 = 99;
+pub const THEME_STEP: i32 = 74;
+pub const THEME_BUTTON: i32 = 68;
+pub const PAGE_WIDTH: i32 = 460 / PAGES.len() as i32;
+
+pub struct Tab {
+    pub id: usize,
+    pub share: Option<Box<crate::mcp::Share>>,
+    pub mouse_paused: bool,
+    pub custom_name: Option<String>,
+    pub title: String,
+    pub folder: String,
+    pub dir: PathBuf,
+    generation: u64,
+    pub selected: Option<TextPos>,
+    pub filter: Option<Box<Filter>>,
+    pub term: Terminal,
+    pub shell: Option<Shell>,
+    pub status: Option<String>,
+    pub unread: bool,
+    pub history: ViewRows,
+    // リサイズのたびに折り返しの先頭へ丸めると、元の幅に戻しても読んでいた位置に戻れない。
+    history_cell: u32,
+}
+
+impl Tab {
+    pub fn display_name(&self) -> Cow<'_, str> {
+        match self.custom_name.as_deref() {
+            Some(name) => name.into(),
+            None if self.id == 1 => self.title.as_str().into(),
+            None => format!("{} {}", self.title, self.id).into(),
+        }
+    }
+    pub fn send(&self, input: Input) {
+        if let Some(shell) = &self.shell {
+            let _ = shell.send(input);
+        }
+    }
+
+    fn update(
+        &mut self,
+        mut display: Option<&mut Presentation>,
+        limit: usize,
+        budget: &mut OutputBudget,
+    ) -> TabUpdate {
+        let active = display.is_some();
+        let mut update = TabUpdate::default();
+        if let Some(share) = &mut self.share {
+            update.repaint = share.changed();
+            if share.phase() == crate::mcp::Phase::Closed {
+                self.share = None;
+                update.repaint = true;
+            }
+        }
+        let streaming = self.filter.as_ref().is_some_and(|f| {
+            self.term
+                .commands()
+                .back()
+                .is_some_and(|b| b.end.is_none() && b.prompt == f.block)
+        });
+        let pushed = self.term.history().stats().pushed_rows;
+        let mut received = 0;
+        for _ in 0..limit {
+            let Some(event) = self.shell.as_ref().and_then(|s| s.output.try_recv().ok()) else {
+                break;
+            };
+            received += 1;
+            let bytes = match event {
+                Output::Data(bytes) => {
+                    let bytes = bytes.as_slice();
+                    if let Some(screen) = &mut display {
+                        update.repaint |= screen.feed(self, bytes);
+                    } else {
+                        update.repaint |= !self.unread;
+                        self.term.feed(bytes);
+                    }
+                    let (cwd, generation) = self.term.shell_directory();
+                    if self.generation != generation {
+                        self.generation = generation;
+                        update.prompt = true;
+                        let path = std::path::Path::new(cwd);
+                        if path.is_absolute() && path != self.dir {
+                            update.repaint = true;
+                            self.dir = path.into();
+                            self.folder = path
+                                .file_name()
+                                .unwrap_or(path.as_os_str())
+                                .to_string_lossy()
+                                .into_owned();
+                        }
+                    }
+                    if self.term.has_replies() {
+                        let reply = self.term.take_replies();
+                        self.send(Input::Write(PtyBytes::Owned(reply)));
+                    }
+                    if !active {
+                        self.unread = true;
+                    }
+                    bytes.len()
+                }
+                Output::End(status) => {
+                    update.repaint |= active || self.share.is_some();
+                    if let Some(screen) = &mut display {
+                        screen.clear();
+                    }
+                    self.term.cancel_sync_output();
+                    self.share = None;
+                    self.status = Some(status);
+                    self.shell = None;
+                    0
+                }
+            };
+            budget.spend(bytes);
+            if budget.exhausted() {
+                break;
+            }
+        }
+        update.received = received != 0;
+        update.full_batch = (received == limit || budget.exhausted()) && self.shell.is_some();
+        if received > 0
+            && let Some(top) = self.history.rows.first()
+        {
+            if self.term.alternate_screen() || self.term.history().line_count() == 0 {
+                self.latest();
+            } else if top.line < self.term.history().first_id()
+                || (self.history.rows.len() < self.term.rows()
+                    && pushed != self.term.history().stats().pushed_rows)
+            {
+                self.scroll(0);
+            }
+        }
+        if received > 0
+            && let Some(f) = &mut self.filter
+        {
+            f.pending |= streaming;
+            if f.pending && display.is_some_and(|screen| !screen.hidden) {
+                self.refresh_filter();
+            }
+        }
+        update
+    }
+
+    // 背面のタブは選択時に追いつく。代替画面の内容は主画面の出力に含めない。
+    fn refresh_filter(&mut self) {
+        let Some(f) = &mut self.filter else { return };
+        if !f.pending || self.term.alternate_screen() {
+            return;
+        }
+        if let Some(b) = self
+            .term
+            .commands()
+            .iter()
+            .rev()
+            .find(|b| b.prompt == f.block)
+            .cloned()
+        {
+            let cols = self.term.cols();
+            f.refresh(&mut self.term, &b, cols);
+        } else {
+            f.pending = false;
+        }
+    }
+
+    fn latest(&mut self) -> bool {
+        if self.history.rows.is_empty() {
+            return false;
+        }
+        self.history = ViewRows::new();
+        self.history_cell = 0;
+        self.term.history_mut().drop_cache();
+        true
+    }
+
+    fn scroll(&mut self, delta: i32) {
+        if self.term.alternate_screen() || (delta <= 0 && self.history.rows.is_empty()) {
+            return;
+        }
+        let width = self.term.cols() as u16;
+        let rows = self.term.rows();
+        let hist = self.term.history_mut();
+        let mut start = self.history.rows.first().map_or_else(
+            || hist.end_pos(),
+            |r| ViewPos {
+                line: r.line,
+                row: r.row,
+            },
+        );
+        // 末尾からの距離を数え直さず、今読んでいる行から移動する。
+        if delta > 0 {
+            start = hist.seek_back(start, width, delta as usize);
+        } else if delta < 0 {
+            let mut skip = delta.unsigned_abs() as usize;
+            if let Some(row) = self.history.rows.get(skip) {
+                start = ViewPos {
+                    line: row.line,
+                    row: row.row,
+                };
+            } else {
+                while skip > 0 && start < hist.end_pos() {
+                    let remaining = hist
+                        .row_count(start.line, width)
+                        .unwrap_or(1)
+                        .saturating_sub(start.row) as usize;
+                    if skip < remaining {
+                        start.row += skip as u32;
+                        break;
+                    }
+                    skip -= remaining;
+                    start.line += 1;
+                    start.row = 0;
+                }
+            }
+        } else if self.history_cell == 0 {
+            start.row = 0;
+        } else {
+            // 幅の変更後も元の先頭セルを含む行から読み始める。
+            start.row = hist
+                .with_line(start.line, |l| {
+                    Wrap::new(l.text, l.is_ascii(), width)
+                        .take_while(|seg| seg.cell_start <= self.history_cell)
+                        .count()
+                        .saturating_sub(1) as u32
+                })
+                .unwrap_or(0);
+        }
+        if start >= hist.end_pos() {
+            self.latest();
+            return;
+        }
+        self.history.clear();
+        hist.rows_forward(start, width, rows, &mut self.history);
+        // 操作で移動したときと、履歴から元の行が消えたときにだけ基準を更新する。
+        match self.history.rows.first() {
+            Some(r) if delta != 0 || r.line != start.line => self.history_cell = r.cell_start,
+            None => self.history_cell = 0,
+            _ => {}
+        }
+    }
+
+    fn output_fills_page(&mut self, start: TextPos, end: TextPos) -> bool {
+        let rows = self.term.rows();
+        let cols = self.term.cols() as u16;
+        if end.line.saturating_sub(start.line) >= rows as u64 {
+            return true;
+        }
+        // 少ない論理行でも、長い行が折り返されて画面を占める場合がある。
+        let mut count = 0;
+        for line in start.line..=end.line {
+            if line == end.line && end.cell == 0 {
+                break;
+            }
+            let from = if line == start.line { start.cell } else { 0 };
+            let to = if line == end.line { end.cell } else { u32::MAX };
+            let height = |text: &str, ascii| {
+                Wrap::new(text, ascii, cols)
+                    .filter(|r| {
+                        r.cell_start < to && (from == 0 || r.cell_start + u32::from(r.cells) > from)
+                    })
+                    .take(rows - count)
+                    .count()
+            };
+            let n = if line < self.term.first_screen_line_id() {
+                self.term
+                    .history_mut()
+                    .with_line(line, |l| height(l.text, l.is_ascii()))
+            } else {
+                self.term
+                    .logical_line_text(line)
+                    .map(|text| height(&text, text.is_ascii()))
+            };
+            count += n.unwrap_or(1);
+            if count >= rows {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn pos(&self, (row, col): (usize, usize)) -> TextPos {
+        if let Some(hist) = self.history.rows.get(row) {
+            TextPos {
+                line: hist.line,
+                cell: hist.cell_start + col.min(hist.cells as usize) as u32,
+            }
+        } else {
+            let screen = (row - self.history.rows.len()).min(self.term.rows() - 1);
+            // 右端の空き 1 セルを含めると、次の行に送った全角文字まで選ばれる。
+            let col = if col >= self.term.cols() && self.term.row_meta(screen).is_wrapped() {
+                hayatty_vt::row::row_take_len(
+                    self.term.row_cells(screen),
+                    &self.term.row_meta(screen),
+                )
+            } else {
+                col
+            };
+            self.term.text_pos_of(screen, col)
+        }
+    }
+
+    // OSC 133 の開始位置は昇順。カーソルを戻す出力もあるので、終了位置の順序は仮定しない。
+    fn block_on_row(
+        &self,
+        row: usize,
+        start: TextPos,
+        expired: &mut usize,
+    ) -> Option<&CommandBlock> {
+        let blocks = self.term.commands();
+        let cells = self
+            .history
+            .rows
+            .get(row)
+            .map_or(self.term.cols(), |r| usize::from(r.cells));
+        let end = TextPos {
+            line: start.line,
+            cell: start.cell + cells as u32,
+        };
+        let n = blocks.partition_point(|b| b.prompt <= end);
+        if n <= *expired {
+            return None;
+        }
+        let hit = blocks
+            .range(*expired..n)
+            .rev()
+            .find(|b| b.end.is_none_or(|e| start < e));
+        if hit.is_none() {
+            // ここまでのコマンドはすべて終了済み。下の行では再検索しない。
+            *expired = n;
+        }
+        hit
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Target {
+    Mcp(usize),
+    McpButton(McpButton),
+    NewWorkspace,
+    Workspace(usize),
+    CloseWorkspace(usize),
+    Toggle,
+    Add,
+    Tab(usize),
+    Close(usize),
+    Screen,
+    #[cfg(windows)]
+    Minimize,
+    #[cfg(windows)]
+    Maximize,
+    #[cfg(windows)]
+    Quit,
+    Caption,
+    Page(Page),
+    Preference(usize),
+    Theme(usize),
+    CustomTheme,
+    Palette(Control),
+    Emoji(crate::emoji::Item),
+    Fonts(FontTarget),
+    CloseFonts,
+    ResetTerminalFonts,
+    Family(usize),
+    FontSize(i32),
+    TerminalFontSize(i32),
+    Menu(usize),
+    Copy(Part),
+    Filter,
+    Case,
+    Exclude,
+    More(usize),
+    Latest,
+    Mouse,
+    PinnedOutput,
+    PinnedFilter,
+    PinnedMenu,
+    None,
+    Settings,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    CopyMcp(McpButton),
+    Copy(Part),
+    #[cfg(windows)]
+    Associate(usize, bool),
+    #[cfg(windows)]
+    Window(Target),
+    None,
+    CloseWorkspace(usize),
+    Settings,
+}
+pub enum OverlayKey {
+    Tab { reverse: bool },
+    Activate,
+    Scroll(i32),
+    Page(i32),
+    Home,
+    End,
+}
+type Point = (usize, usize);
+
+pub struct Workspace {
+    pub id: usize,
+    pub custom_name: Option<String>,
+    pub emoji: String,
+    next_tab: usize,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub first: usize,
+}
+impl Workspace {
+    pub fn display_name(&self) -> Cow<'_, str> {
+        match self.custom_name.as_deref() {
+            Some(name) => name.into(),
+            None => format!("ワークスペース {}", self.id).into(),
+        }
+    }
+    pub fn tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+}
+
+struct PinnedOutput {
+    prompt: TextPos,
+    end: Option<TextPos>,
+    // 短い出力も判定結果を残し、次の通知で高さを計算し直さない。
+    name: Option<String>,
+}
+
+pub struct App {
+    pub mcp_panel: Option<Box<mcp_panel::Panel>>,
+    pub transient: bool,
+    pub changes: Tracker,
+    pub show_git: bool,
+    pub case_sensitive: bool,
+    copy_prompt: bool,
+    copy_on_select: bool,
+    selecting: bool,
+    mouse: mouse::MouseState,
+    mouse_enabled: bool,
+    mouse_motion_enabled: bool,
+    #[cfg(windows)]
+    pub maximized: bool,
+    pub settings: bool,
+    pub page: Page,
+    pub rename: Option<crate::rename::Editor>,
+    pub appearance: Appearance,
+    pub editor: Option<Editor>,
+    pub font: crate::preferences::Fonts,
+    pub menu: Option<Box<output_menu::OutputMenu>>,
+    block_confirm_repeat: bool,
+    pub options: Vec<bool>,
+    pub message: Option<String>,
+    pub width: i32,
+    pub height: i32,
+    pub spaces: Vec<Workspace>,
+    pub current: usize,
+    pub first: usize,
+    pub sidebar: bool,
+    pub hover: Target,
+    pub focused: bool,
+    // ワークスペースとタブの ID。閉じたタブの添字を別のタブが引き継ぐことがある。
+    focus_target: Option<(usize, usize)>,
+    pub selection: Option<(Point, Point)>,
+    pub marked: String,
+    next_id: usize,
+    wake: Wake,
+    wake_pending: Arc<AtomicBool>,
+    background_cursor: usize,
+    input_wakes_left: u8,
+    presentation: Presentation,
+    wheel_remainder: f64,
+    wheel_sidebar: bool,
+    pinned: Option<PinnedOutput>,
+}
+impl App {
+    pub fn new(width: i32, height: i32, wake: Wake, launch: Launch) -> Self {
+        let mut app = Self::empty(width, height, wake);
+        #[cfg(windows)]
+        {
+            app.transient = launch.is_batch();
+        }
+        if !cfg!(test) && crate::session::restore(&mut app) {
+            if launch.explicit {
+                app.reopen(launch);
+            }
+            return app;
+        }
+        app.new_space(launch);
+        app
+    }
+    pub(crate) fn empty(width: i32, height: i32, wake: Wake) -> Self {
+        let config = preferences::snapshot();
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let pending = wake_pending.clone();
+        let wake: Wake = Arc::new(move || {
+            if !pending.swap(true, Ordering::AcqRel) {
+                wake();
+            }
+        });
+        Self {
+            transient: false,
+            mcp_panel: None,
+            changes: Tracker::new(wake.clone()),
+            show_git: read_from(&config, Setting::Git),
+            case_sensitive: read_from(&config, Setting::Case),
+            copy_prompt: read_from(&config, Setting::CopyPrompt),
+            copy_on_select: read_from(&config, Setting::CopyOnSelect),
+            selecting: false,
+            mouse: mouse::MouseState::default(),
+            mouse_enabled: read_from(&config, Setting::Mouse),
+            mouse_motion_enabled: read_from(&config, Setting::MouseMotion),
+            #[cfg(windows)]
+            maximized: false,
+            settings: false,
+            page: Page::General,
+            rename: None,
+            appearance: preferences::load_theme(&config),
+            editor: None,
+            font: preferences::Fonts::load(&config),
+            menu: None,
+            block_confirm_repeat: false,
+            options: vec![],
+            message: None,
+            width,
+            height,
+            spaces: vec![],
+            current: 0,
+            first: 0,
+            sidebar: read_from(&config, Setting::Sidebar),
+            hover: Target::None,
+            focused: true,
+            focus_target: None,
+            selection: None,
+            marked: String::new(),
+            next_id: 1,
+            wake,
+            wake_pending,
+            background_cursor: 0,
+            input_wakes_left: 0,
+            presentation: Presentation::default(),
+            wheel_remainder: 0.0,
+            wheel_sidebar: false,
+            pinned: None,
+        }
+    }
+    pub fn left(&self) -> i32 {
+        if self.sidebar { SIDEBAR } else { 0 }
+    }
+    pub fn visible(&self) -> usize {
+        ((self.height - LIST - 54) / ITEM).max(1) as usize
+    }
+    pub fn size(&self) -> (usize, usize) {
+        (
+            ((self.width - self.left() - 2 * PAD) / self.font.cell_width()).clamp(8, 1000) as usize,
+            ((self.height - TOP - BOTTOM) / self.font.line_height()).clamp(2, 500) as usize,
+        )
+    }
+    pub fn workspace(&self) -> &Workspace {
+        &self.spaces[self.current]
+    }
+    pub fn tab(&self) -> &Tab {
+        self.workspace().tab()
+    }
+    fn tab_mut(&mut self) -> &mut Tab {
+        let ws = &mut self.spaces[self.current];
+        &mut ws.tabs[ws.active]
+    }
+    pub fn cursor(&self) -> (i32, i32) {
+        if self.font.menu.is_some() {
+            let (x, y) = self.settings_origin();
+            return (x + 110, y + UI_FONT_Y);
+        }
+        if let Some(edit) = &self.rename {
+            if edit.picker.is_some() {
+                let (x, y) = crate::emoji::Picker::origin(self.width, self.height);
+                return (x + 33, y + 16);
+            }
+            let (x, y) = edit.origin(self.width, self.height);
+            return edit.input_origin(x, y);
+        }
+        if let Some(f) = &self.tab().filter {
+            return (
+                self.left()
+                    + 26
+                    + (f.query
+                        .chars()
+                        .map(|c| hayatty_vt::width::char_width(c) as i32)
+                        .sum::<i32>()
+                        * self.font.cell_width())
+                    .min(self.width - self.left() - 190),
+                TOP + 32,
+            );
+        }
+        let ((r, c), _) = self.display_cursor();
+        (
+            self.left() + PAD + c as i32 * self.font.cell_width(),
+            TOP + r as i32 * self.font.line_height(),
+        )
+    }
+    pub fn tab_width(&self) -> i32 {
+        ((self.width - self.left() - 50 - MCP_WIDTH) / self.workspace().tabs.len().max(1) as i32)
+            .clamp(125, 190)
+    }
+    pub fn capacity(&self) -> usize {
+        ((self.width - self.left() - 50 - MCP_WIDTH) / self.tab_width()).max(1) as usize
+    }
+    pub fn new_space(&mut self, launch: Launch) {
+        self.spaces.push(Workspace {
+            id: self.next_id,
+            custom_name: None,
+            emoji: String::new(),
+            next_tab: 1,
+            tabs: vec![],
+            active: 0,
+            first: 0,
+        });
+        self.next_id += 1;
+        self.current = self.spaces.len() - 1;
+        self.open(launch);
+    }
+    fn matching_space(&self, dir: &std::path::Path) -> Option<usize> {
+        #[cfg(target_os = "macos")]
+        let requested = dir.metadata().ok();
+        let matches = |i: &usize| {
+            let first = &self.spaces[*i].tabs[0].dir;
+            #[cfg(target_os = "macos")]
+            if first != dir
+                && let Some(requested) = &requested
+            {
+                use std::os::unix::fs::MetadataExt;
+                return first.metadata().is_ok_and(|first| {
+                    first.dev() == requested.dev() && first.ino() == requested.ino()
+                });
+            }
+            #[cfg(windows)]
+            if let (Some(a), Some(b)) = (first.to_str(), dir.to_str()) {
+                return a.eq_ignore_ascii_case(b);
+            }
+            first == dir
+        };
+        std::iter::once(self.current)
+            .chain(0..self.spaces.len())
+            .find(matches)
+    }
+    pub fn reopen(&mut self, launch: Launch) {
+        self.sync_output();
+        if self.settings {
+            self.open_settings();
+        }
+        let config = preferences::snapshot();
+        if read_from(&config, Setting::SingleWindow)
+            && read_from(&config, Setting::MatchFolder)
+            && let Some(i) = self.matching_space(&launch.dir)
+        {
+            self.current = i;
+            self.open(launch);
+        } else {
+            self.new_space(launch);
+        }
+    }
+    pub(crate) fn open(&mut self, launch: Launch) {
+        let (cols, rows) = self.size();
+        let folder = launch
+            .dir
+            .file_name()
+            .unwrap_or(launch.dir.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let title = launch.name.clone();
+        let dir = launch.dir.clone();
+        let shell = Shell::open(launch, cols as u16, rows as u16, self.wake.clone());
+        let ws = &mut self.spaces[self.current];
+        // A script holding a closed tab's ID must never target its replacement.
+        let id = ws.next_tab;
+        ws.next_tab += 1;
+        ws.tabs.push(Tab {
+            id,
+            share: None,
+            mouse_paused: false,
+            custom_name: None,
+            title,
+            folder,
+            dir,
+            generation: 0,
+            selected: None,
+            filter: None,
+            shell: Some(shell),
+            term: Terminal::new(cols, rows, HistoryConfig::default()),
+            status: None,
+            unread: false,
+            history: ViewRows::new(),
+            history_cell: 0,
+        });
+        ws.active = ws.tabs.len() - 1;
+        self.select(self.current);
+    }
+    pub fn add(&mut self) {
+        self.open(Launch::shell());
+    }
+    pub fn select(&mut self, i: usize) {
+        if i >= self.spaces.len() {
+            return;
+        }
+        self.current = i;
+        self.reveal_workspace();
+        self.select_tab(self.workspace().active);
+    }
+    fn reveal_workspace(&mut self) {
+        let i = self.current;
+        self.first = self
+            .first
+            .min(i)
+            .max((i + 1).saturating_sub(self.visible()))
+            .min(self.spaces.len().saturating_sub(self.visible()));
+    }
+    pub fn select_tab(&mut self, i: usize) {
+        let ws = &mut self.spaces[self.current];
+        if i >= ws.tabs.len() {
+            return;
+        }
+        ws.active = i;
+        self.input_wakes_left = 0;
+        self.presentation.clear();
+        ws.tabs[i].term.cancel_sync_output();
+        self.mcp_panel = None;
+        ws.tabs[i].unread = false;
+        if !self.presentation.hidden {
+            ws.tabs[i].refresh_filter();
+        }
+        self.sync_focus();
+        self.selecting = false;
+        self.wheel_remainder = 0.0;
+        self.reveal_tab();
+        self.pinned = None;
+        self.refresh_pinned();
+        self.selection = None;
+        self.hover = Target::None;
+        self.marked.clear();
+        self.menu = None;
+        self.refresh_git(true);
+    }
+    pub fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+        if !focused {
+            self.selecting = false;
+        }
+        self.changes.set_window_focus(focused);
+        self.sync_focus();
+    }
+
+    pub fn change_visibility(&mut self, visible: bool) {
+        let hidden = !visible;
+        if self.presentation.hidden == hidden {
+            return;
+        }
+        self.presentation.hidden = hidden;
+        self.changes.set_window_visible(visible);
+        self.presentation.clear();
+        if !self.spaces.is_empty() {
+            self.tab_mut().term.cancel_sync_output();
+            if visible {
+                self.tab_mut().refresh_filter();
+                self.refresh_pinned();
+            } else {
+                self.stop_mouse();
+                self.selecting = false;
+            }
+        }
+    }
+
+    fn sync_focus(&mut self) {
+        let next = self.focused.then(|| (self.workspace().id, self.tab().id));
+        if self.focus_target == next {
+            return;
+        }
+        let mouse = std::mem::take(&mut self.mouse);
+        if let Some((workspace, tab)) = self.focus_target
+            && let Some(previous) = self
+                .spaces
+                .iter()
+                .find(|w| w.id == workspace)
+                .and_then(|w| w.tabs.iter().find(|t| t.id == tab))
+        {
+            mouse.finish(previous);
+            if previous.term.modes().focus_events {
+                previous.send(Input::Write(PtyBytes::copy(b"\x1b[O")));
+            }
+        }
+        self.focus_target = next;
+        if next.is_some() && self.tab().term.modes().focus_events {
+            // 通常のキー入力と違い、履歴の読み取り位置や選択範囲を変えない。
+            self.tab().send(Input::Write(PtyBytes::copy(b"\x1b[I")));
+        }
+    }
+    fn reveal_tab(&mut self) {
+        let capacity = self.capacity();
+        let ws = &mut self.spaces[self.current];
+        let i = ws.active;
+        ws.first = ws
+            .first
+            .min(i)
+            .max((i + 1).saturating_sub(capacity))
+            .min(ws.tabs.len().saturating_sub(capacity));
+    }
+    pub fn cycle(&mut self, reverse: bool) {
+        let n = self.workspace().tabs.len();
+        self.select_tab((self.workspace().active + if reverse { n - 1 } else { 1 }) % n);
+    }
+    pub fn cycle_space(&mut self, reverse: bool) {
+        let n = self.spaces.len();
+        self.select((self.current + if reverse { n - 1 } else { 1 }) % n);
+    }
+    pub fn close(&mut self, i: usize) -> Action {
+        let ws = &mut self.spaces[self.current];
+        if ws.tabs.len() == 1 {
+            return Action::CloseWorkspace(self.current);
+        }
+        ws.tabs.remove(i);
+        if ws.active > i {
+            ws.active -= 1;
+        }
+        let next = ws.active.min(ws.tabs.len() - 1);
+        self.select_tab(next);
+        Action::None
+    }
+    pub fn question(&self, i: usize) -> String {
+        let ws = &self.spaces[i];
+        format!(
+            "「{}」を閉じますか？\nこのワークスペースのタブ {} 個と実行中のプロセスを終了します。",
+            ws.display_name(),
+            ws.tabs.len()
+        )
+    }
+    pub fn remove_space(&mut self, i: usize) -> bool {
+        if self.spaces.len() == 1 {
+            return true;
+        }
+        self.spaces.remove(i);
+        if self.current > i {
+            self.current -= 1;
+        }
+        self.select(self.current.min(self.spaces.len() - 1));
+        false
+    }
+    pub fn resize(&mut self, w: i32, h: i32) {
+        if w < 1 || h < 1 {
+            return;
+        }
+        self.width = w;
+        self.height = h;
+        let (cols, rows) = self.size();
+        let visible = self.filter_rows();
+        if (cols, rows) != (self.tab().term.cols(), self.tab().term.rows()) {
+            self.stop_mouse();
+            self.selection = None;
+            self.selecting = false;
+            self.pinned = None;
+            self.presentation.clear();
+            self.tab_mut().term.cancel_sync_output();
+        }
+        for tab in self.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
+            let width_changed = cols != tab.term.cols();
+            if (cols, rows) != (tab.term.cols(), tab.term.rows()) {
+                tab.term.resize(cols, rows);
+                tab.send(Input::Resize(cols as u16, rows as u16));
+                tab.scroll(0);
+            }
+            if let Some(f) = &mut tab.filter {
+                if width_changed {
+                    f.reflow(cols, visible);
+                } else {
+                    f.fit(visible);
+                }
+            }
+        }
+        // Resizing only changes which tabs fit. It must not re-select the
+        // current tab, cancel composition or start a Git refresh on every pixel.
+        self.reveal_workspace();
+        self.reveal_tab();
+        self.refresh_pinned();
+    }
+    pub fn toggle(&mut self) {
+        self.sidebar = !self.sidebar;
+        self.resize(self.width, self.height);
+    }
+    pub fn handle_wake(&mut self) -> bool {
+        self.drain_output(Some(Duration::from_millis(2)))
+    }
+    pub fn sync_output(&mut self) {
+        // 外部コマンドは非表示のタブも参照する。予約済みの UI 通知は消費しない。
+        self.drain_output(None);
+    }
+    fn background_budget(&mut self, slice: Option<Duration>, received: bool) -> OutputBudget {
+        let mut budget = OutputBudget::new(slice);
+        // キーのエコーは、前面を読み終えた直後に届くことがある。
+        // 次の巡回までの背面処理を短くし、前面に届いた回も背面を 1 件は進める。
+        if slice.is_some() && self.input_wakes_left != 0 {
+            self.input_wakes_left -= 1;
+            budget.events_left = if received {
+                1
+            } else {
+                OutputBudget::INPUT_EVENTS
+            };
+            budget.bytes_left = 8 * 1024;
+        }
+        if received {
+            self.input_wakes_left = 0;
+        }
+        budget
+    }
+    fn drain_output(&mut self, slice: Option<Duration>) -> bool {
+        if slice.is_some() {
+            // キューを読む前に解除し、処理中に届いた出力にも次の通知を保証する。
+            self.wake_pending.swap(false, Ordering::Acquire);
+        }
+        let expired = self.presentation.held() && self.expire_frame(Instant::now());
+        let ws = &mut self.spaces[self.current];
+        let tab = &mut ws.tabs[ws.active];
+        let previous = tab.term.mouse_mode();
+        let foreground = tab.update(
+            Some(&mut self.presentation),
+            OutputBudget::EVENTS,
+            &mut OutputBudget::new(slice),
+        );
+        if tab.shell.is_none() || previous != tab.term.mouse_mode() {
+            if let Some(shell) = &tab.shell {
+                shell.discard_motion();
+            }
+            self.mouse = mouse::MouseState::default();
+        }
+        let mut repaint = expired || foreground.repaint;
+        let mut more = foreground.full_batch;
+        let count = self.spaces.iter().map(|ws| ws.tabs.len()).sum::<usize>();
+        let active = self.spaces[..self.current]
+            .iter()
+            .map(|ws| ws.tabs.len())
+            .sum::<usize>()
+            + self.workspace().active;
+        let limit = if slice.is_some() {
+            (OutputBudget::EVENTS / (count - 1).max(1)).max(1)
+        } else {
+            OutputBudget::EVENTS
+        };
+        // 背面全体の枠を使い切ったら、次の通知で未処理のタブから再開する。
+        // 前回からタブが減っている場合も、現在の順序で一巡する。
+        let start = self.background_cursor % count;
+        let mut budget = self.background_budget(slice, foreground.received);
+        'scan: for range in [start..count, 0..start] {
+            for (index, t) in self
+                .spaces
+                .iter_mut()
+                .flat_map(|ws| &mut ws.tabs)
+                .enumerate()
+                .take(range.end)
+                .skip(range.start)
+            {
+                if index == active {
+                    continue;
+                }
+                if budget.exhausted() {
+                    self.background_cursor = index;
+                    more = true;
+                    break 'scan;
+                }
+                let background = t.update(None, limit, &mut budget);
+                repaint |= background.repaint;
+                more |= background.full_batch;
+            }
+        }
+        repaint |= self.refresh_git(foreground.prompt);
+        if self.presentation.held() && self.selection.is_some() {
+            repaint |= self.release_frame();
+        }
+        if foreground.repaint || slice.is_none() {
+            self.refresh_pinned();
+        }
+        if more {
+            (self.wake)();
+        }
+        repaint && !self.presentation.hidden
+    }
+    pub fn write(&mut self, data: impl AsRef<[u8]>) {
+        if self.mcp_panel.is_some() {
+            return;
+        }
+        if let Some(menu) = &mut self.font.menu {
+            self.hover = Target::None;
+            if let Ok(s) = std::str::from_utf8(data.as_ref()) {
+                menu.input(s);
+            }
+            return;
+        }
+        if let Some(editor) = &mut self.rename {
+            if let Ok(s) = std::str::from_utf8(data.as_ref()) {
+                editor.input(s);
+            }
+            return;
+        }
+        if let Some(editor) = &mut self.editor {
+            if let Ok(text) = std::str::from_utf8(data.as_ref()) {
+                editor.input(text);
+            }
+            return;
+        }
+        if self.settings || self.menu.is_some() {
+            return;
+        }
+        let tab = self.tab_mut();
+        if let Some(f) = &mut tab.filter {
+            let bytes = data.as_ref();
+            if bytes == b"\x08" || bytes == b"\x7f" {
+                use unicode_segmentation::UnicodeSegmentation;
+                if let Some((i, _)) = f.query.grapheme_indices(true).next_back() {
+                    f.query.truncate(i);
+                    f.apply(tab.term.cols());
+                }
+            } else if !bytes.starts_with(&[27])
+                && let Ok(text) = std::str::from_utf8(bytes)
+            {
+                f.extend_query(text, tab.term.cols());
+            }
+            return;
+        }
+        self.write_terminal(PtyBytes::copy(data.as_ref()));
+    }
+    fn write_terminal(&mut self, bytes: PtyBytes) {
+        let tab = self.tab_mut();
+        tab.selected = None;
+        let moved = tab.latest();
+        tab.send(Input::Write(bytes));
+        if tab.shell.is_some() {
+            self.input_wakes_left = OutputBudget::INPUT_WAKES;
+        }
+        self.selection = None;
+        if moved {
+            self.refresh_pinned();
+        }
+    }
+    pub fn paste(&mut self, text: &str) {
+        if self.mcp_panel.is_some() {
+            return;
+        }
+        if self.font.menu.is_some() {
+            self.write(text);
+            return;
+        }
+        if let Some(editor) = &mut self.rename {
+            editor.input(text);
+            return;
+        }
+        if let Some(editor) = &mut self.editor {
+            if crate::theme::parse_rgb(text).is_some() {
+                editor.input(text);
+            }
+            return;
+        }
+        if self.settings || self.menu.is_some() {
+            return;
+        }
+        let tab = self.tab_mut();
+        if let Some(filter) = &mut tab.filter {
+            filter.extend_query(text, tab.term.cols());
+            return;
+        }
+        let bracketed = self.tab().term.modes().bracketed_paste;
+        let mut bytes = Vec::with_capacity(text.len() + if bracketed { 12 } else { 0 });
+        if bracketed {
+            bytes.extend_from_slice(b"\x1b[200~");
+        }
+        let mut cr = false;
+        for byte in text.bytes() {
+            match byte {
+                b'\n' if cr => {}
+                b'\n' => bytes.push(b'\r'),
+                0 | 0x1b => {}
+                _ => bytes.push(byte),
+            }
+            cr = byte == b'\r';
+        }
+        if bracketed {
+            bytes.extend_from_slice(b"\x1b[201~");
+        }
+        self.write_terminal(PtyBytes::Owned(bytes));
+    }
+    pub fn arrow(&mut self, code: char) {
+        let prefix = if self.tab().term.modes().app_cursor_keys {
+            b'O'
+        } else {
+            b'['
+        };
+        debug_assert!(code.is_ascii());
+        self.write([27, prefix, code as u8]);
+    }
+    pub fn wheel(&mut self, sidebar: bool, lines: f64) -> bool {
+        if !lines.is_finite() || lines == 0.0 {
+            return false;
+        }
+        if self.wheel_sidebar != sidebar || self.wheel_remainder.signum() != lines.signum() {
+            self.wheel_remainder = 0.0;
+        }
+        self.wheel_sidebar = sidebar;
+        let total = self.wheel_remainder + lines;
+        self.wheel_remainder = total.fract();
+        let step = total.trunc() as i32;
+        if step == 0 {
+            return false;
+        }
+        self.scroll(sidebar, step);
+        true
+    }
+    pub fn scroll(&mut self, sidebar: bool, lines: i32) {
+        if let Some(panel) = &mut self.mcp_panel {
+            panel.scroll(lines);
+            return;
+        }
+        if let Some(edit) = &mut self.rename {
+            if let Some(p) = &mut edit.picker {
+                p.scroll(lines);
+                self.hover = Target::None;
+            }
+            return;
+        }
+        if let Some(menu) = &mut self.font.menu {
+            menu.first = menu
+                .first
+                .saturating_add_signed(-(lines as isize))
+                .min(menu.results.len().saturating_sub(FONT_ROWS));
+            menu.active = menu.active.clamp(menu.first, menu.first + FONT_ROWS - 1);
+            self.hover = Target::None;
+            return;
+        }
+        if self.settings || self.menu.is_some() {
+            return;
+        }
+        let visible = self.filter_rows();
+        if sidebar && self.sidebar {
+            self.first = self
+                .first
+                .saturating_add_signed(-(lines as isize))
+                .min(self.spaces.len().saturating_sub(self.visible()));
+        } else {
+            self.stop_mouse();
+            self.selection = None;
+            if let Some(f) = &mut self.tab_mut().filter {
+                f.scroll_by(lines, visible);
+            } else {
+                self.release_frame();
+                self.tab_mut().scroll(lines);
+                self.refresh_pinned();
+            }
+        }
+    }
+
+    // 先頭行がコマンド出力の途中なら、そのコマンドだけをタイトルバーに固定する。
+    // 履歴を読むのは対象が変わったときだけ。引数や出力本文は保持しない。
+    fn refresh_pinned(&mut self) {
+        if self.presentation.held() || self.presentation.hidden {
+            return;
+        }
+        let tab = self.tab();
+        let top = tab.pos((0, 0));
+        let Some(block) = self
+            .block_at(0)
+            .filter(|b| b.prompt < top && b.output <= top)
+        else {
+            self.pinned = None;
+            return;
+        };
+        if self
+            .pinned
+            .as_ref()
+            .is_some_and(|p| p.prompt == block.prompt && p.end == block.end)
+        {
+            return;
+        }
+        let (prompt, start) = (block.prompt, block.input);
+        let output = block.output;
+        let finished = block.end;
+        let end = block.output.min(TextPos {
+            line: start.line,
+            cell: start.cell.saturating_add(48),
+        });
+        if let Some(stop) = finished
+            && !self.tab_mut().output_fills_page(output, stop)
+        {
+            self.pinned = Some(PinnedOutput {
+                prompt,
+                end: finished,
+                name: None,
+            });
+            return;
+        }
+        let text = self.tab_mut().term.extract_text(start, end);
+        let name = text
+            .split_whitespace()
+            .next()
+            .filter(|s| !s.contains('='))
+            .unwrap_or("表示中の出力")
+            .chars()
+            .take(48)
+            .collect();
+        self.pinned = Some(PinnedOutput {
+            prompt,
+            end: finished,
+            name: Some(name),
+        });
+    }
+    pub fn pinned_name(&self) -> Option<&str> {
+        let name = self.pinned.as_ref()?.name.as_deref()?;
+        (!self.settings && self.rename.is_none() && !self.filtering()).then_some(name)
+    }
+    pub fn pinned_actions(&self) -> impl Iterator<Item = (i32, i32, &'static str, Target)> {
+        let em = self.font.size;
+        let mut right = self.width - CONTROLS - 12;
+        // 3 ボタンの余白と間隔で 70 px。狭い画面では差分の件数より出力の操作を優先する。
+        if right - PINNED_X >= 4 * em + 70 + 144
+            && self
+                .changes
+                .value
+                .as_ref()
+                .is_some_and(|r| r.changes.is_some())
+        {
+            right -= 144;
+        }
+        let available = right - PINNED_X;
+        let visible = self.pinned_name().is_some();
+        // コマンド名が「…」だけにならないように、名前に全角 4 文字分を残す。
+        let full = available >= 10 * em + 70 + 24 + 4 * em;
+        let copy = if full { "出力をコピー" } else { "出力" };
+        [
+            ("⋮", Target::PinnedMenu),
+            (copy, Target::PinnedOutput),
+            (if full { "フィルタ" } else { "絞込" }, Target::PinnedFilter),
+        ]
+        .into_iter()
+        .filter_map(move |(text, action)| {
+            let width = if action == Target::PinnedMenu {
+                30
+            } else {
+                text.chars().count() as i32 * em + 16
+            };
+            right -= width;
+            let x = right;
+            right -= 4;
+            (visible && x >= PINNED_X).then_some((x, width, text, action))
+        })
+    }
+    // Text and hit testing share the same button bounds, from right to left.
+    pub fn status_actions(&self) -> impl Iterator<Item = (i32, &'static str, Target)> {
+        let em = self.font.size;
+        let mouse = self.mouse_status().map(|label| (label, Target::Mouse));
+        let latest = (!self.filtering() && !self.tab().history.rows.is_empty())
+            .then_some(("最新へ", Target::Latest));
+        let compact = self.width - self.left()
+            < 18 * em
+                + 64
+                + if self.changes.value.is_some() { 210 } else { 0 }
+                + if latest.is_some() { 3 * em + 18 } else { 0 }
+                + if mouse.is_some() { 6 * em + 18 } else { 0 };
+        let buttons: &[_] = if self.filtering() {
+            &[("結果をコピー", Target::Copy(Part::Output))]
+        } else if self.block().is_none() {
+            &[]
+        } else if compact {
+            &[
+                ("絞込", Target::Filter),
+                ("出力", Target::Copy(Part::Output)),
+                ("コマンド", Target::Copy(Part::Command)),
+            ]
+        } else {
+            &[
+                ("フィルタ", Target::Filter),
+                ("出力をコピー", Target::Copy(Part::Output)),
+                ("コマンドをコピー", Target::Copy(Part::Command)),
+            ]
+        };
+        let mut x = self.width - 6;
+        latest
+            .into_iter()
+            .chain(mouse)
+            .chain(buttons.iter().copied())
+            .map(move |(text, target)| {
+                x -= text.chars().count() as i32 * em + 18;
+                (x, text, target)
+            })
+            .take_while(|(start, _, _)| *start >= self.left())
+    }
+    pub fn hit(&self, x: i32, y: i32) -> Target {
+        if let Some(panel) = &self.mcp_panel {
+            return panel.hit(self, x, y);
+        }
+        if let Some(edit) = &self.rename {
+            return edit
+                .picker
+                .as_ref()
+                .and_then(|p| p.hit(self.width, self.height, x, y))
+                .map_or(Target::None, Target::Emoji);
+        }
+        #[cfg(windows)]
+        if y < BAR && x >= self.width - CONTROLS {
+            return match (self.width - 1 - x) / 46 {
+                0 => Target::Quit,
+                1 => Target::Maximize,
+                _ => Target::Minimize,
+            };
+        }
+        if self.settings {
+            let (sx, sy) = self.settings_origin();
+            let dx = x - sx;
+            if self.editor.is_some() {
+                return palette::hit(dx, y - sy).map_or(Target::None, Target::Palette);
+            }
+            if (sy + 49..sy + 89).contains(&y)
+                && (21..21 + PAGE_WIDTH * PAGES.len() as i32).contains(&dx)
+            {
+                return Target::Page(PAGES[((dx - 21) / PAGE_WIDTH) as usize].0);
+            }
+            if let Some(menu) = &self.font.menu {
+                let row = y - sy - FONT_MENU_Y;
+                if (22..477).contains(&dx) && (0..FONT_MENU_ROW * FONT_ROWS as i32).contains(&row) {
+                    return menu
+                        .results
+                        .get(menu.first + (row / FONT_MENU_ROW) as usize)
+                        .copied()
+                        .map_or(Target::None, Target::Family);
+                }
+                if (100..440).contains(&dx) && (UI_FONT_Y..FONT_MENU_Y).contains(&(y - sy)) {
+                    return Target::None;
+                }
+                return Target::CloseFonts;
+            }
+            if self.page == Page::Fonts {
+                for (target, top, width) in FONT_FIELDS {
+                    if (top..top + 36).contains(&(y - sy)) && (100..100 + width).contains(&dx) {
+                        return Target::Fonts(target);
+                    }
+                }
+            }
+            if self.page == Page::Fonts && (UI_FONT_Y..UI_FONT_Y + 36).contains(&(y - sy)) {
+                return match dx {
+                    360..=395 => Target::FontSize(-1),
+                    440..=475 => Target::FontSize(1),
+                    _ => Target::None,
+                };
+            }
+            if self.page == Page::Fonts
+                && (TERMINAL_FONT_Y..TERMINAL_FONT_Y + 36).contains(&(y - sy))
+            {
+                return match dx {
+                    222..=349 => Target::ResetTerminalFonts,
+                    360..=395 => Target::TerminalFontSize(-1),
+                    440..=475 => Target::TerminalFontSize(1),
+                    _ => Target::None,
+                };
+            }
+            if self.page == Page::Appearance
+                && (sy + THEME_Y..sy + THEME_Y + 36).contains(&y)
+                && dx >= 100
+            {
+                if (396..480).contains(&dx) {
+                    return Target::CustomTheme;
+                }
+                let slot = dx - 100;
+                let i = (slot / THEME_STEP) as usize;
+                if i < THEMES.len() && slot % THEME_STEP < THEME_BUTTON {
+                    return Target::Theme(i);
+                }
+            }
+            let dy = y - sy - self.options_y();
+            if (0..502).contains(&dx)
+                && dy >= 0
+                && let Some((i, _)) = self
+                    .page_settings()
+                    .nth((dy / self.preference_height()) as usize)
+            {
+                return Target::Preference(i);
+            }
+            return if (x >= sx + 450 && y < sy + 53)
+                || x < sx
+                || x >= sx + 502
+                || y < sy
+                || y >= sy + self.settings_height()
+            {
+                Target::Settings
+            } else {
+                Target::None
+            };
+        }
+        if let Some(menu) = &self.menu {
+            return menu.hit(self, x, y);
+        }
+        if y < BAR {
+            if (5..BAR - 5).contains(&y)
+                && let Some((_, _, _, action)) = self
+                    .pinned_actions()
+                    .find(|(left, width, _, _)| (*left..*left + *width).contains(&x))
+            {
+                return action;
+            }
+            if (TOGGLE_X..TOGGLE_X + 36).contains(&x) {
+                return Target::Toggle;
+            }
+            if (TOGGLE_X + 40..TOGGLE_X + 118).contains(&x) {
+                return Target::Settings;
+            }
+            return Target::Caption;
+        }
+        if x >= self.left() {
+            if y >= BAR + 42 {
+                let right = self.width - x;
+                if y >= self.height - BOTTOM {
+                    return self
+                        .status_actions()
+                        .find(|(start, _, _)| x >= *start)
+                        .map_or(Target::None, |(_, _, target)| target);
+                }
+                if self.filtering() {
+                    if y < TOP + 28 && right < 52 {
+                        return Target::Filter;
+                    }
+                    if (TOP + 29..TOP + 61).contains(&y) {
+                        return match right {
+                            0..=74 => Target::Exclude,
+                            75..=122 => Target::Case,
+                            _ => Target::None,
+                        };
+                    }
+                    return Target::None;
+                }
+                if right < PAD
+                    && y >= TOP
+                    && let row = self.point(x, y).0
+                    && self.block_at(row).is_some()
+                {
+                    return Target::More(row);
+                }
+                return Target::Screen;
+            }
+            if x >= self.width - MCP_WIDTH {
+                return Target::Mcp(self.workspace().active);
+            }
+            let offset = x - self.left() - 4;
+            if offset < 0 {
+                return Target::None;
+            }
+            let n = offset / self.tab_width();
+            let ws = self.workspace();
+            let count = self.capacity().min(ws.tabs.len());
+            if (n as usize) < count {
+                let i = ws.first + n as usize;
+                return if offset % self.tab_width() >= self.tab_width() - 32 {
+                    Target::Close(i)
+                } else if offset % self.tab_width() < 36 && ws.tabs[i].share.is_some() {
+                    Target::Mcp(i)
+                } else {
+                    Target::Tab(i)
+                };
+            }
+            if offset - self.tab_width() * (count as i32) < 40 {
+                return Target::Add;
+            }
+            return Target::None;
+        }
+        if y >= self.height - 53 {
+            return Target::NewWorkspace;
+        }
+
+        if y >= LIST {
+            let i = self.first + ((y - LIST) / ITEM) as usize;
+            if i < self.spaces.len() && i < self.first + self.visible() {
+                if x > SIDEBAR - 40 {
+                    return Target::CloseWorkspace(i);
+                }
+                return Target::Workspace(i);
+            }
+        }
+        Target::None
+    }
+    fn point(&self, x: i32, y: i32) -> Point {
+        let (cols, rows) = self.size();
+        (
+            ((y - TOP) / self.font.line_height()).clamp(0, rows as i32 - 1) as usize,
+            ((x - self.left() - PAD + self.font.cell_width() / 2) / self.font.cell_width())
+                .clamp(0, cols as i32) as usize,
+        )
+    }
+    pub fn click(&mut self, x: i32, y: i32) -> Action {
+        self.selecting = false;
+        if self.rename.is_some() {
+            self.rename_click(x, y);
+            return Action::None;
+        }
+        let target = self.hit(x, y);
+        if let Some(editor) = &mut self.editor {
+            editor.drag = None;
+        }
+        if self.menu.is_some() {
+            return self.finish_output_menu(target);
+        }
+        match target {
+            #[cfg(windows)]
+            Target::Minimize | Target::Maximize | Target::Quit => return Action::Window(target),
+            Target::Mcp(i) => self.show_mcp(i),
+            Target::McpButton(button) => return self.mcp_action(button),
+            Target::Filter => self.toggle_filter(),
+            Target::Mouse => {
+                self.stop_mouse();
+                let tab = self.tab_mut();
+                tab.mouse_paused = !tab.mouse_paused;
+            }
+            Target::Latest => {
+                self.tab_mut().latest();
+                self.selection = None;
+                self.hover = Target::None;
+                self.refresh_pinned();
+            }
+            Target::PinnedOutput | Target::PinnedFilter | Target::PinnedMenu => {
+                let Some(prompt) = self.pinned.as_ref().map(|p| p.prompt) else {
+                    return Action::None;
+                };
+                self.tab_mut().selected = Some(prompt);
+                self.selection = None;
+                match target {
+                    Target::PinnedOutput => return Action::Copy(Part::Output),
+                    Target::PinnedFilter => self.toggle_filter(),
+                    _ => self.show_output_menu(x, BAR, prompt, "画面上端のコマンド"),
+                }
+            }
+            Target::Copy(part) => return Action::Copy(part),
+            Target::Case | Target::Exclude => self.filter_change(target),
+            Target::More(_) => self.context(x, y),
+            Target::Page(page) => {
+                self.font.menu = None;
+                self.marked.clear();
+                self.page = page;
+                self.message = None;
+            }
+            Target::Preference(i) => return self.setting(i),
+            Target::Theme(i) => self.apply_theme(THEMES[i]),
+            Target::CustomTheme => {
+                self.message = None;
+                self.editor = Some(Editor::new(
+                    self.appearance.custom.unwrap_or(self.appearance.selected),
+                ));
+            }
+            Target::Palette(control) => self.edit_color(control, x - self.settings_origin().0),
+            Target::Fonts(target) => self.font.open(target),
+            Target::CloseFonts => {
+                self.marked.clear();
+                self.font.menu = None;
+            }
+            Target::Family(i) => self.select_font(i),
+            Target::FontSize(delta) => {
+                self.message = self.font.change_ui_size(delta).err().map(|e| e.to_string())
+            }
+            Target::TerminalFontSize(_) | Target::ResetTerminalFonts => {
+                let previous = self.font.cell_width();
+                let result = if let Target::TerminalFontSize(delta) = target {
+                    self.font.change_terminal_size(delta)
+                } else {
+                    self.font.reset_terminal()
+                };
+                self.message = result.err().map(|e| e.to_string());
+                if previous != self.font.cell_width() {
+                    self.resize(self.width, self.height);
+                }
+            }
+            Target::Menu(_) | Target::Caption | Target::Emoji(_) => {}
+            Target::Add => self.add(),
+            Target::Tab(i) => self.select_tab(i),
+            Target::Workspace(i) => self.select(i),
+            Target::NewWorkspace => self.new_space(Launch::shell()),
+            Target::CloseWorkspace(i) => return Action::CloseWorkspace(i),
+            Target::Toggle => self.toggle(),
+            Target::Close(i) => return self.close(i),
+            Target::Screen => {
+                let p = self.point(x, y);
+                let block = self.block_at(p.0).map(|b| b.prompt);
+                self.release_frame();
+                self.tab_mut().selected = block;
+                self.selection = Some((p, p));
+                self.selecting = true;
+            }
+            Target::Settings => return Action::Settings,
+            Target::None => {}
+        }
+        Action::None
+    }
+    pub fn drag(&mut self, x: i32, y: i32) -> bool {
+        let (sx, sy) = self.settings_origin();
+        if let Some(editor) = &mut self.editor {
+            editor.drag_to(x - sx, y - sy);
+            return true;
+        }
+        if self.selecting
+            && let Some((a, end)) = self.selection
+        {
+            let next = self.point(x, y);
+            if end != next {
+                self.selection = Some((a, next));
+                return true;
+            }
+        }
+        false
+    }
+    // ドラッグの終了時に一度だけコピーする。選択なしで通常のコピーを
+    // 呼ぶと、直近のコマンドと出力がクリップボードに入ってしまう。
+    pub fn finish_selection(&mut self) -> bool {
+        std::mem::take(&mut self.selecting)
+            && self.copy_on_select
+            && self.selection.is_some_and(|(start, end)| start != end)
+            && self.rename.is_none()
+            && !self.settings
+            && !self.filtering()
+    }
+    #[cfg(windows)]
+    pub fn cancel_drag(&mut self) {
+        if self.reporting_drag() {
+            self.stop_mouse();
+        }
+        self.selecting = false;
+    }
+    pub fn range(&self) -> Option<(Point, Point)> {
+        self.selection.map(|(a, b)| (a.min(b), a.max(b)))
+    }
+    pub fn copy(&mut self) -> String {
+        if let Some(editor) = &self.rename {
+            return editor.text().to_owned();
+        }
+        if let Some(editor) = &self.editor {
+            return format!("#{}", editor.code);
+        }
+        if self.settings {
+            return String::new();
+        }
+        if self.filtering() {
+            return self.copy_part(Part::Output);
+        }
+        let Some((a, b)) = self.range().filter(|(a, b)| a != b) else {
+            return self.copy_part(Part::Both);
+        };
+        let tab = self.tab_mut();
+        tab.term.extract_text(tab.pos(a), tab.pos(b))
+    }
+
+    fn refresh_git(&mut self, force: bool) -> bool {
+        let dir = &self.spaces[self.current].tab().dir;
+        self.changes.switch(dir, self.show_git, force)
+    }
+    fn select_font(&mut self, i: usize) {
+        self.marked.clear();
+        let previous = self.font.cell_width();
+        self.message = self.font.choose(i).err().map(|e| e.to_string());
+        if previous != self.font.cell_width() {
+            self.resize(self.width, self.height);
+        }
+    }
+    pub fn step_font(&mut self, delta: isize) {
+        if let Some(menu) = &mut self.font.menu {
+            self.hover = Target::None;
+            menu.step(delta);
+        }
+    }
+    pub fn confirm_font(&mut self) {
+        if let Some(menu) = &self.font.menu
+            && let Some(&i) = menu.results.get(menu.active)
+        {
+            self.select_font(i);
+        }
+    }
+    pub fn open_settings(&mut self) {
+        self.stop_mouse();
+        self.selecting = false;
+        self.mcp_panel = None;
+        self.settings = !self.settings;
+        self.editor = None;
+        if self.font.menu.take().is_some() {
+            self.marked.clear();
+        }
+        self.menu = None;
+        self.message = None;
+        self.selection = None;
+        self.options.clear();
+        if self.settings {
+            let config = preferences::snapshot();
+            self.options
+                .extend(SETTINGS.iter().map(|(key, _)| read_from(&config, *key)));
+        }
+    }
+    pub fn colors(&self) -> &Theme {
+        self.editor
+            .as_ref()
+            .map_or(&self.appearance.selected, |editor| &editor.preview)
+    }
+    fn apply_theme(&mut self, theme: Theme) {
+        let next = Appearance {
+            selected: theme,
+            custom: if theme.id == "custom" {
+                Some(theme)
+            } else {
+                self.appearance.custom
+            },
+        };
+        match crate::preferences::save_theme(next) {
+            Ok(()) => {
+                self.appearance = next;
+                self.editor = None;
+                self.message = None;
+            }
+            Err(_) => self.message = Some("テーマの保存に失敗".into()),
+        }
+    }
+    pub fn next_color_field(&mut self, reverse: bool) {
+        if let Some(editor) = self.editor.as_ref() {
+            let next = (editor.field + if reverse { 2 } else { 1 }) % 3;
+            self.edit_color(Control::Field(next), 0);
+        }
+    }
+    pub fn edit_color(&mut self, control: Control, x: i32) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        self.message = None;
+        match control {
+            Control::Apply => {
+                if crate::theme::parse_rgb(&editor.code).is_some() {
+                    let theme = editor.preview;
+                    self.apply_theme(theme);
+                }
+            }
+            Control::Cancel => self.editor = None,
+            Control::Reset => {
+                let selected = self.appearance.selected;
+                *editor = Editor::new(if selected.id == "custom" {
+                    THEMES[0]
+                } else {
+                    selected
+                });
+            }
+            _ => editor.press(control, x),
+        }
+    }
+    pub fn settings_origin(&self) -> (i32, i32) {
+        (
+            (self.width - 502) / 2,
+            (self.height - self.settings_height()) / 2,
+        )
+    }
+    pub fn settings_height(&self) -> i32 {
+        if self.editor.is_some() {
+            return palette::HEIGHT;
+        }
+        350
+    }
+    pub fn page_settings(&self) -> impl Iterator<Item = (usize, &'static str)> {
+        SETTINGS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (key, label))| (key.page() == self.page).then_some((i, *label)))
+    }
+    pub fn options_y(&self) -> i32 {
+        if self.page == Page::Appearance {
+            THEME_Y + 42
+        } else {
+            99
+        }
+    }
+    pub fn preference_height(&self) -> i32 {
+        if self.page == Page::Controls { 43 } else { 45 }
+    }
+    fn setting(&mut self, i: usize) -> Action {
+        let key = SETTINGS[i].0;
+        let on = !self.options[i];
+        #[cfg(windows)]
+        if key == Setting::Batch {
+            return Action::Associate(i, on);
+        }
+        if let Err(e) = save(key, on) {
+            self.message = Some(e.to_string());
+            return Action::None;
+        }
+        self.options[i] = on;
+        self.message = None;
+        match key {
+            Setting::Restore if !on => {
+                self.message = crate::session::forget().err().map(|e| e.to_string());
+            }
+            #[cfg(windows)]
+            Setting::FolderMenu if on => {
+                if let Err(err) = crate::associations::enable_primary_menu() {
+                    self.message = Some(err.to_string());
+                }
+            }
+            Setting::Sidebar => {
+                if on != self.sidebar {
+                    self.toggle();
+                }
+            }
+            Setting::Git => {
+                self.show_git = on;
+                self.refresh_git(false);
+            }
+            Setting::Case => self.case_sensitive = on,
+            Setting::CopyPrompt => self.copy_prompt = on,
+            Setting::CopyOnSelect => self.copy_on_select = on,
+            Setting::Mouse => self.mouse_enabled = on,
+            Setting::MouseMotion => self.mouse_motion_enabled = on,
+            _ => {}
+        }
+        Action::None
+    }
+    pub fn block(&self) -> Option<&CommandBlock> {
+        let tab = self.tab();
+        if tab.term.alternate_screen() {
+            return None;
+        }
+        if let Some(pos) = tab.selected {
+            self.command_at_prompt(pos)
+        } else if self.presentation.held() {
+            self.command_at_prompt(self.presentation.last_prompt()?)
+        } else {
+            tab.term.commands().back()
+        }
+    }
+    fn command_at_prompt(&self, pos: TextPos) -> Option<&CommandBlock> {
+        let blocks = self.tab().term.commands();
+        blocks
+            .binary_search_by_key(&pos, |b| b.prompt)
+            .ok()
+            .map(|i| &blocks[i])
+    }
+    pub fn block_at(&self, row: usize) -> Option<&CommandBlock> {
+        let tab = self.tab();
+        let blocks = tab.term.commands();
+        if blocks.is_empty() || tab.term.alternate_screen() || row >= tab.term.rows() {
+            return None;
+        }
+        if self.presentation.held() {
+            return self.command_at_prompt(self.presentation.prompt_at(row)?);
+        }
+        tab.block_on_row(row, tab.pos((row, 0)), &mut 0)
+    }
+    pub fn context(&mut self, x: i32, y: i32) {
+        if self.rename.is_some() || self.mcp_panel.is_some() {
+            return;
+        }
+        if self.settings || self.tab().filter.is_some() || x < self.left() || y < TOP {
+            return;
+        }
+        self.menu = None;
+        let row = self.point(x, y).0;
+        if let Some(pos) = self.block_at(row).map(|b| b.prompt) {
+            self.show_output_menu(x, y, pos, "選んだコマンド");
+        }
+    }
+    // Enter・空白の長押しでメニューが閉じても、同じ打鍵の続きをシェルへ渡さない。
+    pub fn overlay_active(&mut self, confirm: bool, repeat: bool) -> bool {
+        let active = self.menu.is_some() || self.mcp_panel.is_some();
+        if confirm {
+            if !repeat {
+                self.block_confirm_repeat = active;
+            }
+            return active || self.block_confirm_repeat;
+        }
+        active
+    }
+
+    pub fn overlay_key(&mut self, key: OverlayKey, repeat: bool) -> Action {
+        if self.menu.is_some() {
+            self.output_menu_key(key, repeat)
+        } else {
+            self.mcp_key(key, repeat)
+        }
+    }
+    pub fn block_step(&mut self, previous: bool) {
+        self.release_frame();
+        if self.tab().term.alternate_screen() {
+            return;
+        }
+        let case = self.case_sensitive;
+        let cols = self.size().0;
+        let tab = self.tab_mut();
+        let blocks = tab.term.commands();
+        if blocks.is_empty() {
+            return;
+        }
+        let i = tab
+            .selected
+            .and_then(|p| blocks.binary_search_by_key(&p, |b| b.prompt).ok())
+            .map_or(blocks.len() - 1, |i| {
+                if previous {
+                    i.saturating_sub(1)
+                } else {
+                    (i + 1).min(blocks.len() - 1)
+                }
+            });
+        let b = blocks[i].clone();
+        tab.selected = Some(b.prompt);
+        tab.filter = Some(Box::new(Filter::new(&mut tab.term, &b, case, cols)));
+        self.menu = None;
+        self.selection = None;
+    }
+    pub fn toggle_filter(&mut self) {
+        self.stop_mouse();
+        self.menu = None;
+        if self.tab_mut().filter.take().is_some() {
+            self.tab_mut().selected = None;
+            return;
+        }
+        if let Some(b) = self.block().cloned() {
+            self.release_frame();
+            let case = self.case_sensitive;
+            let cols = self.size().0;
+            let tab = self.tab_mut();
+            tab.selected = Some(b.prompt);
+            tab.filter = Some(Box::new(Filter::new(&mut tab.term, &b, case, cols)));
+            self.selection = None;
+        }
+    }
+    pub fn escape(&mut self) -> bool {
+        if let Some(panel) = &mut self.mcp_panel {
+            if !panel.back_to_main() {
+                self.mcp_panel = None;
+            }
+            self.hover = Target::None;
+            return true;
+        }
+        if let Some(edit) = &mut self.rename {
+            if let Some(picker) = &mut edit.picker {
+                if picker.query.is_empty() {
+                    edit.picker = None;
+                } else {
+                    picker.clear();
+                }
+                self.marked.clear();
+                self.hover = Target::None;
+                return true;
+            }
+            self.finish_rename(false);
+            return true;
+        }
+        if self.editor.take().is_some() {
+            self.message = None;
+            return true;
+        }
+        if self.font.menu.take().is_some() {
+            self.marked.clear();
+            return true;
+        }
+        if self.settings {
+            self.settings = false;
+        } else if self.menu.take().is_some() || self.tab_mut().filter.take().is_some() {
+            self.tab_mut().selected = None;
+            self.hover = Target::None;
+        } else {
+            return self.tab_mut().selected.take().is_some();
+        }
+        true
+    }
+    pub fn copy_part(&mut self, part: Part) -> String {
+        if let Some(f) = &self.tab().filter
+            && part == Part::Output
+        {
+            return f.result();
+        }
+        let Some(b) = self.block().cloned() else {
+            return String::new();
+        };
+        let prefix = self.copy_prompt && matches!(part, Part::Command | Part::Both);
+        let tab = self.tab_mut();
+        if prefix {
+            blocks::with_prompt(&mut tab.term, &b, part, &tab.title)
+        } else {
+            blocks::extract(&mut tab.term, &b, part)
+        }
+    }
+    pub fn filter_rows(&self) -> usize {
+        ((self.height - BOTTOM - TOP - 91) / self.font.line_height()).max(1) as usize
+    }
+    fn filter_change(&mut self, target: Target) {
+        let cols = self.size().0;
+        if let Some(f) = &mut self.tab_mut().filter {
+            if target == Target::Case {
+                f.case = !f.case;
+            } else {
+                f.exclude = !f.exclude;
+            }
+            f.apply(cols);
+        }
+    }
+    pub fn filtering(&self) -> bool {
+        self.tab().filter.is_some()
+    }
+    pub fn navigate(&mut self, key: char) -> bool {
+        if self.settings || self.menu.is_some() {
+            return true;
+        }
+        if !self.filtering() {
+            return false;
+        }
+        let page = self.filter_rows() as i32;
+        match key {
+            'A' => self.scroll(false, 1),
+            'B' => self.scroll(false, -1),
+            'H' => self.scroll(false, i32::MAX),
+            'F' => self.scroll(false, -i32::MAX),
+            'P' => self.scroll(false, page),
+            'N' => self.scroll(false, -page),
+            _ => {}
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn app() -> App {
+        app_with_wake(Arc::new(|| {}))
+    }
+    fn app_with_wake(wake: Wake) -> App {
+        let mut app = App::empty(1000, 600, wake);
+        app.show_git = false;
+        app.sidebar = true;
+        app.copy_prompt = true;
+        let shell = |id| Tab {
+            id,
+            share: None,
+            mouse_paused: false,
+            custom_name: None,
+            title: "test".into(),
+            dir: PathBuf::new(),
+            folder: String::new(),
+            generation: 0,
+            selected: None,
+            filter: None,
+            term: Terminal::new(72, 20, Default::default()),
+            shell: None,
+            status: None,
+            unread: false,
+            history: ViewRows::new(),
+            history_cell: 0,
+        };
+        app.spaces = vec![
+            Workspace {
+                id: 1,
+                next_tab: 3,
+                custom_name: None,
+                emoji: String::new(),
+                tabs: vec![shell(1), shell(2)],
+                active: 1,
+                first: 0,
+            },
+            Workspace {
+                id: 2,
+                next_tab: 2,
+                custom_name: None,
+                emoji: String::new(),
+                tabs: vec![shell(1)],
+                active: 0,
+                first: 0,
+            },
+        ];
+        app.next_id = 3;
+        app
+    }
+    #[test]
+    fn painted_blocks_match_hit_testing_across_wrapped_history_and_prompt_gaps() {
+        let mut a = app();
+        a.tab_mut().term = Terminal::new(12, 9, Default::default());
+        let check = |a: &App| {
+            let rows = a.tab().term.rows();
+            let expected: Vec<_> = (0..rows).map(|i| a.block_at(i).map(|b| b.prompt)).collect();
+            assert_eq!(
+                a.visible_blocks()
+                    .map(|b| b.map(|b| b.prompt))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                a.visible_blocks().nth(4).unwrap().map(|b| b.prompt),
+                expected[4]
+            );
+        };
+        for _ in 0..12 {
+            a.tab_mut().term.feed("\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x0712345678901日本語\r\n\x1b]133;D;0\x07\r\n\r\n".as_bytes());
+        }
+        check(&a);
+        for delta in [1, 3, 4, 1, 8, -5, -2, -30] {
+            a.scroll(false, delta);
+            check(&a);
+        }
+        a.tab_mut().term.feed(b"\x1b[?1049h");
+        check(&a);
+        assert!(a.visible_blocks().all(|b| b.is_none()));
+        a.tab_mut().term.feed(b"\x1b[?1049l");
+        check(&a);
+    }
+
+    #[test]
+    fn expired_commands_are_skipped_for_the_rest_of_the_frame() {
+        let mut a = app();
+        let t = &mut a.tab_mut().term;
+        for _ in 0..1025 {
+            t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07done\r\n\x1b]133;D;0\x07");
+        }
+        assert_eq!(t.commands().len(), 1024);
+        t.feed(&b"\r\n".repeat(t.rows()));
+        let tab = a.tab();
+        let mut expired = 0;
+        for (row, pos) in tab.term.row_starts().enumerate() {
+            assert!(tab.block_on_row(row, pos, &mut expired).is_none());
+            assert_eq!(expired, 1024);
+        }
+        let selected = tab.term.commands()[987].prompt;
+        a.tab_mut().selected = Some(selected);
+        assert_eq!(a.block().unwrap().prompt, selected);
+        a.block_step(true);
+        assert_eq!(
+            a.block().unwrap().prompt,
+            a.tab().term.commands()[986].prompt
+        );
+    }
+
+    #[test]
+    fn pinned_actions_target_the_visible_output_even_when_a_new_command_has_finished() {
+        let mut a = app();
+        a.tab_mut().term = Terminal::new(32, 5, Default::default());
+        let first = "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven\r\neight";
+        let feed = |a: &mut App, name: &str, output: &str| {
+            a.tab_mut().term.feed(format!(
+                "\x1b]133;A\x07$ \x1b]133;B\x07{name} --option\r\n\x1b]133;C\x07{output}\r\n\x1b]133;D;0\x07"
+            ).as_bytes());
+            a.sync_output();
+        };
+        feed(&mut a, "first", first);
+        assert_eq!(a.pinned_name(), Some("first"));
+        feed(&mut a, "second", "short");
+        assert_eq!(a.copy_part(Part::Output), "short");
+        let button = |a: &App, target| {
+            let (x, w, _, _) = a.pinned_actions().find(|b| b.3 == target).unwrap();
+            assert!(x >= PINNED_X && x + w < a.width - CONTROLS);
+            let center = x + w / 2;
+            assert_eq!(a.hit(center, BAR / 2), target);
+            center
+        };
+        a.scroll(false, 2);
+        let output = button(&a, Target::PinnedOutput);
+        assert_eq!(a.click(output, BAR / 2), Action::Copy(Part::Output));
+        assert_eq!(a.copy_part(Part::Output), first.replace("\r\n", "\n"));
+        let menu = button(&a, Target::PinnedMenu);
+        a.click(menu, BAR / 2);
+        assert!(a.menu.is_some());
+        assert_eq!(a.copy_part(Part::Command), "$ first --option");
+        a.escape();
+        let filter = button(&a, Target::PinnedFilter);
+        a.click(filter, BAR / 2);
+        assert!(a.filtering());
+        assert!(a.pinned_name().is_none());
+        a.write("three");
+        assert_eq!(a.copy(), "three");
+        a.escape();
+        a.width = 580;
+        a.font.size = 18;
+        a.changes.value = Some(crate::changes::Repository {
+            name: "repo".into(),
+            branch: "main".into(),
+            changes: Some(Default::default()),
+        });
+        button(&a, Target::PinnedMenu);
+        button(&a, Target::PinnedOutput);
+        a.width = 520;
+        button(&a, Target::PinnedMenu);
+        button(&a, Target::PinnedOutput);
+        button(&a, Target::PinnedFilter);
+        a.scroll(false, 100);
+        assert!(a.pinned_name().is_none());
+        a.scroll(false, -1);
+        assert_eq!(a.pinned_name(), Some("first"));
+        a.select_tab(0);
+        assert_eq!(a.pinned_actions().count(), 0);
+        a.select_tab(1);
+        assert_eq!(a.pinned_name(), Some("first"));
+        a.tab_mut().term.feed(b"\x1b[?1049h");
+        a.sync_output();
+        assert!(a.pinned_name().is_none());
+    }
+
+    #[test]
+    fn pinned_actions_follow_wrapping_and_recheck_the_page_after_resize() {
+        let mut a = app();
+        a.tab_mut().term = Terminal::new(10, 4, Default::default());
+        let text = "日本語".repeat(8);
+        a.tab_mut().term.feed(
+            format!("\x1b]133;A\x07$ \x1b]133;B\x07show\r\n\x1b]133;C\x07{text}\r\n").as_bytes(),
+        );
+        a.sync_output();
+        assert_eq!(a.pinned_name(), Some("show"));
+        a.tab_mut().term.feed(b"\x1b]133;D;0\x07");
+        a.sync_output();
+        assert_eq!(a.pinned_name(), Some("show"));
+        a.resize(1000, 600);
+        assert_eq!(a.pinned_name(), None);
+    }
+
+    #[test]
+    fn focus_reports_follow_the_active_terminal_only_when_requested() {
+        let mut a = app();
+        let listen = |tab: &mut Tab| {
+            let (input, keys) = std::sync::mpsc::channel();
+            let (_, output) = std::sync::mpsc::channel();
+            tab.shell = Some(Shell::mock(input, output));
+            keys
+        };
+        let main = listen(a.tab_mut());
+        let other = listen(&mut a.spaces[1].tabs[0]);
+        a.select_tab(1);
+        a.set_focused(false);
+        a.set_focused(true);
+        assert!(main.try_recv().is_err());
+        a.tab_mut().term.feed(b"\x1b[?1004h");
+        a.spaces[1].tabs[0].term.feed(b"\x1b[?1004h");
+        a.select_tab(1);
+        assert!(main.try_recv().is_err());
+        a.select(1);
+        let report = |keys: &std::sync::mpsc::Receiver<Input>, expected: &[u8]| {
+            let Input::Write(bytes) = keys.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(bytes.as_slice(), expected);
+            assert!(keys.try_recv().is_err());
+        };
+        report(&main, b"\x1b[O");
+        report(&other, b"\x1b[I");
+        a.set_focused(false);
+        a.set_focused(false);
+        report(&other, b"\x1b[O");
+        a.select(0);
+        assert!(main.try_recv().is_err());
+        a.set_focused(true);
+        a.set_focused(true);
+        report(&main, b"\x1b[I");
+        a.tab_mut().term.feed(b"\x1b[?1004l");
+        a.select_tab(0);
+        assert!(main.try_recv().is_err());
+    }
+
+    #[test]
+    fn invisible_windows_answer_queries_without_display_work_and_restore_pinned_actions() {
+        let mut a = app();
+        let (tx, output) = std::sync::mpsc::channel();
+        let (input, keys) = std::sync::mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        a.tab_mut().term = Terminal::new(20, 3, Default::default());
+        tx.send(Output::from_bytes(b"\x1b[?2026h")).unwrap();
+        a.output_event(false, |_| true);
+        assert!(a.presentation.held());
+        a.change_visibility(false);
+        assert!(!a.presentation.held());
+        tx.send(Output::from_bytes(
+            b"\x1b[?2026h\x1b]133;A\x07$ \x1b]133;B\x07show\r\n\x1b]133;C\x07one\r\ntwo\r\nthree\r\nfour\x1b[6n"
+        )).unwrap();
+        assert!(!a.output_event(false, |_| panic!()));
+        assert!(!a.presentation.held());
+        assert!(!a.output_event(true, |_| panic!()));
+        assert_eq!(a.pinned_name(), None);
+        assert!(!a.tab().unread);
+        let Input::Write(reply) = keys.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(reply.as_slice(), b"\x1b[3;5R");
+        a.change_visibility(true);
+        assert!(!a.tab().term.modes().sync_output);
+        assert_eq!(a.pinned_name(), Some("show"));
+        assert_eq!(a.tab().term.row_text(2), "four");
+    }
+
+    #[test]
+    fn hidden_streaming_filter_catches_up_after_returning_from_the_alternate_screen() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        a.tab_mut()
+            .term
+            .feed(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07first\r\n");
+        a.toggle_filter();
+        a.change_visibility(false);
+        tx.send(Output::from_bytes(
+            b"last\r\n\x1b]133;D;0\x07\x1b[?1049hother",
+        ))
+        .unwrap();
+        assert!(!a.handle_wake());
+        assert!(a.tab().filter.as_ref().unwrap().pending);
+        a.change_visibility(true);
+        assert_eq!(a.copy(), "first");
+        tx.send(Output::from_bytes(b"\x1b[?1049l")).unwrap();
+        assert!(a.handle_wake());
+        assert!(!a.tab().filter.as_ref().unwrap().pending);
+        assert_eq!(a.copy(), "first\nlast");
+    }
+
+    #[test]
+    fn background_filter_catches_up_on_selection_even_after_the_command_ends() {
+        let mut a = app();
+        let (tx, output) = std::sync::mpsc::channel();
+        let (input, _) = std::sync::mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        a.tab_mut()
+            .term
+            .feed(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07first\r\n");
+        a.toggle_filter();
+        a.select_tab(0);
+        tx.send(Output::from_bytes(b"last\r\n\x1b]133;D;0\x07other"))
+            .unwrap();
+        a.handle_wake();
+        let f = a.workspace().tabs[1].filter.as_ref().unwrap();
+        assert!(f.pending);
+        assert_eq!(f.result(), "first");
+        a.select_tab(1);
+        assert!(!a.tab().filter.as_ref().unwrap().pending);
+        assert_eq!(a.copy(), "first\nlast");
+    }
+
+    #[test]
+    fn a_short_command_keeps_the_titlebar_free() {
+        let mut a = app();
+        a.tab_mut()
+            .term
+            .feed(b"\x1b]133;A\x07$ \x1b]133;B\x07echo ok\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07");
+        a.sync_output();
+        assert_eq!(a.pinned_actions().count(), 0);
+        assert_eq!(a.hit(a.width - CONTROLS - 60, BAR / 2), Target::Caption);
+        a.tab_mut().term.feed(&b"later\r\n".repeat(18));
+        a.sync_output();
+        assert_eq!(a.tab().term.row_text(0), "ok");
+        assert_eq!(a.pinned_actions().count(), 0);
+    }
+
+    #[test]
+    fn typing_returns_to_live_output_and_sends_cursor_keys_without_a_heap_buffer() {
+        let mut a = app();
+        let (input, keys) = std::sync::mpsc::channel();
+        let (_, output) = std::sync::mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        a.tab_mut().term.feed(&b"row\r\n".repeat(50));
+        a.scroll(false, 1);
+        assert!(!a.tab().history.rows.is_empty());
+        a.write("日本");
+        assert!(a.tab().history.rows.is_empty());
+        a.arrow('C');
+        a.tab_mut().term.feed(b"\x1b[?1h");
+        a.arrow('A');
+        for expected in ["日本", "\x1b[C", "\x1bOA"] {
+            let Input::Write(bytes) = keys.try_recv().unwrap() else {
+                panic!()
+            };
+            assert!(matches!(bytes, PtyBytes::Inline { .. }));
+            assert_eq!(bytes.as_slice(), expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn paste_normalizes_newlines_once_and_never_injects_an_end_marker() {
+        let mut a = app();
+        let (input, keys) = std::sync::mpsc::channel();
+        let (_, output) = std::sync::mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        for bracketed in [false, true] {
+            if bracketed {
+                a.tab_mut().term.feed(b"\x1b[?2004h");
+            }
+            a.paste("日\r\n本\n語\r\r\n\x1b[201~\0tail");
+            let Input::Write(bytes) = keys.try_recv().unwrap() else {
+                panic!()
+            };
+            let body = "日\r本\r語\r\r[201~tail";
+            if bracketed {
+                assert_eq!(
+                    bytes.as_slice(),
+                    format!("\x1b[200~{body}\x1b[201~").as_bytes()
+                );
+            } else {
+                assert_eq!(bytes.as_slice(), body.as_bytes());
+            }
+            assert!(keys.try_recv().is_err());
+        }
+        a.tab_mut()
+            .term
+            .feed(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07");
+        a.toggle_filter();
+        a.paste("a\nb\0👩‍💻");
+        a.write(b"\x7f");
+        assert_eq!(a.tab().filter.as_ref().unwrap().query, "ab");
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn scrollback_preserves_styled_clusters_and_hidden_cells() {
+        use crate::paint::{Canvas, Font, UiIcon, draw};
+        #[derive(Default)]
+        struct Row(Vec<(i32, u32, bool, String)>);
+        impl Canvas for Row {
+            fn rect(&mut self, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32) {}
+            fn ui_icon(&mut self, _: i32, _: i32, _: UiIcon, _: bool) {}
+            fn text_width(&self, _: Font, text: &str) -> i32 {
+                text.len() as i32
+            }
+            fn text(&mut self, x: i32, y: i32, font: Font, fg: u32, text: &str) {
+                if y == TOP && matches!(font, Font::Bold | Font::Mono) {
+                    self.0
+                        .push((x, fg, matches!(font, Font::Bold), text.to_owned()));
+                }
+            }
+        }
+        let mut a = app();
+        a.tab_mut().term = Terminal::new(20, 3, Default::default());
+        a.tab_mut()
+            .term
+            .feed("\x1b[1;31me\u{301}東\x1b[0;8mX\x1b[0mZ".as_bytes());
+        let mut before = Row::default();
+        draw(&a, &mut before);
+        assert_eq!(before.0.len(), 3);
+        assert_eq!(before.0[0].3, "e\u{301}");
+        assert!(before.0[0].2);
+        assert_eq!(before.0[1].3, "東");
+        assert_eq!(before.0[2].3, "Z");
+        assert_ne!(before.0[0].1, before.0[2].1);
+        a.tab_mut().term.feed(b"\r\n1\r\n2\r\n3");
+        a.scroll(false, 1);
+        let mut after = Row::default();
+        draw(&a, &mut after);
+        assert_eq!(before.0, after.0);
+    }
+
+    #[test]
+    fn scroll_is_anchored_during_output_and_releases_history_on_return() {
+        let mut a = app();
+        let tab = a.tab_mut();
+        tab.term = Terminal::new(12, 4, Default::default());
+        for i in 0..12 {
+            tab.term.feed(format!("line {i}\r\n").as_bytes());
+        }
+        a.scroll(false, 500);
+        assert_eq!(a.tab().history.row_text(0), "line 0");
+        a.scroll(false, -1);
+        assert_eq!(a.tab().history.row_text(0), "line 1");
+        a.scroll(false, -7);
+        assert_eq!(a.tab().history.rows.len(), 1);
+        assert_eq!(a.tab().history.row_text(0), "line 8");
+        let (tx, output) = std::sync::mpsc::channel();
+        let (input, _) = std::sync::mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        tx.send(Output::from_bytes(b"line 12\r\nline 13\r\n"))
+            .unwrap();
+        a.handle_wake();
+        assert_eq!(a.tab().history.rows.len(), 3);
+        assert_eq!(a.tab().history.row_text(0), "line 8");
+        assert_eq!(a.tab().history.row_text(2), "line 10");
+        assert_eq!(a.tab().term.row_text(0), "line 11");
+        let x = a.width - 20;
+        let y = a.height - 12;
+        assert_eq!(a.hit(x, y), Target::Latest);
+        a.click(x, y);
+        assert_eq!(a.tab().history.text.capacity(), 0);
+        assert_ne!(a.hit(x, y), Target::Latest);
+        a.scroll(false, 2);
+        tx.send(Output::from_bytes(b"\x1b[?1049h")).unwrap();
+        a.handle_wake();
+        assert!(a.tab().history.rows.is_empty());
+    }
+    #[test]
+    fn precise_wheel_accumulates_fractional_rows_and_resets_on_direction_change() {
+        let mut a = app();
+        a.tab_mut().term.feed(&b"line\r\n".repeat(40));
+        assert!(!a.wheel(false, 0.5));
+        assert!(a.wheel(false, 2.75));
+        assert_eq!(a.tab().history.rows.len(), 3);
+        assert!(!a.wheel(false, -0.5));
+        assert!(a.wheel(false, -0.5));
+        assert_eq!(a.tab().history.rows.len(), 2);
+        assert!(!a.wheel(true, 0.5));
+        assert!(!a.wheel(false, 0.5));
+        assert!(a.wheel(false, -2.0));
+        assert!(a.tab().history.rows.is_empty());
+    }
+    #[test]
+    fn rewrap_preserves_the_first_visible_cell() {
+        let mut a = app();
+        let t = a.tab_mut();
+        t.term = Terminal::new(8, 3, Default::default());
+        t.term
+            .feed(b"0123456789abcdefghijklmnopqrst\r\n1\r\n2\r\n3\r\n4\r\n5");
+        t.scroll(5);
+        let old = t.history.rows[0];
+        assert!(old.cell_start > 0);
+        t.term.resize(13, 3);
+        t.scroll(0);
+        let new = t.history.rows[0];
+        assert_eq!(old.line, new.line);
+        assert!(
+            new.cell_start <= old.cell_start
+                && old.cell_start < new.cell_start + u32::from(new.cells)
+        );
+        for cols in [7, 9, 11, 10, 8] {
+            t.term.resize(cols, 3);
+            t.scroll(0);
+        }
+        assert_eq!(t.history.rows[0], old);
+        t.scroll(1);
+        let moved = t.history.rows[0];
+        assert_ne!(moved.cell_start, old.cell_start);
+        for cols in [13, 4, 8] {
+            t.term.resize(cols, 3);
+            t.scroll(0);
+        }
+        assert_eq!(t.history.rows[0], moved);
+    }
+    pub(crate) fn connect_output(tab: &mut Tab) -> std::sync::mpsc::Sender<Output> {
+        let (tx, output) = std::sync::mpsc::channel();
+        let (input, _) = std::sync::mpsc::channel();
+        tab.shell = Some(Shell::mock(input, output));
+        tx
+    }
+
+    #[test]
+    fn heavy_output_yields_at_a_chunk_boundary_and_preserves_queued_exit() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        let other = connect_output(&mut a.spaces[1].tabs[0]);
+        for n in 0..9 {
+            let mut chunk = vec![0x7f; 16384];
+            chunk[0] = b'a' + n;
+            tx.send(Output::Data(PtyBytes::Owned(chunk))).unwrap();
+        }
+        tx.send(Output::End("done".into())).unwrap();
+        other.send(Output::from_bytes(b"other")).unwrap();
+        assert!(a.drain_output(Some(Duration::MAX)));
+        assert_eq!(a.tab().term.row_text(0), "abcdefgh");
+        assert!(a.tab().status.is_none());
+        assert_eq!(a.spaces[1].tabs[0].term.row_text(0), "other");
+        assert!(a.wake_pending.load(Ordering::Acquire));
+        assert!(a.drain_output(Some(Duration::MAX)));
+        assert_eq!(a.tab().term.row_text(0), "abcdefghi");
+        assert_eq!(a.tab().status.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn expired_slices_always_advance_foreground_and_rotate_across_workspaces() {
+        let mut a = app();
+        let left = connect_output(&mut a.spaces[0].tabs[0]);
+        let right = connect_output(&mut a.spaces[1].tabs[0]);
+        let active = connect_output(a.tab_mut());
+        for tx in [active, left, right] {
+            for c in b"abc" {
+                tx.send(Output::from_bytes(&[*c])).unwrap();
+            }
+        }
+        for (fg, left, right) in [("a", "a", ""), ("ab", "a", "a"), ("abc", "ab", "a")] {
+            assert!(a.drain_output(Some(Duration::ZERO)));
+            assert_eq!(a.tab().term.row_text(0), fg);
+            assert_eq!(a.spaces[0].tabs[0].term.row_text(0), left);
+            assert_eq!(a.spaces[1].tabs[0].term.row_text(0), right);
+            assert!(a.wake_pending.load(Ordering::Acquire));
+        }
+        // 次の候補を含むワークスペースがなくなっても残りの出力を回収する。
+        a.spaces.pop();
+        a.drain_output(Some(Duration::ZERO));
+        assert_eq!(a.spaces[0].tabs[0].term.row_text(0), "abc");
+    }
+
+    #[test]
+    fn a_key_limits_background_work_until_the_first_foreground_packet() {
+        let mut a = app();
+        let active = connect_output(a.tab_mut());
+        let left = connect_output(&mut a.spaces[0].tabs[0]);
+        let right = connect_output(&mut a.spaces[1].tabs[0]);
+        for tx in [left, right] {
+            for byte in b"abcdefghij" {
+                tx.send(Output::from_bytes(&[*byte])).unwrap();
+            }
+            tx.send(Output::End("done".into())).unwrap();
+        }
+        a.write("x");
+        // 最初の通知は背面の出力。前面からはまだ返っていない。
+        assert!(a.drain_output(Some(Duration::MAX)));
+        assert_eq!(a.spaces[0].tabs[0].term.row_text(0), "abcd");
+        assert!(a.wake_pending.load(Ordering::Acquire));
+        active.send(Output::from_bytes(b"x")).unwrap();
+        assert!(a.drain_output(Some(Duration::MAX)));
+        assert_eq!(a.tab().term.row_text(0), "x");
+        assert_eq!(a.spaces[1].tabs[0].term.row_text(0), "a");
+        assert!(a.wake_pending.load(Ordering::Acquire));
+        a.drain_output(Some(Duration::MAX));
+        for tab in [&a.spaces[0].tabs[0], &a.spaces[1].tabs[0]] {
+            assert_eq!(tab.term.row_text(0), "abcdefghij");
+            assert_eq!(tab.status.as_deref(), Some("done"));
+        }
+    }
+
+    #[test]
+    fn a_silent_key_never_leaves_background_output_throttled() {
+        let mut a = app();
+        let _active = connect_output(a.tab_mut());
+        let bg = connect_output(&mut a.spaces[0].tabs[0]);
+        for i in 0..24 {
+            let mut packet = vec![0x7f; 4096];
+            packet[0] = b'a' + i;
+            bg.send(Output::Data(PtyBytes::Owned(packet))).unwrap();
+        }
+        a.write("x");
+        for i in 1..=8 {
+            a.drain_output(Some(Duration::MAX));
+            assert_eq!(a.spaces[0].tabs[0].term.cursor(), (0, 2 * i));
+            assert!(a.wake_pending.load(Ordering::Acquire));
+        }
+        a.drain_output(Some(Duration::MAX));
+        assert_eq!(a.spaces[0].tabs[0].term.cursor(), (0, 24));
+        assert!(!a.wake_pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn repeated_keys_advance_all_background_queues_and_do_not_follow_tab_switches() {
+        let mut a = app();
+        let active = connect_output(a.tab_mut());
+        let left = connect_output(&mut a.spaces[0].tabs[0]);
+        let right = connect_output(&mut a.spaces[1].tabs[0]);
+        for _ in 0..10 {
+            for tx in [&active, &left, &right] {
+                tx.send(Output::from_bytes(b"x")).unwrap();
+            }
+            a.write("x");
+            a.drain_output(Some(Duration::MAX));
+        }
+        assert_eq!(a.tab().term.cursor(), (0, 10));
+        assert_eq!(a.spaces[0].tabs[0].term.cursor(), (0, 5));
+        assert_eq!(a.spaces[1].tabs[0].term.cursor(), (0, 5));
+        a.write("y");
+        a.select_tab(0);
+        a.drain_output(Some(Duration::MAX));
+        assert_eq!(a.tab().term.cursor(), (0, 10));
+        assert_eq!(a.spaces[1].tabs[0].term.cursor(), (0, 10));
+    }
+
+    #[test]
+    fn external_reads_have_a_full_queue_per_tab_and_keep_the_ui_wake() {
+        let mut a = app();
+        for tab in a.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
+            let tx = connect_output(tab);
+            for _ in 0..32 {
+                tx.send(Output::from_bytes(b"x")).unwrap();
+            }
+        }
+        a.write("x");
+        (a.wake)();
+        a.sync_output();
+        for tab in a.spaces.iter().flat_map(|ws| &ws.tabs) {
+            assert_eq!(tab.term.row_text(0), "x".repeat(32));
+        }
+        assert!(a.wake_pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn output_bursts_share_one_wake_and_finish_without_repainting_unread_tabs() {
+        use std::sync::atomic::AtomicUsize;
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let mut a = app_with_wake(Arc::new(move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+        }));
+        // Git の結果通知は PTY の通知回数に含めない。
+        a.changes = Tracker::new(Arc::new(|| {}));
+        let bg = connect_output(&mut a.spaces[0].tabs[0]);
+        let fg = connect_output(a.tab_mut());
+        for _ in 0..31 {
+            bg.send(Output::from_bytes(b"x")).unwrap();
+            (a.wake)();
+        }
+        fg.send(Output::from_bytes(b"input")).unwrap();
+        (a.wake)();
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert!(a.drain_output(Some(Duration::MAX)));
+        assert_eq!(a.tab().term.row_text(0), "input");
+        assert!(a.spaces[0].tabs[0].unread);
+        assert_eq!(a.spaces[0].tabs[0].term.row_text(0), "x".repeat(16));
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        assert!(!a.drain_output(Some(Duration::MAX)));
+        assert_eq!(a.spaces[0].tabs[0].term.row_text(0), "x".repeat(31));
+        fg.send(Output::End("Exit 0".into())).unwrap();
+        (a.wake)();
+        assert!(a.handle_wake());
+        assert_eq!(a.tab().status.as_deref(), Some("Exit 0"));
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+    }
+    #[test]
+    fn resizing_terminal_fonts_updates_every_grid_and_hit_test_independently() {
+        let mut a = app();
+        a.font = crate::preferences::Fonts::defaults();
+        a.font.terminal_size = 13;
+        a.resize(1000, 600);
+        let original = a.size();
+        assert_eq!(a.font.line_height(), 16);
+        assert_eq!(original.1, ((600 - TOP - BOTTOM) / 16) as usize);
+        a.font.size = 18;
+        assert_eq!(original, a.size());
+        a.font.terminal_size = 20;
+        a.marked = "変換中".into();
+        a.resize(1000, 600);
+        assert_eq!(a.marked, "変換中");
+        let (cols, rows) = a.size();
+        assert!(cols < original.0 && rows < original.1);
+        for tab in a.spaces.iter().flat_map(|s| &s.tabs) {
+            assert_eq!((tab.term.cols(), tab.term.rows()), (cols, rows));
+        }
+        a.tab_mut().term.feed("Aあ".as_bytes());
+        let (x, y) = a.cursor();
+        assert_eq!(a.point(x, y), (0, 3));
+        assert_eq!(a.point(x, y + a.font.line_height()), (1, 3));
+        a.open_settings();
+        a.page = Page::Fonts;
+        let (x, y) = a.settings_origin();
+        for (target, top, width) in FONT_FIELDS {
+            assert_eq!(a.hit(x + 99 + width, y + top + 18), Target::Fonts(target));
+        }
+        assert_eq!(
+            a.hit(x + 260, y + TERMINAL_FONT_Y + 18),
+            Target::ResetTerminalFonts
+        );
+        for (dx, delta) in [(378, -1), (458, 1)] {
+            assert_eq!(a.hit(x + dx, y + UI_FONT_Y + 18), Target::FontSize(delta));
+            assert_eq!(
+                a.hit(x + dx, y + TERMINAL_FONT_Y + 18),
+                Target::TerminalFontSize(delta)
+            );
+        }
+    }
+    #[test]
+    fn a_pixel_resize_keeps_the_selection_until_the_grid_changes() {
+        let mut a = app();
+        let w = a.left() + 2 * PAD + 80 * a.font.cell_width();
+        a.resize(w, 600);
+        a.tab_mut().term.feed("A日本語B".as_bytes());
+        let x = a.left() + PAD + a.font.cell_width();
+        a.click(x, TOP + 2);
+        a.drag(x + 6 * a.font.cell_width(), TOP + 2);
+        a.finish_selection();
+        a.resize(w + 1, 600);
+        assert_eq!(a.copy(), "日本語");
+        a.resize(w + a.font.cell_width(), 600);
+        assert!(a.range().is_none());
+    }
+    #[test]
+    fn copy_on_select_requires_a_new_nonempty_drag_and_preserves_manual_copy() {
+        let mut a = app();
+        a.copy_on_select = true;
+        a.font.terminal_size = 13;
+        a.resize(1000, 600);
+        a.tab_mut().term.feed("A日本語B".as_bytes());
+        let x = a.left() + PAD;
+        let cell = a.font.cell_width();
+        a.click(x, TOP + 2);
+        assert!(!a.finish_selection());
+        a.click(x + 7 * cell, TOP + 2);
+        a.drag(x + cell, TOP + 2);
+        assert!(a.finish_selection());
+        assert_eq!(a.copy(), "日本語");
+        assert!(!a.finish_selection());
+        a.copy_on_select = false;
+        a.click(x, TOP + 2);
+        a.drag(x + 8 * cell, TOP + 2);
+        assert!(!a.finish_selection());
+        assert_eq!(a.copy(), "A日本語B");
+        a.copy_on_select = true;
+        a.click(x, TOP + 2);
+        a.drag(x + cell, TOP + 2);
+        a.drag(x, TOP + 2);
+        assert!(!a.finish_selection());
+    }
+    #[test]
+    fn picker_keeps_search_in_the_dialog_and_applies_only_on_save() {
+        let mut a = app();
+        a.begin_rename(Target::Workspace(0));
+        let (x, y) = a.rename.as_ref().unwrap().origin(a.width, a.height);
+        a.click(x + 130, y + 145);
+        a.paste("いいね");
+        assert!(a.escape());
+        assert!(a.rename.as_ref().unwrap().picker.is_some());
+        a.write("ろけっと");
+        let (px, py) = crate::emoji::Picker::origin(a.width, a.height);
+        a.click(px + 41, py + 114);
+        assert!(a.rename.as_ref().unwrap().picker.is_none());
+        assert!(a.spaces[0].emoji.is_empty());
+        a.finish_rename(true);
+        assert_eq!(a.spaces[0].emoji, "🚀");
+    }
+    #[test]
+    fn close_last_tab_only_requests_workspace_confirmation() {
+        let mut a = app();
+        a.cycle_space(false);
+        assert_eq!(a.close(0), Action::CloseWorkspace(1));
+        assert_eq!(a.spaces.len(), 2);
+        a.select(0);
+        assert_eq!(a.tab().id, 2);
+        assert_eq!(a.close(0), Action::None);
+        assert_eq!(a.tab().id, 2);
+        assert!(!a.remove_space(1));
+        assert!(a.remove_space(0));
+    }
+    #[test]
+    fn folder_matching_only_uses_the_first_tab_and_prefers_the_current_space() {
+        let mut a = app();
+        let dir = PathBuf::from("日本語 & Test");
+        a.spaces[0].tabs[1].dir = dir.clone();
+        assert_eq!(a.matching_space(&dir), None);
+        a.spaces[1].tabs[0].dir = dir.clone();
+        assert_eq!(a.matching_space(&dir), Some(1));
+        a.spaces[0].tabs[0].dir = dir.clone();
+        a.current = 0;
+        assert_eq!(a.matching_space(&dir), Some(0));
+        a.current = 1;
+        assert_eq!(a.matching_space(&dir), Some(1));
+    }
+    #[test]
+    fn settings_and_toggle_stay_on_left_even_without_sidebar() {
+        let mut a = app();
+        for _ in 0..2 {
+            assert_eq!(a.hit(TOGGLE_X + 60, 18), Target::Settings);
+            assert_eq!(a.hit(TOGGLE_X + 10, 18), Target::Toggle);
+            a.toggle();
+        }
+    }
+    #[test]
+    fn theme_preview_is_live_and_can_be_cancelled_without_writing() {
+        let mut a = app();
+        a.appearance = Appearance::decode("blue");
+        a.open_settings();
+        for h in [370, 390, 600] {
+            a.page = Page::Appearance;
+            a.height = h;
+            let (x, y) = a.settings_origin();
+            assert!(y >= 0);
+            for i in 0..THEMES.len() {
+                assert_eq!(
+                    a.hit(x + 115 + i as i32 * THEME_STEP, y + THEME_Y + 15),
+                    Target::Theme(i)
+                );
+            }
+            for (index, (page, _)) in PAGES.iter().enumerate() {
+                let px = x + 23 + index as i32 * PAGE_WIDTH;
+                assert_eq!(a.hit(px, y + 61), Target::Page(*page));
+                a.click(px, y + 61);
+                for (row, (i, _)) in a.page_settings().enumerate() {
+                    assert_eq!(
+                        a.hit(
+                            x + 460,
+                            y + a.options_y() + row as i32 * a.preference_height() + 12
+                        ),
+                        Target::Preference(i)
+                    );
+                }
+            }
+            a.page = Page::Appearance;
+        }
+        let (x, y) = a.settings_origin();
+        a.click(x + 425, y + THEME_Y + 15);
+        let (x, y) = a.settings_origin();
+        a.click(x + 30, y + 102);
+        assert_eq!(a.colors().base, 0);
+        a.drag(x + 474, y + 102);
+        assert_eq!(a.colors().base, 0xffffff);
+        a.next_color_field(false);
+        a.paste("#17253a");
+        a.next_color_field(false);
+        for b in b"ae307b" {
+            a.write([*b]);
+        }
+        assert_eq!(a.colors().components(), [0xffffff, 0x17253a, 0xae307b]);
+        a.click(x + 52, y + 227);
+        assert_eq!(a.colors().accent, 0x00307b);
+        a.drag(x + 510, y + 250);
+        assert_eq!(a.colors().accent, 0xff307b);
+        a.write(b"\x08");
+        a.edit_color(Control::Apply, 0);
+        assert!(a.editor.is_some());
+        assert!(a.escape());
+        assert!(a.settings);
+        assert_eq!(a.colors(), &THEMES[1]);
+        assert_eq!(a.appearance.custom, None);
+    }
+    #[test]
+    fn git_labels_share_the_status_bar_with_copy_and_filter_actions() {
+        use crate::paint::{Canvas, Font, UiIcon, draw};
+        #[derive(Default)]
+        struct Bar {
+            icons: Vec<UiIcon>,
+            labels: Vec<(i32, String, i32)>,
+        }
+        impl Canvas for Bar {
+            fn rect(&mut self, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32) {}
+            fn ui_icon(&mut self, _: i32, _: i32, kind: UiIcon, _: bool) {
+                self.icons.push(kind);
+            }
+            fn text_width(&self, _: Font, text: &str) -> i32 {
+                text.chars()
+                    .map(|c| if c.is_ascii() { 8 } else { 16 })
+                    .sum()
+            }
+            fn text(&mut self, x: i32, y: i32, font: Font, _: u32, text: &str) {
+                if y >= 600 - BOTTOM {
+                    self.labels
+                        .push((x, text.to_owned(), x + self.text_width(font, text)));
+                }
+            }
+        }
+        let mut a = app();
+        a.font.size = 18;
+        a.changes.value = Some(crate::changes::Repository {
+            name: "日本語のリポジトリ".into(),
+            branch: "feature/ステータス表示".into(),
+            changes: None,
+        });
+        for mode in 0..3 {
+            if mode == 1 {
+                a.tab_mut().term.feed(b"\x1b]133;A\x07> \x1b]133;B\x07echo ok\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07");
+            } else if mode == 2 {
+                a.toggle_filter();
+            }
+            for width in [580, 768, 1280] {
+                a.width = width;
+                let mut bar = Bar::default();
+                draw(&a, &mut bar);
+                assert_eq!(bar.icons, [UiIcon::App, UiIcon::Repo, UiIcon::Branch]);
+                bar.labels.sort_by_key(|label| label.0);
+                assert!(bar.labels.windows(2).all(|pair| pair[0].2 <= pair[1].0));
+                assert!(bar.labels.last().unwrap().2 <= width);
+                if width == 1280 {
+                    assert_eq!(bar.labels[0].1, "日本語のリポジトリ");
+                    assert_eq!(bar.labels[1].1, "feature/ステータス表示");
+                }
+                assert_eq!(a.status_actions().count(), [0, 3, 1][mode]);
+                for (x, _, target) in a.status_actions() {
+                    assert_eq!(a.hit(x + 10, a.height - 12), target);
+                }
+            }
+        }
+        a.spaces[1].tabs[0].dir = "elsewhere".into();
+        a.select(1);
+        assert!(a.changes.value.is_none());
+        let mut bar = Bar::default();
+        draw(&a, &mut bar);
+        assert_eq!(bar.icons, [UiIcon::App]);
+    }
+    #[test]
+    fn right_click_selects_an_earlier_block_and_filter_stays_in_its_tab() {
+        let mut a = app();
+        for text in ["one", "two"] {
+            a.tab_mut().term.feed(format!("\x1b]133;A\x07> \x1b]133;B\x07echo {text}\r\n\x1b]133;C\x07{text}\r\n\x1b]133;D;0\x07").as_bytes());
+        }
+        assert_eq!(a.copy_part(Part::Command), "> echo two");
+        a.context(350, TOP + 5);
+        assert_eq!(a.copy_part(Part::Command), "> echo one");
+        assert_eq!(a.copy(), "> echo one\none");
+        a.copy_prompt = false;
+        assert_eq!(a.copy_part(Part::Command), "echo one");
+        assert_eq!(a.copy(), "echo one\none");
+        a.toggle_filter();
+        a.write("on");
+        assert_eq!(a.copy(), "one");
+        a.select(1);
+        assert!(!a.filtering());
+        a.select(0);
+        assert!(a.escape());
+        assert_eq!(a.copy_part(Part::Output), "two");
+    }
+}

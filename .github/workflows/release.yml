@@ -1,0 +1,207 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and verify all installers without publishing a release
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  MISE_DISABLE_TOOLS: "github:owayo/depup"
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: next
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [[ "$DRY_RUN" != true && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Only main can publish a release"
+            exit 1
+          fi
+          month=$(TZ=Asia/Tokyo date +%y.%-m)
+          counter=$(git tag -l | awk -F. -v m="$month" '
+            BEGIN { n=99 }
+            { sub(/^v(20)?/, "", $1) }
+            NF==3 && $1 "." $2 == m && $3 ~ /^[0-9]+$/ && $3+0>n { n=$3+0 }
+            END {print n+1}')
+          version="$month.$counter"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building Hayatty v$version at $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: prepare-release
+    name: Package (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x64
+            installer: windows-x64-setup.exe
+            portable: windows-x64.zip
+          - os: macos-latest
+            platform: macos-arm64
+            installer: macos-arm64.pkg
+            portable: macos-arm64.tar.gz
+    env:
+      HAYATTY_VERSION: ${{ needs.prepare-release.outputs.version }}
+    steps:
+      - name: Keep LF line endings
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Provide unzip for mise on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:GITHUB_WORKSPACE\.github\mise-windows"
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          minimum_release_age: 14d
+          cache: false
+      - name: Test and package
+        run: |
+          make setup
+          make ci
+          make installer
+      - name: Verify installation and removal
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\Hayatty'
+          $start = Join-Path ([Environment]::GetFolderPath('Programs')) 'Hayatty.lnk'
+          $desktop = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Hayatty.lnk'
+          $shell = New-Object -ComObject WScript.Shell
+          function Test-HayattyMenu([bool] $enabled) {
+            $verbs = @{ 'Directory' = '%1'; 'Directory\Background' = '%V' }
+            foreach ($folder in $verbs.Keys) {
+              $key = "HKCU:\Software\Classes\$folder\shell\Hayatty.OpenHere"
+              if ((Test-Path -LiteralPath $key) -ne $enabled) { throw "Unexpected Explorer menu state for $folder" }
+              if ($enabled) {
+                $expected = '"{0}\hayatty.exe" --directory "{1}\."' -f $root, $verbs[$folder]
+                if ((Get-Item -LiteralPath "$key\command").GetValue('') -cne $expected) { throw "Wrong Explorer command for $folder" }
+              }
+            }
+          }
+          function Test-HayattySetup([string] $options, [bool] $expectedDesktop, [bool] $expectedMenu) {
+            $result = Start-Process -FilePath .\dist\hayatty-windows-x64-setup.exe -ArgumentList $options -WindowStyle Hidden -Wait -PassThru
+            if ($result.ExitCode) { throw 'Installation failed' }
+            if ($shell.CreateShortcut($start).TargetPath -ne "$root\hayatty.exe") { throw 'Start menu shortcut missing' }
+            if ((Test-Path -LiteralPath $desktop) -ne $expectedDesktop) { throw 'Unexpected desktop shortcut state' }
+            if ($expectedDesktop -and $shell.CreateShortcut($desktop).TargetPath -ne "$root\hayatty.exe") { throw 'Wrong desktop shortcut target' }
+            Test-HayattyMenu $expectedMenu
+          }
+          Test-HayattySetup '/S' $true $true
+          Test-HayattySetup '/S /DESKTOP=0' $false $true
+          Test-HayattySetup '/S /EXPLORER=0' $false $false
+          Test-HayattySetup '/S /DESKTOP=1' $true $false
+          Test-HayattySetup '/S /EXPLORER=1' $true $true
+          & "$root\hayatty.exe" --folder-menu off | Out-Host
+          if ($LASTEXITCODE) { throw 'Cannot disable the Explorer menu' }
+          Test-HayattySetup '/S' $true $false
+          Test-HayattySetup '/S /EXPLORER=1' $true $true
+          & "$root\hayatty.exe" --check | Out-Host
+          if ($LASTEXITCODE) { throw 'Installed checks failed' }
+          $result = Start-Process -FilePath "$root\uninstall.exe" -ArgumentList "/S _?=$root" -WindowStyle Hidden -Wait -PassThru
+          if ($result.ExitCode -or (Test-Path "$root\hayatty.exe") -or (Test-Path $start) -or (Test-Path $desktop)) { throw 'Removal failed' }
+          Test-HayattyMenu $false
+      - name: Verify package on Apple silicon
+        if: runner.os == 'macOS'
+        run: |
+          sudo installer -pkg dist/hayatty-macos-arm64.pkg -target /
+          codesign --verify --strict /Applications/Hayatty.app
+          /Applications/Hayatty.app/Contents/MacOS/hayatty --check
+      - name: Add the release version to the verified packages
+        shell: bash
+        working-directory: dist
+        env:
+          INSTALLER: ${{ matrix.installer }}
+          PORTABLE: ${{ matrix.portable }}
+        run: |
+          set -euo pipefail
+          files=("$INSTALLER" "$PORTABLE")
+          if [[ "$RUNNER_OS" == macOS ]]; then files+=(macos-arm64.dmg); fi
+          for file in "${files[@]}"; do
+            mv "hayatty-$file" "hayatty-$HAYATTY_VERSION-$file"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'macOS'
+        with:
+          path: dist/hayatty-${{ env.HAYATTY_VERSION }}-macos-arm64.dmg
+          if-no-files-found: error
+          archive: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/hayatty-${{ env.HAYATTY_VERSION }}-${{ matrix.installer }}
+          if-no-files-found: error
+          archive: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/hayatty-${{ env.HAYATTY_VERSION }}-${{ matrix.portable }}
+          if-no-files-found: error
+          archive: false
+
+  release:
+    needs: [prepare-release, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare-release.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: hayatty-*
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+      - name: Verify release assets
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          expected=("hayatty-$VERSION-macos-arm64.dmg" "hayatty-$VERSION-macos-arm64.pkg"
+                    "hayatty-$VERSION-macos-arm64.tar.gz" "hayatty-$VERSION-windows-x64-setup.exe"
+                    "hayatty-$VERSION-windows-x64.zip")
+          test "$(find . -type f | wc -l)" -eq "${#expected[@]}"
+          for asset in "${expected[@]}"; do test -s "$asset"; done
+          sha256sum "${expected[@]}" > "SHA256SUMS-$VERSION.txt"
+          sha256sum --check "SHA256SUMS-$VERSION.txt"
+          cat "SHA256SUMS-$VERSION.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/SHA256SUMS-${{ env.VERSION }}.txt
+          if-no-files-found: error
+          archive: false
+      - name: Publish verified installers and archives
+        if: ${{ !inputs.dry_run }}
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.prepare-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes ./hayatty-* "./SHA256SUMS-$VERSION.txt"
+          gh release view "$TAG" --json assets --jq '.assets[].name' | sort > actual
+          (echo "SHA256SUMS-$VERSION.txt"; awk '{print $2}' "SHA256SUMS-$VERSION.txt") | sort | diff -u - actual

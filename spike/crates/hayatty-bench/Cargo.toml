@@ -1,0 +1,27 @@
+[package]
+name = "hayatty-bench"
+description = "hayatty の端末コアの計測（解析の速さ、履歴のメモリ、幅の変更）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+hayatty-vt = { path = "../hayatty-vt" }
+# 記録の形式と、疑似コンソール。記録の解析と、疑似コンソールを通した計測に使う。
+hayatty-rec = { path = "../hayatty-rec" }
+hayatty-pty = { path = "../hayatty-pty" }
+# 比較の相手。serde は使わないので外す。
+alacritty_terminal = { version = "0.26.0", default-features = false }
+# 比較の相手（任意）。libghostty-vt の公式の配布物を取得してリンクする。使い方は RESULTS.md に書いてある。
+ghostty-vt = { version = "0.9.0", default-features = false, optional = true }
+
+[features]
+# libghostty-vt を比較に加える。ビルドのときに、公式の配布物（Windows 用の静的ライブラリ）を取得する。
+ghostty = ["dep:ghostty-vt"]
+
+# プロセスのプライベートバイトを読むためだけに使う。版は本体と PTY に合わせる。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }

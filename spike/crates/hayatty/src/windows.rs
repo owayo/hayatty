@@ -1,0 +1,2371 @@
+//! Win32 のメッセージループ。UI の状態と GDI オブジェクトは作成元のスレッドだけで扱う。
+use crate::{
+    app::*,
+    associations,
+    paint::{self, Canvas, Font, UiIcon},
+    palette::Control,
+    preferences::FontTarget,
+    shell::Launch,
+    theme::SwitchColors,
+};
+use std::{
+    cell::RefCell,
+    process::ExitCode,
+    ptr::{null, null_mut},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::{Dwm::*, Gdi::*, GdiPlus as gp},
+        System::{Console::*, DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*},
+        UI::{
+            HiDpi::*,
+            Input::{Ime::*, KeyboardAndMouse::*},
+            WindowsAndMessaging::*,
+        },
+    },
+    core::w,
+};
+
+const OPEN_FOLDER: usize = 0x48545931;
+
+// Serialize simultaneous starts only until the first window can receive a folder.
+struct Startup(HANDLE);
+impl Startup {
+    fn lock(name: &[u16]) -> Option<Self> {
+        unsafe {
+            let lock = CreateMutexW(null(), 0, name.as_ptr());
+            if lock.is_null() {
+                return None;
+            }
+            if matches!(
+                WaitForSingleObject(lock, 5000),
+                WAIT_OBJECT_0 | WAIT_ABANDONED
+            ) {
+                Some(Self(lock))
+            } else {
+                CloseHandle(lock);
+                None
+            }
+        }
+    }
+}
+impl Drop for Startup {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
+}
+
+fn forward_folder(class: &[u16], dir: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let units: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    if units.is_empty() || units.len() > 32767 {
+        return false;
+    }
+    let data = COPYDATASTRUCT {
+        dwData: OPEN_FOLDER,
+        cbData: (units.len() * 2) as u32,
+        lpData: units.as_ptr().cast_mut().cast(),
+    };
+    // WM_COPYDATA copies the UTF-16 buffer synchronously. Never send shell commands.
+    unsafe {
+        let window = FindWindowW(class.as_ptr(), null());
+        let mut accepted = 0;
+        if window.is_null()
+            || SendMessageTimeoutW(
+                window,
+                WM_COPYDATA,
+                0,
+                (&data as *const COPYDATASTRUCT) as LPARAM,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                3000,
+                &mut accepted,
+            ) == 0
+            || accepted != 1
+        {
+            return false;
+        }
+        if IsIconic(window) != 0 {
+            ShowWindowAsync(window, SW_RESTORE);
+        }
+        SetForegroundWindow(window);
+        true
+    }
+}
+
+const DATA: u32 = WM_APP + 1;
+const SYNC_TIMER: usize = 0x48594652;
+const UNICODE_TEXT: u32 = 13;
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+fn rgb(c: u32) -> u32 {
+    (c & 0xff00) | ((c & 0xff) << 16) | (c >> 16)
+}
+fn scale(hwnd: HWND) -> f32 {
+    unsafe { GetDpiForWindow(hwnd).max(96) as f32 / 96.0 }
+}
+fn icon(id: usize, size: i32) -> HICON {
+    unsafe {
+        LoadImageW(
+            GetModuleHandleW(null()),
+            std::ptr::without_provenance(id), // MAKEINTRESOURCEW(id) from app.rc
+            IMAGE_ICON,
+            size,
+            size,
+            LR_SHARED,
+        ) as HICON
+    }
+}
+pub fn attach_console() {
+    unsafe {
+        if GetStdHandle(STD_OUTPUT_HANDLE).is_null() {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+pub fn error(msg: &str) {
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(msg).as_ptr(),
+            w!("Hayatty"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+struct GdiPlus(usize);
+impl GdiPlus {
+    fn start() -> Option<Self> {
+        let mut token = 0;
+        let input = gp::GdiplusStartupInput {
+            GdiplusVersion: 1,
+            ..Default::default()
+        };
+        // SAFETY: no callback or custom output. The token outlives the window and its paint calls.
+        let status = unsafe { gp::GdiplusStartup(&mut token, &input, null_mut()) };
+        (status == gp::Ok).then(|| Self(token))
+    }
+}
+impl Drop for GdiPlus {
+    fn drop(&mut self) {
+        unsafe { gp::GdiplusShutdown(self.0) }
+    }
+}
+
+unsafe extern "C" {
+    fn hayatty_emoji_create() -> *mut std::ffi::c_void;
+    fn hayatty_emoji_destroy(renderer: *mut std::ffi::c_void);
+    fn hayatty_draw_emoji(
+        renderer: *mut std::ffi::c_void,
+        dc: HDC,
+        bounds: *const RECT,
+        text: *const u16,
+        count: u32,
+        ink: u32,
+        background: u32,
+    ) -> i32;
+}
+
+#[derive(Default)]
+struct EmojiRenderer(std::cell::OnceCell<*mut std::ffi::c_void>);
+impl Drop for EmojiRenderer {
+    fn drop(&mut self) {
+        if let Some(ptr) = self.0.take() {
+            // SAFETY: uniquely owned by this window, on its creating thread.
+            unsafe { hayatty_emoji_destroy(ptr) };
+        }
+    }
+}
+
+#[derive(Default)]
+struct RenderResources {
+    emoji: EmojiRenderer,
+    fonts: Option<GdiFonts>,
+}
+struct GdiFonts {
+    dpi: f32,
+    sizes: [i32; 2],
+    names: [String; 3],
+    fonts: [HFONT; 10],
+    symbol: Option<HFONT>,
+    terminal_metrics: [Option<FontMetrics>; 4],
+    ascii: [std::cell::OnceCell<[u16; 95]>; 2],
+}
+
+struct Surface<'a> {
+    drew_emoji: bool,
+    emoji_renderer: &'a mut EmojiRenderer,
+    dc: HDC,
+    dpi: f32,
+    fonts: &'a mut [HFONT; 10],
+    symbol: &'a mut Option<HFONT>,
+    cell: (i32, i32),
+    terminal_metrics: &'a mut [Option<FontMetrics>; 4],
+    ascii: &'a [std::cell::OnceCell<[u16; 95]>; 2],
+}
+
+#[derive(Clone, Copy)]
+struct FontMetrics {
+    // 字面の上下中心を半ピクセル単位で保持し、端数は配置時に丸める。
+    center_y_twice: i32,
+    advance: i32,
+}
+
+// GDI の原点は行の上端で、字面までの余白はフォントによって異なる。
+fn font_metrics(dc: HDC, reference: char, height: i32) -> FontMetrics {
+    let mut metrics = TEXTMETRICW::default();
+    let mut glyph = GLYPHMETRICS::default();
+    let mut identity = MAT2::default();
+    identity.eM11.value = 1;
+    identity.eM22.value = 1;
+    // SAFETY: 描画中の DC に対象フォントが選択済み。GGO_METRICS は輪郭バッファを使わない。
+    unsafe {
+        let measured = GetTextMetricsW(dc, &mut metrics) != 0;
+        if !measured
+            || GetGlyphOutlineW(
+                dc,
+                reference as u32,
+                GGO_METRICS,
+                &mut glyph,
+                0,
+                null_mut(),
+                &identity,
+            ) == GDI_ERROR as u32
+            || glyph.gmBlackBoxY == 0
+        {
+            return FontMetrics {
+                center_y_twice: if measured { metrics.tmHeight } else { height },
+                advance: 0,
+            };
+        }
+    }
+    FontMetrics {
+        center_y_twice: 2 * (metrics.tmAscent - glyph.gmptGlyphOrigin.y) + glyph.gmBlackBoxY as i32,
+        advance: i32::from(glyph.gmCellIncX),
+    }
+}
+
+pub fn installed(name: &str) -> bool {
+    unsafe extern "system" fn matched(
+        _: *const LOGFONTW,
+        _: *const TEXTMETRICW,
+        _: u32,
+        ctx: LPARAM,
+    ) -> i32 {
+        // SAFETY: EnumFontFamiliesExW は呼び出し元のスタックが有効な間だけ実行される。
+        unsafe { *(ctx as *mut bool) = true };
+        0
+    }
+    let mut filter = LOGFONTW {
+        lfCharSet: DEFAULT_CHARSET,
+        ..Default::default()
+    };
+    let face = wide(name);
+    if face.len() > filter.lfFaceName.len() {
+        return false;
+    }
+    filter.lfFaceName[..face.len()].copy_from_slice(&face);
+    let mut found = false;
+    // SAFETY: 名前を指定して最初の一致だけを調べ、全書体のリストは保持しない。
+    unsafe {
+        let dc = GetDC(null_mut());
+        if dc.is_null() {
+            return false;
+        }
+        EnumFontFamiliesExW(
+            dc,
+            &filter,
+            Some(matched),
+            (&mut found as *mut bool) as LPARAM,
+            0,
+        );
+        ReleaseDC(null_mut(), dc);
+    };
+    found
+}
+
+pub fn terminal_faces() -> (&'static str, &'static str) {
+    static FACES: std::sync::OnceLock<(&str, &str)> = std::sync::OnceLock::new();
+    *FACES.get_or_init(|| {
+        (
+            if installed("Cascadia Mono") {
+                "Cascadia Mono"
+            } else {
+                "Consolas"
+            },
+            if installed("BIZ UDGothic") {
+                "BIZ UDGothic"
+            } else {
+                "Yu Gothic Medium"
+            },
+        )
+    })
+}
+
+impl<'a> Surface<'a> {
+    fn rounded(&self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) -> bool {
+        let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
+        let diameter = (radius as f32 * 2.0).min(w).min(h);
+        let right = x + w - diameter;
+        let bottom = y + h - diameter;
+        // SAFETY: all objects belong to this call. Release Graphics before the next GDI operation.
+        unsafe {
+            let mut graphics = null_mut();
+            if gp::GdipCreateFromHDC(self.dc, &mut graphics) != gp::Ok {
+                return false;
+            }
+            let mut path = null_mut();
+            let mut brush = null_mut();
+            let drawn = gp::GdipSetPageUnit(graphics, gp::UnitPixel) == gp::Ok
+                && gp::GdipSetSmoothingMode(graphics, gp::SmoothingModeAntiAlias8x8) == gp::Ok
+                && gp::GdipSetPixelOffsetMode(graphics, gp::PixelOffsetModeHalf) == gp::Ok
+                && gp::GdipCreatePath(gp::FillModeWinding, &mut path) == gp::Ok
+                && gp::GdipCreateSolidFill(0xff000000 | color, &mut brush) == gp::Ok
+                && [
+                    (x, y, 180.),
+                    (right, y, 270.),
+                    (right, bottom, 0.),
+                    (x, bottom, 90.),
+                ]
+                .into_iter()
+                .all(|(left, top, start)| {
+                    gp::GdipAddPathArc(path, left, top, diameter, diameter, start, 90.) == gp::Ok
+                })
+                && gp::GdipClosePathFigure(path) == gp::Ok
+                && gp::GdipFillPath(graphics, brush.cast(), path) == gp::Ok;
+            if !brush.is_null() {
+                gp::GdipDeleteBrush(brush.cast());
+            }
+            if !path.is_null() {
+                gp::GdipDeletePath(path);
+            }
+            gp::GdipDeleteGraphics(graphics);
+            drawn
+        }
+    }
+    fn px(&self, n: i32) -> i32 {
+        (self.dpi * n as f32).round() as i32
+    }
+    // The matching face must already be selected in the DC.
+    fn text_origin(&mut self, index: usize, y: i32) -> (i32, i32) {
+        let top = self.px(y);
+        let height = self.px(y + self.cell.1) - top;
+        let slot = index - Font::Mono as usize;
+        let metrics = self.terminal_metrics[slot].get_or_insert_with(|| {
+            font_metrics(self.dc, if slot >= 2 { '水' } else { 'H' }, height)
+        });
+        (
+            top + (height - metrics.center_y_twice).div_euclid(2),
+            metrics.advance,
+        )
+    }
+    fn new(
+        dc: HDC,
+        dpi: f32,
+        ui: &crate::preferences::Fonts,
+        resources: &'a mut RenderResources,
+    ) -> Self {
+        let names = [
+            ui.family.as_str(),
+            ui.name(FontTarget::Latin),
+            ui.name(FontTarget::Japanese),
+        ];
+        let sizes = [ui.size, ui.terminal_size];
+        // 前の描画の DC は既に復元されている。倍率や設定が変わったら一組ごと差し替える。
+        if resources
+            .fonts
+            .as_ref()
+            .is_some_and(|set| set.dpi != dpi || set.sizes != sizes || set.names != names)
+        {
+            resources.fonts = None;
+        }
+        let set = resources
+            .fonts
+            .get_or_insert_with(|| GdiFonts::new(dpi, names, sizes));
+        Self {
+            dc,
+            dpi,
+            emoji_renderer: &mut resources.emoji,
+            drew_emoji: false,
+            symbol: &mut set.symbol,
+            cell: (ui.cell_width(), ui.line_height()),
+            terminal_metrics: &mut set.terminal_metrics,
+            ascii: &set.ascii,
+            fonts: &mut set.fonts,
+        }
+    }
+}
+impl GdiFonts {
+    fn new(dpi: f32, names: [&str; 3], sizes: [i32; 2]) -> Self {
+        let [name, terminal, japanese] = names;
+        let [size, terminal_size] = sizes;
+        let make_font = |size: i32, weight, name: &str, quality| unsafe {
+            CreateFontW(
+                -(size as f32 * dpi).round() as i32,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                0,
+                0,
+                quality,
+                0,
+                wide(name).as_ptr(),
+            )
+        };
+        let font =
+            |size, weight, face: &str| make_font(size, weight, face, CLEARTYPE_QUALITY as u32);
+        let status_face = if name == crate::preferences::DEFAULT_FONT {
+            "Segoe UI"
+        } else {
+            name
+        };
+        Self {
+            dpi,
+            sizes,
+            names: names.map(str::to_owned),
+            symbol: None,
+            terminal_metrics: [None; 4],
+            ascii: Default::default(),
+            fonts: [
+                font(size, 400, name),
+                font(size + 2, 700, name),
+                font((size - 2).max(11), 400, name),
+                make_font(size, 400, status_face, CLEARTYPE_NATURAL_QUALITY),
+                font(20, 400, "Segoe UI Emoji"),
+                font(17, 400, "Consolas"),
+                font(terminal_size, 400, terminal),
+                font(terminal_size, 700, terminal),
+                font(terminal_size, 400, japanese),
+                font(terminal_size, 700, japanese),
+            ],
+        }
+    }
+}
+impl Drop for Surface<'_> {
+    fn drop(&mut self) {
+        // Release the color renderer when there is no longer a visible emoji.
+        if !self.drew_emoji && self.emoji_renderer.0.get().is_some() {
+            *self.emoji_renderer = EmojiRenderer::default();
+        }
+    }
+}
+impl Drop for GdiFonts {
+    fn drop(&mut self) {
+        // 描画のたびに RestoreDC した後でのみ解放する。
+        for f in self.fonts.into_iter().chain(self.symbol) {
+            unsafe {
+                DeleteObject(f);
+            }
+        }
+    }
+}
+// GDI RoundRect has hard pixel edges. Integrate eight horizontal slices per
+// pixel for the two curved outlines, at the final monitor resolution.
+fn switch_pixels(width: i32, height: i32, on: bool, colors: SwitchColors) -> Vec<u32> {
+    const SLICES: usize = 8;
+    let SwitchColors {
+        background,
+        track,
+        thumb,
+    } = colors;
+    let radius = height as f32 / 2.0;
+    let knob = radius * paint::THUMB_SIZE as f32 / paint::SWITCH_HEIGHT as f32;
+    let mut pixels = Vec::with_capacity((width * height) as usize);
+    for row in 0..height {
+        let spans = std::array::from_fn::<_, SLICES, _>(|i| {
+            let y = row as f32 + (i as f32 + 0.5) / SLICES as f32 - radius;
+            let chord = |r: f32| (r * r - y * y).max(0.0).sqrt();
+            (radius - chord(radius), chord(knob))
+        });
+        for col in 0..width {
+            // Reflect the same geometry for both states, including at fractional DPI.
+            let x = if on { width - 1 - col } else { col } as f32;
+            let edge = x.min(width as f32 - 1.0 - x);
+            let mut outer = 0.0;
+            let mut inner = 0.0;
+            for &(inset, half) in &spans {
+                outer += (edge + 1.0 - inset).clamp(0.0, 1.0);
+                inner += ((x + 1.0).min(radius + half) - x.max(radius - half)).max(0.0);
+            }
+            let channel = |shift: u32| {
+                let component = |color: u32| ((color >> shift) & 255) as f32;
+                let value = component(background) * (SLICES as f32 - outer)
+                    + component(track) * (outer - inner)
+                    + component(thumb) * inner;
+                (value / SLICES as f32).round() as u32
+            };
+            pixels.push(channel(16) << 16 | channel(8) << 8 | channel(0));
+        }
+    }
+    pixels
+}
+
+impl Canvas for Surface<'_> {
+    fn ascii_run(&mut self, x: i32, y: i32, font: Font, color: u32, bytes: &[u8]) -> bool {
+        let index = font as usize;
+        let mut glyphs = [0; paint::MAX_RUN];
+        let mut dx = [0; paint::MAX_RUN];
+        let left = self.px(x);
+        let mut previous = left;
+        // SAFETY: this window owns the DC and fonts. Both buffers passed to
+        // ExtTextOutW contain exactly one entry for every glyph in the run.
+        unsafe {
+            if SelectObject(self.dc, self.fonts[index]).is_null() {
+                return false;
+            }
+            let table = self.ascii[index - Font::Mono as usize].get_or_init(|| {
+                let chars: [u16; 95] = std::array::from_fn(|i| b' ' as u16 + i as u16);
+                let mut table = [0; 95];
+                if GetGlyphIndicesW(
+                    self.dc,
+                    chars.as_ptr(),
+                    95,
+                    table.as_mut_ptr(),
+                    GGI_MARK_NONEXISTING_GLYPHS,
+                ) != 95
+                {
+                    return [0; 95];
+                }
+                table
+            });
+            for (i, &byte) in bytes.iter().enumerate() {
+                let glyph = table[usize::from(byte - b' ')];
+                if matches!(glyph, 0 | 0xffff) {
+                    return false;
+                }
+                glyphs[i] = glyph;
+                // Round the absolute position before subtraction, including at fractional DPI.
+                let next = self.px(x + (i + 1) as i32 * self.cell.0);
+                dx[i] = next - previous;
+                previous = next;
+            }
+            let (top, _) = self.text_origin(index, y);
+            SetTextColor(self.dc, rgb(color));
+            ExtTextOutW(
+                self.dc,
+                left,
+                top,
+                ETO_GLYPH_INDEX,
+                null(),
+                glyphs.as_ptr(),
+                bytes.len() as u32,
+                dx.as_ptr(),
+            ) != 0
+        }
+    }
+    fn setting_switch(&mut self, x: i32, y: i32, on: bool, colors: SwitchColors) {
+        let w = self.px(paint::SWITCH_WIDTH);
+        let h = self.px(paint::SWITCH_HEIGHT);
+        let pixels = switch_pixels(w, h, on, colors);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: top-down, one BGRX word per pixel. The slice lives through the synchronous blit.
+        unsafe {
+            SetDIBitsToDevice(
+                self.dc,
+                self.px(x),
+                self.px(y),
+                w as u32,
+                h as u32,
+                0,
+                0,
+                0,
+                h as u32,
+                pixels.as_ptr().cast(),
+                &info,
+                DIB_RGB_COLORS,
+            );
+        }
+    }
+    fn ui_icon(&mut self, x: i32, y: i32, kind: UiIcon, light: bool) {
+        let id = match kind {
+            UiIcon::App => 6,
+            UiIcon::Mcp => {
+                if light {
+                    8
+                } else {
+                    7
+                }
+            }
+            UiIcon::Repo => {
+                if light {
+                    4
+                } else {
+                    2
+                }
+            }
+            UiIcon::Branch => {
+                if light {
+                    5
+                } else {
+                    3
+                }
+            }
+        };
+        let size = self.px(kind.size());
+        // LoadImageW returns a shared handle owned by Windows.
+        unsafe {
+            DrawIconEx(
+                self.dc,
+                self.px(x),
+                self.px(y),
+                icon(id, size),
+                size,
+                size,
+                0,
+                null_mut(),
+                DI_NORMAL,
+            );
+        }
+    }
+    fn emoji_at_size(
+        &mut self,
+        x: i32,
+        y: i32,
+        cell_size: Option<i32>,
+        ink: u32,
+        background: u32,
+        text: &str,
+    ) {
+        self.drew_emoji = true;
+        let size = cell_size.unwrap_or(24);
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let bounds = RECT {
+            left: self.px(x),
+            top: self.px(y),
+            right: self.px(x + size),
+            bottom: self.px(y + size),
+        };
+        // SAFETY: the native renderer binds this DC only for the duration
+        // of the draw. The UTF-16 slice and rectangle remain live throughout.
+        if unsafe {
+            hayatty_draw_emoji(
+                *self.emoji_renderer.0.get_or_init(|| hayatty_emoji_create()),
+                self.dc,
+                &bounds,
+                units.as_ptr(),
+                units.len() as u32,
+                ink,
+                background,
+            )
+        } == 0
+        {
+            self.text(
+                x,
+                y,
+                if cell_size.is_some() {
+                    Font::Mono
+                } else {
+                    Font::Emoji
+                },
+                ink,
+                text,
+            );
+        }
+    }
+    fn text_width(&self, font: Font, text: &str) -> i32 {
+        let units: Vec<_> = text.encode_utf16().collect();
+        let mut size = SIZE::default();
+        unsafe {
+            SelectObject(self.dc, self.fonts[font as usize]);
+            GetTextExtentPoint32W(self.dc, units.as_ptr(), units.len() as i32, &mut size);
+        }
+        (size.cx as f32 / self.dpi).ceil() as i32
+    }
+    fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
+        unsafe {
+            let brush = GetStockObject(DC_BRUSH);
+            SetDCBrushColor(self.dc, rgb(color));
+            let (l, t, right, bottom) = (self.px(x), self.px(y), self.px(x + w), self.px(y + h));
+            if r == 0 {
+                FillRect(
+                    self.dc,
+                    &RECT {
+                        left: l,
+                        top: t,
+                        right,
+                        bottom,
+                    },
+                    brush,
+                );
+            } else if !self.rounded(l, t, right - l, bottom - t, self.px(r), color) {
+                SelectObject(self.dc, brush);
+                SelectObject(self.dc, GetStockObject(NULL_PEN));
+                RoundRect(self.dc, l, t, right, bottom, self.px(r * 2), self.px(r * 2));
+            }
+        }
+    }
+    fn title_text(&mut self, x: i32, font: Font, size: i32, color: u32, text: &str) {
+        let Some(reference) = text.chars().next() else {
+            return;
+        };
+        // SAFETY: タイトルバーの描画先と書体は Surface が保持する。座標は物理ピクセルで丸める。
+        unsafe {
+            SelectObject(self.dc, self.fonts[font as usize]);
+            let metrics = font_metrics(self.dc, reference, self.px(size + 4));
+            let top = (self.px(BAR) + 1 - metrics.center_y_twice).div_euclid(2);
+            let units = wide(text);
+            SetTextColor(self.dc, rgb(color));
+            TextOutW(
+                self.dc,
+                self.px(x),
+                top,
+                units.as_ptr(),
+                units.len() as i32 - 1,
+            );
+        }
+    }
+    fn text(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str) {
+        let terminal = matches!(font, Font::Mono | Font::Bold);
+        let first = text.chars().next();
+        let japanese = terminal && first.is_some_and(|c| c as u32 >= 0x2e80);
+        let index = if japanese {
+            font as usize + 2
+        } else {
+            font as usize
+        };
+        let mut units = [0u16; 2];
+        let longer: Vec<u16>;
+        let text: &[u16] = match first {
+            Some(ch) if ch.len_utf8() == text.len() => ch.encode_utf16(&mut units),
+            _ => {
+                longer = text.encode_utf16().collect();
+                &longer
+            }
+        };
+        unsafe {
+            SelectObject(self.dc, self.fonts[index]);
+            SetTextColor(self.dc, rgb(color));
+            // 等幅フォントが持たない記号だけを Segoe UI Symbol で描く。
+            // 文字送りはフォントに任せず、元の端末セルの中に収める。
+            if terminal && matches!(text, [0x2000..=0x2bff] | [0x2000..=0x2bff, 0xfe0e..=0xfe0f]) {
+                let mut glyph = 0;
+                GetGlyphIndicesW(
+                    self.dc,
+                    text.as_ptr(),
+                    1,
+                    &mut glyph,
+                    GGI_MARK_NONEXISTING_GLYPHS,
+                );
+                if glyph == 0xffff || glyph == 0 {
+                    let bounds = RECT {
+                        left: self.px(x),
+                        top: self.px(y),
+                        right: self.px(x + self.cell.0),
+                        bottom: self.px(y + self.cell.1),
+                    };
+                    let height = self.px(self.cell.1 * 3 / 4);
+                    let symbol = *self.symbol.get_or_insert_with(|| {
+                        CreateFontW(
+                            -height,
+                            0,
+                            0,
+                            0,
+                            400,
+                            0,
+                            0,
+                            0,
+                            DEFAULT_CHARSET as u32,
+                            0,
+                            0,
+                            CLEARTYPE_QUALITY as u32,
+                            0,
+                            w!("Segoe UI Symbol"),
+                        )
+                    });
+                    if !symbol.is_null() {
+                        SelectObject(self.dc, symbol);
+                        let mut extent = SIZE::default();
+                        GetTextExtentPoint32W(self.dc, text.as_ptr(), 1, &mut extent);
+                        ExtTextOutW(
+                            self.dc,
+                            bounds.left + (bounds.right - bounds.left - extent.cx) / 2,
+                            bounds.top + (bounds.bottom - bounds.top - extent.cy) / 2,
+                            ETO_CLIPPED,
+                            &bounds,
+                            text.as_ptr(),
+                            1,
+                            null(),
+                        );
+                        return;
+                    }
+                }
+            }
+            let (mut left, mut top) = (self.px(x), self.px(y));
+            if terminal {
+                // 同じ書体では小文字や句読点も必ず同じベースラインに置く。
+                let (origin, advance) = self.text_origin(index, y);
+                top = origin;
+                if japanese
+                    && advance > 0
+                    && first.is_some_and(|ch| hayatty_vt::width::char_width(ch) == 2)
+                {
+                    let width = self.px(x + 2 * self.cell.0) - left;
+                    left += (width - advance).max(0) / 2;
+                }
+            }
+            TextOutW(self.dc, left, top, text.as_ptr(), text.len() as i32);
+        }
+    }
+}
+
+struct State {
+    app: App,
+    resources: RenderResources,
+    surrogate: Option<u16>,
+}
+thread_local! {static STATE:RefCell<Option<State>>=const{RefCell::new(None)};}
+
+// Do not hold a mutable reference over a call that could dispatch another message.
+fn state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    STATE.with(|s| s.try_borrow_mut().ok()?.as_mut().map(f))
+}
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    state(|s| f(&mut s.app))
+}
+fn paint(hwnd: HWND, app: &App, resources: &mut RenderResources) {
+    // SAFETY: paired DC and bitmap lifetimes. The old objects are restored before disposal.
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let dst = BeginPaint(hwnd, &mut ps);
+        let mut bounds = RECT::default();
+        GetClientRect(hwnd, &mut bounds);
+        let dc = CreateCompatibleDC(dst);
+        let bitmap = CreateCompatibleBitmap(dst, bounds.right, bounds.bottom);
+        let old = SelectObject(dc, bitmap);
+        let saved = SaveDC(dc);
+        SetBkMode(dc, TRANSPARENT as i32);
+        let mut canvas = Surface::new(dc, scale(hwnd), &app.font, resources);
+        paint::draw(app, &mut canvas);
+        RestoreDC(dc, saved);
+        BitBlt(dst, 0, 0, bounds.right, bounds.bottom, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        EndPaint(hwnd, &ps);
+    }
+}
+fn clipboard(hwnd: HWND, copy: bool, part: Option<Part>) {
+    if copy {
+        if let Some(text) = with_app(|a| match part {
+            Some(p) => a.copy_part(p),
+            None => a.copy(),
+        }) {
+            put_text(hwnd, &text);
+        }
+        return;
+    }
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return;
+        }
+        {
+            let mem = GetClipboardData(UNICODE_TEXT);
+            if !mem.is_null() {
+                let p = GlobalLock(mem).cast::<u16>();
+                if !p.is_null() {
+                    let buf = std::slice::from_raw_parts(p, GlobalSize(mem) / 2);
+                    let end = buf.iter().position(|v| *v == 0).unwrap_or(buf.len());
+                    let text = String::from_utf16_lossy(&buf[..end]);
+                    GlobalUnlock(mem);
+                    with_app(|a| a.paste(&text));
+                }
+            }
+        }
+        CloseClipboard();
+    }
+}
+
+fn put_text(hwnd: HWND, text: &str) -> bool {
+    use crate::clipboard_text::{clipboard_layout, encode_clipboard};
+    if text.is_empty() {
+        return false;
+    }
+    let Some(layout) = clipboard_layout(text) else {
+        return false;
+    };
+    // SAFETY: GlobalLock gives exclusive access to this newly allocated, zeroed
+    // block. The checked u16 layout fits in isize and the slice expires before
+    // GlobalUnlock. Only a successful SetClipboardData transfers ownership.
+    unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, layout.size());
+        if mem.is_null() {
+            return false;
+        }
+        let p = GlobalLock(mem).cast::<u16>();
+        if p.is_null() {
+            GlobalFree(mem);
+            return false;
+        }
+        let out = std::slice::from_raw_parts_mut(p, layout.size() / size_of::<u16>());
+        let encoded = encode_clipboard(text, out);
+        GlobalUnlock(mem);
+        if !encoded || OpenClipboard(hwnd) == 0 {
+            GlobalFree(mem);
+            return false;
+        }
+        let ok = EmptyClipboard() != 0 && !SetClipboardData(UNICODE_TEXT, mem).is_null();
+        CloseClipboard();
+        if !ok {
+            GlobalFree(mem);
+        }
+        ok
+    }
+}
+
+fn approve_close(hwnd: HWND, message: &str) -> bool {
+    if !confirm_close() {
+        return true;
+    }
+    // The dialog manager focuses the first tab stop (the default Close
+    // button in app.rc) and routes Escape to IDCANCEL.
+    unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
+        unsafe {
+            match msg {
+                WM_INITDIALOG => {
+                    if SetDlgItemTextW(hwnd, 1001, l as *const u16) == 0 {
+                        EndDialog(hwnd, IDCANCEL as isize);
+                    }
+                }
+                WM_COMMAND => match w as u16 as i32 {
+                    id @ (IDOK | IDCANCEL) => {
+                        EndDialog(hwnd, id as isize);
+                    }
+                    _ => return 0,
+                },
+                _ => return 0,
+            }
+        }
+        1
+    }
+    let text = wide(message);
+    // SAFETY: the UTF-16 message remains valid for the entire modal call.
+    unsafe {
+        DialogBoxParamW(
+            GetModuleHandleW(null()),
+            101 as *const u16,
+            hwnd,
+            Some(dialog),
+            text.as_ptr() as LPARAM,
+        ) == IDOK as isize
+    }
+}
+
+fn act(hwnd: HWND, action: Action) {
+    unsafe {
+        match action {
+            Action::CloseWorkspace(i) => {
+                let Some(msg) = with_app(|a| a.question(i)) else {
+                    return;
+                };
+                if approve_close(hwnd, &msg) && with_app(|a| a.remove_space(i)) == Some(true) {
+                    DestroyWindow(hwnd);
+                }
+            }
+            Action::Copy(part) => clipboard(hwnd, true, Some(part)),
+            Action::CopyMcp(button) => {
+                let text = with_app(|a| a.mcp_copy(button)).flatten();
+                let ok = text.is_some_and(|value| put_text(hwnd, &value));
+                with_app(|a| a.mcp_copied(button, ok));
+            }
+            Action::Settings => {
+                with_app(App::open_settings);
+            }
+            Action::Window(which) => match which {
+                Target::Minimize => {
+                    ShowWindow(hwnd, SW_MINIMIZE);
+                }
+                Target::Maximize => {
+                    ShowWindow(
+                        hwnd,
+                        if IsZoomed(hwnd) != 0 {
+                            SW_RESTORE
+                        } else {
+                            SW_MAXIMIZE
+                        },
+                    );
+                }
+                Target::Quit => {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                _ => {}
+            },
+            Action::Associate(i, on) => {
+                let msg = if on {
+                    w!(
+                        "エクスプローラーで .bat と .cmd をダブルクリックしたとき、Hayatty で実行して結果を残します。現在のユーザーに適用しますか？"
+                    )
+                } else {
+                    w!("Hayatty の関連付けを解除しますか？")
+                };
+                if MessageBoxW(
+                    hwnd,
+                    msg,
+                    w!("Hayatty"),
+                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+                ) == IDYES
+                {
+                    if let Err(e) = associations::set(on) {
+                        error(&e.to_string());
+                    }
+                    with_app(|a| {
+                        if let Some(value) = a.options.get_mut(i) {
+                            *value = associations::enabled();
+                        }
+                    });
+                }
+            }
+            Action::None => {}
+        }
+    }
+}
+// モーダルの操作は TranslateMessage より先に処理し、Enter や空白を
+// WM_CHAR として端末へ渡さない。lParam のビット 30 は押し続けているキーを示す。
+fn dispatch_key(msg: &MSG) -> bool {
+    let k = msg.wParam as u16;
+    let repeat = msg.lParam & (1 << 30) != 0;
+    if k == VK_ESCAPE
+        || with_app(|a| a.overlay_active(matches!(k, VK_RETURN | VK_SPACE), repeat)) != Some(true)
+    {
+        return key(msg.hwnd, k);
+    }
+    let down = |v: u16| unsafe { GetKeyState(v as i32) < 0 };
+    if down(VK_MENU) {
+        return k != VK_F4;
+    }
+    if down(VK_CONTROL) {
+        return true;
+    }
+    let input = match k {
+        VK_TAB => OverlayKey::Tab {
+            reverse: down(VK_SHIFT),
+        },
+        VK_RETURN | VK_SPACE => OverlayKey::Activate,
+        VK_UP => OverlayKey::Scroll(1),
+        VK_DOWN => OverlayKey::Scroll(-1),
+        VK_PRIOR => OverlayKey::Page(1),
+        VK_NEXT => OverlayKey::Page(-1),
+        VK_HOME => OverlayKey::Home,
+        VK_END => OverlayKey::End,
+        _ => return true,
+    };
+    if let Some(action) = with_app(|a| a.overlay_key(input, repeat)) {
+        act(msg.hwnd, action);
+    }
+    true
+}
+
+fn key(hwnd: HWND, k: u16) -> bool {
+    let down = |v: u16| unsafe { GetKeyState(v as i32) < 0 };
+    let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+    if alt && k == VK_F4 {
+        return false;
+    }
+    if k == VK_ESCAPE && with_app(App::escape) == Some(true) {
+        return true;
+    }
+    if with_app(|a| a.rename.is_some()) == Some(true) {
+        if ctrl && matches!(k, VK_V | VK_C) {
+            clipboard(hwnd, k == VK_C, None);
+            return true;
+        }
+        return with_app(|a| {
+            if let Some(edit) = a.rename.as_mut()
+                && let Some(p) = edit.picker.as_mut()
+            {
+                a.hover = Target::None;
+                match k {
+                    VK_RETURN => edit.pick(None),
+                    VK_TAB => p.category(shift),
+                    VK_LEFT => p.step(-1, 0),
+                    VK_RIGHT => p.step(1, 0),
+                    VK_UP => p.step(0, -1),
+                    VK_DOWN => p.step(0, 1),
+                    VK_PRIOR => p.page(true),
+                    VK_NEXT => p.page(false),
+                    VK_BACK | VK_DELETE => p.input("\x08"),
+                    _ => return ctrl || alt,
+                }
+                return true;
+            }
+            match k {
+                VK_RETURN => a.finish_rename(true),
+                VK_TAB => a.rename.as_mut().unwrap().switch(),
+                VK_A if ctrl => a.rename.as_mut().unwrap().selected = true,
+                VK_DELETE | VK_BACK => a.write(b"\x08"),
+                _ => return ctrl || alt,
+            }
+            true
+        })
+        .unwrap_or(false);
+    }
+    if with_app(|a| a.settings) == Some(true) {
+        if ctrl && shift && k == VK_OEM_COMMA {
+            with_app(App::open_settings);
+        } else if with_app(|a| a.font.menu.is_some()) == Some(true) {
+            if ctrl && k == VK_V {
+                clipboard(hwnd, false, None);
+            } else {
+                return with_app(|a| {
+                    match k {
+                        VK_RETURN => a.confirm_font(),
+                        VK_UP => a.step_font(-1),
+                        VK_DOWN => a.step_font(1),
+                        VK_BACK | VK_DELETE => a.write(b"\x08"),
+                        _ => return ctrl || alt,
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            }
+        } else if with_app(|a| a.editor.is_some()) == Some(true) {
+            if ctrl && matches!(k, VK_V | VK_C) {
+                clipboard(hwnd, k == VK_C, None);
+            } else {
+                with_app(|a| match k {
+                    VK_RETURN => a.edit_color(Control::Apply, 0),
+                    VK_BACK | VK_DELETE => a.write(b"\x08"),
+                    VK_A if ctrl => a.edit_color(Control::Hex, 0),
+                    VK_TAB => a.next_color_field(shift),
+                    VK_NUMPAD0..=VK_NUMPAD9 => a.write([b'0' + (k - VK_NUMPAD0) as u8]),
+                    _ if !ctrl && !alt && (k as u8).is_ascii_hexdigit() => a.write([k as u8]),
+                    _ => {}
+                });
+            }
+        }
+        return true;
+    }
+    if k == VK_F && shift && (alt || ctrl) {
+        with_app(App::toggle_filter);
+        return true;
+    }
+    if ctrl && matches!(k, VK_C | VK_V) && (shift || with_app(|a| a.filtering()) == Some(true)) {
+        clipboard(hwnd, k == VK_C, alt.then_some(Part::Output));
+        return true;
+    }
+    let action = with_app(|a| {
+        match k {
+            VK_UP | VK_DOWN if ctrl && shift && !a.tab().term.alternate_screen() => {
+                a.block_step(k == VK_UP)
+            }
+            VK_PRIOR | VK_NEXT if a.filtering() => {
+                a.navigate(if k == VK_PRIOR { 'P' } else { 'N' });
+            }
+            VK_T if ctrl && shift => a.add(),
+            VK_M if ctrl && shift && !alt => a.open_mcp(),
+            VK_O if ctrl && shift && !alt => a.open_output_menu(),
+            VK_N if ctrl && shift => a.new_space(Launch::shell()),
+            VK_OEM_COMMA if ctrl && shift => return Some(Action::Settings),
+            VK_OEM_4 | VK_OEM_6 if ctrl && alt => a.cycle_space(k == VK_OEM_4),
+            VK_OEM_4 | VK_OEM_6 if ctrl && shift => a.cycle(k == VK_OEM_4),
+            VK_1..=VK_9 if ctrl && !alt => a.select_tab((k - VK_1) as usize),
+            VK_W if ctrl && shift && alt => return Some(Action::CloseWorkspace(a.current)),
+            VK_B if ctrl && shift => a.toggle(),
+            VK_W if ctrl && shift => return Some(a.close(a.workspace().active)),
+            VK_TAB if ctrl => a.cycle(shift),
+            VK_1..=VK_9 if ctrl && alt => a.select((k - VK_1) as usize),
+            VK_PRIOR | VK_NEXT if shift && !a.tab().term.alternate_screen() => a.scroll(
+                false,
+                a.size().1 as i32 * if k == VK_PRIOR { 1 } else { -1 },
+            ),
+            VK_UP | VK_DOWN | VK_RIGHT | VK_LEFT | VK_HOME | VK_END => {
+                let code = match k {
+                    VK_UP => 'A',
+                    VK_DOWN => 'B',
+                    VK_RIGHT => 'C',
+                    VK_LEFT => 'D',
+                    VK_HOME => 'H',
+                    _ => 'F',
+                };
+                if a.navigate(code) {
+                    return Some(Action::None);
+                }
+                if ctrl || shift || alt {
+                    let modifier = b'1' + shift as u8 + 2 * alt as u8 + 4 * ctrl as u8;
+                    a.write([27, b'[', b'1', b';', modifier, code as u8]);
+                } else {
+                    a.arrow(code);
+                }
+            }
+            VK_DELETE => a.write(b"\x1b[3~"),
+            VK_INSERT => a.write(b"\x1b[2~"),
+            VK_PRIOR => a.write(b"\x1b[5~"),
+            VK_NEXT => a.write(b"\x1b[6~"),
+            VK_TAB if shift => a.write(b"\x1b[Z"),
+            VK_F1..=VK_F4 => a.write([27, b'O', b'P' + (k - VK_F1) as u8]),
+            VK_F5..=VK_F12 => {
+                let n = [15, 17, 18, 19, 20, 21, 23, 24][(k - VK_F5) as usize];
+                a.write([27, b'[', b'0' + n / 10, b'0' + n % 10, b'~']);
+            }
+            _ => return None,
+        }
+        Some(Action::None)
+    })
+    .flatten();
+    if let Some(action) = action {
+        act(hwnd, action);
+        true
+    } else {
+        false
+    }
+}
+
+fn position(hwnd: HWND, l: LPARAM) -> (i32, i32) {
+    let dpi = scale(hwnd);
+    (
+        (l as i16 as f32 / dpi) as i32,
+        ((l >> 16) as i16 as f32 / dpi) as i32,
+    )
+}
+fn mouse_position(hwnd: HWND, screen: LPARAM) -> (i32, i32) {
+    let mut point = POINT {
+        x: screen as i16 as i32,
+        y: (screen >> 16) as i16 as i32,
+    };
+    if unsafe { ScreenToClient(hwnd, &mut point) } == 0 {
+        return (-1, -1);
+    }
+    let dpi = scale(hwnd);
+    ((point.x as f32 / dpi) as i32, (point.y as f32 / dpi) as i32)
+}
+fn mouse_modifiers(w: WPARAM) -> MouseModifiers {
+    MouseModifiers {
+        local: w & 4 != 0,   // MK_SHIFT
+        control: w & 8 != 0, // MK_CONTROL
+        alt: unsafe { GetKeyState(VK_MENU as i32) } < 0,
+    }
+}
+fn mouse_button(msg: u32) -> MouseButton {
+    match msg {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP => MouseButton::Left,
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_RBUTTONUP => MouseButton::Right,
+        _ => MouseButton::Middle,
+    }
+}
+fn ime(hwnd: HWND) {
+    let Some((x, y)) = with_app(|a| a.cursor()) else {
+        return;
+    };
+    let d = scale(hwnd);
+    unsafe {
+        let h = ImmGetContext(hwnd);
+        if !h.is_null() {
+            let form = COMPOSITIONFORM {
+                dwStyle: CFS_POINT,
+                ptCurrentPos: POINT {
+                    x: (x as f32 * d) as i32,
+                    y: (y as f32 * d) as i32,
+                },
+                ..Default::default()
+            };
+            ImmSetCompositionWindow(h, &form);
+            ImmReleaseContext(hwnd, h);
+        }
+    }
+}
+
+// The diagonal grip extends farther along both axes than a straight edge.
+// At (w - 14, h - 3), for example, the user is still grabbing the corner.
+fn resize_edge(x: i32, y: i32, w: i32, h: i32, dpi: f32) -> Option<u32> {
+    let edge = (8.0 * dpi).round() as i32;
+    let corner = (18.0 * dpi).round() as i32;
+    let (right, bottom) = (w - 1 - x, h - 1 - y);
+    if x.min(right) < corner && y.min(bottom) < corner {
+        return Some(match (x < right, y < bottom) {
+            (true, true) => HTTOPLEFT,
+            (false, true) => HTTOPRIGHT,
+            (true, false) => HTBOTTOMLEFT,
+            (false, false) => HTBOTTOMRIGHT,
+        });
+    }
+    if x.min(right) < edge {
+        Some(if x < right { HTLEFT } else { HTRIGHT })
+    } else if y.min(bottom) < edge {
+        Some(if y < bottom { HTTOP } else { HTBOTTOM })
+    } else {
+        None
+    }
+}
+
+fn resize_cursor(hit: u32) -> Option<windows_sys::core::PCWSTR> {
+    Some(match hit {
+        HTTOPLEFT | HTBOTTOMRIGHT => IDC_SIZENWSE,
+        HTTOPRIGHT | HTBOTTOMLEFT => IDC_SIZENESW,
+        HTTOP | HTBOTTOM => IDC_SIZENS,
+        HTLEFT | HTRIGHT => IDC_SIZEWE,
+        _ => return None,
+    })
+}
+
+// SAFETY: called by Windows on the event-loop thread. Message-specific structures
+// are valid until this procedure returns.
+unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_COPYDATA => {
+                if l == 0 {
+                    return 0;
+                }
+                let packet = &*(l as *const COPYDATASTRUCT);
+                if packet.dwData != OPEN_FOLDER
+                    || packet.lpData.is_null()
+                    || !(2..=65534).contains(&packet.cbData)
+                    || !packet.cbData.is_multiple_of(2)
+                {
+                    return 0;
+                }
+                // The sender supplies only an absolute folder, never a batch path or arguments.
+                use std::os::windows::ffi::OsStringExt;
+                let units = std::slice::from_raw_parts(
+                    packet.lpData.cast::<u16>(),
+                    packet.cbData as usize / 2,
+                );
+                let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(units));
+                if !path.is_absolute() || units.contains(&0) {
+                    return 0;
+                }
+                let Ok(launch) = Launch::directory(path) else {
+                    return 0;
+                };
+                if with_app(|a| a.reopen(launch)).is_none() {
+                    return 0;
+                }
+                InvalidateRect(hwnd, null(), 0);
+                return 1;
+            }
+            WM_NCCALCSIZE if w != 0 => {
+                let rect = &mut *(l as *mut RECT);
+                let top = rect.top;
+                DefWindowProcW(hwnd, msg, w, l);
+                rect.top = top
+                    + if IsZoomed(hwnd) != 0 {
+                        GetSystemMetricsForDpi(SM_CYSIZEFRAME, GetDpiForWindow(hwnd))
+                            + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, GetDpiForWindow(hwnd))
+                    } else {
+                        0
+                    };
+                return 0;
+            }
+            WM_SETCURSOR if w == hwnd as usize && IsZoomed(hwnd) == 0 => {
+                if let Some(cursor) = resize_cursor((l & 0xffff) as u32) {
+                    SetCursor(LoadCursorW(null_mut(), cursor));
+                    return 1;
+                }
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
+            WM_NCHITTEST => {
+                let native = DefWindowProcW(hwnd, msg, w, l);
+                let mut pt = POINT {
+                    x: l as i16 as i32,
+                    y: (l >> 16) as i16 as i32,
+                };
+                ScreenToClient(hwnd, &mut pt);
+                let d = scale(hwnd);
+                if IsZoomed(hwnd) == 0 {
+                    let mut rc = RECT::default();
+                    GetClientRect(hwnd, &mut rc);
+                    if let Some(edge) = resize_edge(pt.x, pt.y, rc.right, rc.bottom, d) {
+                        return edge as isize;
+                    }
+                }
+                if pt.y >= 0 && pt.y < (BAR as f32 * d) as i32 {
+                    let target =
+                        with_app(|a| a.hit((pt.x as f32 / d) as i32, (pt.y as f32 / d) as i32));
+                    return if target == Some(Target::Caption) {
+                        HTCAPTION as isize
+                    } else {
+                        HTCLIENT as isize
+                    };
+                }
+                return native;
+            }
+            WM_CLOSE => {
+                if approve_close(
+                    hwnd,
+                    "すべてのワークスペースと実行中のプロセスを終了しますか？",
+                ) {
+                    DestroyWindow(hwnd);
+                }
+                return 0;
+            }
+            WM_DESTROY => {
+                let mut placement = WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                if GetWindowPlacement(hwnd, &mut placement) != 0 {
+                    let r = placement.rcNormalPosition;
+                    let dpi = scale(hwnd);
+                    crate::session::save_size(
+                        ((r.right - r.left) as f32 / dpi).round() as i32,
+                        ((r.bottom - r.top) as f32 / dpi).round() as i32,
+                    );
+                }
+                PostQuitMessage(0);
+                return 0;
+            }
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => {
+                if state(|s| paint(hwnd, &s.app, &mut s.resources)).is_some() {
+                    return 0;
+                }
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
+            WM_GETMINMAXINFO => {
+                let info = &mut *(l as *mut MINMAXINFO);
+                info.ptMinTrackSize = POINT {
+                    x: (580.0 * scale(hwnd)) as i32,
+                    y: (390.0 * scale(hwnd)) as i32,
+                };
+                return 0;
+            }
+            WM_DPICHANGED => {
+                let rect = &*(l as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            WM_SIZE => {
+                if w as u32 == SIZE_MINIMIZED {
+                    with_app(|a| a.change_visibility(false));
+                    return 0;
+                }
+                let (x, y) = position(hwnd, l);
+                with_app(|a| {
+                    a.maximized = IsZoomed(hwnd) != 0;
+                    a.resize(x, y);
+                    a.change_visibility(true);
+                });
+            }
+            WM_MOUSEACTIVATE if (l & 0xffff) as u32 == HTCLIENT => {
+                let (x, y) = mouse_position(hwnd, GetMessagePos() as LPARAM);
+                if with_app(|a| a.mouse_activation_click(x, y)) == Some(true) {
+                    return MA_ACTIVATEANDEAT as isize;
+                }
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = position(hwnd, l);
+                let changed = with_app(|a| {
+                    if a.reporting_drag() {
+                        a.mouse_moved(x, y, mouse_modifiers(w));
+                        return false;
+                    }
+                    if w & 1 != 0 && GetCapture() == hwnd {
+                        return a.drag(x, y);
+                    }
+                    let hover = a.hit(x, y);
+                    // Ignore movement from a button press outside the terminal.
+                    if hover == Target::Screen && w & 0x13 == 0 && a.wants_hover() {
+                        a.mouse_moved(x, y, mouse_modifiers(w));
+                    }
+                    SetCursor(LoadCursorW(
+                        null_mut(),
+                        match hover {
+                            Target::Screen => IDC_IBEAM,
+                            Target::None => IDC_ARROW,
+                            _ => IDC_HAND,
+                        },
+                    ));
+                    let changed = hover != a.hover;
+                    a.hover = hover;
+                    changed
+                });
+                if changed != Some(true) {
+                    return 0;
+                }
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK
+            | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
+                SetFocus(hwnd);
+                let (x, y) = position(hwnd, l);
+                let button = mouse_button(msg);
+                if with_app(|a| a.mouse_down(x, y, button, mouse_modifiers(w))) == Some(true) {
+                    SetCapture(hwnd);
+                    return 0;
+                }
+                if button == MouseButton::Right {
+                    with_app(|a| a.context(x, y));
+                    InvalidateRect(hwnd, null(), 0);
+                    return 0;
+                }
+                if button == MouseButton::Middle {
+                    return DefWindowProcW(hwnd, msg, w, l);
+                }
+                if msg == WM_LBUTTONDBLCLK
+                    && with_app(|a| a.mcp_panel.is_some() || a.begin_rename(a.hit(x, y)))
+                        == Some(true)
+                {
+                    InvalidateRect(hwnd, null(), 0);
+                    return 0;
+                }
+                if matches!(
+                    with_app(|a| a.hit(x, y)),
+                    Some(Target::Screen | Target::Palette(Control::Slider(_) | Control::Swatch(_)))
+                ) {
+                    SetCapture(hwnd);
+                }
+                if let Some(action) = with_app(|a| a.click(x, y)) {
+                    act(hwnd, action);
+                }
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+                let (x, y) = position(hwnd, l);
+                let released = with_app(|a| {
+                    let handled = a.mouse_up(x, y, mouse_button(msg));
+                    (handled, a.reporting_drag())
+                });
+                if released == Some((false, true)) {
+                    return 0;
+                }
+                if released == Some((true, false)) || msg != WM_LBUTTONUP {
+                    if GetCapture() == hwnd && w & 0x13 == 0 {
+                        ReleaseCapture();
+                    }
+                    return if released == Some((true, false)) {
+                        0
+                    } else {
+                        DefWindowProcW(hwnd, msg, w, l)
+                    };
+                }
+                if GetCapture() == hwnd {
+                    let copy = with_app(App::finish_selection) == Some(true);
+                    ReleaseCapture();
+                    if copy {
+                        clipboard(hwnd, true, None);
+                    }
+                }
+            }
+            WM_CAPTURECHANGED => {
+                with_app(App::cancel_drag);
+                return 0;
+            }
+            WM_MOUSEWHEEL => {
+                let (x, y) = mouse_position(hwnd, l);
+                let delta = f64::from((w >> 16) as i16) / 120.0;
+                if with_app(|a| a.pointer_wheel(x, y, delta, false, mouse_modifiers(w)))
+                    != Some(true)
+                {
+                    return 0;
+                }
+            }
+            WM_IME_STARTCOMPOSITION => {
+                ime(hwnd);
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                with_app(|a| a.set_focused(msg == WM_SETFOCUS));
+            }
+            WM_CHAR => {
+                state(|s| {
+                    let mut buf = [0; 8];
+                    let bytes = char_input(&mut s.surrogate, w as u16, &mut buf);
+                    if !bytes.is_empty() {
+                        s.app.write(bytes);
+                    }
+                });
+            }
+            DATA | WM_TIMER if msg == DATA || w == SYNC_TIMER => {
+                let timer = msg == WM_TIMER;
+                match with_app(|app| {
+                    if timer {
+                        KillTimer(hwnd, SYNC_TIMER);
+                    }
+                    app.output_event(timer, |delay| {
+                        let ms = delay.as_nanos().div_ceil(1_000_000) as u32;
+                        SetTimer(hwnd, SYNC_TIMER, ms, None) != 0
+                    })
+                }) {
+                    Some(false) => return 0,
+                    Some(true) => {}
+                    None => {
+                        // ネストしたウィンドウ処理で、予約済みの通知を失わない。
+                        // タイマーは KillTimer するまで再通知される。
+                        if !timer {
+                            PostMessageW(hwnd, DATA, 0, 0);
+                        }
+                        return 0;
+                    }
+                }
+            }
+            _ => return DefWindowProcW(hwnd, msg, w, l),
+        }
+        InvalidateRect(hwnd, null(), 0);
+        0
+    }
+}
+
+// WM_CHAR は UTF-16 を 1 単位ずつ渡す。分割されたペアと、対応する下位
+// サロゲートが来なかった場合の置換文字を、同じバッファに収める。
+fn char_input<'a>(pending: &mut Option<u16>, next: u16, buf: &'a mut [u8; 8]) -> &'a [u8] {
+    let prev = pending.take();
+    let current = if (0xd800..=0xdbff).contains(&next) {
+        *pending = Some(next);
+        None
+    } else {
+        Some(next)
+    };
+    let mut used = 0;
+    for c in char::decode_utf16(prev.into_iter().chain(current)) {
+        used += c
+            .unwrap_or(char::REPLACEMENT_CHARACTER)
+            .encode_utf8(&mut buf[used..])
+            .len();
+    }
+    &buf[..used]
+}
+
+fn next_message(msg: &mut MSG, last_paint: Instant) -> bool {
+    // 通知を再投稿し続けると GetMessageW はキー入力や描画まで進めない。
+    // 出力を処理した直後だけ、次の DATA より先にシステムのメッセージを 1 件受ける。
+    // SAFETY: msg はこのスレッドの MSG。フィルタ指定時にも WM_QUIT は返り得る。
+    unsafe {
+        if msg.message == DATA {
+            // 毎回画面全体を描かず、通常のキューに空きがあればすぐ描けるようにする。
+            let first = if last_paint.elapsed() < Duration::from_millis(8) {
+                WM_PAINT + 1
+            } else {
+                0
+            };
+            if PeekMessageW(msg, null_mut(), first, WM_USER - 1, PM_REMOVE) != 0 {
+                return msg.message != WM_QUIT;
+            }
+        }
+        GetMessageW(msg, null_mut(), 0, 0) > 0
+    }
+}
+
+pub fn run(launch: Launch) -> ExitCode {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    std::env::current_exe().ok().hash(&mut hash);
+    std::env::var_os("APPDATA").hash(&mut hash);
+    std::env::var_os("XDG_CONFIG_HOME").hash(&mut hash);
+    let name = format!("Hayatty.Window.{:x}", hash.finish());
+    let class_name = wide(&name);
+    let single =
+        !launch.is_batch() && crate::preferences::read(crate::preferences::Setting::SingleWindow);
+    let lock = single.then(|| Startup::lock(&wide(&format!("Local\\{name}"))));
+    if single && forward_folder(&class_name, &launch.dir) {
+        return ExitCode::SUCCESS;
+    }
+    let _graphics = GdiPlus::start();
+    // SAFETY: register a process-local class and keep its message loop alive until WM_DESTROY.
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let instance = GetModuleHandleW(null());
+        let class = WNDCLASSEXW {
+            style: CS_DBLCLKS,
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            hIcon: icon(1, 48),
+            hIconSm: icon(1, 16),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: if launch.is_batch() {
+                w!("Hayatty.Batch")
+            } else {
+                class_name.as_ptr()
+            },
+            ..Default::default()
+        };
+        if RegisterClassExW(&class) == 0 {
+            error(&std::io::Error::last_os_error().to_string());
+            return ExitCode::FAILURE;
+        }
+        let dpi = GetDpiForSystem() as f32 / 96.0;
+        let (width, height) = crate::session::window_size().unwrap_or((1120, 710));
+        let hwnd = CreateWindowExW(
+            0,
+            class.lpszClassName,
+            w!("Hayatty"),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            ((width as f32 * dpi).round() as i32).min(GetSystemMetrics(SM_CXSCREEN) - 50),
+            ((height as f32 * dpi).round() as i32).min(GetSystemMetrics(SM_CYSCREEN) - 70),
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if hwnd.is_null() {
+            error(&std::io::Error::last_os_error().to_string());
+            return ExitCode::FAILURE;
+        }
+        let dark = 1i32;
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&dark as *const i32).cast(),
+            4,
+        );
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+        let mut rc = RECT::default();
+        GetClientRect(hwnd, &mut rc);
+        let addr = hwnd as usize;
+        let wake = Arc::new(move || {
+            PostMessageW(addr as HWND, DATA, 0, 0);
+        });
+        let app = App::new(
+            (rc.right as f32 / scale(hwnd)) as i32,
+            (rc.bottom as f32 / scale(hwnd)) as i32,
+            wake,
+            launch,
+        );
+        STATE.with(|s| {
+            *s.borrow_mut() = Some(State {
+                app,
+                surrogate: None,
+                resources: RenderResources::default(),
+            })
+        });
+        ShowWindow(hwnd, SW_SHOW);
+        drop(lock);
+        let mut msg = MSG::default();
+        let mut last_paint = Instant::now();
+        while next_message(&mut msg, last_paint) {
+            if msg.hwnd == hwnd
+                && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+                && dispatch_key(&msg)
+            {
+                InvalidateRect(hwnd, null(), 0);
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            if msg.hwnd == hwnd && msg.message == WM_PAINT {
+                last_paint = Instant::now();
+            }
+        }
+        if let Some(Err(err)) = with_app(|app| crate::session::save(app)) {
+            error(&err.to_string());
+        }
+        STATE.with(|s| s.borrow_mut().take());
+        crate::shell::wait_for_shutdown();
+    }
+    ExitCode::SUCCESS
+}
+pub fn fonts(target: FontTarget) -> Vec<String> {
+    // SAFETY: GDI calls this synchronously with the LOGFONTW and collector supplied below.
+    unsafe extern "system" fn collect(
+        font: *const LOGFONTW,
+        metrics: *const TEXTMETRICW,
+        _: u32,
+        ctx: LPARAM,
+    ) -> i32 {
+        unsafe {
+            let (target, names) = &mut *(ctx as *mut (FontTarget, Vec<String>));
+            // GDI では TMPF_FIXED_PITCH が立っている書体は可変幅。
+            if *target == FontTarget::Latin
+                && ((*metrics).tmPitchAndFamily & TMPF_FIXED_PITCH != 0
+                    || (*font).lfCharSet == SYMBOL_CHARSET)
+            {
+                return 1;
+            }
+            let name = &(*font).lfFaceName;
+            let n = name.iter().position(|v| *v == 0).unwrap_or(name.len());
+            let name = String::from_utf16_lossy(&name[..n]);
+
+            names.push(name);
+        }
+        1
+    }
+    let mut data = (target, Vec::<String>::new());
+    unsafe {
+        let dc = GetDC(null_mut());
+        let filter = LOGFONTW {
+            lfCharSet: if target == FontTarget::Japanese {
+                SHIFTJIS_CHARSET
+            } else {
+                DEFAULT_CHARSET
+            },
+            ..Default::default()
+        };
+        EnumFontFamiliesExW(
+            dc,
+            &filter,
+            Some(collect),
+            (&mut data as *mut (FontTarget, Vec<String>)) as isize,
+            0,
+        );
+        ReleaseDC(null_mut(), dc);
+    }
+    data.1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn char_input_combines_surrogates_and_preserves_text_after_invalid_pairs() {
+        let mut pending = None;
+        let mut buf = [0; 8];
+        for (word, text) in [
+            (0x61, "a"),
+            (0x65e5, "日"),
+            (0xd83d, ""),
+            (0xde00, "😀"),
+            (0xdc00, "�"),
+            (0xd800, ""),
+            (0x672c, "�本"),
+            (0xd800, ""),
+            (0xd83d, "�"),
+            (0xde00, "😀"),
+        ] {
+            assert_eq!(char_input(&mut pending, word, &mut buf), text.as_bytes());
+        }
+    }
+
+    #[test]
+    fn output_notifications_yield_to_queued_characters_and_quit() {
+        // テスト専用スレッドのメッセージキューだけを使う。
+        std::thread::spawn(|| {
+            let mut msg = MSG::default();
+            // SAFETY: NULL はこのスレッド宛て。メッセージにポインタは含めない。
+            unsafe {
+                PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+                for message in [DATA, DATA, WM_CHAR] {
+                    assert_ne!(PostMessageW(null_mut(), message, 0, 0), 0);
+                }
+            }
+            for expected in [DATA, WM_CHAR, DATA] {
+                assert!(next_message(&mut msg, Instant::now()));
+                assert_eq!(msg.message, expected);
+            }
+            unsafe { PostQuitMessage(0) };
+            assert!(!next_message(&mut msg, Instant::now()));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn resizes_all_edges_and_corners_without_stealing_title_buttons() {
+        for dpi in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            let px = |v: i32| (v as f32 * dpi).round() as i32;
+            let (w, h) = (px(800), px(600));
+            let hit = |x, y| resize_edge(px(x), px(y), w, h, dpi);
+            for (x, y) in [(0, 0), (14, 2), (3, 15), (11, 11), (-3, 7)] {
+                for (dx, dy, edge, cursor) in [
+                    (x, y, HTTOPLEFT, IDC_SIZENWSE),
+                    (799 - x, y, HTTOPRIGHT, IDC_SIZENESW),
+                    (x, 599 - y, HTBOTTOMLEFT, IDC_SIZENESW),
+                    (799 - x, 599 - y, HTBOTTOMRIGHT, IDC_SIZENWSE),
+                ] {
+                    assert_eq!(hit(dx, dy), Some(edge));
+                    assert_eq!(resize_cursor(edge), Some(cursor));
+                }
+            }
+            for (x, y, edge, cursor) in [
+                (400, 7, HTTOP, IDC_SIZENS),
+                (400, 593, HTBOTTOM, IDC_SIZENS),
+                (7, 300, HTLEFT, IDC_SIZEWE),
+                (793, 300, HTRIGHT, IDC_SIZEWE),
+            ] {
+                assert_eq!(hit(x, y), Some(edge));
+                assert_eq!(resize_cursor(edge), Some(cursor));
+            }
+            for x in [20, 60, 110, 684, 730, 777] {
+                assert_eq!(hit(x, 20), None);
+            }
+            assert_eq!(hit(788, 110), None);
+            assert_eq!(resize_cursor(HTCLIENT), None);
+        }
+    }
+
+    #[test]
+    fn mixed_terminal_text_stays_centered_without_lifting_descenders() {
+        let mut fonts = crate::preferences::Fonts::defaults();
+        // SAFETY: 描画後に GDI の書き込みを完了し、DIB の生存中にだけ行を調べる。
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = 80;
+            info.bmiHeader.biHeight = -80;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!bits.is_null());
+            let old = SelectObject(dc, bitmap);
+            SetBkMode(dc, TRANSPARENT as i32);
+            let mut renderer = RenderResources::default();
+            for size in [10, 13, 14, 19, 24] {
+                fonts.terminal_size = size;
+                for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                    let saved = SaveDC(dc);
+                    let mut c = Surface::new(dc, scale, &fonts, &mut renderer);
+                    let top = c.px(4);
+                    let bottom = c.px(4 + fonts.line_height());
+                    for font in [Font::Mono, Font::Bold] {
+                        SelectObject(dc, c.fonts[font as usize + 2]);
+                        let mut id = 0;
+                        GetGlyphIndicesW(
+                            dc,
+                            &('時' as u16),
+                            1,
+                            &mut id,
+                            GGI_MARK_NONEXISTING_GLYPHS,
+                        );
+                        let mut bounds = |ch: char| {
+                            c.rect(0, 0, 80, 80, 0, 0);
+                            c.text(4, 4, font, 0xffffff, ch.encode_utf8(&mut [0; 4]));
+                            GdiFlush();
+                            let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), 80 * 80);
+                            let ink = |row: &[u32]| row.iter().any(|p| p & 0xff00 > 0x4000);
+                            let first = pixels.chunks(80).position(ink).unwrap() as i32;
+                            let end = pixels.chunks(80).rposition(ink).unwrap() as i32 + 1;
+                            (first, end)
+                        };
+                        let (a, b) = bounds('1');
+                        assert!((a + b - top - bottom).abs() <= 3, "{size} {scale}");
+                        let (_, g) = bounds('g');
+                        assert!(g > b && g <= bottom, "{size} {scale}");
+                        // 日本語フォントのない Windows ランナーでは英数字だけを確認する。
+                        if !matches!(id, 0 | 0xffff) {
+                            let (ja, jb) = bounds('時');
+                            assert!((a + b - ja - jb).abs() <= 3, "{size} {scale}");
+                            assert!(ja >= top && jb <= bottom, "{size} {scale}");
+                            assert!(bounds('。').0 > ja, "{size} {scale}");
+                        }
+                        // Compare the second glyph against single-cell drawing at
+                        // its absolute pixel origin, including fractional DPI.
+                        let mut extent = |batch: bool| {
+                            c.rect(0, 0, 80, 80, 0, 0);
+                            if batch {
+                                assert!(c.ascii_run(4, 4, font, 0xffffff, b" 1"));
+                            } else {
+                                c.text(4 + fonts.cell_width(), 4, font, 0xffffff, "1");
+                            }
+                            GdiFlush();
+                            let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), 80 * 80);
+                            let mut bounds = [80, 80, 0, 0];
+                            for (i, &value) in pixels.iter().enumerate() {
+                                if value & 0xff00 > 0x4000 {
+                                    bounds[0] = bounds[0].min(i % 80);
+                                    bounds[1] = bounds[1].min(i / 80);
+                                    bounds[2] = bounds[2].max(i % 80);
+                                    bounds[3] = bounds[3].max(i / 80);
+                                }
+                            }
+                            bounds
+                        };
+                        let (single, run) = (extent(false), extent(true));
+                        assert!(
+                            run[0] < 80 && single.iter().zip(run).all(|(&a, b)| a.abs_diff(b) <= 1),
+                            "{size} {scale} {single:?} {run:?}"
+                        );
+                    }
+                    RestoreDC(dc, saved);
+                }
+            }
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn terminal_symbols_use_available_glyphs_with_either_monospace_font() {
+        let fonts = crate::preferences::Fonts::defaults();
+        // SAFETY: 画面外の描画先を使い、テストで選択したフォントとビットマップを元に戻す。
+        unsafe {
+            let display = GetDC(null_mut());
+            let dc = CreateCompatibleDC(display);
+            let bitmap = CreateCompatibleBitmap(display, 96, 64);
+            let old = SelectObject(dc, bitmap);
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                for force_consolas in [false, true] {
+                    let saved = SaveDC(dc);
+                    SetBkMode(dc, TRANSPARENT as i32);
+                    let mut renderer = RenderResources::default();
+                    let mut c = Surface::new(dc, scale, &fonts, &mut renderer);
+                    if force_consolas {
+                        let f = &mut c.fonts[Font::Mono as usize];
+                        DeleteObject(*f);
+                        *f = CreateFontW(
+                            -(13.0 * scale).round() as i32,
+                            0,
+                            0,
+                            0,
+                            400,
+                            0,
+                            0,
+                            0,
+                            DEFAULT_CHARSET as u32,
+                            0,
+                            0,
+                            CLEARTYPE_QUALITY as u32,
+                            0,
+                            w!("Consolas"),
+                        );
+                    }
+                    for ch in ['❯', '⏵', '⚠', '◈', '⎿', '✻', '⏺'] {
+                        c.rect(0, 0, 32, 24, 0, 0);
+                        c.text(8, 4, Font::Mono, 0xffffff, ch.encode_utf8(&mut [0; 4]));
+                        let mut id = 0;
+                        GetGlyphIndicesW(dc, &(ch as u16), 1, &mut id, GGI_MARK_NONEXISTING_GLYPHS);
+                        assert!(!matches!(id, 0 | 0xffff), "{ch} at {scale}");
+                        assert!(
+                            (c.px(4)..c.px(20))
+                                .any(|y| (c.px(8)..c.px(16)).any(|x| GetPixel(dc, x, y) != 0)),
+                            "{ch} at {scale}"
+                        );
+                    }
+                    assert!(c.symbol.is_some());
+                    c.rect(0, 0, 32, 24, 0, 0);
+                    c.emoji_at_size(8, 4, Some(16), 0xffffff, 0x202020, "💡");
+                    assert!((c.px(4)..c.px(20)).any(|y| (c.px(8)..c.px(24)).any(|x| {
+                        let pixel = GetPixel(dc, x, y);
+                        (pixel & 255).abs_diff((pixel >> 16) & 255) > 50
+                    })));
+                    assert_eq!(GetPixel(dc, c.px(24), c.px(12)), 0);
+                    RestoreDC(dc, saved);
+                }
+            }
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), display);
+        }
+    }
+
+    #[test]
+    fn window_fonts_survive_a_frame_and_reset_on_scale_or_setting_changes() {
+        let mut fonts = crate::preferences::Fonts::defaults();
+        let mut renderer = RenderResources::default();
+        // 書体の取得だけを試し、描画や DC への選択は行わない。
+        let mut frame = |dpi, ui: &crate::preferences::Fonts| {
+            let surface = Surface::new(null_mut(), dpi, ui, &mut renderer);
+            assert!(surface.fonts.iter().all(|f| !f.is_null()));
+            let reused = surface.terminal_metrics[0].is_some();
+            surface.terminal_metrics[0] = Some(FontMetrics {
+                center_y_twice: 10,
+                advance: 6,
+            });
+            reused
+        };
+        assert!(!frame(1.0, &fonts));
+        assert!(frame(1.0, &fonts));
+        assert!(!frame(1.25, &fonts));
+        assert!(frame(1.25, &fonts));
+        fonts.terminal_size += 1;
+        assert!(!frame(1.25, &fonts));
+        fonts.family = "Consolas".into();
+        assert!(!frame(1.25, &fonts));
+    }
+
+    #[test]
+    fn picker_draws_offscreen_and_releases_the_renderer_when_hidden() {
+        let _graphics = GdiPlus::start().unwrap();
+        let app = App::empty(640, 400, Arc::new(|| {}));
+        let picker = crate::emoji::Picker::new("");
+        // SAFETY: the original GDI objects are restored before dropping the surface.
+        unsafe {
+            let display = GetDC(null_mut());
+            let dc = CreateCompatibleDC(display);
+            let bitmap = CreateCompatibleBitmap(display, 640, 400);
+            let old = SelectObject(dc, bitmap);
+            let mut renderer = RenderResources::default();
+            {
+                let saved = SaveDC(dc);
+                SetBkMode(dc, TRANSPARENT as i32);
+                let mut c = Surface::new(dc, 1.0, &app.font, &mut renderer);
+                picker.draw(&mut c, app.colors(), 640, 400, None, "");
+                RestoreDC(dc, saved);
+            }
+            assert!(renderer.emoji.0.get().is_some());
+            drop(Surface::new(dc, 1.0, &app.font, &mut renderer));
+            assert!(renderer.emoji.0.get().is_none());
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), display);
+        }
+    }
+
+    #[test]
+    fn emoji_uses_color_layers_inside_its_own_rectangle() {
+        let app = App::empty(640, 400, Arc::new(|| {}));
+        // SAFETY: use an offscreen DC and release all selected GDI resources.
+        unsafe {
+            let display = GetDC(null_mut());
+            let dc = CreateCompatibleDC(display);
+            let bitmap = CreateCompatibleBitmap(display, 80, 80);
+            let old = SelectObject(dc, bitmap);
+            for scale in [1.0, 1.25, 2.0] {
+                let mut renderer = RenderResources::default();
+                let mut c = Surface::new(dc, scale, &app.font, &mut renderer);
+                c.rect(0, 0, 36, 36, 0, 0x101010);
+                c.emoji(4, 4, 0xffffff, 0x303030, "🚀");
+                let (start, end) = (c.px(4), c.px(4) + c.px(24));
+                assert_eq!(GetPixel(dc, start - 1, start), rgb(0x101010));
+                assert_eq!(GetPixel(dc, start, start), rgb(0x303030));
+                assert!(
+                    (start..end).any(|y| (start..end).any(|x| {
+                        let p = GetPixel(dc, x, y);
+                        let r = p & 255;
+                        let g = (p >> 8) & 255;
+                        let b = (p >> 16) & 255;
+                        r.abs_diff(g) > 60 || g.abs_diff(b) > 60
+                    })),
+                    "expected a color glyph at {scale}x"
+                );
+            }
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), display);
+        }
+    }
+
+    #[test]
+    fn title_icon_shows_the_bar_through_its_transparent_background() {
+        let app = App::empty(640, 400, Arc::new(|| {}));
+        // SAFETY: draw into a private bitmap, then restore the DC before releasing it.
+        unsafe {
+            let display = GetDC(null_mut());
+            let dc = CreateCompatibleDC(display);
+            let bitmap = CreateCompatibleBitmap(display, 96, 96);
+            let old = SelectObject(dc, bitmap);
+            for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0] {
+                let mut renderer = RenderResources::default();
+                let mut c = Surface::new(dc, scale, &app.font, &mut renderer);
+                for ui in &crate::theme::THEMES {
+                    let size = UiIcon::App.size();
+                    c.rect(0, 0, size, size, 0, ui.bar);
+                    c.ui_icon(0, 0, UiIcon::App, ui.light);
+                    let pixel = |x, y| GetPixel(dc, c.px(x), c.px(y));
+                    // The area behind the arrow is transparent even inside the old rounded tile.
+                    assert_eq!(pixel(3, 3), rgb(ui.bar), "scale={scale}");
+                    assert_ne!(pixel(17, 12), rgb(ui.bar), "missing icon at scale={scale}");
+                }
+            }
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), display);
+        }
+    }
+
+    #[test]
+    fn theme_buttons_blend_all_four_corners_but_keep_straight_edges_solid() {
+        let _graphics = GdiPlus::start().unwrap();
+        let app = App::empty(640, 400, Arc::new(|| {}));
+        // SAFETY: match the paint path with a private off-screen DC and restore its original bitmap.
+        unsafe {
+            let display = GetDC(null_mut());
+            let dc = CreateCompatibleDC(display);
+            let bitmap = CreateCompatibleBitmap(display, 280, 140);
+            let old = SelectObject(dc, bitmap);
+            for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+                let mut renderer = RenderResources::default();
+                let mut c = Surface::new(dc, scale, &app.font, &mut renderer);
+                for ui in &crate::theme::THEMES {
+                    for frame in [ui.accent, ui.muted, ui.border] {
+                        c.rect(0, 0, 80, 44, 0, ui.panel);
+                        c.theme_button(4, 4, THEME_BUTTON, frame, ui.side);
+                        let (l, t, r, b) =
+                            (c.px(4), c.px(4), c.px(4 + THEME_BUTTON) - 1, c.px(40) - 1);
+                        assert_eq!(GetPixel(dc, l, t), rgb(ui.panel));
+                        assert_eq!(GetPixel(dc, l + 20, t + 10), rgb(ui.side));
+                        for x in [l, r] {
+                            assert_eq!(
+                                GetPixel(dc, x, (t + b) / 2),
+                                rgb(frame),
+                                "scale={scale} x={x}"
+                            );
+                            for y in [t, b] {
+                                let colors = [rgb(ui.panel), rgb(frame), rgb(ui.side)];
+                                assert!(
+                                    (0..c.px(7)).any(|offset| {
+                                        let px = if x == l { x + offset } else { x - offset };
+                                        !colors.contains(&GetPixel(dc, px, y))
+                                    }),
+                                    "aliased corner at {x},{y} scale={scale}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), display);
+        }
+    }
+
+    #[test]
+    fn switches_blend_both_edges_and_keep_the_thumb_centered() {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+            let w = (paint::SWITCH_WIDTH as f32 * scale).round() as usize;
+            let h = (paint::SWITCH_HEIGHT as f32 * scale).round() as usize;
+            for on in [false, true] {
+                for bg in [0x1b212a, 0x242f39] {
+                    let colors = crate::theme::THEMES[0].switch_colors(on, bg);
+                    let SwitchColors { track, thumb, .. } = colors;
+                    let pixels = switch_pixels(w as i32, h as i32, on, colors);
+                    let at = |x: usize, y: usize| pixels[y * w + if on { w - 1 - x } else { x }];
+                    assert_eq!(at(0, 0), bg);
+                    assert_eq!(at(1, h / 2), track);
+                    assert_eq!(at(w - 2, h / 2), track);
+                    assert_ne!(at(0, h / 2), bg);
+                    assert_eq!(at(0, h / 2), at(w - 1, h / 2));
+                    assert_eq!(at(h / 2, h / 2), thumb);
+                    assert_eq!(at(w / 2, h / 2), track);
+                    let blended = |pixel| ![bg, track, thumb].contains(&pixel);
+                    assert!((0..h / 2).any(|x| blended(at(x, 0))));
+                    assert!((0..h / 2).any(|x| blended(at(x, h / 4)) && x > h / 6));
+                    for y in 0..h / 2 {
+                        for x in 0..w {
+                            assert_eq!(at(x, y), at(x, h - 1 - y));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settings_label_aligns_with_the_titlebar_icon_across_fonts_and_dpi() {
+        let _graphics = GdiPlus::start().unwrap();
+        let mut app = App::empty(640, 400, Arc::new(|| {}));
+        app.appearance.selected = crate::theme::THEMES[0];
+        app.hover = Target::Settings;
+        // SAFETY: メモリ DC のビットマップと書体は選択解除してから解放する。
+        unsafe {
+            let display = GetDC(null_mut());
+            let dc = CreateCompatibleDC(display);
+            let bitmap = CreateCompatibleBitmap(display, 1280, 80);
+            let old = SelectObject(dc, bitmap);
+            SetBkMode(dc, TRANSPARENT as i32);
+            let mut renderer = RenderResources::default();
+            for family in ["BIZ UDゴシック", "Yu Gothic UI", "Meiryo"] {
+                if !installed(family) {
+                    continue;
+                }
+                app.font.family = family.into();
+                for size in [12, 13, 14, 18] {
+                    app.font.size = size;
+                    for dpi in [1.0, 1.25, 1.5, 2.0] {
+                        let saved = SaveDC(dc);
+                        let mut c = Surface::new(dc, dpi, &app.font, &mut renderer);
+                        paint::titlebar(&app, &mut c);
+                        let mut rows = (0..c.px(BAR)).filter(|&y| {
+                            (c.px(TOGGLE_X + 72)..c.px(TOGGLE_X + 117))
+                                .any(|x| GetPixel(dc, x, y) & 0xff00 > 0x8000)
+                        });
+                        let top = rows.clone().next().unwrap();
+                        let end = rows.next_back().unwrap() + 1;
+                        RestoreDC(dc, saved);
+                        assert!(
+                            (top + end - c.px(BAR)).abs() <= 3,
+                            "{family} {size} {dpi}: {top}..{end}"
+                        );
+                    }
+                }
+            }
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), display);
+        }
+    }
+
+    #[test]
+    fn titlebar_has_complete_maximize_and_restore_outlines_at_mixed_dpi() {
+        let _graphics = GdiPlus::start().unwrap();
+        let mut app = App::empty(640, 400, Arc::new(|| {}));
+        app.appearance.selected = crate::theme::THEMES[0];
+        let x = app.width - 92;
+        let ink = rgb(0xe1e8ef);
+        // Render off-screen with the same GDI code used by WM_PAINT.
+        unsafe {
+            let display = GetDC(null_mut());
+            let dc = CreateCompatibleDC(display);
+            let bitmap = CreateCompatibleBitmap(display, 1280, 80);
+            let old = SelectObject(dc, bitmap);
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                let saved = SaveDC(dc);
+                let mut renderer = RenderResources::default();
+                let mut c = Surface::new(dc, scale, &app.font, &mut renderer);
+                app.maximized = false;
+                paint::titlebar(&app, &mut c);
+                let pixel = |a: i32, b: i32| {
+                    GetPixel(
+                        dc,
+                        ((x + a) as f32 * scale).round() as i32,
+                        (b as f32 * scale).round() as i32,
+                    )
+                };
+                for i in 0..11 {
+                    assert_eq!(pixel(18 + i, 15), ink);
+                    assert_eq!(pixel(18 + i, 25), ink);
+                    assert_eq!(pixel(18, 15 + i), ink);
+                    assert_eq!(pixel(28, 15 + i), ink);
+                }
+                assert_ne!(pixel(23, 20), ink);
+                app.maximized = true;
+                paint::titlebar(&app, &mut c);
+                for (a, b) in [
+                    (20, 14),
+                    (28, 14),
+                    (28, 22),
+                    (17, 17),
+                    (25, 17),
+                    (17, 25),
+                    (25, 25),
+                ] {
+                    assert_eq!(pixel(a, b), ink);
+                }
+                assert_ne!(pixel(21, 21), ink);
+                RestoreDC(dc, saved);
+            }
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), display);
+        }
+    }
+}

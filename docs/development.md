@@ -1,0 +1,162 @@
+# Hayatty の開発
+
+[README](../README.md) · [English](development.en.md)
+
+## 動作環境
+
+| 対象 | ビルドに必要なツール |
+|---|---|
+| Windows x64 | MSVC の C++ ビルドツールと Windows SDK |
+| macOS（Apple silicon のみ） | Xcode Command Line Tools |
+
+[mise](https://mise.jdx.dev/) を使って [mise.toml](../mise.toml) に指定した版のツールを用意します。ConPTY の操作と端末出力の記録には Windows が必要です。
+
+## インストール
+
+初回は [mise.toml](../mise.toml) の内容を確認し、リポジトリ直下で `mise trust` を実行します。次に、使っている OS に合わせて下のコマンドを実行します。
+
+| OS | コマンド | インストール先 |
+|---|---|---|
+| Windows x64（PowerShell） | `.\install.bat` | `%LOCALAPPDATA%\Programs\Hayatty\hayatty.exe` |
+| macOS（Apple silicon） | `./install.sh` | `/Applications/Hayatty.app` |
+
+どちらのスクリプトも `mise install` と `mise exec -- make install` を実行します。アプリをビルドし、インストール先で `--check` を実行します。更新するときも同じコマンドを使います。PATH は変更しません。
+
+Mac で更新や削除の対象が使用中の場合、インストーラーは処理を中断します。作業を保存し、対象の Hayatty とその MCP サーバーを使うクライアントを終了してから、別のターミナルで再実行してください。
+
+既定の場所にインストールすると、検証後に新しいアプリを開きます。以前の既定の場所（`~/Applications`）にこのインストーラーで導入したコピーがあれば、使用中でないことを確認して移行後に取り除きます。
+
+`install.bat` はリリース版と同じインストーラーを使い、スタートメニューに Hayatty を登録します。デスクトップのショートカットは初回はオンで、更新時には前回の選択を引き継ぎます。手元でビルドするときは `mise exec -- make install DESKTOP_SHORTCUT=0` で省略でき、`1` で再び作成できます。
+
+保存先を変えるには、各コマンドで同じ `INSTALL_DIR` を指定してください。例えば、mise の準備が済んでいれば、Git の管理外にあるビルド用フォルダで導入から削除までを試せます。
+
+```sh
+mise exec -- make install INSTALL_DIR="spike/target/local bin"
+mise exec -- make verify-install INSTALL_DIR="spike/target/local bin"
+mise exec -- make uninstall INSTALL_DIR="spike/target/local bin"
+```
+
+別の `INSTALL_DIR` を指定した Windows 版は、ショートカットや「インストールされているアプリ」への登録を省きます。この場合と Mac へのローカル導入では、インストール先に SHA-256 を記録します。照合できないファイルは上書きも削除もしません。更新後の検証に失敗した場合は、元の実行ファイルを復元します。
+
+インストーラーの **右クリックに「Hayatty で開く」を追加** は初回はオンです。インストール後も「設定」で変更でき、更新時にはその選択を引き継ぎます。ローカルでは `mise exec -- make install EXPLORER_MENU=0` でオフに、`1` でオンにできます。
+
+## 開発
+
+初回は `make setup` を実行します。`make ci` で整形の確認、Clippy、テストを実行できます。シェルで mise を有効にしていない場合は、コマンドの先頭に `mise exec --` を付けてください。
+
+初回ビルドでは[絵文字の検索辞書](../spike/crates/hayatty/build/emoji.rs)をダウンロードし、SHA-256 を照合してから `$CARGO_HOME/hayatty/emoji` に保存します。保存先は `HAYATTY_EMOJI_CACHE` で変更できます。検索時の通信はありません。
+
+| コマンド | 内容 |
+|---|---|
+| `make setup` | mise で開発ツールを導入し、依存するクレートを取得する |
+| `make build` | デバッグ用にビルドする |
+| `make release` | リリース用にビルドする |
+| `make icons` | README、Windows、macOS 用のアイコンを書き出す |
+| `make run` | デバッグ版を直接実行する（引数は `ARGS="..."` で指定） |
+| `make installer` | `dist` にインストーラーとポータブル版を作成する |
+| `make install` | リリース版のアプリを `INSTALL_DIR` に入れて検証する |
+| `make dev` | デバッグ版のアプリを `INSTALL_DIR` に入れて検証する |
+| `make verify-install` | インストール済みのアプリをビルドし直さずに検証する |
+| `make test-install` | 一時フォルダで新規導入、更新、削除を試す |
+| `make uninstall` | 導入したアプリを `INSTALL_DIR` から削除する |
+| `make test` | テストを実行する |
+| `make lint` | Clippy の警告をエラーとして扱う |
+| `make fmt` | コードを整形してファイルを書き換える |
+| `make fmt-check` | ファイルを変更せずに整形を確認する |
+| `make check` | 整形を確認して Clippy を実行する |
+| `make ci` | CI と同じ検査とテストを実行する |
+| `make help` | コマンドの一覧を表示する |
+
+`make release` は手元にアプリと検証ツールを作ります。`make installer` は Windows でユーザーごとのセットアップ EXE（NSIS）と ZIP、Mac で arm64 の PKG と Hayatty.app を含む tar.gz を作ります。
+
+GitHub Actions の [Release](../.github/workflows/release.yml) を `dry_run` にチェックしたまま手動実行すると、両 OS のインストーラーを検証し、成果物をダウンロードできます。main でチェックを外すと、配布ファイルと SHA256SUMS を公開します。Windows のセットアップと Mac の PKG は未署名です。Mac のアプリにはアドホック署名を付けます。公証は行いません。
+
+## 動作確認
+
+### インストールしたコアを確かめる
+
+PowerShell では `& "$env:LOCALAPPDATA\Programs\Hayatty\hayatty.exe" --check | Out-Host`、Mac は `/Applications/Hayatty.app/Contents/MacOS/hayatty --check` で確認できます。リポジトリ直下なら両方の OS で次のコマンドが使えます。
+
+```sh
+mise exec -- make verify-install
+```
+
+`--check` は試験用のデータをコアに渡し、`A日本語B` が 8 セルに収まること、折り返した行に余分な空白や改行が入らないこと、幅を変えた後も圧縮した履歴から元の行を取り出せることを確かめます。3 行とも `OK` なら終了コードは 0 です。検証に失敗すると 1 を返します。記録や性能計測は行いません。
+
+既定の場所から削除するには `mise exec -- make uninstall` を実行します。
+
+### コピーした文字列を確かめる
+
+```sh
+mise exec -- cargo test --locked --manifest-path spike/Cargo.toml -p hayatty-vt --test softwrap_copy
+```
+
+[コピーのテスト](../spike/crates/hayatty-vt/tests/softwrap_copy.rs)では、端末が折り返した位置に改行が入らないことを確かめます。画面にある間、履歴に移った後、端末の幅を変えた後に同じコマンドを取り出します。
+
+例えば、幅 80 桁の端末で半角の `x` に続けて全角の日本語を書くと、右端に 1 セル余り、次の文字は次の行に移ります。この行をコピーしても、余分な空白や改行が入らないことを確かめます。
+
+### 編集操作の結果を比べる
+
+```sh
+mise exec -- cargo test --locked --manifest-path spike/Cargo.toml -p hayatty-bench --test editing_differential
+```
+
+[差分テスト](../spike/crates/hayatty-bench/tests/editing_differential.rs)では、Hayatty と Alacritty に同じ入力を与えます。想定外の違いがあればテストは失敗します。どちらのテストも試験用に作ったデータで動きます。
+
+### Windows で記録ツールの使い方を調べる
+
+```powershell
+mise exec -- cargo run --locked --manifest-path spike/Cargo.toml -p hayatty-rec -- --help
+```
+
+このコマンドは使い方を表示するだけで、記録を始めません。実際の記録には非公開の出力が含まれることがあるので、Git の管理から外してください。
+
+### AppleScript の確認
+
+リポジトリのルートで `osascript scripts/check-applescript.applescript` を実行すると、[確認用スクリプト](../scripts/check-applescript.applescript) が Hayatty を前面に出し、`activate` の前後でワークスペースの ID 一覧が一致することを確かめます。続けてワークスペースとタブを作り、再度前面に出した後の選択状態、切り替え、作業フォルダ、コマンド出力を確認します。確認用のワークスペースは画面に残ります。
+
+## アプリアイコン
+
+原本は [assets/icons/](../assets/icons/) の `app_128.png` と `app_512.png` です。差し替えたら `make icons` を実行します。[README 用の画像](images/app.png)、[app.ico](../assets/icons/app.ico)、[app.icns](../assets/icons/app.icns) をまとめて書き出せます。
+
+Windows では `hayatty.exe` にアイコンを埋め込み、Mac では `Hayatty.app` に `app.icns` を入れます。
+
+タイトルバーには [背景が透明なアイコン](../assets/icons/app_transparent.png) を使います。`make icons` でこの 512 × 512 の PNG から Windows 用の `titlebar.ico` と Mac 用の `titlebar.png` を生成します。
+
+`make icons` で[ステータスバー用の SVG](../assets/icons/octicons/) もアプリ用の画像に変換できます。原本は GitHub の [Octicons](https://github.com/primer/octicons/tree/29e4a4b83fd280f6bb05ac903e5ea36aa80001b7/icons) の `repo` と `git-branch` です。
+
+## 端末コアの仕組み
+
+[hayatty-vt](../spike/crates/hayatty-vt/) の VT パーサ、画面、履歴、テキストの取り出しは Rust で自作しています。文字幅の判定には `unicode-width`、履歴の圧縮には `lz4_flex` を使います。
+
+記録ツールは既定で `alacritty_terminal` を使って端末への問い合わせに答えます。差分テストでは Hayatty と Alacritty の動作を比べます。比較には libghostty-vt も加えられます。
+
+| ソース | 処理 |
+|---|---|
+| [parser.rs](../spike/crates/hayatty-vt/src/parser.rs) | 受け取ったバイト列を端末の操作に変換する |
+| [term.rs](../spike/crates/hayatty-vt/src/term.rs) | 画面を更新し、指定した範囲の文字列を取り出す |
+| [history.rs](../spike/crates/hayatty-vt/src/history.rs) | 画面から出た行を圧縮して履歴に残す |
+| [wrap.rs](../spike/crates/hayatty-vt/src/wrap.rs) | 指定した幅に合わせて折り返す位置を決める |
+
+## デスクトップアプリの目標
+
+- 端末や履歴が増えても、起動時間、メモリ使用量、入力の遅延、待機時の負荷で Ghostty を下回る。
+- 日本語 IME、フォントのフォールバック、JIS キーボード、Windows のコードページを手作業で設定せずに使えるようにする。
+- ワークスペースにペイン分割と通知を追加する。
+
+[設計上の決定](design/12-decisions.md)と[ロードマップ](design/13-roadmap.md)に詳細があります。
+
+## 関連文書
+
+- [設計文書の一覧](design/README.md)に要件、構成、未決の項目をまとめています。
+- [技術検証の手引き](../spike/README.md)で各クレートの役割、記録の形式、コマンドを説明しています。
+- [端末コアの検証結果](../spike/RESULTS.md)には解析、メモリ使用量、幅の変更を扱った試験の結果があります。
+- [Windows の検証結果](../spike/RESULTS-pty.md)には ConPTY の挙動と、記録した出力を使った比較があります。
+
+## フォントとデータの出典
+
+Hayatty のコードには [MIT ライセンス](../LICENSE)を適用します。UI の初期書体は Windows が Yu Gothic UI、Mac がシステム標準です。Windows の端末では英数字に Cascadia Mono（未導入時は Consolas）、日本語に BIZ UDゴシック（未導入時は游ゴシック）を使います。等幅フォントにない記号は Segoe UI Symbol で補います。Mac の端末では英数字に Fira Code Regular を使い、未インストール時は Menlo を使います。
+
+絵文字は Windows の Segoe UI Emoji、Mac の Apple Color Emoji で描画します。検索には [Unicode CLDR](https://github.com/unicode-org/cldr-json)、[Emojibase](https://github.com/milesj/emojibase)、[emoji-ja](https://github.com/yagays/emoji-ja)、[emojilib](https://github.com/muan/emojilib)、[Mozc](https://github.com/google/mozc) のデータを使っています。各辞書の利用条件は [LICENSE](../LICENSE) を参照してください。
+
+GitHub は Octicons を [MIT ライセンス](https://github.com/primer/octicons/blob/29e4a4b83fd280f6bb05ac903e5ea36aa80001b7/LICENSE)で配布しています。`hayatty --license` で著作権表示と利用条件を確認できます。

@@ -1,0 +1,492 @@
+//! 同期出力中は、画面を読み出す側だけを止める。
+//! 端末への問い合わせ、キーのモード変更、履歴への書き込みはそのまま進める。
+use super::{App, Tab};
+use hayatty_vt::{Cell, CommandBlock, Style, TextPos, row::RowExtra};
+use std::time::{Duration, Instant};
+
+const HOLD: Duration = Duration::from_millis(150);
+const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Guide {
+    pub prompt: TextPos,
+    pub status: Option<i32>,
+}
+
+impl From<&CommandBlock> for Guide {
+    fn from(block: &CommandBlock) -> Self {
+        Self {
+            prompt: block.prompt,
+            status: block.status,
+        }
+    }
+}
+
+struct Row {
+    cells: std::ops::Range<usize>,
+    extra: Option<Box<RowExtra>>,
+    guide: Option<Guide>,
+}
+
+struct Frame {
+    deadline: Instant,
+    cursor: (usize, usize),
+    cursor_visible: bool,
+    last_prompt: Option<TextPos>,
+    cells: Vec<Cell>,
+    rows: Vec<Row>,
+    styles: Vec<Style>,
+}
+
+impl Frame {
+    fn capture(tab: &Tab, budget: usize) -> Option<Box<Self>> {
+        let t = &tab.term;
+        let deadline = Instant::now() + HOLD;
+        let styles = t.styles().entries();
+        let mut left = budget
+            .checked_sub(size_of::<Self>() + t.rows() * size_of::<Row>() + size_of_val(styles))?;
+        let used_cells = |row| usize::from(t.row_meta(row).hw).min(t.cols());
+        let mut count = 0;
+        // 行の追加情報は大量の結合文字を含み得る。確保する前に上限を確認する。
+        for row in 0..t.rows() {
+            let used = used_cells(row);
+            left = left.checked_sub(used * size_of::<Cell>())?;
+            count += used;
+            if let Some(extra) = t.row_extra(row) {
+                left = left.checked_sub(
+                    size_of::<RowExtra>()
+                        + extra.clusters.len()
+                            * (size_of::<String>() + RowExtra::MAX_CLUSTER_BYTES),
+                )?;
+            }
+        }
+        let mut cells = Vec::with_capacity(count);
+        let mut rows = Vec::with_capacity(t.rows());
+        for (row, guide) in tab.live_guides().enumerate() {
+            // 選択を始めたら保留を解除するため、行末の未使用セルは描かない。
+            let start = cells.len();
+            cells.extend_from_slice(&t.row_cells(row)[..used_cells(row)]);
+            rows.push(Row {
+                cells: start..cells.len(),
+                extra: t.row_extra(row).map(|e| Box::new(e.clone())),
+                guide,
+            });
+        }
+        Some(Box::new(Self {
+            deadline,
+            cursor: t.cursor(),
+            cursor_visible: t.modes().cursor_visible,
+            last_prompt: t
+                .commands()
+                .back()
+                .filter(|_| !t.alternate_screen())
+                .map(|b| b.prompt),
+            cells,
+            rows,
+            styles: styles.to_vec(),
+        }))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Presentation {
+    frame: Option<Box<Frame>>,
+    timer_armed: bool,
+    pub(super) hidden: bool,
+}
+
+impl Presentation {
+    pub(super) fn held(&self) -> bool {
+        self.frame.is_some()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.frame = None;
+    }
+
+    pub(super) fn last_prompt(&self) -> Option<TextPos> {
+        self.frame.as_ref()?.last_prompt
+    }
+
+    pub(super) fn prompt_at(&self, row: usize) -> Option<TextPos> {
+        Some(self.frame.as_ref()?.rows.get(row)?.guide?.prompt)
+    }
+
+    pub(super) fn feed(&mut self, tab: &mut Tab, mut bytes: &[u8]) -> bool {
+        if self.hidden {
+            tab.term.feed(bytes);
+            return false;
+        }
+        if !tab.history.rows.is_empty() || tab.filter.is_some() {
+            self.clear();
+            tab.term.feed(bytes);
+            return true;
+        }
+
+        let mut repaint = false;
+        // 履歴から戻ったときは、途中の画面を保存せず次の開始まで通常描画を続ける。
+        if tab.term.modes().sync_output {
+            let n = tab.term.feed_display_segment(bytes);
+            if tab.term.modes().sync_output {
+                return !self.held();
+            }
+            self.clear();
+            repaint = true;
+            bytes = &bytes[n..];
+        }
+        if bytes.is_empty() {
+            return repaint;
+        }
+        let n = tab.term.feed_display_segment(bytes);
+        if !tab.term.modes().sync_output {
+            debug_assert_eq!(n, bytes.len());
+            return true;
+        }
+
+        // 一つの受信データに開始と解除が何回現れても、画面の複製は 1 回まで。
+        // 途中まで出力された次のフレームと一緒に描くのを避ける。
+        self.frame = Frame::capture(tab, MAX_FRAME_BYTES);
+        tab.term.feed(&bytes[n..]);
+        if !tab.term.modes().sync_output {
+            self.clear();
+            return true;
+        } else if !self.held() {
+            tab.term.cancel_sync_output();
+            return true;
+        }
+        // 開始より前の出力はこの時点で表示できる。
+        repaint || &bytes[..n] != b"\x1b[?2026h"
+    }
+}
+
+impl Tab {
+    fn live_guides(&self) -> impl Iterator<Item = Option<Guide>> {
+        let hidden = self.term.commands().is_empty() || self.term.alternate_screen();
+        (0..self.term.rows()).scan(
+            (self.term.row_starts(), 0),
+            move |(starts, expired), row| {
+                if hidden {
+                    return Some(None);
+                }
+                let start = if row < self.history.rows.len() {
+                    self.pos((row, 0))
+                } else {
+                    starts.next()?
+                };
+                Some(self.block_on_row(row, start, expired).map(Guide::from))
+            },
+        )
+    }
+}
+
+impl App {
+    pub(crate) fn visible_blocks(&self) -> impl Iterator<Item = Option<Guide>> {
+        let mut live = self.tab().live_guides();
+        (0..self.tab().term.rows()).map(move |row| match &self.presentation.frame {
+            Some(frame) => frame.rows[row].guide,
+            None => live.next().flatten(),
+        })
+    }
+
+    pub(crate) fn display_row(&self, row: usize) -> (&[Cell], usize, Option<&RowExtra>) {
+        let t = &self.tab().term;
+        if let Some(frame) = &self.presentation.frame {
+            let r = &frame.rows[row];
+            (
+                &frame.cells[r.cells.clone()],
+                r.cells.len(),
+                r.extra.as_deref(),
+            )
+        } else {
+            (
+                t.row_cells(row),
+                usize::from(t.row_meta(row).hw),
+                t.row_extra(row),
+            )
+        }
+    }
+
+    pub(crate) fn display_styles(&self) -> &[Style] {
+        match &self.presentation.frame {
+            Some(frame) => &frame.styles,
+            None => self.tab().term.styles().entries(),
+        }
+    }
+
+    pub(crate) fn display_cursor(&self) -> ((usize, usize), bool) {
+        match &self.presentation.frame {
+            Some(frame) => (frame.cursor, frame.cursor_visible),
+            None => {
+                let t = &self.tab().term;
+                (t.cursor(), t.modes().cursor_visible)
+            }
+        }
+    }
+
+    pub(super) fn release_frame(&mut self) -> bool {
+        if self.presentation.frame.take().is_none() {
+            return false;
+        }
+        self.tab_mut().term.cancel_sync_output();
+        self.refresh_pinned();
+        true
+    }
+
+    pub(super) fn expire_frame(&mut self, now: Instant) -> bool {
+        self.presentation
+            .frame
+            .as_ref()
+            .is_some_and(|frame| now >= frame.deadline)
+            && self.release_frame()
+    }
+
+    /// UI ごとに予約する起床は一つ。古い予約が届いたら現在の期限を再確認する。
+    pub fn output_event(&mut self, timer: bool, schedule: impl FnOnce(Duration) -> bool) -> bool {
+        let mut repaint = if timer {
+            self.presentation.timer_armed = false;
+            self.expire_frame(Instant::now())
+        } else {
+            self.handle_wake()
+        };
+        if !self.presentation.timer_armed
+            && let Some(frame) = &self.presentation.frame
+        {
+            let delay = frame.deadline.saturating_duration_since(Instant::now());
+            self.presentation.timer_armed = !delay.is_zero() && schedule(delay);
+            if !self.presentation.timer_armed {
+                repaint |= self.release_frame();
+            }
+        }
+        repaint
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::{
+            PAD, Part, TOP,
+            tests::{app, connect_output},
+        },
+        shell::{Input, Output, Shell},
+    };
+
+    #[test]
+    fn terminal_answers_during_a_hold_without_painting_partial_results() {
+        let mut a = app();
+        let (input, keys) = std::sync::mpsc::channel();
+        let (tx, output) = std::sync::mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        tx.send(Output::from_bytes(b"shown\x1b[?2026hhidden"))
+            .unwrap();
+        let mut armed = false;
+        assert!(a.output_event(false, |d| {
+            assert!(d > Duration::ZERO && d <= HOLD);
+            armed = true;
+            true
+        }));
+        assert!(armed);
+        assert_eq!(a.display_cursor(), ((0, 5), true));
+        assert_eq!(a.tab().term.row_text(0), "shownhidden");
+        let deadline = a.presentation.frame.as_ref().unwrap().deadline;
+        tx.send(Output::from_bytes(
+            b"!\x1b[?2026h\x1b[?25l\x1b[6n\x1b[?2026$p",
+        ))
+        .unwrap();
+        assert!(!a.output_event(false, |_| panic!("duplicate timer")));
+        assert_eq!(a.presentation.frame.as_ref().unwrap().deadline, deadline);
+        assert_eq!(a.display_cursor(), ((0, 5), true));
+        let Input::Write(reply) = keys.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(reply.as_slice(), b"\x1b[1;13R\x1b[?2026;1$y");
+        tx.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
+        assert!(a.output_event(false, |_| panic!()));
+        assert_eq!(a.display_cursor(), ((0, 12), false));
+        assert!(!a.presentation.held());
+        assert!(!a.output_event(true, |_| panic!("stale timer")));
+    }
+
+    #[test]
+    fn every_chunk_boundary_displays_only_finished_frames() {
+        let first = b"a\x1b[?2026hbc\x1b[?25;2026l";
+        let second = b"d\x1b[?2026hef\x1b[?2026l";
+        let pending = b"g\x1b[?2026hhi";
+        let bytes = [first.as_slice(), second.as_slice(), pending.as_slice()].concat();
+        let mut a = app();
+        for width in 1..=bytes.len() {
+            let mut display = Presentation::default();
+            let tab = a.tab_mut();
+            tab.term.feed(b"\x1bc");
+            let mut offset = 0;
+            for chunk in bytes.chunks(width) {
+                display.feed(tab, chunk);
+                offset += chunk.len();
+                let expected = if offset < first.len() {
+                    1
+                } else if offset == first.len() {
+                    3
+                } else if offset < first.len() + second.len() {
+                    4
+                } else if offset == first.len() + second.len() {
+                    6
+                } else {
+                    7
+                };
+                let cursor = display
+                    .frame
+                    .as_ref()
+                    .map_or_else(|| tab.term.cursor(), |f| f.cursor);
+                assert_eq!(cursor, (0, expected), "width {width}, offset {offset}");
+            }
+            assert!(display.held());
+            assert!(display.feed(tab, b"\x1bc"));
+            assert!(!display.held());
+            assert_eq!(tab.term.cursor(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn stale_timer_rechecks_the_current_frame_then_expires_without_more_pty_data() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        tx.send(Output::from_bytes(b"\x1b[?2026h")).unwrap();
+        assert!(!a.output_event(false, |_| true));
+        tx.send(Output::from_bytes(b"a\x1b[?2026l\x1b[?2026hb"))
+            .unwrap();
+        assert!(a.output_event(false, |_| panic!("second timer")));
+        assert_eq!(a.display_cursor().0, (0, 1));
+        let future = Instant::now() + Duration::from_secs(10);
+        a.presentation.frame.as_mut().unwrap().deadline = future;
+        assert!(!a.output_event(true, |_| true));
+        assert!(a.presentation.timer_armed);
+        assert!(!a.expire_frame(future - Duration::from_nanos(1)));
+        a.presentation.frame.as_mut().unwrap().deadline = Instant::now();
+        assert!(a.output_event(true, |_| panic!()));
+        assert_eq!(a.display_cursor().0, (0, 2));
+        assert!(!a.presentation.held());
+        assert!(!a.presentation.timer_armed);
+        let t = &mut a.tab_mut().term;
+        t.feed(b"\x1b[?2026$p");
+        assert_eq!(t.take_replies(), b"\x1b[?2026;2$y");
+    }
+
+    #[test]
+    fn complete_frames_need_no_timer_and_a_failed_timer_never_blocks_display() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        tx.send(Output::from_bytes(b"\x1b[?2026ha\x1b[?2026l"))
+            .unwrap();
+        assert!(a.output_event(false, |_| panic!()));
+        assert!(!a.presentation.held());
+        tx.send(Output::from_bytes(b"\x1b[?2026hb")).unwrap();
+        assert!(a.output_event(false, |_| false));
+        assert!(!a.presentation.held());
+        assert_eq!(a.display_cursor().0, (0, 2));
+        assert!(!a.tab().term.modes().sync_output);
+    }
+
+    #[test]
+    fn background_data_never_holds_the_front_tab_and_switch_resize_exit_release_storage() {
+        let mut a = app();
+        let bg = connect_output(&mut a.spaces[1].tabs[0]);
+        bg.send(Output::from_bytes(b"\x1b[?2026hbackground"))
+            .unwrap();
+        assert!(a.output_event(false, |_| panic!()));
+        assert!(!a.presentation.held());
+        let tx = connect_output(a.tab_mut());
+        let start = |a: &mut App| {
+            tx.send(Output::from_bytes(b"\x1b[?2026hx")).unwrap();
+            a.output_event(false, |_| true);
+            assert!(a.presentation.held());
+        };
+        start(&mut a);
+        a.select(1);
+        assert_eq!(a.tab().term.row_text(0), "background");
+        assert!(!a.tab().term.modes().sync_output);
+        assert!(!a.presentation.held());
+        a.select(0);
+        start(&mut a);
+        a.resize(1200, 700);
+        assert!(!a.presentation.held());
+        assert!(!a.tab().term.modes().sync_output);
+        start(&mut a);
+        tx.send(Output::End("done".into())).unwrap();
+        assert!(a.output_event(false, |_| panic!()));
+        assert!(!a.presentation.held());
+        assert_eq!(a.tab().status.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn sparse_frames_store_only_used_cells_and_release_them_on_selection() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        a.tab_mut().term = hayatty_vt::Terminal::new(120, 40, Default::default());
+        tx.send(Output::from_bytes(b"abc\r\n\r\nxy\x1b[?2026hhidden"))
+            .unwrap();
+        a.output_event(false, |_| true);
+        let f = a.presentation.frame.as_ref().unwrap();
+        assert_eq!(f.cells.len(), 5);
+        assert_eq!(f.cells.capacity(), 5);
+        assert_eq!(a.display_row(0).0.len(), 3);
+        assert!(a.display_row(1).0.is_empty());
+        assert_eq!(a.display_row(2).0.len(), 2);
+        a.click(a.left() + PAD + 1, TOP + 1);
+        assert!(!a.presentation.held());
+        assert!(a.selection.is_some());
+        assert_eq!(a.display_row(2).0.len(), 120);
+    }
+
+    #[test]
+    fn holds_are_skipped_in_history_and_cluster_storage_counts_towards_the_limit() {
+        let mut a = app();
+        let t = &mut a.tab_mut().term;
+        *t = hayatty_vt::Terminal::new(16, 3, Default::default());
+        t.feed("one\r\ntwo\r\nthree\r\ne\u{301}".as_bytes());
+        let cells_and_rows = size_of::<Frame>()
+            + 9 * size_of::<Cell>()
+            + 3 * size_of::<Row>()
+            + size_of_val(t.styles().entries());
+        assert!(Frame::capture(a.tab(), cells_and_rows).is_none());
+        assert!(Frame::capture(a.tab(), MAX_FRAME_BYTES).is_some());
+        a.scroll(false, 1);
+        assert!(!a.tab().history.rows.is_empty());
+        let tx = connect_output(a.tab_mut());
+        tx.send(Output::from_bytes(b"\x1b[?2026hx\r\ny")).unwrap();
+        a.output_event(false, |_| panic!());
+        assert!(!a.presentation.held());
+        assert_eq!(a.tab().term.row_text(2), "y");
+        a.scroll(false, -10);
+        tx.send(Output::from_bytes(b"z")).unwrap();
+        assert!(a.output_event(false, |_| panic!()));
+        assert!(!a.presentation.held());
+        tx.send(Output::from_bytes(b"\x1b[?2026l\x1b[?2026hnext"))
+            .unwrap();
+        a.output_event(false, |_| true);
+        assert_eq!(a.display_cursor().0, (2, 2));
+        assert!(a.presentation.held());
+    }
+
+    #[test]
+    fn command_actions_follow_the_displayed_prompt_until_the_new_frame_is_shown() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        let t = &mut a.tab_mut().term;
+        *t = hayatty_vt::Terminal::new(20, 3, Default::default());
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07first\r\n\x1b]133;C\x07one\r\n\x1b]133;D;0\x07");
+        let first = a.block().unwrap().prompt;
+        tx.send(Output::from_bytes(
+            b"\x1b[?2026h\x1b]133;A\x07$ \x1b]133;B\x07second\r\n\x1b]133;C\x07two\r\nmore\r\n",
+        ))
+        .unwrap();
+        a.output_event(false, |_| true);
+        assert_eq!(a.block_at(0).unwrap().prompt, first);
+        assert_eq!(a.copy_part(Part::Output), "one");
+        assert!(a.presentation.held());
+        tx.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
+        a.output_event(false, |_| panic!());
+        assert_ne!(a.block_at(0).unwrap().prompt, first);
+        assert!(a.copy_part(Part::Output).starts_with("two"));
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "hayatty-rec"
+description = "hayatty の技術検証。端末のセッションを記録する道具と、記録の形式"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+hayatty-vt = { path = "../hayatty-vt" }
+hayatty-pty = { path = "../hayatty-pty" }
+# 記録の間、画面の状態を追い、問い合わせに答える端末。試作のコアの抜けが記録をゆがめないように、
+# 既定では、使われている実績のあるものを使う。
+alacritty_terminal = { version = "0.26.0", default-features = false }
