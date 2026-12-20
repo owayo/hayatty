@@ -588,6 +588,10 @@ impl CellRun {
 }
 
 fn terminal(app: &App, c: &mut impl Canvas) {
+    terminal_rows(app, c, 0..app.tab().term.rows());
+}
+
+pub(crate) fn terminal_rows(app: &App, c: &mut impl Canvas, rows: std::ops::Range<usize>) {
     let ui = app.colors();
     let (w, left) = (app.width, app.left());
     let tab = app.tab();
@@ -604,7 +608,11 @@ fn terminal(app: &App, c: &mut impl Canvas) {
         selected: false,
     };
     let mut previous = None;
-    for (row, block) in app.visible_blocks().enumerate() {
+    for (row, block) in app.visible_blocks().take(rows.end).enumerate() {
+        if row < rows.start {
+            previous = block.map(|b| b.prompt);
+            continue;
+        }
         let y = TOP + row as i32 * lh;
         let mut row_bg = ui.base;
         if let Some(b) = block {
@@ -783,7 +791,8 @@ fn terminal(app: &App, c: &mut impl Canvas) {
         }
         run.flush(&mut draw);
     }
-    if app.display_cursor().1 && tab.history.rows.is_empty() && tab.shell.is_some() {
+    let ((row, _), visible) = app.display_cursor();
+    if visible && rows.contains(&row) && tab.history.rows.is_empty() && tab.shell.is_some() {
         let (x, y) = app.cursor();
         if app.focused {
             c.rect(x, y + 1, 2, app.font.line_height() - 2, 0, ui.accent);
