@@ -81,6 +81,9 @@ pub trait Canvas {
     }
     fn text_width(&self, font: Font, text: &str) -> i32;
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32);
+    fn command_mark(&mut self, [x, y, w, h]: [i32; 4], ink: u32, _background: u32) {
+        self.rect(x, y, w, h, 1, ink);
+    }
     fn text(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str);
     // Printable ASCII only, one glyph per cell. Return false to use the per-cell fallback.
     fn ascii_run(&mut self, _x: i32, _y: i32, _font: Font, _color: u32, _bytes: &[u8]) -> bool {
@@ -635,17 +638,10 @@ pub(crate) fn terminal_rows(app: &App, c: &mut impl Canvas, rows: std::ops::Rang
                     ui.block,
                 );
             }
-            c.rect(left + 6, y, 2, app.font.line_height(), 1, ink);
+            c.command_mark([left + 6, y, 2, lh], ink, row_bg);
             if matches!(app.hover,Target::More(r) if r==row) || previous != Some(b.prompt) {
                 for d in [-4, 0, 4] {
-                    c.rect(
-                        w - 12,
-                        y + (app.font.line_height() - 3) / 2 + d,
-                        3,
-                        3,
-                        1,
-                        ui.muted,
-                    );
+                    c.command_mark([w - 12, y + (lh - 3) / 2 + d, 3, 3], ui.muted, row_bg);
                 }
             }
         }

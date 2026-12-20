@@ -193,6 +193,8 @@ impl Drop for EmojiRenderer {
 
 #[derive(Default)]
 struct RenderResources {
+    marks: Vec<CommandMark>,
+    graphics: std::cell::OnceCell<Option<GdiPlus>>,
     emoji: EmojiRenderer,
     fonts: Option<GdiFonts>,
 }
@@ -207,6 +209,8 @@ struct GdiFonts {
 }
 
 struct Surface<'a> {
+    graphics: &'a std::cell::OnceCell<Option<GdiPlus>>,
+    marks: &'a mut Vec<CommandMark>,
     origin: (i32, i32),
     drew_emoji: bool,
     emoji_renderer: &'a mut EmojiRenderer,
@@ -217,6 +221,11 @@ struct Surface<'a> {
     cell: (i32, i32),
     terminal_metrics: &'a mut [Option<FontMetrics>; 4],
     ascii: &'a [std::cell::OnceCell<[u16; 95]>; 2],
+}
+
+struct CommandMark {
+    key: (i32, i32, i32, u32, u32),
+    buffer: repaint::Buffer,
 }
 
 #[derive(Clone, Copy)]
@@ -327,7 +336,10 @@ impl<'a> Surface<'a> {
         left + (width - advance).max(0) / 2
     }
 
-    fn rounded(&self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) -> bool {
+    fn rounded(&self, dc: HDC, [x, y, w, h]: [i32; 4], radius: i32, color: u32) -> bool {
+        if self.graphics.get_or_init(GdiPlus::start).is_none() {
+            return false;
+        }
         let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
         let diameter = (radius as f32 * 2.0).min(w).min(h);
         let right = x + w - diameter;
@@ -335,7 +347,7 @@ impl<'a> Surface<'a> {
         // SAFETY: all objects belong to this call. Release Graphics before the next GDI operation.
         unsafe {
             let mut graphics = null_mut();
-            if gp::GdipCreateFromHDC(self.dc, &mut graphics) != gp::Ok {
+            if gp::GdipCreateFromHDC(dc, &mut graphics) != gp::Ok {
                 return false;
             }
             let mut path = null_mut();
@@ -415,6 +427,8 @@ impl<'a> Surface<'a> {
         Self {
             dc,
             dpi,
+            graphics: &resources.graphics,
+            marks: &mut resources.marks,
             emoji_renderer: &mut resources.emoji,
             drew_emoji: false,
             origin: (0, 0),
@@ -764,6 +778,42 @@ impl Canvas for Surface<'_> {
         }
         (size.cx as f32 / self.dpi).ceil() as i32
     }
+    fn command_mark(&mut self, [x, y, w, h]: [i32; 4], ink: u32, bg: u32) {
+        // Round both ends in screen coordinates. Adjacent rows can differ by
+        // one pixel at fractional DPI, even within a single command.
+        let (l, t) = (self.x(x), self.y(y));
+        let (width, height) = (self.x(x + w) - l, self.y(y + h) - t);
+        let key = (width, height, self.px(1), ink, bg);
+        // Rasterize on a tiny bitmap so GDI+ never has to access the entire
+        // frame for a two-pixel line. Release tiles with the idle buffer.
+        if !self.marks.iter().any(|m| m.key == key)
+            && let Some(buffer) = repaint::Buffer::new(self.dc, width, height)
+        {
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
+            // SAFETY: each buffer owns its memory DC and selected bitmap.
+            let filled = unsafe {
+                SetDCBrushColor(buffer.dc, rgb(bg));
+                FillRect(buffer.dc, &rect, GetStockObject(DC_BRUSH)) != 0
+            };
+            if filled && self.rounded(buffer.dc, [0, 0, width, height], self.px(1), ink) {
+                if self.marks.len() == 12 {
+                    self.marks.remove(0);
+                }
+                self.marks.push(CommandMark { key, buffer });
+            }
+        }
+        if let Some(mark) = self.marks.iter().find(|m| m.key == key)
+            && unsafe { BitBlt(self.dc, l, t, width, height, mark.buffer.dc, 0, 0, SRCCOPY) } != 0
+        {
+            return;
+        }
+        self.rect(x, y, w, h, 1, ink);
+    }
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
         unsafe {
             let brush = GetStockObject(DC_BRUSH);
@@ -780,7 +830,7 @@ impl Canvas for Surface<'_> {
                     },
                     brush,
                 );
-            } else if !self.rounded(l, t, right - l, bottom - t, self.px(r), color) {
+            } else if !self.rounded(self.dc, [l, t, right - l, bottom - t], self.px(r), color) {
                 SelectObject(self.dc, brush);
                 SelectObject(self.dc, GetStockObject(NULL_PEN));
                 RoundRect(self.dc, l, t, right, bottom, self.px(r * 2), self.px(r * 2));
@@ -1729,7 +1779,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 if w as u32 == SIZE_MINIMIZED {
                     state(|s| {
                         s.frames.reset(hwnd);
-                        s.repaint.release(hwnd);
+                        s.repaint.release(hwnd, &mut s.resources);
                         s.app.change_visibility(false);
                     });
                     return 0;
@@ -1880,7 +1930,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
             }
             WM_TIMER if w == repaint::RELEASE => {
-                state(|s| s.repaint.release(hwnd));
+                state(|s| s.repaint.release(hwnd, &mut s.resources));
                 return 0;
             }
             WM_TIMER if w == frames::TIMER => {
@@ -1976,7 +2026,6 @@ pub fn run(launch: Launch) -> ExitCode {
     if single && forward_folder(&class_name, &launch.dir) {
         return ExitCode::SUCCESS;
     }
-    let _graphics = GdiPlus::start();
     // SAFETY: register a process-local class and keep its message loop alive until WM_DESTROY.
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -2545,6 +2594,42 @@ mod tests {
             DeleteObject(bitmap);
             DeleteDC(dc);
             ReleaseDC(null_mut(), display);
+        }
+    }
+
+    #[test]
+    fn command_marks_match_rounded_rectangles_at_fractional_scales() {
+        let app = App::empty(640, 400, Arc::new(|| {}));
+        let mut resources = RenderResources::default();
+        // SAFETY: two equally sized patches on the same offscreen DC. The
+        // 32 logical pixel offset is integral at each tested scale.
+        unsafe {
+            let display = GetDC(null_mut());
+            let buffer = repaint::Buffer::new(display, 128, 100).unwrap();
+            ReleaseDC(null_mut(), display);
+            let dc = buffer.dc;
+            for scale in [1.0, 1.25, 1.5] {
+                let mut c = Surface::new(dc, scale, &app.font, &mut resources);
+                for (ink, bg) in [(0x667788, 0x181818), (0xe02134, 0xf8f8fe)] {
+                    for (w, h) in [(2, 19), (3, 3)] {
+                        for n in 4..8 {
+                            c.rect(0, 0, 64, 40, 0, bg);
+                            c.rect(n, n, w, h, 1, ink);
+                            c.command_mark([32 + n, n, w, h], ink, bg);
+                            for y in c.px(n) - 1..=c.px(n + h) {
+                                for x in c.px(n) - 1..=c.px(n + w) {
+                                    assert_eq!(
+                                        GetPixel(dc, x, y),
+                                        GetPixel(dc, x + c.px(32), y),
+                                        "{scale} {x},{y}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                assert!(!c.marks.is_empty() && c.marks.len() <= 12);
+            }
         }
     }
 
