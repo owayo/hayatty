@@ -6,7 +6,9 @@ function global:prompt {
     $code = if ($ok) { 0 } elseif ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }
     $esc = [char]27
     $bel = [char]7
-    [Console]::Write("$esc]133;D;$code$bel$esc]133;A;cwd=$($ExecutionContext.SessionState.Path.CurrentFileSystemLocation.Path)$bel")
+    # Keep the OSC payload ASCII across ConPTY, including for non-ASCII folder names.
+    $cwd = [Uri]::EscapeDataString($ExecutionContext.SessionState.Path.CurrentFileSystemLocation.Path)
+    [Console]::Write("$esc]133;D;$code$bel$esc]133;A;cwd-uri=$cwd$bel")
     $p = & $global:HayattyPrompt
     "$p$esc]133;B$bel"
 }

@@ -782,7 +782,7 @@ mod tests {
         }
         let out = String::from_utf8_lossy(&raw);
         assert!(
-            out.contains("133;C") && out.contains("hello123") && out.contains("133;A;cwd="),
+            out.contains("133;C") && out.contains("hello123") && out.contains("133;A;cwd-uri="),
             "{out:?}"
         );
         let mut term = hayatty_vt::Terminal::new(100, 26, Default::default());
@@ -814,14 +814,15 @@ mod tests {
         let mut term = hayatty_vt::Terminal::new(120, 26, Default::default());
         while let Ok(Output::Data(bytes)) = shell.output.recv_timeout(Duration::from_secs(10)) {
             term.feed(bytes.as_slice());
-            if term.shell_directory().1 != 0 {
+            if !term.shell_directory().0.is_empty() {
                 break;
             }
         }
         let reported = PathBuf::from(term.shell_directory().0);
         drop(shell);
         assert_eq!(
-            std::fs::canonicalize(reported).unwrap(),
+            std::fs::canonicalize(&reported)
+                .unwrap_or_else(|e| panic!("Reported {reported:?}: {e}")),
             std::fs::canonicalize(&dir).unwrap()
         );
         // The process may still have the directory open until ConPTY drains.
