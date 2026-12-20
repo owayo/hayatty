@@ -46,6 +46,8 @@ mise exec -- make uninstall INSTALL_DIR="spike/target/local bin"
 
 On Windows a custom `INSTALL_DIR` uses a standalone copy without shortcuts or an entry in Installed apps. That mode and the local Mac installer keep a SHA-256 receipt beside the app. They refuse to overwrite or remove unrecognized files and restore the previous copy if the new build fails its checks.
 
+On Windows, local installation from source, installation tests and packaging scripts fetch `Microsoft.Windows.Console.ConPTY` 1.25.261109001 from NuGet on first use. The finished setup executable and ZIP include these files. For offline builds, provide `spike/target/conpty-pkg/microsoft.windows.console.conpty.1.25.261109001.nupkg`. The script `packaging/conpty.ps1` checks the SHA-256 of the package and both x64 binaries, then installs them with their MIT license in `ConPTY`.
+
 The installer selects **Add "Open in Hayatty" to Explorer** by default. You can change this in Settings (右クリックに「Hayatty で開く」を追加). Updates retain your choice. For local builds, run `mise exec -- make install EXPLORER_MENU=0` to disable the menu or use `1` to enable it.
 
 ## Development

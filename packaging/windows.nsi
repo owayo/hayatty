@@ -34,6 +34,7 @@ Section "Hayatty" App
   StrCmp $0 "$INSTDIR" ready
   IfFileExists "$INSTDIR\hayatty.exe" conflict
   IfFileExists "$INSTDIR\uninstall.exe" conflict
+  IfFileExists "$INSTDIR\ConPTY\*.*" conflict
   IfFileExists "$SMPROGRAMS\Hayatty.lnk" conflict ready
 conflict:
   Abort "Another installation or Start menu entry already exists."
@@ -45,6 +46,10 @@ ready:
   File "/oname=Hayatty.Explorer.ps1" "explorer\register.ps1"
   File "..\LICENSE"
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  SetOutPath "$INSTDIR\ConPTY"
+  File "${CONPTY_DIR}\conpty.dll"
+  File "${CONPTY_DIR}\OpenConsole.exe"
+  File "${CONPTY_DIR}\LICENSE.txt"
   SetOutPath "$PROFILE"
   ClearErrors
   CreateShortcut "$SMPROGRAMS\Hayatty.lnk" "$INSTDIR\hayatty.exe"
@@ -171,6 +176,10 @@ removed:
   StrCmp $0 1 0 +2
   Delete "$DESKTOP\Hayatty.lnk"
   Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\ConPTY\conpty.dll"
+  Delete "$INSTDIR\ConPTY\OpenConsole.exe"
+  Delete "$INSTDIR\ConPTY\LICENSE.txt"
+  RMDir "$INSTDIR\ConPTY"
   Delete "$INSTDIR\Hayatty.Explorer.dll"
   Delete "$INSTDIR\Hayatty.Explorer.msix"
   Delete "$INSTDIR\Hayatty.Explorer.ps1"

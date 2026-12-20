@@ -104,6 +104,8 @@ PowerShell や zsh で `git st` と入力し、`git status --short` が候補に
 
 「設定」ではテーマ、フォント、自動コピー、起動時の復元を変更できます。詳しい操作や Windows の右クリックメニュー、Mac の AppleScript については[操作ガイド](docs/usage.ja.md)をご覧ください。
 
+Windows では「設定」→「Windows 連携」で同梱版の ConPTY を試せます。既定では OS 標準を使います。
+
 ## ライセンス
 
 [MIT ライセンス](LICENSE)で配布しています。アイコンと絵文字辞書の利用条件も同じファイルに記載しています。

@@ -89,6 +89,19 @@ fn installs_updates_and_removes_only_the_managed_binary() {
     {
         use std::process::Stdio;
 
+        let bundle = root.join("ConPTY");
+        let dll = bundle.join("conpty.dll");
+        assert!(bundle.join("LICENSE.txt").is_file());
+        assert!(hayatty_pty::pinned_bundle(&bundle).is_ok());
+        let original = fs::read(&dll).unwrap();
+        fs::write(&dll, b"changed").unwrap();
+        assert!(hayatty_pty::pinned_bundle(&bundle).is_err());
+        for action in ["verify", "install", "uninstall"] {
+            run(action, false);
+            assert_eq!(fs::read(&dll).unwrap(), b"changed");
+        }
+        fs::write(&dll, original).unwrap();
+
         let start_bridge = |path: &Path| {
             Command::new(path)
                 .arg("--mcp")

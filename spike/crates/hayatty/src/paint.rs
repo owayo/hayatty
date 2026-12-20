@@ -1295,6 +1295,10 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 Setting::FolderMenu => Some("フォルダ本体と空白部分の右クリックに表示します。"),
                 #[cfg(windows)]
                 Setting::Batch => Some("ダブルクリックで実行し、終了後も出力を残します。"),
+                #[cfg(windows)]
+                Setting::BundledConpty => {
+                    Some("次に起動するシェルから適用します。オフで OS 標準に戻ります。")
+                }
                 Setting::Case => Some("コマンド出力のフィルタに適用します。"),
                 Setting::CopyOnSelect => Some("端末でドラッグしてマウスを離すとコピーします。"),
                 Setting::CopyPrompt => Some("シェルに合わせて > や $ を付けます。"),

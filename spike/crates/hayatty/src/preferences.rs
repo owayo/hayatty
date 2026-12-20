@@ -22,6 +22,8 @@ pub enum Setting {
     Batch,
     #[cfg(windows)]
     FolderMenu,
+    #[cfg(windows)]
+    BundledConpty,
 }
 pub const SETTINGS: &[(Setting, &str)] = &[
     (Setting::SingleWindow, "シングルウィンドウモード"),
@@ -45,6 +47,8 @@ pub const SETTINGS: &[(Setting, &str)] = &[
     (Setting::Batch, ".bat と .cmd を Hayatty で開く"),
     #[cfg(windows)]
     (Setting::FolderMenu, "右クリックに「Hayatty で開く」を追加"),
+    #[cfg(windows)]
+    (Setting::BundledConpty, "同梱版の ConPTY を使う（試験中）"),
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum Page {
@@ -77,7 +81,7 @@ impl Setting {
             | Self::Mouse
             | Self::MouseMotion => Page::Controls,
             #[cfg(windows)]
-            Self::Batch | Self::FolderMenu => Page::Windows,
+            Self::Batch | Self::FolderMenu | Self::BundledConpty => Page::Windows,
         }
     }
 }
@@ -115,9 +119,15 @@ fn key_name(key: Setting) -> Option<&'static str> {
         Setting::MouseMotion => "mouse-motion",
         #[cfg(windows)]
         Setting::Batch | Setting::FolderMenu => return None,
+        #[cfg(windows)]
+        Setting::BundledConpty => "bundled-conpty",
     })
 }
 fn initial(key: Setting) -> bool {
+    #[cfg(windows)]
+    if key == Setting::BundledConpty {
+        return false;
+    }
     !matches!(
         key,
         Setting::Case | Setting::MatchFolder | Setting::Restore | Setting::MouseMotion
@@ -671,6 +681,17 @@ theme = "blue"
         assert_eq!(doc["ui-font"].as_str(), Some("Test Font"));
         assert_eq!(doc["ui-font-size"].as_integer(), Some(15));
         assert_eq!(doc["terminal-font-size"].as_integer(), Some(13));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bundled_conpty_requires_an_explicit_opt_in() {
+        let mut doc = DocumentMut::new();
+        assert!(!read_from(&doc, Setting::BundledConpty));
+        doc["bundled-conpty"] = value(true);
+        assert!(read_from(&doc, Setting::BundledConpty));
+        doc["bundled-conpty"] = value(false);
+        assert!(!read_from(&doc, Setting::BundledConpty));
     }
 
     #[cfg(target_os = "macos")]

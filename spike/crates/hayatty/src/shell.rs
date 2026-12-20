@@ -517,6 +517,19 @@ fn write_conpty_input(session: &hayatty_pty::Session, bytes: &PtyBytes) -> io::R
 }
 
 #[cfg(windows)]
+fn conpty_backend(bundled: bool) -> hayatty_pty::Backend {
+    use hayatty_pty::{Backend, pinned_bundle};
+    if bundled
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && let Ok(files) = pinned_bundle(&dir.join("ConPTY"))
+    {
+        return Backend::Bundled(files);
+    }
+    Backend::Inbox
+}
+
+#[cfg(windows)]
 fn run_conpty(
     launch: Launch,
     cols: u16,
@@ -525,7 +538,7 @@ fn run_conpty(
     sink: Sink,
     ready: Arc<InputEvent>,
 ) -> io::Result<()> {
-    use hayatty_pty::{Backend, EnvPlan, Session, SessionOptions, command_line};
+    use hayatty_pty::{EnvPlan, Session, SessionOptions, command_line};
     use std::time::Duration;
     let mut env = EnvPlan::product();
     let exe = launch.command.to_string_lossy();
@@ -545,7 +558,10 @@ fn run_conpty(
             include_str!("integration.ps1"),
         ])
     };
-    let mut options = SessionOptions::new(&Backend::Inbox, &command, &env);
+    let backend = conpty_backend(crate::preferences::read(
+        crate::preferences::Setting::BundledConpty,
+    ));
+    let mut options = SessionOptions::new(&backend, &command, &env);
     options.cwd = Some(&launch.dir);
     options.cols = cols;
     options.rows = rows;
