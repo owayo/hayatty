@@ -160,6 +160,11 @@ impl Repaint {
     }
 }
 
+#[cfg(feature = "measure-ui")]
+pub(super) fn draw_full(dc: HDC, resources: &mut RenderResources, app: &App) {
+    draw(dc, resources, app, 1., None);
+}
+
 fn draw(dc: HDC, resources: &mut RenderResources, app: &App, dpi: f32, band: Option<&Band>) {
     unsafe {
         let saved = SaveDC(dc);

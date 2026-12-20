@@ -63,6 +63,7 @@ The first build fetches the [emoji dictionaries](../spike/crates/hayatty/build/e
 | `make release` | Build a release binary |
 | `make icons` | Export the README, Windows and macOS icons |
 | `make run` | Run the debug binary (arguments via ARGS="...") |
+| `make measure-ui` | Measure startup, input, drawing and idle load in release mode and save JSON |
 | `make installer` | Build the desktop installer and portable archive in dist |
 | `make install` | Install the release app to INSTALL_DIR and run its checks |
 | `make dev` | Install the debug app to INSTALL_DIR and run its checks |
@@ -112,6 +113,28 @@ mise exec -- cargo test --locked --manifest-path spike/Cargo.toml -p hayatty-ben
 ```
 
 The [comparison tests](../spike/crates/hayatty-bench/tests/editing_differential.rs) feed the same input to Hayatty and Alacritty. An unexpected difference fails the test. Both test suites use synthetic input.
+
+### Compare startup, input, redraws and idle load
+
+On a quiet Windows x64 or Apple silicon desktop, run this command from the repository root. Setup, tests and CI never start measurements.
+
+```sh
+make measure-ui
+```
+
+Keep the window visible and leave it untouched until it closes. It uses temporary settings and an empty Git repository. A worker echoes synthetic input, so the timings exclude shell and PTY latency. The report contains no screen or terminal contents.
+
+Each run writes a new `spike/target/hayatty-ui-<timestamp>-<pid>.json`. Set `CARGO_TARGET_DIR` to change the output directory. Run several times before and after a change on the same machine at the same scaling and refresh rate. Compare cold and warm runs separately. The `head` field identifies the Git commit and excludes uncommitted changes.
+
+| Field | Interpretation |
+|---|---|
+| `process_to_first_paint_ms` | OS process creation to the end of the first paint handler. `launch_to_first_paint_ms` starts when the parent requests launch. |
+| `typing` | For 40 characters, `echo_ms` measures receipt to the paint containing the echo. `paints_per_key` includes extra redraws. |
+| `output` | Paint rate during 400 lines of output paced at roughly 4 ms per line. Each phase's `events` gives the paint count and total duration, coalesced UI notifications and Git launches. |
+| `idle` | Process CPU time, wakes, paints and Git launches over 10 seconds after a 2-second settling period. Git is the only child the app launches in this scenario. Windows counts returns from `GetMessageW`. macOS counts process interrupt wakeups. |
+| `offscreen` | Prompt, ASCII, colored text, Japanese and command markers at three sizes. Each case reuses a 1× bitmap. `draw_ms` gives the median and 99th percentile of 31 draws after one warm-up. |
+
+See [performance goals](design/11-performance.md) for `budgets`. Paint handlers finish before presentation. The input budget is a difference from a minimal application, so `echo_ms` alone cannot establish a pass. Wake counts also use different definitions across platforms.
 
 ### Inspect the recorder on Windows
 

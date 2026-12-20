@@ -11,6 +11,8 @@ mod changes;
 mod clipboard_text;
 mod emoji;
 mod mcp;
+#[cfg(feature = "measure-ui")]
+mod measure;
 mod paint;
 mod palette;
 #[cfg(windows)]
@@ -101,6 +103,14 @@ fn scrollback() -> bool {
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
+        #[cfg(feature = "measure-ui")]
+        [flag, target] if flag == "--measure-ui" => {
+            #[cfg(windows)]
+            platform::attach_console();
+            return measure::run(target.as_ref());
+        }
+        #[cfg(feature = "measure-ui")]
+        [flag] if flag == "--measure-ui-trial" => return measure::trial(),
         [] => return platform::run(shell::Launch::shell()),
         [flag] if flag == "--mcp" => return mcp::run(),
         #[cfg(windows)]

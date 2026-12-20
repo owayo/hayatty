@@ -669,11 +669,15 @@ define_class!(
         fn accepts(&self)->bool{true}
         #[unsafe(method(drawRect:))]
         fn draw(&self,_dirty:NSRect){
+            #[cfg(feature = "measure-ui")]
+            let begin = std::time::Instant::now();
             let size=self.bounds().size;
             let mut app=self.ivars().borrow_mut();
             let (w,h)=(size.width as i32,size.height as i32);
             if (w,h)!=(app.width,app.height){app.resize(w,h);}
             paint::draw(&app,&mut AppKitSurface::new(&app.font));
+            #[cfg(feature = "measure-ui")]
+            crate::measure::painted(begin);
         }
         #[unsafe(method(mouseDown:))]
         fn click(&self,event:&NSEvent){
@@ -780,6 +784,8 @@ define_class!(
     unsafe impl NSTextInputClient for View {
         #[unsafe(method(insertText:replacementRange:))]
         unsafe fn insert(&self,string:&AnyObject,_range:NSRange){
+            #[cfg(feature = "measure-ui")]
+            crate::measure::key();
             let mut app=self.ivars().borrow_mut();
             let composing = !app.marked.is_empty();
             app.marked.clear();
@@ -1334,6 +1340,27 @@ pub fn run(launch: Launch) -> ExitCode {
         window.makeKeyAndOrderFront(None);
         #[allow(deprecated)]
         ns.activateIgnoringOtherApps(true);
+        #[cfg(feature = "measure-ui")]
+        crate::measure::drive(|key| {
+            DispatchQueue::main().exec_async(move || VIEW.with_borrow(|slot| {
+                let Some(view) = slot else { return };
+                if let Some(c) = key {
+                    let text = NSString::from_str(&char::from(c).to_string());
+                    // SAFETY: the input client receives an NSString on the main queue.
+                    unsafe { view.insertText_replacementRange(&text, NSRange::new(0, 0)) };
+                } else {
+                    let ns = NSApplication::sharedApplication(view.mtm());
+                    ns.stop(None);
+                    // Leave nextEvent even if there is no mouse or keyboard activity.
+                    if let Some(event) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                        objc2_app_kit::NSEventType::ApplicationDefined, NSPoint::new(0., 0.),
+                        Mods::empty(), 0., 0, None, 0, 0, 0,
+                    ) {
+                        ns.postEvent_atStart(&event, false);
+                    }
+                }
+            }));
+        });
         ns.run();
         let size = view.bounds().size;
         crate::session::save_size(size.width.round() as i32, size.height.round() as i32);
@@ -1342,12 +1369,83 @@ pub fn run(launch: Launch) -> ExitCode {
         }
         ns.setDelegate(None);
         window.setDelegate(None);
+        #[cfg(feature = "measure-ui")]
+        crate::measure::offscreen(&mut view.ivars().borrow_mut());
         VIEW.with(|slot| slot.borrow_mut().take());
         // AppKit can retain the view after the run loop has stopped.
         view.ivars().borrow_mut().spaces.clear();
         crate::shell::wait_for_shutdown();
     });
     ExitCode::SUCCESS
+}
+
+#[cfg(feature = "measure-ui")]
+pub fn process_start_ns() -> Option<u128> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: check the returned length before reading the process creation time.
+    unsafe {
+        if libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        ) != size
+        {
+            return None;
+        }
+        let info = info.assume_init();
+        Some(info.pbi_start_tvsec as u128 * 1_000_000_000 + info.pbi_start_tvusec as u128 * 1_000)
+    }
+}
+
+#[cfg(feature = "measure-ui")]
+pub fn usage() -> Option<(f64, u64)> {
+    // SAFETY: the two calls write into their respective native result structures.
+    unsafe {
+        let mut info = std::mem::MaybeUninit::<libc::rusage_info_v0>::uninit();
+        let mut cpu = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        if libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V0,
+            info.as_mut_ptr().cast(),
+        ) != 0
+            || libc::getrusage(libc::RUSAGE_SELF, cpu.as_mut_ptr()) != 0
+        {
+            return None;
+        }
+        let cpu = cpu.assume_init();
+        let ms = |t: libc::timeval| t.tv_sec as f64 * 1000. + t.tv_usec as f64 / 1000.;
+        Some((
+            ms(cpu.ru_utime) + ms(cpu.ru_stime),
+            info.assume_init().ri_interrupt_wkups,
+        ))
+    }
+}
+
+#[cfg(feature = "measure-ui")]
+pub fn draw_samples(app: &App) -> Vec<std::time::Duration> {
+    use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace};
+    let (w, h) = (app.width as usize, app.height as usize);
+    let space = CGColorSpace::new_device_rgb().unwrap();
+    // SAFETY: Core Graphics owns the 32-bit RGB buffer with one skipped byte per pixel.
+    let cg =
+        unsafe { CGBitmapContextCreate(std::ptr::null_mut(), w, h, 8, w * 4, Some(&space), 5) }
+            .unwrap();
+    CGContext::translate_ctm(Some(&cg), 0.0, h as f64);
+    CGContext::scale_ctm(Some(&cg), 1.0, -1.0);
+    let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(&cg, true);
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&graphics));
+    let result = crate::measure::timed(|| {
+        autoreleasepool(|_| {
+            paint::draw(app, &mut AppKitSurface::new(&app.font));
+            CGContext::flush(Some(&cg));
+        })
+    });
+    NSGraphicsContext::restoreGraphicsState_class();
+    result
 }
 
 #[cfg(test)]

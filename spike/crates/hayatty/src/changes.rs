@@ -143,6 +143,8 @@ fn run_git<T>(
         .stdout(Stdio::piped())
         .spawn()
         .ok()?;
+    #[cfg(feature = "measure-ui")]
+    crate::measure::git_started();
     let result = child.stdout.take().and_then(parse);
     let status = child.wait().ok()?;
     Some((status.success(), result?))
