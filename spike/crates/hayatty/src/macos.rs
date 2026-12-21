@@ -21,7 +21,7 @@ use objc2_app_kit::{
     NSPasteboardTypeString, NSStringDrawing, NSTextInputClient, NSView, NSWindow, NSWindowDelegate,
     NSWindowStyleMask as Mask,
 };
-use objc2_core_foundation::{CFRange, CFString};
+use objc2_core_foundation::{CFRange, CFRetained, CFString, Type};
 use objc2_core_graphics::CGContext;
 use objc2_core_text::CTFont;
 use objc2_foundation::{
@@ -293,11 +293,8 @@ fn map_glyphs(font: &CTFont, chars: &mut [u16], glyphs: &mut [u16]) -> bool {
 fn draw_wide(
     face: &NSFont,
     symbols: &crate::symbol_fonts::SymbolFonts,
-    pass: &mut GlyphPass,
-    origin: NSPoint,
-    step: i32,
-    color: &NSColor,
     text: &str,
+    draw: impl FnOnce(&CTFont, &mut [u16]),
 ) -> bool {
     let mut chars = [0u16; paint::MAX_RUN];
     let mut len = 0;
@@ -330,8 +327,22 @@ fn draw_wide(
         }
         font = &fallback;
     }
-    draw_glyphs(font, pass, origin, step, color, glyphs);
+    draw(font, glyphs);
     true
+}
+
+fn extends_left(font: &CTFont, glyphs: &mut [u16]) -> bool {
+    // SAFETY: these glyphs belong to this face. A null output array requests
+    // only the union of their bounds, all measured at the same origin.
+    let bounds = unsafe {
+        font.bounding_rects_for_glyphs(
+            objc2_core_text::CTFontOrientation::Horizontal,
+            NonNull::from(&mut *glyphs).cast(),
+            std::ptr::null_mut(),
+            glyphs.len() as _,
+        )
+    };
+    bounds.origin.x < 0.
 }
 
 fn draw_glyphs(
@@ -539,6 +550,38 @@ impl Default for InkGlyphs {
     }
 }
 
+// CellRun passes three UTF-8 bytes per wide cell pair. Match the entire run:
+// even a font covering every character can be the wrong fallback for another run.
+const SHORT_WIDE: usize = 32;
+struct WideEntry {
+    index: usize,
+    text: [u8; SHORT_WIDE * 3],
+    len: usize,
+    font: CFRetained<CTFont>,
+    glyphs: [u16; SHORT_WIDE],
+    extends_left: bool,
+}
+
+impl WideEntry {
+    fn matches(&self, index: usize, text: &str) -> bool {
+        self.index == index && &self.text[..3 * self.len] == text.as_bytes()
+    }
+
+    fn new(index: usize, text: &str, font: &CTFont, glyphs: &[u16], extends_left: bool) -> Self {
+        let mut entry = Self {
+            index,
+            text: [0; 3 * SHORT_WIDE],
+            len: glyphs.len(),
+            font: font.retain(),
+            glyphs: [0; SHORT_WIDE],
+            extends_left,
+        };
+        entry.text[..text.len()].copy_from_slice(text.as_bytes());
+        entry.glyphs[..glyphs.len()].copy_from_slice(glyphs);
+        entry
+    }
+}
+
 struct AppKitSurface<'a> {
     settings: &'a crate::preferences::Fonts,
     set: Rc<FontSet>,
@@ -550,6 +593,8 @@ struct AppKitSurface<'a> {
     // 描画中にだけ保持し、出力の色数に比例して増やさない。
     last_attributes: Option<(usize, u32, Attributes)>,
     ascii: [OnceCell<Retained<NSString>>; 95],
+    wide: [Option<WideEntry>; 4],
+    next_wide: usize,
 }
 impl<'a> AppKitSurface<'a> {
     fn new(settings: &'a crate::preferences::Fonts) -> Self {
@@ -567,6 +612,8 @@ impl<'a> AppKitSurface<'a> {
             next_x: 0,
             last_attributes: None,
             ascii: std::array::from_fn(|_| OnceCell::new()),
+            wide: Default::default(),
+            next_wide: 0,
         }
     }
     fn flush_ascii(&mut self) {
@@ -598,6 +645,8 @@ impl Drop for AppKitSurface<'_> {
     }
 }
 impl Canvas for AppKitSurface<'_> {
+    const SINGLE_GLYPH_RUNS: bool = true;
+
     fn ascii_run(&mut self, x: i32, y: i32, font: Font, color: u32, bytes: &[u8]) -> bool {
         if self.settings.symbols.maps_ascii() {
             return false;
@@ -656,27 +705,64 @@ impl Canvas for AppKitSurface<'_> {
         true
     }
     fn wide_run(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str) -> bool {
-        self.flush_ascii();
-        let Some(pass) = self.pass.as_mut() else {
+        if self.pass.is_none() {
             return false;
-        };
+        }
         let index = font as usize;
-        let face = self
-            .set
+        let origin = NSPoint::new(f64::from(x), f64::from(y) + self.set.baseline);
+        let step = 2 * self.settings.cell_width();
+        // Buffered ASCII fits inside its cells. Keep it only if the resolved
+        // glyphs cannot cover those cells, even on a cache hit.
+        if self
+            .row
+            .is_some_and(|row| row != (index, y) || x < self.next_x)
+        {
+            self.flush_ascii();
+        }
+        let cacheable = text.len() <= 3 * SHORT_WIDE;
+        if cacheable
+            && let Some(slot) = self
+                .wide
+                .iter()
+                .position(|entry| entry.as_ref().is_some_and(|e| e.matches(index, text)))
+        {
+            if self.wide[slot].as_ref().unwrap().extends_left {
+                self.flush_ascii();
+            }
+            let hit = self.wide[slot].as_mut().unwrap();
+            draw_glyphs(
+                &hit.font,
+                self.pass.as_mut().unwrap(),
+                origin,
+                step,
+                self.colors.get(color),
+                &mut hit.glyphs[..hit.len],
+            );
+            return true;
+        }
+        let set = Rc::clone(&self.set);
+        let face = set
             .japanese
             .as_ref()
-            .map_or(&self.set.fonts[index], |jp| {
-                &jp[index - Font::Mono as usize]
-            });
-        draw_wide(
-            face,
-            &self.settings.symbols,
-            pass,
-            NSPoint::new(f64::from(x), f64::from(y) + self.set.baseline),
-            2 * self.settings.cell_width(),
-            self.colors.get(color),
-            text,
-        )
+            .map_or(&set.fonts[index], |jp| &jp[index - Font::Mono as usize]);
+        draw_wide(face, &self.settings.symbols, text, |font, glyphs| {
+            let left = (cacheable || self.row.is_some()) && extends_left(font, glyphs);
+            if left {
+                self.flush_ascii();
+            }
+            if cacheable && text.len() == 3 * glyphs.len() {
+                self.wide[self.next_wide] = Some(WideEntry::new(index, text, font, glyphs, left));
+                self.next_wide = (self.next_wide + 1) % self.wide.len();
+            }
+            draw_glyphs(
+                font,
+                self.pass.as_mut().unwrap(),
+                origin,
+                step,
+                self.colors.get(color),
+                glyphs,
+            );
+        })
     }
     fn ui_icon(&mut self, x: i32, y: i32, kind: UiIcon, light: bool) {
         self.flush_ascii();
@@ -1867,15 +1953,16 @@ mod tests {
             let symbols = crate::symbol_fonts::SymbolFonts::from_config(&config.parse().unwrap());
             let mut pass = GlyphPass::current().unwrap();
             let mut draw = |s: &str| {
-                draw_wide(
-                    &face,
-                    &symbols,
-                    &mut pass,
-                    NSPoint::new(0., 21.),
-                    20,
-                    &rgb(0xffffff),
-                    s,
-                )
+                draw_wide(&face, &symbols, s, |font, glyphs| {
+                    draw_glyphs(
+                        font,
+                        &mut pass,
+                        NSPoint::new(0., 21.),
+                        20,
+                        &rgb(0xffffff),
+                        glyphs,
+                    );
+                })
             };
             assert!(!draw("日本")); // Explicit mapping on the second glyph.
             assert!(!draw("A日")); // Partial coverage must not replace the first glyph.
@@ -1961,6 +2048,25 @@ mod tests {
                 run(&mut surface, 0, 24, Font::Mono, red, b"12");
                 surface.text(2 + cw, 24, Font::Mono, green, "界");
                 run(&mut surface, 4, 24, Font::Mono, red, b"34");
+                assert!(surface.wide_run(2 + 6 * cw, 24, Font::Mono, green, "東京"));
+                run(&mut surface, 10, 24, Font::Mono, red, b"5");
+                if !immediate {
+                    assert_eq!(surface.inks[0].len, 3);
+                }
+                // Compare a hit at a different position and ink to an uncached draw.
+                if immediate {
+                    surface.wide = Default::default();
+                }
+                assert!(surface.wide_run(2 + 4 * cw, 24, Font::Mono, red, "東京"));
+                assert!(surface.row.is_none());
+                if !immediate {
+                    assert_eq!(surface.next_wide, 1);
+                }
+                assert!(surface.wide_run(2 + 12 * cw, 24, Font::Bold, green, "東京"));
+                assert!(surface.wide_run(2 + 16 * cw, 24, Font::Mono, green, "日本"));
+                if !immediate {
+                    assert_eq!(surface.next_wide, 3);
+                }
                 drop(surface);
                 CGContext::flush(Some(&cg));
                 let data = CGBitmapContextGetData(Some(&cg));
@@ -2004,6 +2110,8 @@ mod tests {
                 ("Menlo-Bold", "Fg=>iMW", 15),
                 // Core Text may choose different fallback faces for Han and kana.
                 ("Menlo", "東京", 22),
+                ("Menlo", "件", 22),
+                ("Menlo", "]", 15),
                 ("Menlo-Bold", "東京", 22),
                 ("HiraginoSans-W3", "日本語あア", 22),
             ] {
@@ -2031,15 +2139,9 @@ mod tests {
                     }
                 } else {
                     assert!(
-                        draw_wide(
-                            &face,
-                            &symbols,
-                            &mut pass,
-                            origin,
-                            step,
-                            &rgb(0xffffff),
-                            text
-                        ),
+                        draw_wide(&face, &symbols, text, |font, glyphs| {
+                            draw_glyphs(font, &mut pass, origin, step, &rgb(0xffffff), glyphs);
+                        }),
                         "{name} {text}"
                     );
                 }
