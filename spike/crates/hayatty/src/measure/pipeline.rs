@@ -261,6 +261,8 @@ struct Stats {
     bytes: u64,
     drains: u64,
     empty: u64,
+    empty_history: u64,
+    empty_end: u64,
     last: u64,
     feed: Duration,
     terminal: Option<Value>,
@@ -274,6 +276,8 @@ impl Stats {
             bytes: 0,
             drains: 0,
             empty: 0,
+            empty_history: 0,
+            empty_end: 0,
             last: 0,
             feed: Duration::ZERO,
             terminal: None,
@@ -291,10 +295,17 @@ pub fn fed(start: Instant) {
     let elapsed = start.elapsed();
     STATS.lock().unwrap().feed += elapsed;
 }
-pub fn drained() {
+pub fn drained(received: bool, history_changed: bool) {
     let mut s = STATS.lock().unwrap();
     s.drains += 1;
-    s.empty += u64::from(s.bytes == s.last);
+    if s.bytes == s.last {
+        s.empty += 1;
+        if received && s.end.is_some() {
+            s.empty_end += 1;
+        } else if history_changed {
+            s.empty_history += 1;
+        }
+    }
     s.last = s.bytes;
 }
 fn terminal(term: &Terminal) -> Value {
@@ -339,6 +350,7 @@ fn snapshot(seconds: f64) -> Option<Value> {
         "kevent_ms":WAIT.load(Relaxed) as f64/1e6,"queue_stalls":STALLS.load(Relaxed),
         "queue_wait_ms":BLOCKED.load(Relaxed) as f64/1e6,"peak_queued_and_sending_bytes":PEAK.load(Relaxed),
         "notifications":counts.notifications,"drains":s.drains,"empty_drains":s.empty,
+        "empty_history":s.empty_history,"empty_end":s.empty_end,
         "bytes_per_drain":s.bytes as f64/s.drains.max(1) as f64,
         "feed_ms":s.feed.as_secs_f64()*1000.,"terminal":s.terminal,
         "reader_cpu_ms":READER_CPU.load(Relaxed) as f64/1e6,

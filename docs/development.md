@@ -185,6 +185,8 @@ Set `HAYATTY_PTY_INPUT=ascii` and `HAYATTY_PTY_STAGE=window` to select one input
 
 The core stage feeds memory in 64 KiB chunks with history. The PTY stages include writer startup and exit. They discard data, hand it off, parse without history, retain history, run the UI with output repaints suppressed, or wait for the last paint. Rates use source bytes. `read_bytes` counts the actual stream. Read buckets have inclusive upper bounds. Peak queued bytes include the pending send. `feed_ms` includes synchronous compression (`terminal.inline_ms`). Row conversion timing samples roughly one in 128 rows. Reader and consumer CPU times can overlap.
 
+`empty_drains` counts UI queue checks that consumed no new bytes. Of these, `empty_end` counts checks that handled exit and `empty_history` counts the remaining checks that updated history. Timer callbacks that skip the queue are excluded.
+
 ### Compare startup, input, redraws and idle load
 
 On a quiet Windows x64 or Apple silicon desktop, run this command from the repository root. Setup, tests and CI never start measurements.
