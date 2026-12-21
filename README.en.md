@@ -169,6 +169,22 @@ When an app such as Vim captures the mouse, hold `Shift` and drag to copy text. 
 
 When PowerShell or zsh suggests `git status --short` after you type `git st`, press `Tab` to fill in the whole command. Press `→` once for `git status` and again to add `--short`. Press `Enter` to run it.
 
+### View build logs directly
+
+Use `--log` on Windows or macOS for commands that need no input. Hayatty runs the executable with the supplied arguments in the current directory. The separate log window is excluded from workspace saving and restoration.
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Hayatty\hayatty.exe" --log cargo build --color always
+```
+
+```sh
+/Applications/Hayatty.app/Contents/MacOS/hayatty --log cargo build --color always
+```
+
+Standard input returns EOF. Hayatty reads standard output and standard error from one pipe and displays UTF-8 in arrival order. Buffering in the command can affect that order. ANSI colors work, though some programs omit colors or progress updates when writing to a pipe.
+
+Press `Ctrl+C` or close the tab to cancel. The tab keeps the final output and shows the command’s exit code, such as `Exit 0`. Use a regular tab for interactive programs or commands that require console APIs. Windows `--batch` continues to use ConPTY.
+
 ### Keyboard shortcuts
 
 | Action | Windows | macOS |

@@ -1,5 +1,5 @@
 //! 端末に渡すキーだけをここで符号化する。IME の確定文字列は直接 App::write に渡す。
-use super::{App, KeyModifiers};
+use super::{App, KeyModifiers, Shell};
 use std::io::Write;
 
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +68,15 @@ impl App {
 
     pub fn send_key(&mut self, key: TerminalKey, mods: KeyModifiers) -> bool {
         use TerminalKey::*;
+        if matches!(key, Character('c' | 'C'))
+            && mods.ctrl
+            && !mods.alt
+            && !mods.shift
+            && self.tab().shell.as_ref().is_some_and(Shell::is_log)
+        {
+            // A log can contain escape sequences enabling extended key encodings.
+            return self.write(b"\x03");
+        }
         let term = &self.tab().term;
         let modes = *term.modes();
         let kitty = term.disambiguate_keys();

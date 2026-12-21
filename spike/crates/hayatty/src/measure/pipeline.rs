@@ -60,6 +60,7 @@ fn suite(root: &Path, report: &Path) -> io::Result<()> {
     let mb = parameter("HAYATTY_PTY_MB", 150, 150)?;
     let only_input = env::var("HAYATTY_PTY_INPUT").ok();
     let only_stage = env::var("HAYATTY_PTY_STAGE").ok();
+    let direct = env::var("HAYATTY_PTY_LOG").as_deref() == Ok("1");
     if only_input.as_deref().is_some_and(|s| !INPUTS.contains(&s))
         || only_stage.as_deref().is_some_and(|s| !STAGES.contains(&s))
     {
@@ -95,7 +96,9 @@ fn suite(root: &Path, report: &Path) -> io::Result<()> {
                 if only_stage.as_deref().is_some_and(|s| s != stage) {
                     continue;
                 }
-                let modes: &[&str] = if cfg!(target_os = "macos") && stage != "core" {
+                let modes: &[&str] = if direct && stage != "core" {
+                    &["log"]
+                } else if cfg!(target_os = "macos") && stage != "core" {
                     &["single", "drain", "batch", "retry", "native"]
                 } else {
                     &["native"]
@@ -150,13 +153,16 @@ fn suite(root: &Path, report: &Path) -> io::Result<()> {
                         let report = fs::read_to_string(dir.join("writer.txt"))?;
                         if !report.lines().any(|l| l == format!("source.bytes={size}"))
                             || !report.lines().any(|l| l == "error=")
+                            || (mode == "log" && !report.lines().any(|l| l == "stdout.console=0"))
                         {
-                            return Err(io::Error::other("incomplete console write"));
+                            return Err(io::Error::other("incomplete or unexpected writer output"));
                         }
                     }
-                    #[cfg(target_os = "macos")]
-                    if stage != "core" && metrics["read_bytes"] != size {
-                        return Err(io::Error::other("incomplete PTY read"));
+                    if (mode == "log" || cfg!(target_os = "macos"))
+                        && stage != "core"
+                        && metrics["read_bytes"] != size
+                    {
+                        return Err(io::Error::other("incomplete read"));
                     }
                     let seconds = metrics["seconds"].as_f64().unwrap();
                     rows.push(
@@ -386,6 +392,9 @@ fn headless(launch: Launch) -> Option<Value> {
         },
     );
     let wake: crate::shell::Wake = Arc::new(|| {});
+    if launch.is_log() {
+        term.feed(b"\x1b[20h");
+    }
     if matches!(stage, "core" | "history") {
         crate::compression::enable(&mut term, &wake);
     }
@@ -450,10 +459,22 @@ pub fn trial(stage: &str) -> ExitCode {
         })
         .ok()
         .unwrap();
-    #[cfg(windows)]
-    let launch = Launch::batch(dir.join("run.cmd"));
-    #[cfg(target_os = "macos")]
-    let launch = Launch::directory(dir);
+    let launch = if env::var("HAYATTY_READ_MODE").as_deref() == Ok("log") {
+        #[cfg(windows)]
+        let (exe, args) = ("cmd.exe", vec!["/d".into(), "/c".into(), "run.cmd".into()]);
+        #[cfg(target_os = "macos")]
+        let (exe, args) = ("/bin/cat", vec!["input.log".into()]);
+        Launch::log(exe.into(), args)
+    } else {
+        #[cfg(windows)]
+        {
+            Launch::batch(dir.join("run.cmd"))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Launch::directory(dir)
+        }
+    };
     let Ok(launch) = launch else {
         return ExitCode::FAILURE;
     };

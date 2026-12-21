@@ -23,7 +23,7 @@ struct Queue {
 }
 
 const SLOT: usize = 1 << 16;
-const LIMIT: usize = 32 * 1024;
+pub(super) const LIMIT: usize = 32 * 1024;
 const BATCH: usize = 16 * 1024;
 const REFILL_RETRIES: usize = 32;
 

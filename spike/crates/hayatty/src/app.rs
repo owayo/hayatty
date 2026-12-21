@@ -730,10 +730,7 @@ pub struct App {
 impl App {
     pub fn new(width: i32, height: i32, wake: Wake, launch: Launch) -> Self {
         let mut app = Self::empty(width, height, wake);
-        #[cfg(windows)]
-        {
-            app.transient = launch.is_batch();
-        }
+        app.transient = launch.transient();
         if !cfg!(test) && crate::session::restore(&mut app, !launch.explicit) {
             if launch.explicit {
                 app.reopen(launch);
@@ -935,6 +932,7 @@ impl App {
         let folder = folder_name(&launch.dir);
         let title = launch.name.clone();
         let dir = launch.dir.clone();
+        let log = launch.is_log();
         let shell =
             (!deferred).then(|| Shell::open(launch, cols as u16, rows as u16, self.wake.clone()));
         let ws = &mut self.spaces[self.current];
@@ -946,6 +944,10 @@ impl App {
             rows,
             HistoryConfig::with_budget(self.scrollback.per_terminal),
         );
+        if log {
+            // A pipe has no terminal driver to translate bare LF to CRLF.
+            term.feed(b"\x1b[20h");
+        }
         if !deferred {
             crate::compression::enable(&mut term, &self.wake);
         }
@@ -1409,6 +1411,12 @@ impl App {
             }
             return true;
         }
+        if let Some(log) = tab.shell.as_ref().filter(|shell| shell.is_log()) {
+            if data.as_ref() == b"\x03" {
+                log.cancel_log();
+            }
+            return false;
+        }
         self.write_terminal(PtyBytes::copy(data.as_ref()))
     }
     fn write_terminal(&mut self, bytes: PtyBytes) -> bool {
@@ -1449,6 +1457,9 @@ impl App {
         let tab = self.tab_mut();
         if let Some(filter) = &mut tab.filter {
             filter.extend_query(text, tab.term.cols());
+            return PasteResult::Done;
+        }
+        if tab.shell.as_ref().is_some_and(Shell::is_log) {
             return PasteResult::Done;
         }
         let bracketed = tab.can_bracket_paste(text.contains(['\r', '\n']));

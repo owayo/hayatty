@@ -169,6 +169,22 @@ Vim などがマウス操作を受け取っている間も、`Shift` を押し�
 
 PowerShell や zsh で `git st` と入力し、`git status --short` が候補に出たら、`Tab` で残りをすべて入力できます。`→` なら1回目で `git status` まで、2回目で `--short` まで入ります。実行するには `Enter` を押します。
 
+### ビルドログを直接表示する
+
+入力を必要としないコマンドには、Windows と macOS で `--log` を使えます。実行ファイルと引数を指定すると、現在のフォルダで起動します。ログ専用のウィンドウはワークスペースの保存・復元の対象外です。
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Hayatty\hayatty.exe" --log cargo build --color always
+```
+
+```sh
+/Applications/Hayatty.app/Contents/MacOS/hayatty --log cargo build --color always
+```
+
+標準入力は閉じた状態です。標準出力と標準エラーは同じパイプで受け取り、届いた順に UTF-8 で表示します。コマンド側のバッファリングで順序が変わることがあります。ANSI 色は使えますが、出力先が端末でないと色や進捗表示を省くコマンドもあります。
+
+`Ctrl+C` またはタブを閉じる操作で中止します。終了後は最後の出力と `Exit 0` などの終了コードをタブに残します。対話操作やコンソール API が必要な場合は通常のタブを使ってください。Windows の `--batch` は引き続き ConPTY で動作します。
+
 ### ショートカットキー
 
 | 操作 | Windows | macOS |

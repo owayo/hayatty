@@ -126,6 +126,15 @@ fn main() -> ExitCode {
         [flag] if flag == "--measure-ui-trial" => return measure::trial(),
         [] => return platform::run(shell::Launch::shell()),
         [flag] if flag == "--mcp" => return mcp::run(),
+        [flag, program, args @ ..] if flag == "--log" => {
+            match shell::Launch::log(program.into(), args.to_vec()) {
+                Ok(launch) => return platform::run(launch),
+                Err(err) => {
+                    platform::error(&err.to_string());
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         #[cfg(windows)]
         [flag, pid] if flag == "--check-vt-input" => {
             return shell::paste_mode::check(pid);
@@ -178,6 +187,9 @@ fn main() -> ExitCode {
             #[cfg(windows)]
             println!("hayatty --batch <file.bat | file.cmd>");
             println!("hayatty --directory <folder>");
+            println!(
+                "hayatty --log <program> [args...]  非対話コマンドの標準出力と標準エラーを UTF-8 で表示します。Ctrl+C で中止します。"
+            );
             println!("hayatty --mcp  タブを共有する MCP 中継を標準入出力で起動します。");
             return ExitCode::SUCCESS;
         }
