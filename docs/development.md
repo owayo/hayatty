@@ -66,6 +66,8 @@ The first build fetches the [emoji dictionaries](../spike/crates/hayatty/build/e
 | `make icons` | Export the README, Windows and macOS icons |
 | `make run` | Run the debug binary (arguments via ARGS="...") |
 | `make measure-ui` | Measure startup, input, drawing and idle load in release mode and save JSON |
+| `make compare-ghostty` | Compare Hayatty and Ghostty log throughput on macOS |
+| `make compare-ghostty-resources` | Compare Hayatty and Ghostty memory and CPU usage on macOS |
 | `make installer` | Build the desktop installer and portable archive in dist |
 | `make install` | Install the release app to INSTALL_DIR and run its checks |
 | `make dev` | Install the debug app to INSTALL_DIR and run its checks |
@@ -85,6 +87,42 @@ The first build fetches the [emoji dictionaries](../spike/crates/hayatty/build/e
 Run [Release](../.github/workflows/release.yml) manually with `dry_run` checked to test both installers and download the artifacts. Clearing it on main publishes the files and SHA256SUMS. The Windows installer and Mac package have no publisher signature. The Mac app is ad hoc signed and has no notarization.
 
 ## Verification
+
+### Compare throughput with Ghostty
+
+Use a Mac with Apple silicon, Ghostty at `/Applications/Ghostty.app` and about 650 MB of temporary space. After the initial `make setup`, wait for the desktop to become idle and run this command from the repository root.
+
+```bash
+make compare-ghostty
+```
+
+The [benchmark script](../scripts/compare-ghostty.py) creates a release build of Hayatty in a temporary folder. It leaves your installed apps and settings in place. Keep the test windows in front as they open in order, Hayatty → Ghostty → Ghostty → Hayatty.
+
+- The [input generator](../spike/crates/hayatty-bench/examples/throughput-inputs.rs) creates four synthetic logs. Each app instance warms up with the first 100,000 lines of each log and runs three passes, rotating the input order.
+- Timing starts just before launching `/bin/cat` and ends when the terminal replies to a cursor position query (`CSI 6 n`) with row 40, column 1 after the output. One MB is 1,000,000 bytes.
+- Each run is paired with the corresponding run in the other app. If either app was in the background at the start or end, both runs are excluded. The ratio divides the Hayatty median by the Ghostty median.
+
+The default output path for all runs is `spike/target/throughput-*.json`. To recalculate the README table from the saved measurements, run the following command.
+
+```bash
+/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/throughput-2026-12-21.json
+```
+
+### Compare memory and CPU use with Ghostty
+
+Use the same setup as the throughput test and run `make compare-ghostty-resources` separately. Each app starts four times in a fresh process. The launch order alternates between pairs. Each run uses one window and one tab with the cursor hidden.
+
+1. Clear the screen and wait one second. Measure CPU usage and interrupt wakeups per second over about five idle seconds. Record memory at the end of that interval.
+2. Output the first 100,000 lines of the ASCII log and record memory about two seconds later.
+3. Stream all four logs three times in a single `cat` invocation, rotating their order for a total of about 1.8 GB. Measure CPU usage and CPU time from just before launch until just after the cursor position reply. Record memory again about two seconds later.
+
+The [sampling helper](../scripts/terminal-usage.c) reads the terminal process counters with macOS `proc_pid_rusage`. Each memory sample is the physical footprint (`ri_phys_footprint`) at that point. CPU time adds user and system time. CPU usage divides that sum by elapsed time. These measurements exclude `cat`, the benchmark processes and WindowServer.
+
+If either app is in the background at the start or end of any interval or during a memory sample, the whole pair is excluded from all metrics. All runs are saved to `spike/target/resources-*.json` by default. To recalculate the README table, run the following command.
+
+```bash
+/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/resources-2026-12-21.json
+```
 
 ### Check the installed core
 

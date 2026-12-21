@@ -66,6 +66,8 @@ Windows でソースから導入するときや、導入テスト、配布物の
 | `make icons` | README、Windows、macOS 用のアイコンを書き出す |
 | `make run` | デバッグ版を直接実行する（引数は `ARGS="..."` で指定） |
 | `make measure-ui` | リリース版で起動・入力・描画・待機中の負荷を測り、JSON に保存する |
+| `make compare-ghostty` | macOS で Hayatty と Ghostty のログ処理速度を比較する |
+| `make compare-ghostty-resources` | macOS で Hayatty と Ghostty のメモリ使用量と CPU 負荷を比較する |
 | `make installer` | `dist` にインストーラーとポータブル版を作成する |
 | `make install` | リリース版のアプリを `INSTALL_DIR` に入れて検証する |
 | `make dev` | デバッグ版のアプリを `INSTALL_DIR` に入れて検証する |
@@ -85,6 +87,42 @@ Windows でソースから導入するときや、導入テスト、配布物の
 GitHub Actions の [Release](../.github/workflows/release.yml) を `dry_run` にチェックしたまま手動実行すると、両 OS のインストーラーを検証し、成果物をダウンロードできます。main でチェックを外すと、配布ファイルと SHA256SUMS を公開します。Windows のセットアップと Mac の PKG は未署名です。Mac のアプリにはアドホック署名を付けます。公証は行いません。
 
 ## 動作確認
+
+### Ghostty との速度比較
+
+Apple silicon の Mac で `/Applications/Ghostty.app` と約 650 MB の一時領域を用意します。初回の `make setup` が終わり、ほかの処理が落ち着いてから、リポジトリ直下で次のコマンドを実行してください。
+
+```bash
+make compare-ghostty
+```
+
+[検証スクリプト](../scripts/compare-ghostty.py)は、リリースビルドの Hayatty を一時フォルダに作ります。普段のアプリや設定は変更しません。Hayatty → Ghostty → Ghostty → Hayatty の順に専用ウィンドウが開くので、測定中はそのまま最前面に置いてください。
+
+- [入力生成器](../spike/crates/hayatty-bench/examples/throughput-inputs.rs)で 4 種類のログを作り、各アプリの起動後に種類ごとに先頭 10 万行を流してから、順番を変えながら各 3 回測ります。
+- `/bin/cat` の起動直前から、出力後のカーソル位置の問い合わせ（`CSI 6 n`）に端末が 40 行 1 列と返すまでを測ります。1 MB は 100 万バイトです。
+- 同じ順番の試行を対にします。どちらかが開始時か終了時に背面にあれば、両方を除きます。速度比は Hayatty の中央値を Ghostty の中央値で割った値です。
+
+全試行のデータは既定で `spike/target/throughput-*.json` に残ります。README の表は次のコマンドで再集計できます。
+
+```bash
+/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/throughput-2026-12-21.json
+```
+
+### メモリ使用量と CPU 負荷の比較
+
+速度比較と同じ環境で `make compare-ghostty-resources` を単独で実行します。各アプリを 4 回ずつ新しいプロセスで起動し、組ごとにどちらを先に起動するかを入れ替えます。1 ウィンドウ、1 タブでカーソルを隠し、各組で以下の順に測ります。
+
+1. 画面を消して 1 秒待ち、約 5 秒間の CPU 使用率と 1 秒あたりの割り込み起床回数、待機終了時のメモリ使用量を記録します。
+2. ASCII ログの先頭 10 万行を流し、約 2 秒後にメモリ使用量を記録します。
+3. 4 種類のログを順番を変えながら 3 周、計約 1.8 GB を 1 回の `cat` で続けて流します。開始前からカーソル位置の応答直後までの CPU 使用率と CPU 時間を測り、約 2 秒後にメモリ使用量を記録します。
+
+[計測用のプログラム](../scripts/terminal-usage.c)が macOS の `proc_pid_rusage` で端末プロセスのカウンターを読みます。メモリは各時点の物理フットプリント（`ri_phys_footprint`）です。CPU 時間はユーザー時間とシステム時間の合計で、これを経過時間で割った値が CPU 使用率です。`cat`、計測用プロセス、WindowServer は含めません。
+
+どちらかのアプリが区間の開始時や終了時、メモリの測定時のいずれかに背面にあれば、その組を全指標から除きます。全試行は既定で `spike/target/resources-*.json` に保存されます。README の表は次のコマンドで再集計できます。
+
+```bash
+/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/resources-2026-12-21.json
+```
 
 ### インストールしたコアを確かめる
 

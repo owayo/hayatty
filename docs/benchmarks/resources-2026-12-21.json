@@ -1,0 +1,58 @@
+{
+  "mode": "resources",
+  "ghostty": "Ghostty 1.4.0",
+  "macos": "27.3",
+  "cpu": "Apple M2",
+  "memory_bytes": 25769803776,
+  "commit": "42b279ab08691ca81d3fb390e829510478941d8f",
+  "blocks": [
+    {
+      "Hayatty": {
+        "idle": { "foreground": [true, true], "bytes": 0, "wall_ns": 5005968917, "cpu_ns": 1903000, "wakeups": 8, "footprint_bytes": 51872728 },
+        "ascii_100k": { "bytes": 6225748, "seconds": 0.16993633299999988, "foreground": [true, true], "settled_bytes": 56083416, "settled_foreground": true },
+        "load": { "foreground": [true, true], "bytes": 1800004500, "wall_ns": 15766377625, "cpu_ns": 18201057000, "wakeups": 424, "footprint_bytes": 164299784, "settled_bytes": 108545032, "settled_foreground": true }
+      },
+      "Ghostty": {
+        "idle": { "foreground": [true, true], "bytes": 0, "wall_ns": 5012039500, "cpu_ns": 20774084, "wakeups": 76, "footprint_bytes": 79660088 },
+        "ascii_100k": { "bytes": 6225748, "seconds": 0.1628447089999998, "foreground": [true, true], "settled_bytes": 84263992, "settled_foreground": true },
+        "load": { "foreground": [true, true], "bytes": 1800004500, "wall_ns": 5919985042, "cpu_ns": 14904051000, "wakeups": 769, "footprint_bytes": 104056248, "settled_bytes": 89048504, "settled_foreground": true }
+      }
+    },
+    {
+      "Ghostty": {
+        "idle": { "foreground": [true, true], "bytes": 0, "wall_ns": 5019721125, "cpu_ns": 19884958, "wakeups": 107, "footprint_bytes": 79529016 },
+        "ascii_100k": { "bytes": 6225748, "seconds": 0.16894674999999992, "foreground": [true, true], "settled_bytes": 84231224, "settled_foreground": true },
+        "load": { "foreground": [true, true], "bytes": 1800004500, "wall_ns": 6064776375, "cpu_ns": 15384564083, "wakeups": 868, "footprint_bytes": 103302224, "settled_bytes": 87311440, "settled_foreground": true }
+      },
+      "Hayatty": {
+        "idle": { "foreground": [true, true], "bytes": 0, "wall_ns": 5016711167, "cpu_ns": 2084250, "wakeups": 8, "footprint_bytes": 52118464 },
+        "ascii_100k": { "bytes": 6225748, "seconds": 0.050107083999999524, "foreground": [true, true], "settled_bytes": 56296384, "settled_foreground": true },
+        "load": { "foreground": [true, true], "bytes": 1800004500, "wall_ns": 11828430375, "cpu_ns": 17928077208, "wakeups": 160, "footprint_bytes": 164561928, "settled_bytes": 108741640, "settled_foreground": true }
+      }
+    },
+    {
+      "Hayatty": {
+        "idle": { "foreground": [true, true], "bytes": 0, "wall_ns": 5021694709, "cpu_ns": 2232708, "wakeups": 8, "footprint_bytes": 52036544 },
+        "ascii_100k": { "bytes": 6225748, "seconds": 0.176080958, "foreground": [true, true], "settled_bytes": 56148952, "settled_foreground": true },
+        "load": { "foreground": [true, true], "bytes": 1800004500, "wall_ns": 11645206291, "cpu_ns": 17652658542, "wakeups": 149, "footprint_bytes": 164266992, "settled_bytes": 108413936, "settled_foreground": true }
+      },
+      "Ghostty": {
+        "idle": { "foreground": [true, true], "bytes": 0, "wall_ns": 5023332459, "cpu_ns": 17590833, "wakeups": 79, "footprint_bytes": 79971384 },
+        "ascii_100k": { "bytes": 6225748, "seconds": 0.026932500000000026, "foreground": [true, true], "settled_bytes": 84034616, "settled_foreground": true },
+        "load": { "foreground": [true, true], "bytes": 1800004500, "wall_ns": 19446275416, "cpu_ns": 19837370292, "wakeups": 3713, "footprint_bytes": 103105592, "settled_bytes": 87278648, "settled_foreground": true }
+      }
+    },
+    {
+      "Ghostty": {
+        "idle": { "foreground": [true, true], "bytes": 0, "wall_ns": 5023150917, "cpu_ns": 19150500, "wakeups": 77, "footprint_bytes": 77087824 },
+        "ascii_100k": { "bytes": 6225748, "seconds": 0.025969500000000423, "foreground": [true, true], "settled_bytes": 81577040, "settled_foreground": true },
+        "load": { "foreground": [true, true], "bytes": 1800004500, "wall_ns": 6404257459, "cpu_ns": 16365464792, "wakeups": 850, "footprint_bytes": 100926568, "settled_bytes": 85034088, "settled_foreground": true }
+      },
+      "Hayatty": {
+        "idle": { "foreground": [true, true], "bytes": 0, "wall_ns": 5014717375, "cpu_ns": 2637750, "wakeups": 7, "footprint_bytes": 49775528 },
+        "ascii_100k": { "bytes": 6225748, "seconds": 0.05170800000000053, "foreground": [true, true], "settled_bytes": 53838760, "settled_foreground": true },
+        "load": { "foreground": [true, true], "bytes": 1800004500, "wall_ns": 12942532292, "cpu_ns": 17847429625, "wakeups": 257, "footprint_bytes": 161973232, "settled_bytes": 106185712, "settled_foreground": true }
+      }
+    }
+  ]
+}

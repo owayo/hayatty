@@ -38,6 +38,44 @@ Hayatty combines **hayate** (疾風, a swift wind) with **tty**, a term for a te
 | Git status | The active tab’s repository and branch appear at the bottom and the number of added and deleted lines at the top. If Git fetches from `github.com` or `gitlab.com`, the host appears beside the repository name. |
 | [MCP sharing](docs/usage.md#share-a-tab-over-mcp) | Share a tab’s current screen or a fixed selection with an AI client. Copy the Codex or Claude Code configuration from **Settings → MCP**. Right-click a tab and choose **MCP接続…** to grant read access and optionally allow command input or `Enter` for that connection. |
 
+## Performance compared with Ghostty on macOS
+
+On December 21, 2026, we compared a release build of Hayatty 26.12.103 with Ghostty 1.4.0 on an Apple M2 (24 GiB, macOS 27.3, AC power). Both used one window and one tab, 120 columns × 40 rows, Menlo 13 pt and a 16 MiB scrollback limit. The tables show medians with the minimum and maximum in parentheses.
+
+### Log throughput
+
+We timed six runs per synthetic log (about 150 MB) from the start of `cat` until the terminal reported the final cursor position. This test does not measure when the last frame appears or how quickly keystrokes reach the screen.
+
+| Log | Hayatty (MB/s) | Ghostty (MB/s) | Hayatty / Ghostty |
+|---|---:|---:|---:|
+| ASCII | 144.6 (140.5–162.6) | 338.0 (222.9–365.4) | 43% |
+| Japanese | 155.9 (144.6–183.9) | 350.0 (210.1–355.0) | 45% |
+| ANSI colors (SGR) | 159.6 (131.9–164.5) | 232.5 (181.4–244.1) | 69% |
+| Progress bars (`█` and `░`) | 157.6 (151.3–167.8) | 260.0 (216.6–282.5) | 61% |
+
+[Run `make compare-ghostty`](docs/development.md#compare-throughput-with-ghostty) · [Individual measurements (`7c9b000`)](docs/benchmarks/throughput-2026-12-21.json)
+
+### Memory and CPU usage
+
+We measured each terminal process alone across four runs with the cursor hidden. Each idle interval lasted about five seconds. The continuous stream consisted of three passes through all four logs, about 1.8 GB in total.
+
+Memory is the physical footprint at the end of the idle interval and about two seconds after each output stage. CPU usage counts one fully occupied core as 100%.
+
+| Metric | Hayatty | Ghostty |
+|---|---:|---:|
+| Idle memory (MiB) | 49.5 (47.5–49.7) | 75.9 (73.5–76.3) |
+| Memory after 100,000 ASCII lines (MiB) | 53.5 (51.3–53.7) | 80.2 (77.8–80.4) |
+| Memory after streaming (MiB) | 103.5 (101.3–103.7) | 83.3 (81.1–84.9) |
+| Idle CPU usage (%) | 0.04 (0.04–0.05) | 0.39 (0.35–0.41) |
+| Idle interrupt wakeups per second | 1.6 (1.4–1.6) | 15.5 (15.2–21.3) |
+| CPU usage while streaming (%) | 144.7 (115.4–151.6) | 252.7 (102.0–255.5) |
+| Total CPU time for the stream (s) | 17.89 (17.65–18.20) | 15.88 (14.90–19.84) |
+| Elapsed time for the stream (s) | 12.39 (11.65–15.77) | 6.23 (5.92–19.45) |
+
+Hayatty used about 35% less memory at idle and about 24% more after streaming. Its CPU usage was lower while streaming, but processing the same data took longer and consumed more total CPU time.
+
+[Run `make compare-ghostty-resources`](docs/development.md#compare-memory-and-cpu-use-with-ghostty) · [Individual measurements (`42b279a`)](docs/benchmarks/resources-2026-12-21.json) · [Benchmark script](scripts/compare-ghostty.py)
+
 ## Requirements
 
 - Windows 11 (x64)

@@ -50,6 +50,21 @@ run: ## Run the debug binary (arguments via ARGS="...")
 measure-ui: ## Measure a synthetic desktop session and write a timestamped JSON report
 	$(RUN) cargo run $(CLI_FLAGS) --release --features measure-ui -- --measure-ui "$(CLI_TARGET)"
 
+ifneq ($(OS),Windows_NT)
+ifeq ($(shell uname -s),Darwin)
+.PHONY: compare-ghostty compare-ghostty-resources build-comparison
+build-comparison:
+	$(RUN) cargo build $(CLI_FLAGS) --release --target-dir "$(CLI_TARGET)"
+	$(RUN) cargo build $(CARGO_FLAGS) --manifest-path $(MANIFEST) -p hayatty-bench --release --example throughput-inputs --target-dir "$(CLI_TARGET)"
+
+compare-ghostty: build-comparison ## Compare terminal throughput with Ghostty on an idle Mac
+	/usr/bin/python3 -I scripts/compare-ghostty.py "$(CLI_TARGET)"
+
+compare-ghostty-resources: build-comparison ## Compare memory and CPU use with Ghostty on an idle Mac
+	/usr/bin/python3 -I scripts/compare-ghostty.py "$(CLI_TARGET)" --resources
+endif
+endif
+
 installer: ## Build the desktop installers and portable archive in dist
 	$(RUN) cargo build $(CLI_FLAGS) --release --target-dir "$(CLI_TARGET)"
 ifeq ($(OS),Windows_NT)
