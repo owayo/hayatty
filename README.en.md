@@ -40,65 +40,91 @@ Hayatty combines **hayate** (疾風, a swift wind) with **tty**, a term for a te
 
 ## Performance compared with Ghostty on macOS
 
-On December 21, 2026, we compared a release build of Hayatty 26.12.103 with Ghostty 1.4.0 on an Apple M2 (24 GiB, macOS 27.3, AC power). Both used one window and one tab, 120 columns × 40 rows, Menlo 13 pt and a 16 MiB scrollback limit. The tables show medians with the minimum and maximum in parentheses.
+On December 21, 2026, we compared a release build of Hayatty 26.12.103 with Ghostty 1.4.0 on an Apple M2 (24 GiB, macOS 27.3, AC power). Both used one window and one tab, 120 columns × 40 rows, Menlo 13 pt and a 16 MiB scrollback limit. The tables show medians in bold with the minimum and maximum in parentheses.
 
 ### Log throughput
 
-We timed six runs per synthetic log (about 150 MB) from the start of `cat` until the terminal reported the final cursor position. This test does not measure when the last frame appears or how quickly keystrokes reach the screen.
+We timed six runs per synthetic log (about 150 MB) from the start of `cat` until the terminal reported the final cursor position. We did not measure time to the final frame or keystroke latency. The last column shows Hayatty’s throughput as a percentage of Ghostty’s.
 
-| Log | Hayatty (MB/s) | Ghostty (MB/s) | Hayatty / Ghostty |
+| Log (MB/s) | Hayatty | Ghostty | Hayatty / Ghostty |
 |---|---:|---:|---:|
-| ASCII | 144.6 (140.5–162.6) | 338.0 (222.9–365.4) | 43% |
-| Japanese | 155.9 (144.6–183.9) | 350.0 (210.1–355.0) | 45% |
-| ANSI colors (SGR) | 159.6 (131.9–164.5) | 232.5 (181.4–244.1) | 69% |
-| Progress bars (`█` and `░`) | 157.6 (151.3–167.8) | 260.0 (216.6–282.5) | 61% |
+| ASCII | **144.6**<br>(140.5–162.6) | **338.0**<br>(222.9–365.4) | 43% |
+| Japanese | **155.9**<br>(144.6–183.9) | **350.0**<br>(210.1–355.0) | 45% |
+| ANSI colors (SGR) | **159.6**<br>(131.9–164.5) | **232.5**<br>(181.4–244.1) | 69% |
+| Progress bars (`█` and `░`) | **157.6**<br>(151.3–167.8) | **260.0**<br>(216.6–282.5) | 61% |
 
-[Run `make compare-ghostty`](docs/development.md#compare-throughput-with-ghostty) · [Individual measurements (`7c9b000`)](docs/benchmarks/throughput-2026-12-21.json)
+### CPU usage
 
-### Memory and CPU usage
-
-We measured each terminal process alone across four runs with the cursor hidden. Each idle interval lasted about five seconds. The continuous stream consisted of three passes through all four logs, about 1.8 GB in total.
-
-Memory is the physical footprint at the end of the idle interval and about two seconds after each output stage. CPU usage counts one fully occupied core as 100%.
+With the cursor hidden, we measured four runs at idle (about five seconds) and while streaming all four logs three times (about 1.8 GB). CPU and memory figures cover the terminal process alone. CPU usage counts one fully occupied core as 100%.
 
 | Metric | Hayatty | Ghostty |
 |---|---:|---:|
-| Idle memory (MiB) | 49.5 (47.5–49.7) | 75.9 (73.5–76.3) |
-| Memory after 100,000 ASCII lines (MiB) | 53.5 (51.3–53.7) | 80.2 (77.8–80.4) |
-| Memory after streaming (MiB) | 103.5 (101.3–103.7) | 83.3 (81.1–84.9) |
-| Idle CPU usage (%) | 0.04 (0.04–0.05) | 0.39 (0.35–0.41) |
-| Idle interrupt wakeups per second | 1.6 (1.4–1.6) | 15.5 (15.2–21.3) |
-| CPU usage while streaming (%) | 144.7 (115.4–151.6) | 252.7 (102.0–255.5) |
-| Total CPU time for the stream (s) | 17.89 (17.65–18.20) | 15.88 (14.90–19.84) |
-| Elapsed time for the stream (s) | 12.39 (11.65–15.77) | 6.23 (5.92–19.45) |
+| Idle CPU usage (%) | **0.04**<br>(0.04–0.05) | **0.39**<br>(0.35–0.41) |
+| Idle interrupt wakeups/s | **1.6**<br>(1.4–1.6) | **15.5**<br>(15.2–21.3) |
+| CPU usage while streaming (%) | **144.7**<br>(115.4–151.6) | **252.7**<br>(102.0–255.5) |
+| CPU time while streaming (s) | **17.89**<br>(17.65–18.20) | **15.88**<br>(14.90–19.84) |
+| Elapsed time while streaming (s) | **12.39**<br>(11.65–15.77) | **6.23**<br>(5.92–19.45) |
 
-Hayatty used about 35% less memory at idle and about 24% more after streaming. Its CPU usage was lower while streaming, but processing the same data took longer and consumed more total CPU time.
+Hayatty used a smaller share of the CPU while streaming. Processing the same data took longer and consumed more total CPU time.
 
-[Run `make compare-ghostty-resources`](docs/development.md#compare-memory-and-cpu-use-with-ghostty) · [Individual measurements (`42b279a`)](docs/benchmarks/resources-2026-12-21.json) · [Benchmark script](scripts/compare-ghostty.py)
+### Memory usage
+
+We measured the terminal’s physical footprint at the end of the idle interval and about two seconds after each output stage.
+
+| Stage (MiB) | Hayatty | Ghostty |
+|---|---:|---:|
+| Idle | **49.5**<br>(47.5–49.7) | **75.9**<br>(73.5–76.3) |
+| After 100,000 ASCII lines | **53.5**<br>(51.3–53.7) | **80.2**<br>(77.8–80.4) |
+| After streaming | **103.5**<br>(101.3–103.7) | **83.3**<br>(81.1–84.9) |
+
+Hayatty used about 35% less memory than Ghostty at idle and about 24% more after streaming.
+
+[Throughput method](docs/development.md#compare-throughput-with-ghostty) · [Throughput samples (`7c9b000`)](docs/benchmarks/throughput-2026-12-21.json) · [CPU and memory method](docs/development.md#compare-memory-and-cpu-use-with-ghostty) · [CPU and memory samples (`42b279a`)](docs/benchmarks/resources-2026-12-21.json) · [Benchmark script](scripts/compare-ghostty.py)
 
 ## Performance compared with Command Prompt on Windows
 
-On December 21, 2026, we ran Hayatty 26.12.104 and the classic console host on Windows 11 x64 (build 26300, Ryzen 7 5700X). Both ran cmd.exe at 120 × 40 with the same synthetic logs. Hayatty used the default inbox ConPTY and 16 MiB of scrollback. Command Prompt had a 40-row screen buffer, so it retained less history.
+On December 21, 2026, we compared Hayatty 26.12.104 using the default inbox ConPTY and the experimental bundled ConPTY 1.25.261109001 with classic Command Prompt on Windows 11 x64 (build 26300, Ryzen 7 5700X). Each configuration ran at 120 columns × 40 rows for five foreground rounds with rotating launch order. The tables show medians in bold with the minimum and maximum in parentheses.
 
-The table shows medians from five foreground pairs. Each throughput test timed synchronous writes of about 20 MB until the last write returned. The Mac test uses a different endpoint.
+### Log throughput
 
-| Metric | Hayatty | Command Prompt |
-|---|---:|---:|
-| ASCII (MB/s) | 12.01 | 16.08 |
-| Japanese (MB/s) | 13.94 | 20.76 |
-| ANSI color (MB/s) | 16.45 | 7.15 |
-| Gauges (MB/s) | 13.93 | 9.64 |
-| Mixed logs (MB/s) | 14.00 | 11.31 |
-| Idle working set (MiB) | 32.76 | 23.41 |
-| After 100k ASCII lines (MiB) | 36.57 | 23.57 |
-| After mixed logs (MiB) | 51.98 | 23.97 |
-| Mixed logs CPU usage | 114.95% | 98.48% |
-| Mixed logs CPU time (s) | 6.59 | 6.95 |
-| Mixed logs elapsed time (s) | 5.71 | 7.07 |
+We timed output from `cmd.exe` until the final synchronous write returned. The macOS test ends when the terminal replies with the cursor position, so compare rates within each OS.
 
-The mixed load ran all four logs once (about 80 MB). CPU usage counts one core as 100%. Memory was sampled about two seconds after output stopped. The figures include Hayatty plus its console host versus the classic console host. Summed working sets can count shared pages twice.
+Each synthetic log was about 20 MB. The mixed stream ran all four logs once (about 80 MB). The last column compares bundled ConPTY with inbox ConPTY.
 
-[Repeat with `make compare-cmd`](docs/development.md#compare-windows-command-prompt) · [Samples (`27d19fd`)](docs/benchmarks/cmd-history-2026-12-21.json) · [Before shared compression (`f9a01ff`)](docs/benchmarks/cmd-2026-12-21.json) · [Benchmark script](scripts/compare-cmd.ps1)
+| Log (MB/s) | Hayatty (inbox) | Hayatty (bundled) | Command Prompt | Bundled / inbox |
+|---|---:|---:|---:|---:|
+| ASCII | **12.13**<br>(12.02–12.51) | **205.26**<br>(201.63–208.61) | **15.04**<br>(14.60–15.13) | 16.9× |
+| Japanese | **13.95**<br>(13.31–14.13) | **157.42**<br>(151.48–157.91) | **19.66**<br>(18.50–20.29) | 11.3× |
+| ANSI colors (SGR) | **16.57**<br>(15.03–16.68) | **88.23**<br>(81.09–90.82) | **6.89**<br>(6.85–6.97) | 5.3× |
+| Progress bars (`█` and `░`) | **14.00**<br>(13.06–14.08) | **113.58**<br>(112.84–114.56) | **9.14**<br>(8.84–9.20) | 8.1× |
+| Mixed logs | **14.00**<br>(13.76–14.29) | **128.96**<br>(128.35–129.85) | **10.83**<br>(10.80–10.93) | 9.2× |
+
+### CPU usage
+
+We measured about five seconds at idle and one pass through the mixed stream. CPU and memory figures cover Hayatty plus its host (`conhost.exe` for inbox, `OpenConsole.exe` for bundled) and `conhost.exe` alone for Command Prompt. CPU usage counts one fully occupied core as 100%.
+
+| Metric | Hayatty (inbox) | Hayatty (bundled) | Command Prompt |
+|---|---:|---:|---:|
+| Idle CPU usage (%) | **0.00**<br>(0.00–0.00) | **0.00**<br>(0.00–0.00) | **0.00**<br>(0.00–0.00) |
+| CPU usage while streaming (%) | **115.25**<br>(114.64–115.92) | **153.64**<br>(144.26–170.46) | **98.78**<br>(97.83–99.39) |
+| CPU time while streaming (s) | **6.61**<br>(6.45–6.69) | **0.95**<br>(0.89–1.06) | **7.28**<br>(7.23–7.34) |
+| Elapsed time while streaming (s) | **5.72**<br>(5.60–5.82) | **0.62**<br>(0.62–0.62) | **7.39**<br>(7.32–7.41) |
+
+Bundled ConPTY delivered **9.2 times** the mixed throughput of inbox ConPTY. CPU usage rose, but total CPU time fell from 6.61 to 0.95 seconds.
+
+### Memory usage
+
+We measured working sets at idle and about two seconds after each output stage. Both Hayatty configurations used a 16 MiB scrollback limit. Command Prompt had a 40-row screen buffer. Summed working sets can count shared pages twice.
+
+| Stage (MiB) | Hayatty (inbox) | Hayatty (bundled) | Command Prompt |
+|---|---:|---:|---:|
+| Idle | **32.86**<br>(32.75–33.58) | **35.82**<br>(35.81–36.04) | **23.34**<br>(23.33–23.38) |
+| After 100,000 ASCII lines | **36.61**<br>(36.39–37.37) | **39.49**<br>(39.39–39.71) | **23.39**<br>(23.38–23.52) |
+| After streaming | **52.30**<br>(51.77–52.43) | **55.48**<br>(55.10–55.49) | **23.91**<br>(23.80–23.94) |
+
+Hayatty with bundled ConPTY used 2.96 MiB more memory at idle and 3.18 MiB more after streaming than with inbox ConPTY.
+
+[Three-way comparison method](docs/development.md#compare-windows-command-prompt) · [Samples (`e26b5d0`)](docs/benchmarks/cmd-conpty-2026-12-21.json) · [Benchmark script](scripts/compare-cmd.ps1)
 
 ## Requirements
 
@@ -168,9 +194,7 @@ Open **設定** to change themes, fonts, automatic copying and session restorati
 
 On Windows, turn on single-window mode to open folders from File Explorer in the existing Hayatty window that uses the same settings. After updating, close all Hayatty windows and start the app again.
 
-For faster processing of large amounts of output, try **同梱版の ConPTY を使う（試験中）** under **設定 → Windows 連携**. The setting applies to new shells.
-
-You can try the experimental bundled ConPTY under **設定 → Windows 連携**. Hayatty uses the system version by default.
+Hayatty uses inbox ConPTY by default. To try bundled ConPTY, turn on **同梱版の ConPTY を使う（試験中）** under **設定 → Windows 連携**. The setting applies to new shells.
 
 ## License
 

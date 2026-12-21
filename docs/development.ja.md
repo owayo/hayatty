@@ -160,18 +160,20 @@ mise exec -- cargo test --locked --manifest-path spike/Cargo.toml -p hayatty-ben
 
 ### Windows のコマンドプロンプトと比べる
 
-Windows 11 x64 で `make compare-cmd` を実行します。計測中はウィンドウを操作せず、前面に置いてください。2 つの端末を交互に起動するため、数十分かかることがあります。短い比較は次のコマンドで実行できます。
+Windows 11 x64 で `make compare-cmd` を実行します。計測中はウィンドウを操作せず、前面に置いてください。全試行に数十分かかることがあります。README の 3 構成を同じ入力で測るには、次のコマンドを使います。
 
 ```powershell
-make compare-cmd ARGS="-Rounds 5 -Megabytes 20 -MixedRepeats 1"
-powershell.exe -NoProfile -File scripts/compare-cmd.ps1 -Report spike/target/cmd-<日時>-<PID>.json
+make compare-cmd ARGS="-Both -Rounds 5 -Megabytes 20 -MixedRepeats 1"
+powershell.exe -NoProfile -File scripts/compare-cmd.ps1 -Report docs/benchmarks/cmd-conpty-2026-12-21.json
 ```
 
-[スクリプト](../scripts/compare-cmd.ps1)は通常のリリースビルドの Hayatty と Windows の conhost.exe に、それぞれ cmd.exe を接続します。同じ[書き込みプログラム](../scripts/console-usage.cs)を使い、120 列 × 40 行、UTF-8、VT 出力で測ります。Hayatty は一時設定で履歴 16 MiB、OS 標準の ConPTY を使います。`-Bundled` を指定すると、配布時と同じ検証を通した同梱版を一時ディレクトリに配置します。
+[スクリプト](../scripts/compare-cmd.ps1)は通常のリリースビルドの Hayatty と Windows の conhost.exe に、それぞれ cmd.exe を接続します。同じ[書き込みプログラム](../scripts/console-usage.cs)を使い、120 列 × 40 行、UTF-8、VT 出力で測ります。Hayatty の履歴は一時設定で 16 MiB に固定します。既定は OS 標準の ConPTY、`-Bundled` は同梱版、`-Both` はその両方をコマンドプロンプトと比較します。同梱版は配布時と同じ検証を通して一時ディレクトリに配置し、Hayatty が OpenConsole.exe を起動したことを確認します。
 
-既定は 5 組です。約 5 秒の待機、ASCII 10 万行、各約 150 MB の ASCII・日本語・ANSI 色付き・ゲージ、4 種類を 3 巡する連続出力の順に測ります。端末の起動順を入れ替え、各組でログの順をずらします。`-Megabytes` は 1〜150、`-MixedRepeats` は 1〜3 です。速度の終点は 64 KiB 単位の同期書き込みの完了です。ConPTY が問い合わせに応答する場合があるため、macOS のカーソル位置応答と同じ意味にはなりません。
+既定は 5 組です。約 5 秒の待機、ASCII 10 万行、各約 150 MB の ASCII・日本語・ANSI 色付き・ゲージ、4 種類を 3 巡する連続出力の順に測ります。組ごとに最初に起動する端末と、最初に出力するログを変えます。`-Megabytes` は 1〜150、`-MixedRepeats` は 1〜3 です。速度の終点は 64 KiB 単位の同期書き込みの完了です。ConPTY が問い合わせに応答する場合があるため、macOS のカーソル位置応答と同じ意味にはなりません。
 
-CPU は 1 コアを 100% とし、メモリは各区間の約 2 秒後に取得します。専用バイト数はプロセス専用に確保したコミット量です。ワーキングセットは共有ページを含む常駐量で、合計には重複があり得ます。Hayatty 本体とそのコンソールホストの合計を、コマンドプロンプト側のコンソールホストと比べます。両方とも cmd.exe と書き込みプログラムは集計から除きます。区間の前後とメモリ取得時に両端末が前面にあった組だけを集計し、除外した試行も JSON に残します。
+CPU は 1 コアを 100% とし、メモリは各区間の約 2 秒後に取得します。専用バイト数はプロセス専用に確保したコミット量です。ワーキングセットは共有ページを含む常駐量で、合計には重複があり得ます。Hayatty 本体とそのコンソールホストの合計を、コマンドプロンプト側のコンソールホストと比べます。いずれも cmd.exe と書き込みプログラムは集計から除きます。区間の前後とメモリ取得時に全構成がそれぞれ前面にあった組だけを集計し、除外した試行も JSON に残します。
+
+各回の結果は `spike/target/cmd-<日時>-<PID>.json` に保存されます。`-Report` は以前の 2 構成の結果（[履歴圧縮の変更前](benchmarks/cmd-2026-12-21.json)・[変更後](benchmarks/cmd-history-2026-12-21.json)）にも使えます。
 
 ### PTY と描画の処理時間を分けて測る
 

@@ -160,18 +160,20 @@ The [comparison tests](../spike/crates/hayatty-bench/tests/editing_differential.
 
 ### Compare Windows Command Prompt
 
-Run `make compare-cmd` on an idle Windows 11 x64 desktop. Leave both windows in front as they alternate. A full run can take tens of minutes. For a shorter sample and to replay a saved report, use
+Run `make compare-cmd` on an idle Windows 11 x64 desktop. Keep each window in front while it runs. A full run can take tens of minutes. Use these commands to reproduce the three configurations in the README and replay a saved report.
 
 ```powershell
-make compare-cmd ARGS="-Rounds 5 -Megabytes 20 -MixedRepeats 1"
-powershell.exe -NoProfile -File scripts/compare-cmd.ps1 -Report spike/target/cmd-<timestamp>-<pid>.json
+make compare-cmd ARGS="-Both -Rounds 5 -Megabytes 20 -MixedRepeats 1"
+powershell.exe -NoProfile -File scripts/compare-cmd.ps1 -Report docs/benchmarks/cmd-conpty-2026-12-21.json
 ```
 
-The [driver](../scripts/compare-cmd.ps1) runs cmd.exe and the same [writer](../scripts/console-usage.cs) in release Hayatty and in a standalone conhost.exe at 120 × 40 with UTF-8 and VT processing. Hayatty uses temporary settings, a 16 MiB scrollback limit and inbox ConPTY. Pass `-Bundled` to use a temporary copy of the verified distribution binaries.
+The [driver](../scripts/compare-cmd.ps1) runs cmd.exe and the same [writer](../scripts/console-usage.cs) in release Hayatty and in a standalone conhost.exe at 120 × 40 with UTF-8 and VT processing. Hayatty uses temporary settings with a 16 MiB scrollback limit. The default compares inbox ConPTY with Command Prompt. Use `-Bundled` for bundled ConPTY or `-Both` to include both versions in each round. The driver verifies the bundled binaries using the distribution checks, stages them in a temporary directory and checks that Hayatty starts OpenConsole.exe.
 
-Each of five pairs includes five idle seconds, 100k ASCII lines, four ~150 MB logs (ASCII, Japanese, ANSI color and gauges), then three passes of the four logs together. Set `-Megabytes` (1–150) and `-MixedRepeats` (1–3) to adjust the load. Launch order alternates and input order rotates. Timing ends when the synchronous 64 KiB writes return. ConPTY can handle cursor queries itself, so this endpoint differs from the Mac comparison.
+Each of five rounds includes five idle seconds, 100k ASCII lines, four ~150 MB logs (ASCII, Japanese, ANSI color and gauges), then three passes of the four logs together. Set `-Megabytes` (1–150) and `-MixedRepeats` (1–3) to adjust the load. The first terminal and the first input rotate each round. Timing ends when the synchronous 64 KiB writes return. ConPTY can handle cursor queries itself, so this endpoint differs from the Mac comparison.
 
-CPU (100% per core) and memory cover Hayatty plus its host versus the classic console host. Both exclude cmd.exe and the writer. Private bytes measure private committed memory. Working sets include shared resident pages and may double count them. Memory is sampled two seconds after each interval. Medians use paired foreground samples at the beginning, end and memory snapshot. The JSON retains excluded trials too.
+CPU (100% per core) and memory cover Hayatty plus its host versus the classic console host. All configurations exclude cmd.exe and the writer. Private bytes measure private committed memory. Working sets include shared resident pages and may double count them. Memory is sampled two seconds after each interval. Each median uses only rounds where every configuration was in front at the beginning, end and memory snapshot of that stage. The JSON retains excluded trials too.
+
+Each run saves its results to `spike/target/cmd-<timestamp>-<pid>.json`. You can also use `-Report` with the two-way measurements [before](benchmarks/cmd-2026-12-21.json) and [after](benchmarks/cmd-history-2026-12-21.json) the history compression change.
 
 ### Measure PTY and rendering stages
 

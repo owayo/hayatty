@@ -5,10 +5,12 @@ param(
     [ValidateRange(1, 3)][int] $MixedRepeats = 3,
     [ValidateRange(1, 150)][int] $Megabytes = 150,
     [switch] $Bundled,
+    [switch] $Both,
     [string] $Report
 )
 $ErrorActionPreference = 'Stop'
 $utf8 = [Text.UTF8Encoding]::new($false)
+if ($Both -and $Bundled) { throw 'Choose either -Both or -Bundled.' }
 
 function Get-Median([double[]] $Values) {
     $ordered = @($Values | Sort-Object)
@@ -17,20 +19,32 @@ function Get-Median([double[]] $Values) {
 }
 
 function Show-Comparison($Data) {
+    $names = switch ($Data.schema) {
+        1 { 'Hayatty','Cmd' }
+        2 { 'Inbox','Bundled','Cmd' }
+        default { throw "Unknown report schema $($Data.schema)" }
+    }
     foreach ($stage in 'idle','ascii_100k','ascii','japanese','sgr','gauge','mixed') {
-        $pairs = @($Data.blocks | Where-Object {
-            $left = $_.Hayatty.$stage
-            $right = $_.Cmd.$stage
-            if (!$left -or !$right -or $left.bytes -ne $right.bytes) { throw "Unpaired $stage" }
-            $left.foreground -and $right.foreground
+        $groups = @(foreach ($block in $Data.blocks) {
+            $valid = $true
+            foreach ($name in $names) {
+                $sample = $block.$name.$stage
+                if (!$sample -or $sample.bytes -ne $block.Cmd.$stage.bytes) { throw "Unmatched $stage for $name" }
+                $expected = if ($name -eq 'Bundled' -or ($name -eq 'Hayatty' -and $Data.bundled)) {
+                    'OpenConsole'
+                } else { 'conhost' }
+                if ($sample.host -ne $expected) { throw "Expected $expected for $name at $stage" }
+                if (!$sample.foreground) { $valid = $false }
+            }
+            if ($valid) { $block }
         })
-        if (!$pairs.Count) { Write-Warning "No foreground pairs for $stage"; continue }
-        foreach ($name in 'Hayatty','Cmd') {
-            $rows = @($pairs | ForEach-Object { $_.$name.$stage })
+        if (!$groups.Count) { Write-Warning "No foreground groups for $stage"; continue }
+        foreach ($name in $names) {
+            $rows = @($groups | ForEach-Object { $_.$name.$stage })
             [pscustomobject]@{
                 Stage = $stage
                 Terminal = $name
-                Pairs = $pairs.Count
+                Rounds = $groups.Count
                 'MB/s' = [math]::Round((Get-Median $rows.mb_s), 2)
                 'CPU%' = [math]::Round((Get-Median $rows.cpu_percent), 2)
                 'CPU(s)' = [math]::Round((Get-Median $rows.cpu_s), 3)
@@ -48,18 +62,19 @@ if ($Report) {
 }
 
 function Invoke-ConsoleTrial($Name, $Index) {
+    $useBundled = $Name -eq 'Bundled' -or ($Name -eq 'Hayatty' -and $Bundled)
     $case = Join-Path $root "$Name-$Index"
     $config = [IO.Directory]::CreateDirectory("$case\hayatty").FullName
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.UseShellExecute = $false
     $start.WorkingDirectory = $case
     $batch = "@echo off"
-    if ($Name -eq 'Hayatty') {
+    if ($Name -ne 'Cmd') {
         $start.EnvironmentVariables['XDG_CONFIG_HOME'] = $case
         $settings = @(
             'show-sidebar = false', 'show-git-diff = false', 'single-window = false',
             'terminal-font-size = 13', 'confirm-workspace-close = false',
-            ('bundled-conpty = ' + $Bundled.IsPresent.ToString().ToLowerInvariant()),
+            ('bundled-conpty = ' + $useBundled.ToString().ToLowerInvariant()),
             '[scrollback]', 'limit-per-terminal = "16MiB"'
         )
         [IO.File]::WriteAllLines("$config\config.toml", $settings, $utf8)
@@ -80,8 +95,8 @@ function Invoke-ConsoleTrial($Name, $Index) {
     try {
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $hostId = $process.Id
-        if ($Name -eq 'Hayatty') {
-            $exe = if ($Bundled) { 'OpenConsole.exe' } else { 'conhost.exe' }
+        if ($Name -ne 'Cmd') {
+            $exe = if ($useBundled) { 'OpenConsole.exe' } else { 'conhost.exe' }
             do {
                 Start-Sleep -Milliseconds 200
                 $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($process.Id) AND Name='$exe'")
@@ -120,7 +135,7 @@ function Invoke-ConsoleTrial($Name, $Index) {
         if ($samples.Count -ne 7) { throw 'Incomplete result' }
         return $samples
     } finally {
-        if (!$process.HasExited -and $Name -eq 'Hayatty') { [void]$process.CloseMainWindow() }
+        if (!$process.HasExited -and $Name -ne 'Cmd') { [void]$process.CloseMainWindow() }
         if (!$process.WaitForExit(5000)) { $process.Kill(); $process.WaitForExit() }
         $process.Dispose()
     }
@@ -132,7 +147,7 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ("hayatty-cmd-" + [Guid]::NewGuid()
 [void][IO.Directory]::CreateDirectory($root)
 try {
     Copy-Item -LiteralPath "$release\hayatty.exe" -Destination $root
-    if ($Bundled) {
+    if ($Bundled -or $Both) {
         . "$PSScriptRoot\..\packaging\conpty.ps1"
         New-HayattyConPty "$root\ConPTY"
     }
@@ -140,22 +155,27 @@ try {
     & "$release\examples\throughput-inputs.exe" "$root\inputs" $Megabytes
     if ($LASTEXITCODE) { throw 'Could not generate synthetic inputs' }
     $data = [ordered]@{
-        schema = 1
+        schema = if ($Both) { 2 } else { 1 }
         commit = (git rev-parse HEAD)
         cpu = (Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0').ProcessorNameString
         windows = [Environment]::OSVersion.Version.ToString()
         grid = @(120,40)
         megabytes = $Megabytes
-        bundled = $Bundled.IsPresent
         mixed_repeats = $MixedRepeats
         blocks = @()
     }
+    if (!$Both) { $data.bundled = $Bundled.IsPresent }
+    if ($Both -or $Bundled) { $data.bundled_version = $conptyPackage.Version }
+    $names = if ($Both) { 'Inbox','Bundled','Cmd' } else { 'Hayatty','Cmd' }
     $path = Join-Path $targetDir ("cmd-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + "-$PID.json")
     for ($i = 0; $i -lt $Rounds; $i++) {
-        $pair = @{}
-        $order = if ($i % 2) { 'Cmd','Hayatty' } else { 'Hayatty','Cmd' }
-        foreach ($name in $order) { $pair[$name] = Invoke-ConsoleTrial $name $i }
-        $data.blocks += $pair
+        # Rotate the first terminal independently of the four input types.
+        $group = [ordered]@{}
+        for ($j = 0; $j -lt $names.Count; $j++) {
+            $name = $names[($i + $j) % $names.Count]
+            $group[$name] = Invoke-ConsoleTrial $name $i
+        }
+        $data.blocks += $group
         [IO.File]::WriteAllText($path, ($data | ConvertTo-Json -Depth 8), $utf8)
         Write-Host $path
     }
