@@ -53,6 +53,8 @@ We timed six runs per synthetic log (about 150 MB) from the start of `cat` until
 | ANSI colors (SGR) | **159.6**<br>(131.9–164.5) | **232.5**<br>(181.4–244.1) | 69% |
 | Progress bars (`█` and `░`) | **157.6**<br>(151.3–167.8) | **260.0**<br>(216.6–282.5) | 61% |
 
+After tuning PTY reads, the development build reached 84% of Ghostty’s throughput for ASCII, 92% for Japanese, 143% for ANSI colors and 109% for gauges on the same M2. [Before-and-after measurements](spike/RESULTS-pty.md#macos-の読み取りと受け渡し49)
+
 ### CPU usage
 
 With the cursor hidden, we measured four runs at idle (about five seconds) and while streaming all four logs three times (about 1.8 GB). CPU and memory figures cover the terminal process alone. CPU usage counts one fully occupied core as 100%.
