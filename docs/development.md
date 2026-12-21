@@ -175,7 +175,7 @@ CPU (100% per core) and memory cover Hayatty plus its host versus the classic co
 
 ### Measure PTY and rendering stages
 
-Run `make measure-pty` on either desktop. Each of the four synthetic logs defaults to ~150 MB and five rounds. Adjust `HAYATTY_PTY_MB` (1–150) and `HAYATTY_PTY_ROUNDS` (1–100). Leave the windows untouched. Reports go to `spike/target/hayatty-pty-<time>-<pid>.json`. Windows runs hayatty-emit under cmd.exe with inbox ConPTY. macOS runs /bin/cat and compares a single read per notification with draining up to 64 reads.
+Run `make measure-pty` on either desktop. Each of the four synthetic logs defaults to ~150 MB and five rounds. Adjust `HAYATTY_PTY_MB` (1–150) and `HAYATTY_PTY_ROUNDS` (1–100). Leave the windows untouched. Reports go to `spike/target/hayatty-pty-<time>-<pid>.json`. Windows runs hayatty-emit under cmd.exe with inbox ConPTY. macOS runs /bin/cat. Compare one read per event (`single`), up to 64 individual reads (`drain`), grouped delivery (`batch`), up to four immediate retries (`retry`) and the same with user-initiated QoS (`native`). All modes use the same queue limits.
 
 The core stage feeds memory in 64 KiB chunks with history. The PTY stages include writer startup and exit. They discard data, hand it off, parse without history, retain history, run the UI with output repaints suppressed, or wait for the last paint. Rates use source bytes. `read_bytes` counts the actual stream. Read buckets have inclusive upper bounds. Peak queued bytes include the pending send. `feed_ms` includes synchronous compression (`terminal.inline_ms`). Row conversion timing samples roughly one in 128 rows. Reader and consumer CPU times can overlap.
 

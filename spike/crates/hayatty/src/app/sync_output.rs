@@ -289,6 +289,24 @@ mod tests {
     };
 
     #[test]
+    fn dense_queries_in_one_pty_batch_keep_all_replies() {
+        let mut a = app();
+        let (input, keys) = std::sync::mpsc::channel();
+        let (tx, output) = std::sync::mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        tx.send(Output::from_bytes(&b"\x1b[6n".repeat(4096)))
+            .unwrap();
+        a.output_event(false, |_| true);
+        let mut replies = Vec::new();
+        for event in keys.try_iter() {
+            let Input::Write(bytes) = event else { panic!() };
+            replies.extend_from_slice(bytes.as_slice());
+        }
+        assert_eq!(replies.len(), 4096 * 6);
+        assert_eq!(replies, b"\x1b[1;1R".repeat(4096));
+    }
+
+    #[test]
     fn terminal_answers_during_a_hold_without_painting_partial_results() {
         let mut a = app();
         let (input, keys) = std::sync::mpsc::channel();

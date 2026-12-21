@@ -83,7 +83,7 @@ fn suite(root: &Path, report: &Path) -> io::Result<()> {
             let size = fs::metadata(&log)?.len();
             for stage in STAGES {
                 let modes: &[&str] = if cfg!(target_os = "macos") && stage != "core" {
-                    &["single", "drain"]
+                    &["single", "drain", "batch", "retry", "native"]
                 } else {
                     &["native"]
                 };
@@ -169,7 +169,7 @@ fn suite(root: &Path, report: &Path) -> io::Result<()> {
 struct Trial {
     stage: String,
     #[cfg(target_os = "macos")]
-    drain: bool,
+    mode: String,
 }
 static TRIAL: OnceLock<Trial> = OnceLock::new();
 static GO: OnceLock<Instant> = OnceLock::new();
@@ -191,8 +191,8 @@ pub fn is(stage: &str) -> bool {
     TRIAL.get().is_some_and(|t| t.stage == stage)
 }
 #[cfg(target_os = "macos")]
-pub fn drain() -> bool {
-    TRIAL.get().is_some_and(|t| t.drain)
+pub fn read_mode() -> &'static str {
+    TRIAL.get().map_or("native", |t| &t.mode)
 }
 
 fn cpu_ns() -> u64 {
@@ -386,7 +386,7 @@ fn headless(launch: Launch) -> Option<Value> {
     } else {
         let shell = Shell::open(launch, 120, 40, Arc::new(|| {}));
         loop {
-            match shell.output.recv_timeout(LIMIT).ok()? {
+            match shell.recv_output(LIMIT).ok()? {
                 Output::Data(bytes) => {
                     consumed(bytes.as_slice().len());
                     if stage != "handoff" {
@@ -425,7 +425,7 @@ pub fn trial(stage: &str) -> ExitCode {
         .set(Trial {
             stage: stage.into(),
             #[cfg(target_os = "macos")]
-            drain: env::var("HAYATTY_READ_MODE").as_deref() == Ok("drain"),
+            mode: env::var("HAYATTY_READ_MODE").unwrap_or_else(|_| "native".into()),
         })
         .ok()
         .unwrap();

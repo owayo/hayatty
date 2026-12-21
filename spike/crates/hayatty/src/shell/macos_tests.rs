@@ -57,7 +57,7 @@ fn start(script: &str) -> (Shell, Vec<i32>) {
     let shell = Shell::open(launch, 80, 24, Arc::new(|| {}));
     let mut line = Vec::new();
     while !line.contains(&b'\n') {
-        match shell.output.recv_timeout(LIMIT).unwrap() {
+        match shell.recv_output(LIMIT).unwrap() {
             Output::Data(data) => line.extend_from_slice(data.as_slice()),
             Output::End(reason) => panic!("No process IDs: {reason}"),
         }
@@ -87,10 +87,7 @@ fn assert_gone(ids: &[i32]) {
 #[test]
 fn shell_exit_is_reaped_without_another_keystroke_or_dropping_the_tab() {
     let (shell, pids) = start("echo $$");
-    assert!(matches!(
-        shell.output.recv_timeout(LIMIT),
-        Ok(Output::End(_))
-    ));
+    assert!(matches!(shell.recv_output(LIMIT), Ok(Output::End(_))));
     assert_gone(&pids);
     drop(shell);
 }
@@ -144,9 +141,56 @@ fn a_partial_write_resumes_and_final_output_precedes_exit() {
         .send(Input::Write(PtyBytes::Owned(vec![b'a'; 131072])))
         .unwrap();
     let mut bytes = Vec::new();
-    while let Output::Data(data) = shell.output.recv_timeout(LIMIT).unwrap() {
+    while let Output::Data(data) = shell.recv_output(LIMIT).unwrap() {
         bytes.extend_from_slice(data.as_slice());
     }
     assert_eq!(String::from_utf8(bytes).unwrap().trim(), "131072");
+    assert_gone(&ids);
+}
+
+#[test]
+fn full_output_still_accepts_resize_input_and_close() {
+    let (shell, ids) = start(
+        "stty -echo; echo $$; read -r go; head -c 32768 /dev/zero; read -r line; stty size; echo \"$line\"; head -c 131072 /dev/zero",
+    );
+    let write = |s: &[u8]| shell.send(Input::Write(PtyBytes::copy(s))).unwrap();
+    write(b"go\n");
+    let wait_full = || {
+        let start = Instant::now();
+        while !shell.ready.as_ref().unwrap().full() {
+            assert!(start.elapsed() < LIMIT);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_full();
+    shell.send(Input::Resize(100, 30)).unwrap();
+    write(b"ok\n");
+    let mut bytes = Vec::new();
+    while bytes.len() < 32768 + b"30 100\r\nok\r\n".len() {
+        let Output::Data(data) = shell.recv_output(LIMIT).unwrap() else {
+            panic!()
+        };
+        bytes.extend_from_slice(data.as_slice());
+    }
+    assert!(bytes[..32768].iter().all(|b| *b == 0));
+    assert!(bytes[32768..].starts_with(b"30 100\r\nok\r\n"));
+    wait_full();
+    drop(shell);
+    assert_gone(&ids);
+}
+
+#[test]
+fn all_data_precedes_exit_across_multiple_pauses() {
+    let (shell, ids) = start(
+        "stty raw -echo; echo $$; head -c 1 >/dev/null; head -c 131072 /dev/zero; printf done",
+    );
+    shell.send(Input::Write(PtyBytes::copy(b"x"))).unwrap();
+    let mut bytes = Vec::new();
+    while let Output::Data(data) = shell.recv_output(LIMIT).unwrap() {
+        bytes.extend_from_slice(data.as_slice());
+    }
+    assert_eq!(bytes.len(), 131072 + 4);
+    assert!(bytes[..131072].iter().all(|b| *b == 0));
+    assert_eq!(&bytes[131072..], b"done");
     assert_gone(&ids);
 }

@@ -123,6 +123,8 @@ fn latest_queued_size(
     size
 }
 
+const OUTPUT_SLOTS: usize = 32;
+
 pub enum Output {
     Data(PtyBytes),
     End(String),
@@ -337,6 +339,7 @@ impl Sink {
         #[cfg(feature = "measure-ui")]
         if crate::measure::pipeline::active() {
             use crate::measure::pipeline;
+            #[cfg(windows)]
             pipeline::record_read(bytes.len());
             if pipeline::is("discard") {
                 return true;
@@ -373,9 +376,34 @@ pub struct Shell {
     ready: Option<Arc<InputEvent>>,
     #[cfg(target_os = "macos")]
     ready: Option<InputEvent>,
-    pub output: Receiver<Output>,
+    output: Receiver<Output>,
 }
 impl Shell {
+    pub fn try_output(&self) -> Option<Output> {
+        let event = self.output.try_recv().ok()?;
+        #[cfg(target_os = "macos")]
+        self.consumed(&event);
+        Some(event)
+    }
+
+    #[cfg(any(test, feature = "measure-ui"))]
+    pub fn recv_output(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Output, mpsc::RecvTimeoutError> {
+        let event = self.output.recv_timeout(timeout)?;
+        #[cfg(target_os = "macos")]
+        self.consumed(&event);
+        Ok(event)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn consumed(&self, event: &Output) {
+        if let (Some(ready), Output::Data(bytes)) = (&self.ready, event) {
+            ready.consumed(bytes.as_slice().len());
+        }
+    }
+
     #[cfg(test)]
     pub fn mock(input: Sender<Input>, output: Receiver<Output>) -> Self {
         Self {
@@ -419,7 +447,7 @@ impl Shell {
 
     pub fn open(launch: Launch, cols: u16, rows: u16, wake: Wake) -> Self {
         let (input, commands) = mpsc::channel();
-        let (tx, output) = mpsc::sync_channel(32);
+        let (tx, output) = mpsc::sync_channel(OUTPUT_SLOTS);
         let sink = Sink { output: tx, wake };
         #[cfg(feature = "measure-ui")]
         if crate::measure::active() && !crate::measure::pipeline::active() {
@@ -823,7 +851,7 @@ mod tests {
         let env = EnvPlan::product();
         let mut options = SessionOptions::new(&Backend::Inbox, &command, &env);
         options.cols = 140;
-        let (tx, rx) = mpsc::sync_channel(32);
+        let (tx, rx) = mpsc::sync_channel(OUTPUT_SLOTS);
         let sink = Sink {
             output: tx,
             wake: Arc::new(|| {}),
@@ -886,7 +914,7 @@ mod tests {
         let shell = Shell::open(Launch::shell(), 100, 26, Arc::new(|| {}));
         let mut raw = Vec::new();
         let mut sent = false;
-        while let Ok(Output::Data(bytes)) = shell.output.recv_timeout(Duration::from_secs(8)) {
+        while let Ok(Output::Data(bytes)) = shell.recv_output(Duration::from_secs(8)) {
             raw.extend_from_slice(bytes.as_slice());
             let text = String::from_utf8_lossy(&raw);
             if !sent && (text.contains("133;B") || text.contains("> ")) {
@@ -931,7 +959,7 @@ mod tests {
         assert!(Launch::directory(dir.join("missing")).is_err());
         let shell = Shell::open(launch, 120, 26, Arc::new(|| {}));
         let mut term = hayatty_vt::Terminal::new(120, 26, Default::default());
-        while let Ok(Output::Data(bytes)) = shell.output.recv_timeout(Duration::from_secs(10)) {
+        while let Ok(Output::Data(bytes)) = shell.recv_output(Duration::from_secs(10)) {
             term.feed(bytes.as_slice());
             if !term.shell_directory().0.is_empty() {
                 break;
@@ -976,7 +1004,7 @@ mod tests {
         );
         let mut raw = Vec::new();
         let result = loop {
-            match shell.output.recv_timeout(Duration::from_secs(10)).unwrap() {
+            match shell.recv_output(Duration::from_secs(10)).unwrap() {
                 Output::Data(bytes) => raw.extend_from_slice(bytes.as_slice()),
                 Output::End(status) => break status,
             }

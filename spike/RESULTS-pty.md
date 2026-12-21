@@ -1252,3 +1252,9 @@ cargo run --release -p hayatty-pty --bin hayatty-ptyprobe
 `census`、`diff`、`replay` は、引数に記録のファイルかディレクトリを取る。`census` と `diff` は、引数を省くと、`C:\temp\hayatty-recordings` の直下の記録を「基本の操作」、その下の `agent-cli` の直下の記録を「エージェント CLI」として、組ごとに別々に集計する。`--group 名前=場所` で、組を指定できる。libghostty-vt を相手に加えるときは、RESULTS.md の「libghostty-vt との比較」の方法でビルドして、`diff --against alacritty,ghostty` とする。
 
 結果のファイルは、`target/pty-data/` に出る。記録の中身を含むものは、`target/` の下か、リポジトリの外にしか書かない。
+
+## macOS の読み取りと受け渡し（#49）
+
+通知 1 回につき最大 16 KiB をまとめ、出力キューを 32 KiB に制限した。Windows 上の合成テストでは、16 KiB に詰めたカーソル位置の問い合わせ 4,096 件に対し、変更前の応答は 4,092 バイト、変更後は全 24,576 バイトだった。
+
+Apple silicon の速度と遅延は未計測。`make measure-pty` の `single`、`drain`、`batch`、`retry`、`native` を同じマシンで比べる。読み捨てでは消費者を待たずに読み直す。製品と同じ経路では UI が空いたら読み直しを打ち切る。変更前の比較対象は e1050d5。4 種の Ghostty 比、出力中のエコーと位置応答の p99、割り込み停止時間、待機時のメモリと起床も実機で確認する。
