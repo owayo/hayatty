@@ -36,6 +36,9 @@ pub const THUMB_SIZE: i32 = 14;
 pub const MAX_RUN: usize = 128;
 
 pub trait Canvas {
+    // 個別描画よりも前後の文字と同じ経路で処理した方が速い場合に有効にする。
+    const SINGLE_GLYPH_RUNS: bool = false;
+
     fn theme_button(&mut self, x: i32, y: i32, width: i32, frame: u32, fill: u32) {
         self.rect(x, y, width, 36, 7, frame);
         self.rect(x + 1, y + 1, width - 2, 34, 6, fill);
@@ -513,8 +516,8 @@ fn terminal_text(
     }
 }
 
-fn ascii_text(
-    c: &mut impl Canvas,
+fn ascii_text<C: Canvas>(
+    c: &mut C,
     mut x: i32,
     y: i32,
     cw: i32,
@@ -523,7 +526,7 @@ fn ascii_text(
     text: &str,
 ) {
     for part in text.trim_end_matches(' ').as_bytes().chunks(MAX_RUN) {
-        if part.len() < 2 || !c.ascii_run(x, y, font, color, part) {
+        if (!C::SINGLE_GLYPH_RUNS && part.len() < 2) || !c.ascii_run(x, y, font, color, part) {
             for (i, &byte) in part.iter().enumerate() {
                 if byte != b' ' {
                     c.text(
@@ -663,7 +666,7 @@ fn terminal(app: &App, c: &mut impl Canvas) {
     terminal_rows(app, c, 0..app.tab().term.rows());
 }
 
-pub(crate) fn terminal_rows(app: &App, c: &mut impl Canvas, rows: std::ops::Range<usize>) {
+pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Range<usize>) {
     let ui = app.colors();
     let (w, left) = (app.width, app.left());
     let tab = app.tab();
@@ -756,7 +759,7 @@ pub(crate) fn terminal_rows(app: &App, c: &mut impl Canvas, rows: std::ops::Rang
                     Font::Mono
                 };
                 if wide {
-                    if cells == 2 || !c.wide_run(x, y, font, fg, text) {
+                    if (!C::SINGLE_GLYPH_RUNS && cells == 2) || !c.wide_run(x, y, font, fg, text) {
                         for (i, ch) in text.chars().enumerate() {
                             c.text(
                                 x + i as i32 * 2 * cw,
@@ -769,7 +772,9 @@ pub(crate) fn terminal_rows(app: &App, c: &mut impl Canvas, rows: std::ops::Rang
                     }
                 } else if cells > 1 && matches!(text, "█" | "░" | "▒" | "▓") {
                     block_element(c, text.chars().next().unwrap(), x, y, width, lh, (fg, bg));
-                } else if text.len() > 1 && text.is_ascii() {
+                } else if (text.len() > 1 && text.is_ascii())
+                    || (C::SINGLE_GLYPH_RUNS && matches!(text.as_bytes(), [b'!'..=b'~']))
+                {
                     ascii_text(c, x, y, cw, font, fg, text);
                 } else {
                     terminal_text(app, c, x, y, font, (fg, bg), text);
