@@ -84,7 +84,9 @@ The first build fetches the [emoji dictionaries](../spike/crates/hayatty/build/e
 
 `make release` builds the app and tools locally. `make installer` creates a per-user NSIS setup executable and ZIP on Windows, or an arm64 PKG and a tar.gz of Hayatty.app on Mac.
 
-Run [Release](../.github/workflows/release.yml) manually with `dry_run` checked to test both installers and download the artifacts. Clearing it on main publishes the files and SHA256SUMS. The Windows installer and Mac package have no publisher signature. The Mac app is ad hoc signed and has no notarization.
+The [Release](../.github/workflows/release.yml) workflow leaves `dry_run` unchecked by default. Running it manually on `main` with that setting publishes the files and SHA256SUMS after verification. **To test without publishing, check `dry_run` before starting the workflow.** You can download the artifacts after both installers pass verification.
+
+The Windows installer and Mac package have no publisher signature. The Mac app is ad hoc signed and has no notarization.
 
 ## Verification
 

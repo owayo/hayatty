@@ -6,7 +6,7 @@ on:
       dry_run:
         description: Build and verify all installers without publishing a release
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
