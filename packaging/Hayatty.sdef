@@ -10,7 +10,7 @@
     <command name="create tab" code="HytyNewT" description="Create and select a tab, then bring its window to the front. Returns its ID within the workspace.">
       <cocoa class="HayattyScriptCommand"/>
       <parameter name="workspace ID" code="Wsid" type="integer" optional="yes" description="Defaults to the active workspace."/>
-      <parameter name="working folder" code="Wdir" type="text" optional="yes" description="Absolute POSIX path."/>
+      <parameter name="working folder" code="Wdir" type="text" optional="yes" description="Absolute POSIX path. Defaults to the working directory of the selected tab in the target workspace."/>
       <result type="integer"/>
     </command>
     <command name="select workspace" code="HytySelW" description="Select a workspace by ID and bring its window to the front.">

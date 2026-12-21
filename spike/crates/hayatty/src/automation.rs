@@ -64,7 +64,11 @@ pub fn execute(app: &mut App, event: &[u8; 4], args: Arguments) -> Result<Reply,
             Ok(Reply::Selected(app.workspace().id))
         }
         b"NewT" => {
-            let shell = launch(args.path)?;
+            let shell = if args.path.is_some() {
+                launch(args.path)?
+            } else {
+                space.tab().shell_launch()
+            };
             app.current = ws;
             app.open(shell);
             Ok(Reply::Selected(app.tab().id))
@@ -180,6 +184,26 @@ mod tests {
             Ok(Reply::Text("日本語".into()))
         );
         assert_eq!(app.tab().id, 2);
+    }
+
+    #[test]
+    fn new_tab_uses_target_workspace_unless_a_folder_is_given() {
+        let mut app = crate::app::tests::app();
+        let dir = std::env::temp_dir();
+        app.spaces[1].tabs[0].dir = dir.clone();
+        let target = || Arguments {
+            workspace: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(execute(&mut app, b"NewT", target()), Ok(Reply::Selected(2)));
+        assert_eq!(app.tab().dir, dir);
+        let other = dir.parent().unwrap();
+        let explicit = Arguments {
+            path: Some(other.to_string_lossy().into_owned()),
+            ..target()
+        };
+        assert_eq!(execute(&mut app, b"NewT", explicit), Ok(Reply::Selected(3)));
+        assert_eq!(app.tab().dir, other);
     }
 
     #[test]

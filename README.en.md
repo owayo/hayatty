@@ -71,7 +71,7 @@ Open **System Settings** → [**Privacy & Security**](https://support.apple.com/
 
 ## Usage
 
-Choose **新規ワークスペース** in the sidebar, then use **＋** to add a shell. Double-click a workspace or tab name to rename it. You can also give a workspace an emoji. Try searching for `うれしなき`, `いいね` or `deploy`.
+Choose **新規ワークスペース** in the sidebar, then use **＋** to add a shell. New tabs open in the selected tab’s working directory. Double-click a workspace or tab name to rename it. You can also give a workspace an emoji. Try searching for `うれしなき`, `いいね` or `deploy`.
 
 Drag to select text and release to copy it. In PowerShell and zsh, right-click a result to copy the command, its output or both.
 
