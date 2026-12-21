@@ -76,6 +76,29 @@ Hayatty used about 35% less memory at idle and about 24% more after streaming. I
 
 [Run `make compare-ghostty-resources`](docs/development.md#compare-memory-and-cpu-use-with-ghostty) · [Individual measurements (`42b279a`)](docs/benchmarks/resources-2026-12-21.json) · [Benchmark script](scripts/compare-ghostty.py)
 
+## Performance compared with Command Prompt on Windows
+
+On December 21, 2026, we ran Hayatty 26.12.104 and the classic console host on Windows 11 x64 (build 26300, Ryzen 7 5700X). Both ran cmd.exe at 120 × 40 with the same synthetic logs. Hayatty used the default inbox ConPTY and 16 MiB of scrollback. Command Prompt had a 40-row screen buffer, so it retained less history.
+
+The table shows medians from five foreground pairs. Each throughput test timed synchronous writes of about 20 MB until the last write returned. The Mac test uses a different endpoint.
+
+| Metric | Hayatty | Command Prompt |
+|---|---:|---:|
+| ASCII (MB/s) | 12.07 | 16.86 |
+| Japanese (MB/s) | 13.83 | 21.71 |
+| ANSI color (MB/s) | 16.56 | 7.45 |
+| Gauges (MB/s) | 13.79 | 9.99 |
+| Idle working set (MiB) | 32.82 | 23.43 |
+| After 100k ASCII lines (MiB) | 36.42 | 23.59 |
+| After mixed logs (MiB) | 52.48 | 23.96 |
+| Mixed logs CPU usage | 115.89% | 98.57% |
+| Mixed logs CPU time (s) | 6.61 | 6.61 |
+| Mixed logs elapsed time (s) | 5.70 | 6.74 |
+
+The mixed load ran all four logs once (about 80 MB). CPU usage counts one core as 100%. Memory was sampled about two seconds after output stopped. The figures include Hayatty plus its console host versus the classic console host. Summed working sets can count shared pages twice.
+
+[Repeat with `make compare-cmd`](docs/development.md#compare-windows-command-prompt) · [Samples (`f9a01ff`)](docs/benchmarks/cmd-2026-12-21.json) · [Benchmark script](scripts/compare-cmd.ps1)
+
 ## Requirements
 
 - Windows 11 (x64)

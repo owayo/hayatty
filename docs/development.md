@@ -158,6 +158,27 @@ mise exec -- cargo test --locked --manifest-path spike/Cargo.toml -p hayatty-ben
 
 The [comparison tests](../spike/crates/hayatty-bench/tests/editing_differential.rs) feed the same input to Hayatty and Alacritty. An unexpected difference fails the test. Both test suites use synthetic input.
 
+### Compare Windows Command Prompt
+
+Run `make compare-cmd` on an idle Windows 11 x64 desktop. Leave both windows in front as they alternate. A full run can take tens of minutes. For a shorter sample and to replay a saved report, use
+
+```powershell
+make compare-cmd ARGS="-Rounds 5 -Megabytes 20 -MixedRepeats 1"
+powershell.exe -NoProfile -File scripts/compare-cmd.ps1 -Report spike/target/cmd-<timestamp>-<pid>.json
+```
+
+The [driver](../scripts/compare-cmd.ps1) runs cmd.exe and the same [writer](../scripts/console-usage.cs) in release Hayatty and in a standalone conhost.exe at 120 × 40 with UTF-8 and VT processing. Hayatty uses temporary settings, a 16 MiB scrollback limit and inbox ConPTY. Pass `-Bundled` to use a temporary copy of the verified distribution binaries.
+
+Each of five pairs includes five idle seconds, 100k ASCII lines, four ~150 MB logs (ASCII, Japanese, ANSI color and gauges), then three passes of the four logs together. Set `-Megabytes` (1–150) and `-MixedRepeats` (1–3) to adjust the load. Launch order alternates and input order rotates. Timing ends when the synchronous 64 KiB writes return. ConPTY can handle cursor queries itself, so this endpoint differs from the Mac comparison.
+
+CPU (100% per core) and memory cover Hayatty plus its host versus the classic console host. Both exclude cmd.exe and the writer. Private bytes measure private committed memory. Working sets include shared resident pages and may double count them. Memory is sampled two seconds after each interval. Medians use paired foreground samples at the beginning, end and memory snapshot. The JSON retains excluded trials too.
+
+### Measure PTY and rendering stages
+
+Run `make measure-pty` on either desktop. Each of the four synthetic logs defaults to ~150 MB and five rounds. Adjust `HAYATTY_PTY_MB` (1–150) and `HAYATTY_PTY_ROUNDS` (1–100). Leave the windows untouched. Reports go to `spike/target/hayatty-pty-<time>-<pid>.json`. Windows runs hayatty-emit under cmd.exe with inbox ConPTY. macOS runs /bin/cat and compares a single read per notification with draining up to 64 reads.
+
+The core stage feeds memory in 64 KiB chunks with history. The PTY stages include writer startup and exit. They discard data, hand it off, parse without history, retain history, run the UI with output repaints suppressed, or wait for the last paint. Rates use source bytes. `read_bytes` counts the actual stream. Read buckets have inclusive upper bounds. Peak queued bytes include the pending send. `feed_ms` includes synchronous compression (`terminal.inline_ms`). Row conversion timing samples roughly one in 128 rows. Reader and consumer CPU times can overlap.
+
 ### Compare startup, input, redraws and idle load
 
 On a quiet Windows x64 or Apple silicon desktop, run this command from the repository root. Setup, tests and CI never start measurements.

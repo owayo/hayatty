@@ -9,7 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-measure-ui = ["objc2-core-graphics/CGBitmapContext", "objc2-core-graphics/CGColorSpace", "objc2-core-graphics/CGImage"]
+measure-ui = ["hayatty-vt/measure-stages", "objc2-core-graphics/CGBitmapContext", "objc2-core-graphics/CGColorSpace", "objc2-core-graphics/CGImage"]
 
 [dependencies]
 getrandom = "0.4.4"

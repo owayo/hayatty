@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+measure-stages = []
+
 [dependencies]
 # 文字幅の表。曖昧幅を広くする表（cjk）は使わない。
 unicode-width = { version = "0.2.3", default-features = false }

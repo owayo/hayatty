@@ -158,6 +158,34 @@ mise exec -- cargo test --locked --manifest-path spike/Cargo.toml -p hayatty-ben
 
 [差分テスト](../spike/crates/hayatty-bench/tests/editing_differential.rs)では、Hayatty と Alacritty に同じ入力を与えます。想定外の違いがあればテストは失敗します。どちらのテストも試験用に作ったデータで動きます。
 
+### Windows のコマンドプロンプトと比べる
+
+Windows 11 x64 で `make compare-cmd` を実行します。計測中はウィンドウを操作せず、前面に置いてください。2 つの端末を交互に起動するため、数十分かかることがあります。短い比較は次のコマンドで実行できます。
+
+```powershell
+make compare-cmd ARGS="-Rounds 5 -Megabytes 20 -MixedRepeats 1"
+powershell.exe -NoProfile -File scripts/compare-cmd.ps1 -Report spike/target/cmd-<日時>-<PID>.json
+```
+
+[スクリプト](../scripts/compare-cmd.ps1)は通常のリリースビルドの Hayatty と Windows の conhost.exe に、それぞれ cmd.exe を接続します。同じ[書き込みプログラム](../scripts/console-usage.cs)を使い、120 列 × 40 行、UTF-8、VT 出力で測ります。Hayatty は一時設定で履歴 16 MiB、OS 標準の ConPTY を使います。`-Bundled` を指定すると、配布時と同じ検証を通した同梱版を一時ディレクトリに配置します。
+
+既定は 5 組です。約 5 秒の待機、ASCII 10 万行、各約 150 MB の ASCII・日本語・ANSI 色付き・ゲージ、4 種類を 3 巡する連続出力の順に測ります。端末の起動順を入れ替え、各組でログの順をずらします。`-Megabytes` は 1〜150、`-MixedRepeats` は 1〜3 です。速度の終点は 64 KiB 単位の同期書き込みの完了です。ConPTY が問い合わせに応答する場合があるため、macOS のカーソル位置応答と同じ意味にはなりません。
+
+CPU は 1 コアを 100% とし、メモリは各区間の約 2 秒後に取得します。専用バイト数はプロセス専用に確保したコミット量です。ワーキングセットは共有ページを含む常駐量で、合計には重複があり得ます。Hayatty 本体とそのコンソールホストの合計を、コマンドプロンプト側のコンソールホストと比べます。両方とも cmd.exe と書き込みプログラムは集計から除きます。区間の前後とメモリ取得時に両端末が前面にあった組だけを集計し、除外した試行も JSON に残します。
+
+### PTY と描画の処理時間を分けて測る
+
+Windows と macOS の両方で `make measure-pty` を使います。4 種類の合成ログを各約 150 MB、5 巡測り、結果を `spike/target/hayatty-pty-<時刻>-<PID>.json` に保存します。`HAYATTY_PTY_MB`（1〜150）と `HAYATTY_PTY_ROUNDS`（1〜100）で短縮できます。端末の操作は控えてください。Windows では OS 標準の ConPTY に接続した cmd.exe から hayatty-emit を実行します。macOS は PTY から /bin/cat の出力を読み、通知ごとに 1 回読む場合と、空になるか 64 回に達するまで読む場合を比べます。
+
+| 段階 | 計時する範囲 |
+|---|---|
+| core | メモリ上の入力を 64 KiB ずつ端末コアに渡す。履歴を含む |
+| discard / handoff | PTY から読み捨てる / キューの受け取りまで進める |
+| parse / history | 受け取ったデータを履歴なし / ありで解析する |
+| hidden / window | 実際の UI で出力による再描画を抑える / 最終描画まで待つ |
+
+PTY の段階は書き手の起動と終了を含みます。速度は元の入力バイト数で計算し、変換後の受信量は `read_bytes` に記録します。読み取りサイズのヒストグラムは各区間の上限を含みます。キューの最大量には送信中の 1 件を含みます。`feed_ms` は解析と履歴の合計で、そのうち同期圧縮が `terminal.inline_ms` です。行の変換は 128 行に 1 回を目安に標本を採ります。読み取りと受け取りの CPU 時間は別々に記録するため、壁時計の時間と足し合わせないでください。
+
 ### 起動、入力、再描画、待機中の負荷を比べる
 
 Windows x64 または Apple silicon のデスクトップで、ほかの負荷が落ち着いてからリポジトリのルートで実行します。準備、テスト、CI には計測を含めていません。

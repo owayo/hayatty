@@ -16,6 +16,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub mod pipeline;
+
 const KEYS: usize = 40;
 const BURST: usize = 400;
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -213,7 +215,7 @@ pub fn key() {
 }
 
 pub fn received(bytes: &[u8]) {
-    if active() {
+    if active() && !pipeline::active() {
         let mut s = samples();
         s.echoed |= bytes == b"x";
         s.end_received |= bytes == END;
@@ -225,6 +227,7 @@ pub fn painted(begin: Instant) {
         return;
     }
     let end = Instant::now();
+    pipeline::first_frame();
     let mut s = samples();
     s.counts.paints += 1;
     s.counts.paint_time += end.duration_since(begin);
@@ -236,7 +239,7 @@ pub fn painted(begin: Instant) {
         s.echoed = false;
     }
     s.end_painted = s.end_received;
-    CHANGED.notify_one();
+    CHANGED.notify_all();
 }
 
 fn wait(condition: impl Fn(&Samples) -> bool) -> Option<Counts> {
@@ -247,6 +250,14 @@ fn wait(condition: impl Fn(&Samples) -> bool) -> Option<Counts> {
 }
 
 pub fn drive(post: impl Fn(Option<u8>) + Send + 'static) {
+    if pipeline::active() {
+        thread::spawn(move || {
+            let result = pipeline::window();
+            samples().report = result;
+            post(None);
+        });
+        return;
+    }
     if active() {
         thread::spawn(move || {
             let result = session(&post);
@@ -315,7 +326,7 @@ fn distribution(mut durations: Vec<Duration>) -> Value {
 }
 
 pub fn offscreen(app: &mut App) {
-    if !active() || samples().report.is_none() {
+    if !active() || pipeline::active() || samples().report.is_none() {
         return;
     }
     let mut cases = Vec::new();
