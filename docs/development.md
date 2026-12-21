@@ -202,7 +202,8 @@ Each run writes a new `spike/target/hayatty-ui-<timestamp>-<pid>.json`. Set `CAR
 | Field | Interpretation |
 |---|---|
 | `process_to_first_paint_ms` | OS process creation to the end of the first paint that includes the synthetic prompt. `launch_to_first_paint_ms` starts when the parent requests launch. |
-| `typing` | For 40 characters, `echo_ms` measures receipt to the paint containing the echo. `paints_per_key` includes extra redraws. |
+| `typing` | For 40 characters, `echo_ms` measures receipt to the paint containing the echo. The trial waits 35–65 ms after each echo paint before sending the next character. `paints_per_key` includes extra redraws. |
+| `rapid_typing` | Repeats the 40-character trial with an 8–14 ms pause to check for delays when echoes arrive within one refresh interval on a 60 Hz display. |
 | `output` | Paint rate during 400 lines of output paced at roughly 4 ms per line. Each phase's `events` gives the paint count and total duration, coalesced UI notifications and Git launches. |
 | `idle` | Process CPU time, wakes, paints and Git launches over 10 seconds after a 2-second settling period. Git is the only child the app launches in this scenario. Windows counts returns from `GetMessageW`. macOS counts process interrupt wakeups. |
 | `offscreen` | Prompt, ASCII, colored text, gauges, Japanese, grouped and mixed text, and command markers at 120 columns × 40 rows, 1120 × 710, 1920 × 1080 and 3840 × 2160. Each case reuses a 1× bitmap. After one warm-up, `draw_ms` gives the median and 99th percentile of 31 draws and `total_draw_ms` gives their sum. |

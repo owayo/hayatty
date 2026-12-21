@@ -1,7 +1,14 @@
-//! Only PTY output waits for the next display interval. No timer runs at rest.
+//! Pace continuous PTY output, but let a visible input response through.
 use super::*;
 
 pub(super) const TIMER: usize = SYNC_TIMER + 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Request {
+    Output,
+    Input,
+    Timer,
+}
 
 pub(super) struct Frames {
     monitor: HMONITOR,
@@ -51,21 +58,39 @@ impl Frames {
         self.requested = false;
     }
 
-    fn delay(&self, now: Instant, covered: impl FnOnce() -> bool) -> Duration {
-        if let Some(last) = self.last
-            && now < last + self.interval
-        {
-            return last + self.interval - now;
+    // None keeps the current timer. Zero replaces it with a paint request.
+    fn delay(
+        &self,
+        now: Instant,
+        request: Request,
+        covered: impl FnOnce() -> bool,
+    ) -> Option<Duration> {
+        let pending = self.deadline.is_some_and(|due| now < due);
+        if request != Request::Input {
+            // Reposted DATA can arrive before WM_TIMER. Never postpone the deadline.
+            if pending {
+                return None;
+            }
+            if let Some(last) = self.last
+                && now < last + self.interval
+            {
+                return Some(last + self.interval - now);
+            }
         }
         if covered() {
             // DWM may uncover the window without sending it a paint message.
-            return Duration::from_secs(1);
+            return (!pending).then_some(Duration::from_secs(1));
         }
-        Duration::ZERO
+        Some(Duration::ZERO)
     }
 
-    pub(super) fn request(&mut self, hwnd: HWND, timer: bool, invalidate: impl FnOnce() -> bool) {
-        if timer && self.deadline.is_none() {
+    pub(super) fn request(
+        &mut self,
+        hwnd: HWND,
+        request: Request,
+        invalidate: impl FnOnce() -> bool,
+    ) {
+        if request == Request::Timer && self.deadline.is_none() {
             return;
         }
         if self.requested {
@@ -74,17 +99,14 @@ impl Frames {
             return;
         }
         let now = Instant::now();
-        // Reposted DATA can arrive before WM_TIMER. Never move an existing
-        // deadline forward, and check it even if the queue is never empty.
-        if self.deadline.is_some_and(|due| now < due) {
-            return;
-        }
-        self.cancel(hwnd);
         if self.interval.is_zero() {
             self.monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
             self.interval = refresh_interval(self.monitor);
         }
-        let delay = self.delay(now, || covered(hwnd));
+        let Some(delay) = self.delay(now, request, || covered(hwnd)) else {
+            return;
+        };
+        self.cancel(hwnd);
         // SAFETY: both timer IDs are local to this window. No callback or
         // pointer is retained. A failed timer must not lose the last frame.
         unsafe {
@@ -227,6 +249,56 @@ mod tests {
     }
 
     #[test]
+    fn only_visible_input_can_preempt_the_display_interval_or_an_armed_timer() {
+        let mut frames = Frames::new();
+        let start = Instant::now();
+        frames.interval = Duration::from_millis(17);
+        frames.last = Some(start);
+        let now = start + Duration::from_millis(2);
+        assert_eq!(
+            frames.delay(now, Request::Output, || panic!()),
+            Some(Duration::from_millis(15))
+        );
+        assert_eq!(
+            frames.delay(now, Request::Input, || false),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            frames.delay(now, Request::Input, || true),
+            Some(Duration::from_secs(1))
+        );
+
+        let due = start + frames.interval;
+        frames.deadline = Some(due);
+        assert_eq!(frames.delay(now, Request::Output, || panic!()), None);
+        assert_eq!(frames.delay(now, Request::Timer, || panic!()), None);
+        assert_eq!(frames.delay(now, Request::Input, || true), None);
+        assert_eq!(
+            frames.delay(now, Request::Input, || false),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            frames.delay(due, Request::Timer, || false),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn a_stale_timer_does_not_repeat_an_already_requested_input_paint() {
+        let mut frames = Frames::new();
+        frames.requested = true;
+        let mut updates = 0;
+        frames.request(null_mut(), Request::Input, || {
+            updates += 1;
+            true
+        });
+        assert_eq!(updates, 1);
+        frames.request(null_mut(), Request::Timer, || panic!());
+        assert!(frames.requested);
+        assert!(frames.deadline.is_none());
+    }
+
+    #[test]
     fn first_echo_is_immediate_and_continuous_output_is_paced() {
         let start = Instant::now();
         for hz in [59, 60, 144] {
@@ -240,7 +312,7 @@ mod tests {
             let mut count = 0;
             for tick in 0..10_000 {
                 let now = start + Duration::from_micros(tick * 100);
-                if frames.delay(now, || false).is_zero() {
+                if frames.delay(now, Request::Output, || false) == Some(Duration::ZERO) {
                     frames.last = Some(now);
                     count += 1;
                 }
@@ -250,8 +322,14 @@ mod tests {
             }
             assert!(count <= hz && count >= hz - 2);
             let later = start + Duration::from_secs(2);
-            assert_eq!(frames.delay(later, || true), Duration::from_secs(1));
-            assert!(frames.delay(later, || false).is_zero());
+            assert_eq!(
+                frames.delay(later, Request::Output, || true),
+                Some(Duration::from_secs(1))
+            );
+            assert_eq!(
+                frames.delay(later, Request::Output, || false),
+                Some(Duration::ZERO)
+            );
         }
     }
 }

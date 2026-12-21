@@ -1241,9 +1241,9 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     state(|s| f(&mut s.app))
 }
 impl State {
-    fn request_output(&mut self, hwnd: HWND, timer: bool) {
+    fn request_output(&mut self, hwnd: HWND, request: frames::Request) {
         self.frames
-            .request(hwnd, timer, || self.repaint.invalidate(hwnd, &self.app));
+            .request(hwnd, request, || self.repaint.invalidate(hwnd, &self.app));
     }
 }
 fn clipboard(hwnd: HWND, copy: bool, part: Option<Part>) {
@@ -2215,7 +2215,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 return 0;
             }
             WM_TIMER if w == frames::TIMER => {
-                state(|s| s.request_output(hwnd, true));
+                state(|s| s.request_output(hwnd, frames::Request::Timer));
                 return 0;
             }
             DATA | WM_TIMER if msg == DATA || w == SYNC_TIMER => {
@@ -2228,7 +2228,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         let ms = delay.as_nanos().div_ceil(1_000_000) as u32;
                         SetTimer(hwnd, SYNC_TIMER, ms, None) != 0
                     }) {
-                        s.request_output(hwnd, false);
+                        let request = if !timer && s.app.input_response {
+                            frames::Request::Input
+                        } else {
+                            frames::Request::Output
+                        };
+                        s.request_output(hwnd, request);
                     }
                 })
                 .is_none()
