@@ -25,6 +25,7 @@ struct Queue {
 const SLOT: usize = 1 << 16;
 const LIMIT: usize = 32 * 1024;
 const BATCH: usize = 16 * 1024;
+const REFILL_RETRIES: usize = 32;
 
 fn room(queued: usize) -> usize {
     if queued / SLOT >= OUTPUT_SLOTS {
@@ -93,6 +94,7 @@ impl Reader {
                     if crate::measure::pipeline::active() {
                         crate::measure::pipeline::record_read(n);
                     }
+                    retries = 0;
                     reads += 1;
                     used += n;
                     total += n;
@@ -112,11 +114,19 @@ impl Reader {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if !self.retry
-                        || used < 1024
-                        || retries == 4
-                        || (!self.discard && queue.queued.load(Ordering::Acquire) == 0)
+                        || total < 1024
+                        || (used != 0 && used < 1024)
+                        || retries == REFILL_RETRIES
                     {
                         break;
+                    }
+                    // Deliver an available batch to an idle consumer. A full PTY
+                    // read can be followed by a short gap before the writer refills it.
+                    if used != 0 && !self.discard && queue.queued.load(Ordering::Acquire) == 0 {
+                        if !self.send(queue, sink, used) {
+                            return Ok(None);
+                        }
+                        used = 0;
                     }
                     retries += 1;
                 }
