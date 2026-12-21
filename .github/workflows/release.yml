@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Build and verify all installers without publishing a release
+        description: Build and verify all installers without a commit, tag or release
         type: boolean
         default: false
 
@@ -22,26 +22,32 @@ env:
 jobs:
   prepare-release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     outputs:
       version: ${{ steps.next.outputs.version }}
+      tag: ${{ steps.next.outputs.tag }}
     steps:
+      - name: Check the release branch
+        if: ${{ !inputs.dry_run }}
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::Only $DEFAULT_BRANCH can publish a release"
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          persist-credentials: false
+          persist-credentials: ${{ !inputs.dry_run }}
       - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
           minimum_release_age: 14d
           cache: false
       - id: next
-        env:
-          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          if [[ "$DRY_RUN" != true && "$GITHUB_REF" != refs/heads/main ]]; then
-            echo "::error::Only main can publish a release"
-            exit 1
-          fi
           month=$(TZ=Asia/Tokyo date +%y.%-m)
           counter=$(git tag -l | awk -F. -v m="$month" '
             BEGIN { n=99 }
@@ -54,7 +60,7 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Building Hayatty v$version at $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
       - name: Update and verify the Cargo workspace
         env:
           VERSION: ${{ steps.next.outputs.version }}
@@ -80,7 +86,24 @@ jobs:
               raise SystemExit("Unexpected change to locked dependencies or local package versions")
           PY
           git diff -- spike/Cargo.toml spike/Cargo.lock
+      - name: Commit and tag the release
+        if: ${{ !inputs.dry_run }}
+        env:
+          TAG: ${{ steps.next.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add spike/Cargo.toml spike/Cargo.lock
+          git commit -m "chore(release): ${TAG}"
+          git tag -a "${TAG}" -m "${TAG}"
+          git push --atomic origin "HEAD:refs/heads/${DEFAULT_BRANCH}" "refs/tags/${TAG}"
+      - name: Record the build source
+        env:
+          TAG: ${{ steps.next.outputs.tag }}
+        run: echo "Building Hayatty $TAG from $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ inputs.dry_run }}
         with:
           name: cargo-release
           path: |
@@ -112,8 +135,10 @@ jobs:
         run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.dry_run && github.sha || format('refs/tags/{0}', needs.prepare-release.outputs.tag) }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ inputs.dry_run }}
         with:
           name: cargo-release
           path: spike
@@ -218,15 +243,8 @@ jobs:
       contents: write
     env:
       VERSION: ${{ needs.prepare-release.outputs.version }}
-      TAG: v${{ needs.prepare-release.outputs.version }}
+      TAG: ${{ needs.prepare-release.outputs.tag }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: ${{ !inputs.dry_run }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ !inputs.dry_run }}
-        with:
-          name: cargo-release
-          path: spike
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: hayatty-*
@@ -250,20 +268,6 @@ jobs:
           path: dist/SHA256SUMS-${{ env.VERSION }}.txt
           if-no-files-found: error
           archive: false
-      - name: Commit the verified Cargo versions and tag the release
-        if: ${{ !inputs.dry_run }}
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add spike/Cargo.toml spike/Cargo.lock
-          git commit -m "chore(release): ${TAG} にワークスペースの版をそろえる" \
-            -m "配布物と本体の表示を一致させるため、Cargo.toml と Cargo.lock の各メンバーを ${VERSION} に更新した。外部依存の解決結果に変更がないことを確認した。" \
-            -m "Windows x64 と Apple silicon でテストとインストール検証を行い、配布物 5 点の SHA-256 を照合した。"
-          git tag -a "${TAG}" -m "${TAG}"
-          git push --atomic origin "HEAD:refs/heads/${DEFAULT_BRANCH}" "refs/tags/${TAG}"
       - name: Publish verified installers and archives
         if: ${{ !inputs.dry_run }}
         working-directory: dist

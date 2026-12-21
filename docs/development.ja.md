@@ -84,7 +84,9 @@ Windows でソースから導入するときや、導入テスト、配布物の
 
 `make release` は手元にアプリと検証ツールを作ります。`make installer` は Windows でユーザーごとのセットアップ EXE（NSIS）と ZIP、Mac で arm64 の PKG と Hayatty.app を含む tar.gz を作ります。
 
-GitHub Actions の [Release](../.github/workflows/release.yml) では、`dry_run` のチェックは既定でオフです。`main` でそのまま手動実行すると、検証後に配布ファイルと SHA256SUMS を公開します。**検証だけを行う場合は、実行前に `dry_run` にチェックを入れてください。** 両 OS のインストーラーを検証し、成果物をダウンロードできます。
+GitHub Actions の [Release](../.github/workflows/release.yml) では、`dry_run` は既定でオフです。`main` でそのまま実行すると、版更新コミットと注釈付きタグをまとめて push し、そのタグから Windows 版と Mac 版をビルドします。検証に成功すると配布ファイルと SHA256SUMS を公開します。ビルドや検証に失敗しても、コミットとタグは残ります。
+
+**公開せずに検証する場合は、実行前に `dry_run` にチェックを入れてください。** コミット、タグ、Release を作成せずに両 OS のインストーラーを検証します。成果物は実行結果からダウンロードできます。
 
 Windows のセットアップと Mac の PKG は未署名です。Mac のアプリにはアドホック署名を付けます。公証は行いません。
 
