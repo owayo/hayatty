@@ -199,11 +199,20 @@ impl Tab {
                     let bytes = bytes.as_slice();
                     #[cfg(feature = "measure-ui")]
                     crate::measure::received(bytes);
+                    #[cfg(feature = "measure-ui")]
+                    let start = crate::measure::pipeline::active().then(|| {
+                        crate::measure::pipeline::consumed(bytes.len());
+                        Instant::now()
+                    });
                     if let Some(screen) = &mut display {
                         update.repaint |= screen.feed(self, bytes);
                     } else {
                         update.repaint |= !self.unread;
                         self.term.feed(bytes);
+                    }
+                    #[cfg(feature = "measure-ui")]
+                    if let Some(start) = start {
+                        crate::measure::pipeline::fed(start);
                     }
                     let (cwd, generation) = self.term.shell_directory();
                     if self.generation != generation {
@@ -226,6 +235,10 @@ impl Tab {
                     bytes.len()
                 }
                 Output::End(status) => {
+                    #[cfg(feature = "measure-ui")]
+                    if crate::measure::pipeline::active() {
+                        crate::measure::pipeline::ended(&status, &self.term);
+                    }
                     update.repaint |= active || self.share.is_some();
                     if let Some(screen) = &mut display {
                         screen.clear();
@@ -1302,6 +1315,13 @@ impl App {
         }
         if more {
             (self.wake)();
+        }
+        #[cfg(feature = "measure-ui")]
+        if crate::measure::pipeline::active() {
+            crate::measure::pipeline::drained();
+            if crate::measure::pipeline::is("hidden") {
+                return false;
+            }
         }
         repaint && !self.presentation.hidden
     }

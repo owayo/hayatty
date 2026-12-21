@@ -333,6 +333,30 @@ struct Sink {
     wake: Wake,
 }
 impl Sink {
+    fn bytes(&self, bytes: &[u8]) -> bool {
+        #[cfg(feature = "measure-ui")]
+        if crate::measure::pipeline::active() {
+            use crate::measure::pipeline;
+            pipeline::record_read(bytes.len());
+            if pipeline::is("discard") {
+                return true;
+            }
+            pipeline::queued(bytes.len());
+            match self.output.try_send(Output::from_bytes(bytes)) {
+                Ok(()) => (self.wake)(),
+                Err(mpsc::TrySendError::Full(event)) => {
+                    let start = std::time::Instant::now();
+                    let sent = self.send(event);
+                    pipeline::stalled(start);
+                    return sent;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            }
+            return true;
+        }
+        self.send(Output::from_bytes(bytes))
+    }
+
     fn send(&self, event: Output) -> bool {
         if self.output.send(event).is_err() {
             return false;
@@ -398,7 +422,7 @@ impl Shell {
         let (tx, output) = mpsc::sync_channel(32);
         let sink = Sink { output: tx, wake };
         #[cfg(feature = "measure-ui")]
-        if crate::measure::active() {
+        if crate::measure::active() && !crate::measure::pipeline::active() {
             std::thread::spawn(move || crate::measure::echo(commands, |event| sink.send(event)));
             return Self {
                 input,
@@ -412,6 +436,8 @@ impl Shell {
         let worker = Worker::start();
         std::thread::spawn(move || {
             let _worker = worker;
+            #[cfg(feature = "measure-ui")]
+            crate::measure::pipeline::wait_for_window();
             #[cfg(windows)]
             let result = event
                 .and_then(|event| run_conpty(launch, cols, rows, commands, sink.clone(), event));
@@ -494,9 +520,12 @@ impl InputEvent {
 #[cfg(windows)]
 impl hayatty_pty::OutputSink for Sink {
     fn data(&mut self, _: i64, bytes: &[u8]) {
-        self.send(Output::from_bytes(bytes));
+        self.bytes(bytes);
     }
-    fn end(self: Box<Self>, _: i64) {}
+    fn end(self: Box<Self>, _: i64) {
+        #[cfg(feature = "measure-ui")]
+        crate::measure::pipeline::reader_finished();
+    }
 }
 
 #[cfg(all(windows, test))]
@@ -664,14 +693,35 @@ fn run_pty(
         }
     }
     let mut cmd = Command::new(&launch.command);
-    let _startup = if launch.command.file_name().is_some_and(|s| s == "zsh") {
+    cmd.arg("-l");
+    #[cfg(feature = "measure-ui")]
+    if crate::measure::pipeline::active() {
+        // Synthetic files already contain CRLF. Disable output translation.
+        let mut attr = std::mem::MaybeUninit::uninit();
+        // SAFETY: the slave is open, and tcgetattr initializes attr on success.
+        unsafe {
+            if libc::tcgetattr(slave.as_raw_fd(), attr.as_mut_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut attr = attr.assume_init();
+            attr.c_oflag &= !libc::OPOST;
+            if libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &attr) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        cmd = Command::new("/bin/cat");
+        cmd.arg("input.log");
+    }
+    let _startup = if std::path::Path::new(cmd.get_program())
+        .file_name()
+        .is_some_and(|s| s == "zsh")
+    {
         Some(ZshStartup::prepare(&mut cmd)?)
     } else {
         None
     };
     set_terminal_environment(&mut cmd);
-    cmd.arg("-l")
-        .current_dir(&launch.dir)
+    cmd.current_dir(&launch.dir)
         .stdin(slave.try_clone()?)
         .stdout(slave.try_clone()?)
         .stderr(slave);
@@ -687,6 +737,8 @@ fn run_pty(
     let child = cmd.spawn()?;
     drop(cmd);
     ready.serve(master, child, commands, &sink)?;
+    #[cfg(feature = "measure-ui")]
+    crate::measure::pipeline::reader_finished();
     sink.send(Output::End("Exited".into()));
     Ok(())
 }

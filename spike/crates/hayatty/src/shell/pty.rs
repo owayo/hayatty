@@ -78,6 +78,8 @@ impl InputEvent {
         let mut e = event(0, 0, 0, 0);
         loop {
             // SAFETY: the queue remains open and e has space for one event.
+            #[cfg(feature = "measure-ui")]
+            let start = crate::measure::pipeline::active().then(std::time::Instant::now);
             if unsafe {
                 libc::kevent(
                     self.0.fd.as_raw_fd(),
@@ -89,6 +91,10 @@ impl InputEvent {
                 )
             } > 0
             {
+                #[cfg(feature = "measure-ui")]
+                if let Some(start) = start {
+                    crate::measure::pipeline::waited(start);
+                }
                 return Ok(e.filter);
             }
             let err = io::Error::last_os_error();
@@ -148,7 +154,14 @@ impl InputEvent {
                 match self.next()? {
                     libc::EVFILT_PROC => break,
                     libc::EVFILT_READ => {
-                        if !Self::read_output(master, sink, 1)? {
+                        let chunks = 1;
+                        #[cfg(feature = "measure-ui")]
+                        let chunks = if crate::measure::pipeline::drain() {
+                            64
+                        } else {
+                            chunks
+                        };
+                        if !Self::read_output(master, sink, chunks)? {
                             return Ok(());
                         }
                     }
@@ -177,7 +190,7 @@ impl InputEvent {
             match master.read(&mut buf) {
                 Ok(0) => return Ok(false),
                 Ok(n) => {
-                    if !sink.send(Output::from_bytes(&buf[..n])) {
+                    if !sink.bytes(&buf[..n]) {
                         return Ok(false);
                     }
                     remaining -= 1;

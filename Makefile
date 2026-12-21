@@ -50,12 +50,28 @@ run: ## Run the debug binary (arguments via ARGS="...")
 measure-ui: ## Measure a synthetic desktop session and write a timestamped JSON report
 	$(RUN) cargo run $(CLI_FLAGS) --release --features measure-ui -- --measure-ui "$(CLI_TARGET)"
 
+.PHONY: measure-pty comparison-inputs
+comparison-inputs:
+	$(RUN) cargo build $(CARGO_FLAGS) --manifest-path $(MANIFEST) -p hayatty-bench --release --example throughput-inputs --target-dir "$(CLI_TARGET)"
+
+measure-pty: comparison-inputs ## Measure terminal, PTY and window stages on an idle desktop
+ifeq ($(OS),Windows_NT)
+	$(RUN) cargo build $(CARGO_FLAGS) --manifest-path $(MANIFEST) -p hayatty-pty --bin hayatty-emit --release --target-dir "$(CLI_TARGET)"
+endif
+	$(RUN) cargo run $(CLI_FLAGS) --release --features measure-ui --target-dir "$(CLI_TARGET)" -- --measure-pty "$(CLI_TARGET)"
+
+ifeq ($(OS),Windows_NT)
+.PHONY: compare-cmd
+compare-cmd: comparison-inputs ## Compare throughput, CPU and memory with Windows Command Prompt
+	$(RUN) cargo build $(CLI_FLAGS) --release --target-dir "$(CLI_TARGET)"
+	powershell.exe -NoProfile -NonInteractive -File scripts/compare-cmd.ps1 -Target "$(CLI_TARGET)" $(ARGS)
+endif
+
 ifneq ($(OS),Windows_NT)
 ifeq ($(shell uname -s),Darwin)
 .PHONY: compare-ghostty compare-ghostty-resources build-comparison
-build-comparison:
+build-comparison: comparison-inputs
 	$(RUN) cargo build $(CLI_FLAGS) --release --target-dir "$(CLI_TARGET)"
-	$(RUN) cargo build $(CARGO_FLAGS) --manifest-path $(MANIFEST) -p hayatty-bench --release --example throughput-inputs --target-dir "$(CLI_TARGET)"
 
 compare-ghostty: build-comparison ## Compare terminal throughput with Ghostty on an idle Mac
 	/usr/bin/python3 -I scripts/compare-ghostty.py "$(CLI_TARGET)"

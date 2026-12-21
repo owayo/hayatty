@@ -104,6 +104,16 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         #[cfg(feature = "measure-ui")]
+        [flag, target] if flag == "--measure-pty" => {
+            #[cfg(windows)]
+            platform::attach_console();
+            return measure::pipeline::run(target.as_ref());
+        }
+        #[cfg(feature = "measure-ui")]
+        [flag, stage] if flag == "--measure-pty-trial" => {
+            return measure::pipeline::trial(stage.to_str().unwrap_or_default());
+        }
+        #[cfg(feature = "measure-ui")]
         [flag, target] if flag == "--measure-ui" => {
             #[cfg(windows)]
             platform::attach_console();

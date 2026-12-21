@@ -766,6 +766,12 @@ pub struct HistoryStats {
     /// ブロックを閉じる処理（次のブロックの確保、追記の経路での圧縮、上限を超えたぶんの破棄）に
     /// かかった時間の合計（ナノ秒）。
     pub seal_nanos: u64,
+    #[cfg(feature = "measure-stages")]
+    pub inline_nanos: u64,
+    #[cfg(feature = "measure-stages")]
+    pub conversion_sample_nanos: u64,
+    #[cfg(feature = "measure-stages")]
+    pub conversion_samples: u64,
     /// ASCII だけでない行のうち、まとめて直した行と、1 セルずつ直した行の数。
     pub bulk_rows: u64,
     pub per_cell_rows: u64,
@@ -1143,7 +1149,20 @@ impl History {
         let src = &cells[..take];
         // 作業用の領域を、いったん取り出して使う。確保はしない。
         let mut runs = std::mem::take(&mut self.style_runs);
-        let Some(row) = convert::append_row(cells, take, &mut self.active.text, &mut runs) else {
+        // Sample only one in 128 rows to keep the clock out of most conversions.
+        #[cfg(feature = "measure-stages")]
+        let timer = self
+            .stats
+            .pushed_rows
+            .is_multiple_of(128)
+            .then(std::time::Instant::now);
+        let converted = convert::append_row(cells, take, &mut self.active.text, &mut runs);
+        #[cfg(feature = "measure-stages")]
+        if let Some(start) = timer {
+            self.stats.conversion_sample_nanos += start.elapsed().as_nanos() as u64;
+            self.stats.conversion_samples += 1;
+        }
+        let Some(row) = converted else {
             self.style_runs = runs;
             self.paths.bulk_fallback_rows += 1;
             self.append_general::<true>(src, extra, styles);
@@ -1397,8 +1416,14 @@ impl History {
                 let Some(job) = self.take_job(self.cfg.keep_raw) else {
                     break;
                 };
+                #[cfg(feature = "measure-stages")]
+                let start = std::time::Instant::now();
                 let done = job.run();
                 self.install_compressed(done);
+                #[cfg(feature = "measure-stages")]
+                {
+                    self.stats.inline_nanos += start.elapsed().as_nanos() as u64;
+                }
                 self.stats.compressed_inline += 1;
             }
         }
