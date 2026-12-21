@@ -38,7 +38,12 @@ struct OutputBudget {
 
 impl OutputBudget {
     const EVENTS: usize = 32;
-    const BYTES: usize = 128 * 1024;
+    // At most four full macOS batches before yielding to input.
+    const BYTES: usize = if cfg!(target_os = "macos") {
+        64 * 1024
+    } else {
+        128 * 1024
+    };
     // 返事のないキー入力でも、背面を小分けにするのは通常の一枠分（4 件 × 8 回）まで。
     const INPUT_EVENTS: usize = 4;
     const INPUT_WAKES: u8 = (Self::EVENTS / Self::INPUT_EVENTS) as u8;
@@ -190,7 +195,7 @@ impl Tab {
         let pushed = self.term.history().stats().pushed_rows;
         let mut received = 0;
         for _ in 0..limit {
-            let Some(event) = self.shell.as_ref().and_then(|s| s.output.try_recv().ok()) else {
+            let Some(event) = self.shell.as_ref().and_then(Shell::try_output) else {
                 break;
             };
             received += 1;
@@ -204,11 +209,25 @@ impl Tab {
                         crate::measure::pipeline::consumed(bytes.len());
                         Instant::now()
                     });
-                    if let Some(screen) = &mut display {
-                        update.repaint |= screen.feed(self, bytes);
+                    // Drain replies well below the core's 4 KiB cap, even when a
+                    // single PTY read contains thousands of queries. Plain text
+                    // cannot start a new query and stays on the fast path.
+                    let step = if bytes.len() > 256 && bytes.contains(&0x1b) {
+                        256
                     } else {
-                        update.repaint |= !self.unread;
-                        self.term.feed(bytes);
+                        usize::MAX
+                    };
+                    for part in bytes.chunks(step) {
+                        if let Some(screen) = &mut display {
+                            update.repaint |= screen.feed(self, part);
+                        } else {
+                            update.repaint |= !self.unread;
+                            self.term.feed(part);
+                        }
+                        if self.term.has_replies() {
+                            let reply = self.term.take_replies();
+                            self.send(Input::Write(PtyBytes::Owned(reply)));
+                        }
                     }
                     #[cfg(feature = "measure-ui")]
                     if let Some(start) = start {
@@ -224,10 +243,6 @@ impl Tab {
                             self.dir = path.into();
                             self.folder = folder_name(path);
                         }
-                    }
-                    if self.term.has_replies() {
-                        let reply = self.term.take_replies();
-                        self.send(Input::Write(PtyBytes::Owned(reply)));
                     }
                     if !active {
                         self.unread = true;
@@ -3086,6 +3101,14 @@ pub(crate) mod tests {
         tx.send(Output::End("done".into())).unwrap();
         other.send(Output::from_bytes(b"other")).unwrap();
         assert!(a.drain_output(Some(Duration::MAX)));
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(a.tab().term.row_text(0), "abcd");
+            assert!(a.tab().status.is_none());
+            assert_eq!(a.spaces[1].tabs[0].term.row_text(0), "other");
+            assert!(a.wake_pending.load(Ordering::Acquire));
+            assert!(a.drain_output(Some(Duration::MAX)));
+        }
         assert_eq!(a.tab().term.row_text(0), "abcdefgh");
         assert!(a.tab().status.is_none());
         assert_eq!(a.spaces[1].tabs[0].term.row_text(0), "other");

@@ -7,8 +7,8 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     process::Child,
     ptr,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone)]
@@ -17,6 +17,137 @@ pub(super) struct InputEvent(Arc<Queue>);
 struct Queue {
     fd: OwnedFd,
     closed: AtomicBool,
+    // One producer. The low 16 bits count bytes, the rest count messages.
+    // A single snapshot suffices even when the UI drains concurrently.
+    queued: AtomicUsize,
+}
+
+const SLOT: usize = 1 << 16;
+const LIMIT: usize = 32 * 1024;
+const BATCH: usize = 16 * 1024;
+
+fn room(queued: usize) -> usize {
+    if queued / SLOT >= OUTPUT_SLOTS {
+        0
+    } else {
+        LIMIT - queued % SLOT
+    }
+}
+
+struct Reader {
+    buf: [u8; BATCH],
+    single: bool,
+    drain: bool,
+    retry: bool,
+    discard: bool,
+}
+
+impl Reader {
+    fn new() -> Self {
+        #[cfg(feature = "measure-ui")]
+        let (mode, discard) = (
+            crate::measure::pipeline::read_mode(),
+            crate::measure::pipeline::is("discard"),
+        );
+        #[cfg(not(feature = "measure-ui"))]
+        let (mode, discard) = ("native", false);
+        if mode == "native" {
+            // SAFETY: only changes the current PTY thread. Failure leaves its inherited QoS.
+            unsafe {
+                libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
+            }
+        }
+        Self {
+            buf: [0; BATCH],
+            single: mode == "single",
+            drain: mode == "drain",
+            retry: matches!(mode, "retry" | "native"),
+            discard,
+        }
+    }
+
+    // Deliver the partial batch before reporting EOF, including EIO on hangup.
+    fn read(
+        &mut self,
+        master: &mut File,
+        queue: &Queue,
+        sink: &Sink,
+        limit: usize,
+    ) -> io::Result<Option<usize>> {
+        let start = Instant::now();
+        let mut total = 0;
+        let mut used = 0;
+        let mut retries = 0;
+        let mut eof = false;
+        let mut failure = None;
+        let mut reads = 0;
+        let cap = limit.min(self.buf.len());
+        while total < cap && reads < 64 {
+            match master.read(&mut self.buf[used..used + cap - total]) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    #[cfg(feature = "measure-ui")]
+                    if crate::measure::pipeline::active() {
+                        crate::measure::pipeline::record_read(n);
+                    }
+                    reads += 1;
+                    used += n;
+                    total += n;
+                    if self.single {
+                        break;
+                    }
+                    if self.drain {
+                        if !self.send(queue, sink, used) {
+                            return Ok(None);
+                        }
+                        used = 0;
+                        if room(queue.queued.load(Ordering::Acquire)) == 0 {
+                            break;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if !self.retry
+                        || used < 1024
+                        || retries == 4
+                        || (!self.discard && queue.queued.load(Ordering::Acquire) == 0)
+                    {
+                        break;
+                    }
+                    retries += 1;
+                }
+                Err(e) => {
+                    if e.raw_os_error() != Some(libc::EIO) {
+                        failure = Some(e);
+                    }
+                    eof = true;
+                    break;
+                }
+            }
+            if start.elapsed() >= Duration::from_micros(250) {
+                break;
+            }
+        }
+        if used != 0 && !self.send(queue, sink, used) {
+            return Ok(None);
+        }
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        Ok((!eof).then_some(total))
+    }
+
+    fn send(&self, queue: &Queue, sink: &Sink, n: usize) -> bool {
+        if self.discard {
+            return true;
+        }
+        queue.queued.fetch_add(SLOT + n, Ordering::Release);
+        sink.bytes(&self.buf[..n])
+    }
 }
 
 fn event(id: usize, filter: i16, flags: u16, fflags: u32) -> libc::kevent {
@@ -41,6 +172,7 @@ impl InputEvent {
             // SAFETY: take ownership of the successful kqueue result once.
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             closed: AtomicBool::new(false),
+            queued: AtomicUsize::new(0),
         }));
         queue.register(event(
             0,
@@ -72,6 +204,20 @@ impl InputEvent {
     pub(super) fn close(&self) {
         self.0.closed.store(true, Ordering::Release);
         let _ = self.signal();
+    }
+
+    #[cfg(test)]
+    pub(super) fn full(&self) -> bool {
+        room(self.0.queued.load(Ordering::Acquire)) == 0
+    }
+
+    pub(super) fn consumed(&self, n: usize) {
+        // Only the full -> writable transition needs a syscall. EVFILT_USER
+        // stays pending if the UI raced ahead of EV_DISABLE.
+        let previous = self.0.queued.fetch_sub(SLOT + n, Ordering::AcqRel);
+        if room(previous) == 0 {
+            let _ = self.signal();
+        }
     }
 
     fn next(&self) -> io::Result<i16> {
@@ -143,65 +289,66 @@ impl InputEvent {
             libc::EV_ADD | libc::EV_ONESHOT,
             libc::NOTE_EXIT,
         );
+        let mut tail = None;
         if let Err(e) = self.register(process) {
             // A short-lived shell can exit between spawn and registration.
             if e.raw_os_error() != Some(libc::ESRCH) {
                 return Err(e);
             }
-        } else {
-            let mut pending = None;
-            while !self.0.closed.load(Ordering::Acquire) {
-                match self.next()? {
-                    libc::EVFILT_PROC => break,
-                    libc::EVFILT_READ => {
-                        let chunks = 1;
-                        #[cfg(feature = "measure-ui")]
-                        let chunks = if crate::measure::pipeline::drain() {
-                            64
-                        } else {
-                            chunks
-                        };
-                        if !Self::read_output(master, sink, chunks)? {
-                            return Ok(());
-                        }
+            child.wait()?;
+            tail = Some(64 * 1024);
+        }
+        let mut reader = Reader::new();
+        let mut pending = None;
+        let mut paused = false;
+        #[cfg(feature = "measure-ui")]
+        let mut blocked = None;
+        while !self.0.closed.load(Ordering::Acquire) {
+            let space = room(self.0.queued.load(Ordering::Acquire));
+            if paused != (space == 0) {
+                paused = !paused;
+                let flag = if paused {
+                    libc::EV_DISABLE
+                } else {
+                    libc::EV_ENABLE
+                };
+                self.register(event(fd as usize, libc::EVFILT_READ, flag, 0))?;
+                #[cfg(feature = "measure-ui")]
+                if crate::measure::pipeline::active() {
+                    if paused {
+                        blocked = Some(Instant::now());
+                    } else if let Some(start) = blocked.take() {
+                        crate::measure::pipeline::stalled(start);
                     }
-                    libc::EVFILT_USER | libc::EVFILT_WRITE => {
-                        self.write_pending(master, &input, &mut pending)?;
-                    }
-                    _ => {}
                 }
             }
-            if self.0.closed.load(Ordering::Acquire) {
-                return Ok(());
+            if let Some(left) = tail
+                && space > 0
+            {
+                // Reap first. A background job may keep the slave open forever.
+                match reader.read(master, &self.0, sink, space.min(left))? {
+                    Some(n) if n > 0 && n < left => tail = Some(left - n),
+                    _ => break,
+                }
+                continue;
+            }
+            match self.next()? {
+                libc::EVFILT_PROC => {
+                    child.wait()?;
+                    tail = Some(64 * 1024);
+                }
+                libc::EVFILT_READ if !paused => {
+                    if reader.read(master, &self.0, sink, space)?.is_none() {
+                        break;
+                    }
+                }
+                libc::EVFILT_USER | libc::EVFILT_WRITE if tail.is_none() => {
+                    self.write_pending(master, &input, &mut pending)?;
+                }
+                _ => {}
             }
         }
-        // Reap before draining. A background job can hold the slave open
-        // indefinitely, so only collect the buffered tail (up to 64 KiB).
-        child.wait()?;
-        Self::read_output(master, sink, 4)?;
         Ok(())
-    }
-
-    // Read one chunk per readiness event to avoid starving input and exit.
-    fn read_output(master: &mut File, sink: &Sink, chunks: usize) -> io::Result<bool> {
-        let mut buf = [0; 16384];
-        let mut remaining = chunks;
-        while remaining > 0 {
-            match master.read(&mut buf) {
-                Ok(0) => return Ok(false),
-                Ok(n) => {
-                    if !sink.bytes(&buf[..n]) {
-                        return Ok(false);
-                    }
-                    remaining -= 1;
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.raw_os_error() == Some(libc::EIO) => return Ok(false),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(true)
     }
 
     fn write_pending(

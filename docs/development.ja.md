@@ -175,7 +175,7 @@ CPU は 1 コアを 100% とし、メモリは各区間の約 2 秒後に取得�
 
 ### PTY と描画の処理時間を分けて測る
 
-Windows と macOS の両方で `make measure-pty` を使います。4 種類の合成ログを各約 150 MB、5 巡測り、結果を `spike/target/hayatty-pty-<時刻>-<PID>.json` に保存します。`HAYATTY_PTY_MB`（1〜150）と `HAYATTY_PTY_ROUNDS`（1〜100）で短縮できます。端末の操作は控えてください。Windows では OS 標準の ConPTY に接続した cmd.exe から hayatty-emit を実行します。macOS は PTY から /bin/cat の出力を読み、通知ごとに 1 回読む場合と、空になるか 64 回に達するまで読む場合を比べます。
+Windows と macOS の両方で `make measure-pty` を使います。4 種類の合成ログを各約 150 MB、5 巡測り、結果を `spike/target/hayatty-pty-<時刻>-<PID>.json` に保存します。`HAYATTY_PTY_MB`（1〜150）と `HAYATTY_PTY_ROUNDS`（1〜100）で短縮できます。端末の操作は控えてください。Windows では OS 標準の ConPTY に接続した cmd.exe から hayatty-emit を実行します。macOS は /bin/cat の出力を、通知ごとに 1 回読む `single`、最大 64 回読み都度渡す `drain`、まとめて渡す `batch`、最大 4 回読み直す `retry`、さらに QoS を指定する `native` で比べます。キューの上限は共通です。
 
 | 段階 | 計時する範囲 |
 |---|---|
