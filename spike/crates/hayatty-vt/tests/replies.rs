@@ -345,6 +345,27 @@ fn replies_do_not_depend_on_how_the_input_is_split() {
 }
 
 #[test]
+fn streaming_drains_pending_replies_before_the_largest_query() {
+    let mut t = term();
+    let palette = format!("\x1b]4{}\x1b\\", ";255;?".repeat(16));
+    let colors = ask(&mut t, &palette);
+    let expected = b"\x1b[0n".repeat(REPLY_BUFFER_MAX / 4);
+    for split in 0..palette.len() {
+        t.feed(&b"\x1b[5n".repeat(REPLY_BUFFER_MAX / 4));
+        t.feed(&palette.as_bytes()[..split]);
+        let mut actual = vec![];
+        t.feed_with_replies(&palette.as_bytes()[split..], |chunk| {
+            assert!(chunk.len() <= REPLY_BUFFER_MAX);
+            actual.extend(chunk);
+        });
+        assert_eq!(&actual[..expected.len()], expected);
+        assert_eq!(&actual[expected.len()..], colors.as_bytes());
+        assert!(!t.has_replies());
+        assert_eq!(t.counters().replies_dropped, 0);
+    }
+}
+
+#[test]
 fn the_reply_buffer_is_bounded() {
     let mut t = term();
     // 取り出さないまま、問い合わせを大量に送る。

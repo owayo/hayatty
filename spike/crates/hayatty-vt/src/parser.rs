@@ -44,6 +44,10 @@ pub const REPLY_BUFFER_MAX: usize = 4096;
 /// 1 つの OSC 4 で答える色の数の上限。
 const MAX_PALETTE_ANSWERS: usize = 16;
 
+// 1 シーケンスで最も長い応答は OSC 4 の 16 色分。次のシーケンスを
+// 途中で切らずに解釈できるだけの余裕を残して PTY へ渡す。
+const REPLY_RESERVE: usize = MAX_PALETTE_ANSWERS * b"\x1b]4;255;rgb:ffff/ffff/ffff\x1b\\".len();
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum State {
     /// 通常。表示文字と C0 制御文字を受ける。
@@ -211,14 +215,39 @@ fn last_sync_end(mut bytes: &[u8]) -> Option<usize> {
 impl Terminal {
     /// PTY から届いたバイト列を処理する。どこで区切って渡してもよい。
     pub fn feed(&mut self, input: &[u8]) {
-        self.parse_input::<false>(input);
+        self.parse_input::<false>(input, &mut |_| {});
+    }
+
+    /// 応答を上限に達する前と入力の末尾で順に渡す。途中で表示を確定しない。
+    pub fn feed_with_replies(&mut self, input: &[u8], mut send: impl FnMut(Vec<u8>)) {
+        self.parse_input::<false>(input, &mut |t| send(t.take_replies()));
+        if self.has_replies() {
+            send(self.take_replies());
+        }
     }
 
     /// 同期出力中なら最初の解除まで、それ以外は保留が必要な開始位置まで処理する。
     /// 消費したバイト数を返す。残りを渡す前に表示中の画面を保存できる。
     pub fn feed_display_segment(&mut self, input: &[u8]) -> usize {
+        self.display_segment(input, &mut |_| {})
+    }
+
+    /// [`Self::feed_display_segment`] と同じ境界で止まり、処理済みの応答をすべて渡す。
+    pub fn feed_display_segment_with_replies(
+        &mut self,
+        input: &[u8],
+        mut send: impl FnMut(Vec<u8>),
+    ) -> usize {
+        let used = self.display_segment(input, &mut |t| send(t.take_replies()));
+        if self.has_replies() {
+            send(self.take_replies());
+        }
+        used
+    }
+
+    fn display_segment(&mut self, input: &[u8], drain: &mut impl FnMut(&mut Self)) -> usize {
         let holding = self.modes.sync_output;
-        let used = self.parse_input::<true>(input);
+        let used = self.parse_input::<true>(input, drain);
         if holding || !self.modes.sync_output {
             return used;
         }
@@ -226,9 +255,9 @@ impl Terminal {
         let Some(end) = last_sync_end(rest) else {
             return used;
         };
-        self.feed(&rest[..end]);
+        self.parse_input::<false>(&rest[..end], drain);
         debug_assert!(!self.modes.sync_output);
-        used + end + self.parse_input::<true>(&rest[end..])
+        used + end + self.parse_input::<true>(&rest[end..], drain)
     }
 
     /// 描画側の待ち時間を過ぎた場合も、モードの問い合わせに解除済みと答える。
@@ -236,11 +265,18 @@ impl Terminal {
         self.modes.sync_output = false;
     }
 
-    fn parse_input<const STOP_AT_SYNC: bool>(&mut self, mut input: &[u8]) -> usize {
+    fn parse_input<const STOP_AT_SYNC: bool>(
+        &mut self,
+        mut input: &[u8],
+        drain: &mut impl FnMut(&mut Self),
+    ) -> usize {
         let initial_len = input.len();
         let sync = self.modes.sync_output;
         while !input.is_empty() {
             if self.parser.state != State::Ground {
+                if self.replies.len() > REPLY_BUFFER_MAX - REPLY_RESERVE {
+                    drain(self);
+                }
                 let used = self.advance_sequence(input);
                 input = &input[used..];
                 if STOP_AT_SYNC && self.modes.sync_output != sync {
@@ -279,6 +315,9 @@ impl Terminal {
                         // ESC [ は、状態機械を 1 バイトずつ回さずに、CSI の読み取りへ直接入る。
                         // 状態の移り方は同じなので、途中で入力が切れても結果は変わらない。
                         if input.first() == Some(&b'[') {
+                            if self.replies.len() > REPLY_BUFFER_MAX - REPLY_RESERVE {
+                                drain(self);
+                            }
                             self.parser.csi_reset();
                             self.parser.state = State::Csi;
                             let used = self.advance_csi(&input[1..]);

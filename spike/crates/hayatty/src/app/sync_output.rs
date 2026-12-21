@@ -114,19 +114,19 @@ impl Presentation {
 
     pub(super) fn feed(&mut self, tab: &mut Tab, mut bytes: &[u8]) -> bool {
         if self.hidden {
-            tab.term.feed(bytes);
+            tab.feed_output(bytes);
             return false;
         }
         if !tab.history.rows.is_empty() || tab.filter.is_some() {
             self.clear();
-            tab.term.feed(bytes);
+            tab.feed_output(bytes);
             return true;
         }
 
         let mut repaint = false;
         // 履歴から戻ったときは、途中の画面を保存せず次の開始まで通常描画を続ける。
         if tab.term.modes().sync_output {
-            let n = tab.term.feed_display_segment(bytes);
+            let n = tab.feed_segment(bytes);
             if tab.term.modes().sync_output {
                 return !self.held();
             }
@@ -137,7 +137,7 @@ impl Presentation {
         if bytes.is_empty() {
             return repaint;
         }
-        let n = tab.term.feed_display_segment(bytes);
+        let n = tab.feed_segment(bytes);
         if !tab.term.modes().sync_output {
             debug_assert_eq!(n, bytes.len());
             return true;
@@ -146,7 +146,7 @@ impl Presentation {
         // 一つの受信データに開始と解除が何回現れても、画面の複製は 1 回まで。
         // 途中まで出力された次のフレームと一緒に描くのを避ける。
         self.frame = Frame::capture(tab, MAX_FRAME_BYTES);
-        tab.term.feed(&bytes[n..]);
+        tab.feed_output(&bytes[n..]);
         if !tab.term.modes().sync_output {
             self.clear();
             return true;
@@ -304,6 +304,69 @@ mod tests {
         }
         assert_eq!(replies.len(), 4096 * 6);
         assert_eq!(replies, b"\x1b[1;1R".repeat(4096));
+    }
+
+    #[test]
+    fn queries_cross_read_and_frame_boundaries_in_both_tabs() {
+        let start = "a\x1b[?2026h日\x1b[6n".as_bytes();
+        let end = "本\x1b[?2026l\x1b[6n".as_bytes();
+        let bytes = [start, end].concat();
+        for split in 0..=bytes.len() {
+            let mut a = app();
+            let mut peers = Vec::new();
+            for tab in &mut a.spaces[0].tabs {
+                let (input, keys) = std::sync::mpsc::channel();
+                let (tx, output) = std::sync::mpsc::channel();
+                tab.shell = Some(Shell::mock(input, output));
+                peers.push((tx, keys));
+            }
+            for part in [&bytes[..split], &bytes[split..]] {
+                for (tx, _) in &peers {
+                    tx.send(Output::from_bytes(part)).unwrap();
+                }
+                a.output_event(false, |_| true);
+                if a.presentation.held() {
+                    assert_eq!(a.display_cursor().0, (0, 1));
+                }
+            }
+            assert!(!a.presentation.held());
+            for (tab, (_, keys)) in a.spaces[0].tabs.iter().zip(peers) {
+                assert_eq!(tab.term.row_text(0), "a日本");
+                let mut replies = Vec::new();
+                for event in keys.try_iter() {
+                    let Input::Write(bytes) = event else { panic!() };
+                    replies.extend_from_slice(bytes.as_slice());
+                }
+                assert_eq!(replies, b"\x1b[1;4R\x1b[1;6R", "split {split}");
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_palette_queries_and_status_reports_drain_inside_a_complete_frame() {
+        let mut a = app();
+        let (input, keys) = std::sync::mpsc::channel();
+        let (tx, output) = std::sync::mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        let query = format!("\x1b]4{}\x1b\\\x1b[5n", ";255;?".repeat(16));
+        let mut reference = app();
+        reference.tab_mut().term.feed(query.as_bytes());
+        let expected = reference.tab_mut().term.take_replies().repeat(128);
+        let frame = format!("x\x1b[?2026h{}y\x1b[?2026l", query.repeat(128));
+        tx.send(Output::from_bytes(frame.as_bytes())).unwrap();
+        assert!(a.output_event(false, |_| panic!("complete frame")));
+        let mut actual = Vec::new();
+        let mut writes = 0;
+        for event in keys.try_iter() {
+            let Input::Write(bytes) = event else { panic!() };
+            assert!(bytes.as_slice().len() <= hayatty_vt::REPLY_BUFFER_MAX);
+            actual.extend_from_slice(bytes.as_slice());
+            writes += 1;
+        }
+        assert_eq!(a.tab().term.counters().replies_dropped, 0);
+        assert_eq!(actual, expected);
+        assert!(writes < 32, "{writes} writes");
+        assert_eq!(a.tab().term.row_text(0), "xy");
     }
 
     #[test]
