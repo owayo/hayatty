@@ -6,6 +6,8 @@
 
 Choose **Hayatty** from the Windows Start menu or open `Hayatty.app` on Mac. Use 新規ワークスペース in the sidebar to group sessions and **+** in the tab strip to add a shell. Each workspace remembers its selected tab.
 
+New tabs open in the working directory of the selected tab in that workspace. After `cd`, Hayatty uses the latest directory reported by PowerShell or zsh. If the directory has been deleted, the new shell starts in its default directory.
+
 Right-click a tab to rename or close it. Choose MCP接続… to switch to that tab and open the [MCP panel](#share-a-tab-over-mcp). Sharing requires approval in the panel.
 
 | Menu item | What closes |
@@ -202,6 +204,8 @@ The panel shows the host the AI has in mind and the full command. **コマンド
 When sharing the current screen, ask the client to read it again after execution. For a fixed selection, select the new output on the same tab and click its MCP icon. Check the match code and preview. **この範囲への更新を許可** replaces the selection. **変更しない** keeps the original selection. Updating the selection leaves the original expiry time in place.
 
 ## AppleScript on macOS
+
+If you omit `working folder` from `create tab`, the new tab inherits the working directory of the selected tab in the target workspace. An explicit path takes precedence.
 
 Creating or selecting a workspace or tab brings its window to the front and activates Hayatty. This also restores a minimized window or unhides the app, even if you select the current tab again. Queries and `do script` leave focus with the current app when Hayatty is already running.
 

@@ -143,6 +143,14 @@ fn folder_name(dir: &std::path::Path) -> String {
 }
 
 impl Tab {
+    pub(crate) fn shell_launch(&self) -> Launch {
+        let mut launch = Launch::shell();
+        if self.dir.is_absolute() && self.dir.is_dir() {
+            launch.dir.clone_from(&self.dir);
+        }
+        launch
+    }
+
     fn can_bracket_paste(&self, _has_newline: bool) -> bool {
         #[cfg(windows)]
         if _has_newline {
@@ -924,10 +932,8 @@ impl App {
         }
         let (cols, rows) = self.size();
         let tab = &mut self.spaces[workspace].tabs[index];
-        let mut launch = Launch::shell();
-        if tab.dir.is_absolute() && tab.dir.is_dir() {
-            launch.dir.clone_from(&tab.dir);
-        } else {
+        let launch = tab.shell_launch();
+        if tab.dir != launch.dir {
             tab.dir.clone_from(&launch.dir);
             tab.folder = folder_name(&tab.dir);
         }
@@ -945,7 +951,7 @@ impl App {
         tab.deferred = false;
     }
     pub fn add(&mut self) {
-        self.open(Launch::shell());
+        self.open(self.tab().shell_launch());
     }
     pub fn select(&mut self, i: usize) {
         if i >= self.spaces.len() {
@@ -2457,6 +2463,33 @@ pub(crate) mod tests {
         app.next_id = 3;
         app
     }
+    #[test]
+    fn new_tab_inherits_the_selected_tabs_last_reported_directory() {
+        let mut a = app();
+        let dir = std::env::temp_dir();
+        let tx = connect_output(&mut a.spaces[0].tabs[0]);
+        tx.send(Output::from_bytes(
+            format!("\x1b]133;A;cwd={}\x07", dir.display()).as_bytes(),
+        ))
+        .unwrap();
+        a.sync_output();
+        a.select_tab(0);
+        assert_eq!(a.tab().dir, dir);
+        a.add();
+        assert_eq!(a.tab().dir, dir);
+        assert_eq!(a.tab().folder, folder_name(&dir));
+        assert_eq!(a.workspace().tabs.len(), 3);
+        assert_eq!(a.spaces[1].tabs.len(), 1);
+    }
+
+    #[test]
+    fn new_tab_uses_default_when_the_reported_directory_is_gone() {
+        let mut a = app();
+        a.tab_mut().dir = std::env::temp_dir().join("hayatty-missing-test-folder");
+        a.add();
+        assert_eq!(a.tab().dir, Launch::shell().dir);
+    }
+
     #[test]
     fn painted_blocks_match_hit_testing_across_wrapped_history_and_prompt_gaps() {
         let mut a = app();
