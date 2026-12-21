@@ -1366,7 +1366,7 @@ impl App {
         }
         #[cfg(feature = "measure-ui")]
         if crate::measure::pipeline::active() {
-            crate::measure::pipeline::drained();
+            crate::measure::pipeline::drained(foreground.received, history_changed);
             if crate::measure::pipeline::is("hidden") {
                 return false;
             }

@@ -433,10 +433,21 @@ pub struct Shell {
 }
 impl Shell {
     pub fn try_output(&self) -> Option<Output> {
-        let event = self.output.try_recv().ok()?;
+        let event = self.output.try_recv().ok();
         #[cfg(target_os = "macos")]
-        self.consumed(&event);
-        Some(event)
+        {
+            let event = event.or_else(|| {
+                if self.ready.as_ref()?.retry_after_empty() {
+                    self.output.try_recv().ok()
+                } else {
+                    None
+                }
+            })?;
+            self.consumed(&event);
+            Some(event)
+        }
+        #[cfg(windows)]
+        event
     }
 
     #[cfg(any(test, feature = "measure-ui"))]

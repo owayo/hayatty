@@ -17,6 +17,8 @@ pub(super) struct InputEvent(Arc<Queue>);
 struct Queue {
     fd: OwnedFd,
     closed: AtomicBool,
+    // Remains set while the UI parses a batch, even if queued drops to zero.
+    notified: AtomicBool,
     // One producer. The low 16 bits count bytes, the rest count messages.
     // A single snapshot suffices even when the UI drains concurrently.
     queued: AtomicUsize,
@@ -120,9 +122,9 @@ impl Reader {
                     {
                         break;
                     }
-                    // Deliver an available batch to an idle consumer. A full PTY
-                    // read can be followed by a short gap before the writer refills it.
-                    if used != 0 && !self.discard && queue.queued.load(Ordering::Acquire) == 0 {
+                    // Give an idle UI the first chunk before retrying. Once we
+                    // have sent it (used < total), combine the remaining reads.
+                    if used == total && !self.discard && queue.queued.load(Ordering::Acquire) == 0 {
                         if !self.send(queue, sink, used) {
                             return Ok(None);
                         }
@@ -156,7 +158,12 @@ impl Reader {
             return true;
         }
         queue.queued.fetch_add(SLOT + n, Ordering::Release);
-        sink.bytes(&self.buf[..n])
+        sink.bytes_with(&self.buf[..n], || {
+            // Publish *after* try_send. The reservation above is not readable yet.
+            if !queue.notified.swap(true, Ordering::Release) {
+                (sink.wake)();
+            }
+        })
     }
 }
 
@@ -182,6 +189,7 @@ impl InputEvent {
             // SAFETY: take ownership of the successful kqueue result once.
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             closed: AtomicBool::new(false),
+            notified: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
         }));
         queue.register(event(
@@ -219,6 +227,12 @@ impl InputEvent {
     #[cfg(test)]
     pub(super) fn full(&self) -> bool {
         room(self.0.queued.load(Ordering::Acquire)) == 0
+    }
+
+    pub(super) fn retry_after_empty(&self) -> bool {
+        // A send racing the empty read either published before this swap
+        // (check again) or sees false and schedules a new wake.
+        self.0.notified.swap(false, Ordering::Acquire) && self.0.queued.load(Ordering::Relaxed) != 0
     }
 
     pub(super) fn consumed(&self, n: usize) {
@@ -431,4 +445,60 @@ fn hangup(fd: RawFd, pid: i32) {
     signal(libc::SIGHUP);
     std::thread::sleep(Duration::from_millis(100));
     signal(libc::SIGKILL);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrivals_during_a_drain_share_the_wake_until_the_next_empty_read() {
+        let ready = InputEvent::new().unwrap();
+        let (output, rx) = mpsc::sync_channel(OUTPUT_SLOTS);
+        let (tx, wakes) = mpsc::channel();
+        let sink = Sink {
+            output,
+            wake: Arc::new(move || tx.send(()).unwrap()),
+        };
+        let mut shell = Shell::mock(mpsc::channel().0, rx);
+        shell.ready = Some(ready.clone());
+        let mut reader = Reader::new();
+        reader.buf[..3].copy_from_slice(b"abc");
+        let receive = || {
+            let Some(Output::Data(bytes)) = shell.try_output() else {
+                panic!("missing output");
+            };
+            assert_eq!(bytes.as_slice(), b"abc");
+        };
+
+        assert!(reader.send(&ready.0, &sink, 3));
+        wakes.try_recv().unwrap();
+        receive();
+        // The UI is parsing the last message. The queue is temporarily empty.
+        for _ in 0..OUTPUT_SLOTS {
+            assert!(reader.send(&ready.0, &sink, 3));
+        }
+        assert!(ready.full());
+        assert!(wakes.try_recv().is_err());
+        for _ in 0..OUTPUT_SLOTS {
+            receive();
+        }
+        assert!(!ready.full());
+        assert!(shell.try_output().is_none());
+
+        assert!(reader.send(&ready.0, &sink, 3));
+        wakes.try_recv().unwrap();
+        receive();
+        // Interleave a send between the empty channel read and rearming.
+        assert!(shell.output.try_recv().is_err());
+        assert!(reader.send(&ready.0, &sink, 3));
+        assert!(wakes.try_recv().is_err());
+        assert!(ready.retry_after_empty());
+        receive();
+        assert!(!ready.retry_after_empty());
+
+        assert!(sink.send(Output::End("done".into())));
+        wakes.try_recv().unwrap();
+        assert!(matches!(shell.try_output(), Some(Output::End(_))));
+    }
 }
