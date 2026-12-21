@@ -205,7 +205,9 @@ Each run writes a new `spike/target/hayatty-ui-<timestamp>-<pid>.json`. Set `CAR
 | `typing` | For 40 characters, `echo_ms` measures receipt to the paint containing the echo. `paints_per_key` includes extra redraws. |
 | `output` | Paint rate during 400 lines of output paced at roughly 4 ms per line. Each phase's `events` gives the paint count and total duration, coalesced UI notifications and Git launches. |
 | `idle` | Process CPU time, wakes, paints and Git launches over 10 seconds after a 2-second settling period. Git is the only child the app launches in this scenario. Windows counts returns from `GetMessageW`. macOS counts process interrupt wakeups. |
-| `offscreen` | Prompt, ASCII, colored text, gauges, Japanese and command markers at 120 columns × 40 rows, 1120 × 710, 1920 × 1080 and 3840 × 2160. Each case reuses a 1× bitmap. `draw_ms` gives the median and 99th percentile of 31 draws after one warm-up. |
+| `offscreen` | Prompt, ASCII, colored text, gauges, Japanese, grouped and mixed text, and command markers at 120 columns × 40 rows, 1120 × 710, 1920 × 1080 and 3840 × 2160. Each case reuses a 1× bitmap. After one warm-up, `draw_ms` gives the median and 99th percentile of 31 draws and `total_draw_ms` gives their sum. |
+
+The `mixed` scene combines timestamps, log levels, IDs, results and counts. The `grouped` scene puts the same ASCII characters first and the same Japanese characters last. Both fill 96 cells per row at 120 columns, so you can compare the cost of switching between character widths.
 
 See [performance goals](design/11-performance.md) for `budgets`. Paint handlers finish before presentation. The input budget is a difference from a minimal application, so `echo_ms` alone cannot establish a pass. Wake counts also use different definitions across platforms.
 

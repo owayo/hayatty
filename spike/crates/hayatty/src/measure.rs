@@ -344,13 +344,27 @@ pub fn offscreen(app: &mut App) {
         app.resize(w, h);
         let cols = app.tab().term.cols();
         let rows = app.tab().term.rows();
-        for scene in ["prompt", "ascii", "color", "gauge", "japanese", "markers"] {
+        for scene in [
+            "prompt", "ascii", "color", "gauge", "japanese", "grouped", "mixed", "markers",
+        ] {
             let mut term = hayatty_vt::Terminal::new(cols, rows, Default::default());
             let width = cols * 4 / 5;
             let line = match scene {
                 "prompt" => "$ ".to_owned(),
                 "color" => "\x1b[31mabcd\x1b[32mefgh\x1b[0m".repeat(width / 8),
                 "japanese" => "日本語".repeat(width / 6),
+                "mixed" | "grouped" => {
+                    // Keep the same characters and cell count, varying only run boundaries.
+                    let line =
+                        "12:34:56 [情報] id=0042 処理完了 0512 件を記録中".repeat(width / 48);
+                    if scene == "mixed" {
+                        line
+                    } else {
+                        let (ascii, wide): (String, String) =
+                            line.chars().partition(char::is_ascii);
+                        ascii + &wide
+                    }
+                }
                 _ => "a".repeat(width),
             };
             if scene == "markers" {
@@ -386,8 +400,10 @@ pub fn offscreen(app: &mut App) {
             let markers = app.visible_blocks().filter(Option::is_some).count();
             assert_eq!(markers, if scene == "markers" { rows } else { 0 });
             let durations = platform::draw_samples(app);
+            let total = durations.iter().sum::<Duration>();
             cases.push(json!({ "width": w, "height": h, "cols": cols, "rows": rows,
-                "scene": scene, "count": durations.len(), "draw_ms": distribution(durations) }));
+                "scene": scene, "count": durations.len(), "total_draw_ms": total.as_secs_f64() * 1000.,
+                "draw_ms": distribution(durations) }));
         }
     }
     if let Some(report) = samples().report.as_mut() {
