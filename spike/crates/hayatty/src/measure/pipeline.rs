@@ -58,6 +58,13 @@ fn parameter(name: &str, default: usize, max: usize) -> io::Result<usize> {
 fn suite(root: &Path, report: &Path) -> io::Result<()> {
     let rounds = parameter("HAYATTY_PTY_ROUNDS", 5, 100)?;
     let mb = parameter("HAYATTY_PTY_MB", 150, 150)?;
+    let only_input = env::var("HAYATTY_PTY_INPUT").ok();
+    let only_stage = env::var("HAYATTY_PTY_STAGE").ok();
+    if only_input.as_deref().is_some_and(|s| !INPUTS.contains(&s))
+        || only_stage.as_deref().is_some_and(|s| !STAGES.contains(&s))
+    {
+        return Err(io::Error::other("unknown PTY input or stage"));
+    }
     let exe = env::current_exe()?;
     let release = exe.parent().unwrap();
     let inputs = root.join("inputs");
@@ -79,9 +86,15 @@ fn suite(root: &Path, report: &Path) -> io::Result<()> {
     for round in 0..rounds {
         for i in 0..INPUTS.len() {
             let input = INPUTS[(i + round) % INPUTS.len()];
+            if only_input.as_deref().is_some_and(|s| s != input) {
+                continue;
+            }
             let log = inputs.join(format!("{input}.log"));
             let size = fs::metadata(&log)?.len();
             for stage in STAGES {
+                if only_stage.as_deref().is_some_and(|s| s != stage) {
+                    continue;
+                }
                 let modes: &[&str] = if cfg!(target_os = "macos") && stage != "core" {
                     &["single", "drain", "batch", "retry", "native"]
                 } else {
@@ -281,7 +294,7 @@ pub fn drained() {
 fn terminal(term: &Terminal) -> Value {
     let h = term.history().stats();
     json!({"cols":term.cols(),"rows":term.rows(),"history_lines":term.history().line_count(),
-        "compressed_inline":h.compressed_inline,"compressed_blocks":h.compressed_blocks,
+        "pending_bytes":term.history().pending_bytes(),"compressed_inline":h.compressed_inline,"compressed_blocks":h.compressed_blocks,
         "inline_ms":h.inline_nanos as f64/1e6, "conversion_samples":h.conversion_samples,
         "conversion_sample_ns":h.conversion_sample_nanos,"bulk_rows":h.bulk_rows})
 }
@@ -370,6 +383,10 @@ fn headless(launch: Launch) -> Option<Value> {
             HistoryConfig::default()
         },
     );
+    let wake: crate::shell::Wake = Arc::new(|| {});
+    if matches!(stage, "core" | "history") {
+        crate::compression::enable(&mut term, &wake);
+    }
     let data = if stage == "core" {
         Some(fs::read("input.log").ok()?)
     } else {
@@ -379,6 +396,7 @@ fn headless(launch: Launch) -> Option<Value> {
     let start = Instant::now();
     if let Some(data) = data {
         for chunk in data.chunks(65536) {
+            term.history_mut().install_ready();
             term.feed(chunk)
         }
         STATS.lock().unwrap().feed = start.elapsed();
@@ -391,6 +409,7 @@ fn headless(launch: Launch) -> Option<Value> {
                     consumed(bytes.as_slice().len());
                     if stage != "handoff" {
                         let start = Instant::now();
+                        term.history_mut().install_ready();
                         term.feed(bytes.as_slice());
                         fed(start);
                     }

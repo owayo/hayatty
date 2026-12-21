@@ -9,6 +9,7 @@ mod blocks;
 mod changes;
 #[cfg(any(windows, test))]
 mod clipboard_text;
+mod compression;
 mod emoji;
 mod mcp;
 #[cfg(feature = "measure-ui")]

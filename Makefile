@@ -50,7 +50,10 @@ run: ## Run the debug binary (arguments via ARGS="...")
 measure-ui: ## Measure a synthetic desktop session and write a timestamped JSON report
 	$(RUN) cargo run $(CLI_FLAGS) --release --features measure-ui -- --measure-ui "$(CLI_TARGET)"
 
-.PHONY: measure-pty comparison-inputs
+.PHONY: measure-pty comparison-inputs measure-history
+measure-history: ## Compare inline and shared history compression with 150 MB of ASCII
+	$(RUN) cargo run $(CARGO_FLAGS) --manifest-path $(MANIFEST) -p hayatty-bench --release --example history-throughput
+
 comparison-inputs:
 	$(RUN) cargo build $(CARGO_FLAGS) --manifest-path $(MANIFEST) -p hayatty-bench --release --example throughput-inputs --target-dir "$(CLI_TARGET)"
 

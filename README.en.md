@@ -84,20 +84,21 @@ The table shows medians from five foreground pairs. Each throughput test timed s
 
 | Metric | Hayatty | Command Prompt |
 |---|---:|---:|
-| ASCII (MB/s) | 12.07 | 16.86 |
-| Japanese (MB/s) | 13.83 | 21.71 |
-| ANSI color (MB/s) | 16.56 | 7.45 |
-| Gauges (MB/s) | 13.79 | 9.99 |
-| Idle working set (MiB) | 32.82 | 23.43 |
-| After 100k ASCII lines (MiB) | 36.42 | 23.59 |
-| After mixed logs (MiB) | 52.48 | 23.96 |
-| Mixed logs CPU usage | 115.89% | 98.57% |
-| Mixed logs CPU time (s) | 6.61 | 6.61 |
-| Mixed logs elapsed time (s) | 5.70 | 6.74 |
+| ASCII (MB/s) | 12.01 | 16.08 |
+| Japanese (MB/s) | 13.94 | 20.76 |
+| ANSI color (MB/s) | 16.45 | 7.15 |
+| Gauges (MB/s) | 13.93 | 9.64 |
+| Mixed logs (MB/s) | 14.00 | 11.31 |
+| Idle working set (MiB) | 32.76 | 23.41 |
+| After 100k ASCII lines (MiB) | 36.57 | 23.57 |
+| After mixed logs (MiB) | 51.98 | 23.97 |
+| Mixed logs CPU usage | 114.95% | 98.48% |
+| Mixed logs CPU time (s) | 6.59 | 6.95 |
+| Mixed logs elapsed time (s) | 5.71 | 7.07 |
 
 The mixed load ran all four logs once (about 80 MB). CPU usage counts one core as 100%. Memory was sampled about two seconds after output stopped. The figures include Hayatty plus its console host versus the classic console host. Summed working sets can count shared pages twice.
 
-[Repeat with `make compare-cmd`](docs/development.md#compare-windows-command-prompt) · [Samples (`f9a01ff`)](docs/benchmarks/cmd-2026-12-21.json) · [Benchmark script](scripts/compare-cmd.ps1)
+[Repeat with `make compare-cmd`](docs/development.md#compare-windows-command-prompt) · [Samples (`27d19fd`)](docs/benchmarks/cmd-history-2026-12-21.json) · [Before shared compression (`f9a01ff`)](docs/benchmarks/cmd-2026-12-21.json) · [Benchmark script](scripts/compare-cmd.ps1)
 
 ## Requirements
 

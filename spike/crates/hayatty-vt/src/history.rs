@@ -533,7 +533,19 @@ pub struct CompressJob {
     data: Arc<BlockData>,
 }
 
+/// A queue belongs to one history. Rejected jobs run on the caller.
+pub trait CompressionQueue:
+    Send + Sync + std::panic::RefUnwindSafe + std::panic::UnwindSafe
+{
+    fn submit(&mut self, job: CompressJob) -> Result<(), CompressJob>;
+    fn try_recv(&mut self) -> Option<Compressed>;
+}
+
 impl CompressJob {
+    pub fn bytes(&self) -> usize {
+        self.data.allocated_bytes() + RAW_OVERHEAD
+    }
+
     /// 圧縮する。
     pub fn run(self) -> Compressed {
         let (data, plain_len) = pack_block(&self.data);
@@ -845,6 +857,9 @@ pub struct History {
     raw_floor: u64,
     raw_count: usize,
     inflight: usize,
+    inflight_bytes: usize,
+    queue: Option<Box<dyn CompressionQueue>>,
+    reserve: usize,
     active: BlockData,
     /// 書き込み中のブロックの、スタイルから番号への対応。
     active_map: StyleMap<u16>,
@@ -881,6 +896,9 @@ impl History {
             raw_floor: 0,
             raw_count: 0,
             inflight: 0,
+            inflight_bytes: 0,
+            queue: None,
+            reserve: 0,
             active: BlockData::with_capacity(0, 0, 0, 0),
             active_map: StyleMap::default(),
             id_cache: [(u32::MAX, 0); ID_CACHE],
@@ -1409,12 +1427,21 @@ impl History {
         self.raw_count += 1;
         self.stats.sealed_blocks += 1;
 
+        self.collect_compressed();
         if self.cfg.max_pending != usize::MAX {
             let limit = self.cfg.keep_raw.saturating_add(self.cfg.max_pending);
             // 圧縮待ちが多すぎる。出力の経路が自分で圧縮して、メモリを上限の中に保つ。
             while self.raw_count - self.inflight > limit {
                 let Some(job) = self.take_job(self.cfg.keep_raw) else {
                     break;
+                };
+                let job = if let Some(queue) = &mut self.queue {
+                    match queue.submit(job) {
+                        Ok(()) => continue,
+                        Err(job) => job,
+                    }
+                } else {
+                    job
                 };
                 #[cfg(feature = "measure-stages")]
                 let start = std::time::Instant::now();
@@ -1432,6 +1459,51 @@ impl History {
     }
 
     // ----- 圧縮 -----
+
+    /// Reserve queue space inside the history limit. Install once, before the first job.
+    pub fn set_compression_queue(&mut self, queue: Box<dyn CompressionQueue>, reserve: usize) {
+        assert!(self.queue.is_none() && self.inflight == 0 && reserve <= self.cfg.budget_bytes);
+        self.cfg.max_pending = 0;
+        self.queue = Some(queue);
+        self.reserve = reserve;
+    }
+
+    pub fn pending_bytes(&self) -> usize {
+        self.inflight_bytes
+    }
+
+    fn collect_compressed(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(done) = self.queue.as_mut().and_then(|q| q.try_recv()) {
+            self.install_compressed(done);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Apply late results even if the shell has stopped writing.
+    pub fn install_ready(&mut self) -> bool {
+        let changed = self.collect_compressed();
+        if changed {
+            self.enforce_budget();
+        }
+        changed
+    }
+
+    /// Count outstanding blocks against a fixed allowance so that the
+    /// eviction watermark does not depend on when the worker was scheduled.
+    pub fn compression_reserve(&self) -> usize {
+        if self.slots.len() > self.cfg.keep_raw {
+            self.reserve
+        } else {
+            0
+        }
+    }
+
+    fn reserved_bytes(&self) -> usize {
+        self.compression_reserve()
+            .saturating_sub(self.inflight_bytes)
+    }
 
     /// 圧縮待ちのブロックを 1 つ取り出す。直近の `keep_raw` 個は取り出さない。
     pub fn next_compress_job(&mut self) -> Option<CompressJob> {
@@ -1458,6 +1530,7 @@ impl History {
                     if !slot.in_flight {
                         slot.in_flight = true;
                         self.inflight += 1;
+                        self.inflight_bytes += slot.bytes;
                         return Some(CompressJob {
                             seq,
                             data: Arc::clone(data),
@@ -1480,6 +1553,9 @@ impl History {
         };
         if !matches!(slot.body, Body::Raw(_)) {
             return;
+        }
+        if slot.in_flight {
+            self.inflight_bytes -= slot.bytes;
         }
         let bytes = done.data.len();
         self.bytes_slots = self.bytes_slots - slot.bytes + bytes;
@@ -1581,8 +1657,8 @@ impl History {
     /// Count actual allocations and reserve room for reading compressed blocks.
     /// A terminal with no packed history needs no decompression cache.
     pub fn shared_budget_bytes(&self) -> usize {
-        let mut bytes = self.total_bytes();
-        if self.slots.len() > self.raw_count {
+        let mut bytes = self.total_bytes() + self.reserved_bytes();
+        if self.slots.len() > self.raw_count || self.inflight > 0 {
             bytes += self.cache_reserve().saturating_sub(self.bytes_cache);
             bytes += self
                 .cfg
@@ -1648,7 +1724,9 @@ impl History {
         let active = self.active.allocated_bytes().max(block * 2);
         let cache = self.bytes_cache.max(self.cache_reserve());
         let fixed = self.overhead_bytes() + active + cache;
-        while self.bytes_slots + fixed > self.cfg.budget_bytes && !self.slots.is_empty() {
+        while self.bytes_slots + fixed + self.reserved_bytes() > self.cfg.budget_bytes
+            && !self.slots.is_empty()
+        {
             self.evict_front();
         }
     }
@@ -1663,6 +1741,7 @@ impl History {
             self.raw_count -= 1;
             if slot.in_flight {
                 self.inflight -= 1;
+                self.inflight_bytes -= slot.bytes;
             }
             self.recycle(data);
         }
