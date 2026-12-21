@@ -552,7 +552,7 @@ fn switch_pixels(width: i32, height: i32, on: bool, colors: SwitchColors) -> Vec
     pixels
 }
 
-// 文字色ごとに字形と次の絶対位置までの距離を持つ。描画中だけスタックを使う。
+// 同じ書体・文字色の字形と次の絶対位置までの距離を描画中だけスタックに持つ。
 #[derive(Clone, Copy)]
 struct InkRun {
     ink: u32,
@@ -572,6 +572,40 @@ impl InkRun {
         glyphs: [0; 2 * paint::MAX_RUN],
         dx: [0; 2 * paint::MAX_RUN],
     };
+
+    fn push(&mut self, glyph: u16, left: i32, next: i32) -> Option<()> {
+        if self.len == self.glyphs.len() || matches!(glyph, 0 | 0xffff) {
+            return None;
+        }
+        if self.len == 0 {
+            self.left = left;
+        } else {
+            self.dx[self.len - 1] = left - self.last;
+        }
+        self.last = left;
+        self.glyphs[self.len] = glyph;
+        self.dx[self.len] = next - left;
+        self.len += 1;
+        Some(())
+    }
+
+    fn draw(&self, dc: HDC, top: i32) -> bool {
+        // SAFETY: 選択済みの書体の字形と送りを同じ個数だけ渡す。
+        unsafe {
+            SetTextColor(dc, rgb(self.ink));
+            ExtTextOutW(
+                dc,
+                self.left,
+                top,
+                ETO_GLYPH_INDEX,
+                null(),
+                self.glyphs.as_ptr(),
+                self.len as u32,
+                self.dx.as_ptr(),
+            ) != 0
+        }
+    }
+
     // 1 行分の送りを描画順と独立して計算する。上限を超えたら描き始める前に戻す。
     fn group<'a>(
         runs: &'a mut [Self; 4],
@@ -604,7 +638,7 @@ impl InkRun {
             let next = origin(i + 1);
             let end = left + abc.abcA + abc.abcB as i32;
             // 字面がセルをはみ出す場合や色の境で余白がない場合は順序を変えない。
-            if matches!(glyph, 0 | 0xffff) || abc.abcA < 0 || end > next {
+            if abc.abcA < 0 || end > next {
                 return None;
             }
             if previous != Some(ink) {
@@ -620,20 +654,11 @@ impl InkRun {
                 .position(|run| run.ink == ink)
                 .unwrap_or(count);
             let run = runs.get_mut(slot)?;
-            if run.len == run.glyphs.len() {
-                return None;
-            }
             if run.len == 0 {
-                run.left = left;
                 run.ink = ink;
                 count += 1;
-            } else {
-                run.dx[run.len - 1] = left - run.last;
             }
-            run.last = left;
-            run.glyphs[run.len] = glyph;
-            run.dx[run.len] = next - left;
-            run.len += 1;
+            run.push(glyph, left, next)?;
             left = next;
         }
         (changes > count).then_some(&runs[..count])
@@ -662,10 +687,101 @@ impl Surface<'_> {
             })
         }
     }
+
+    // ASCII の書体を選択した状態から始める。全角を先に描けるか行全体を検査する。
+    fn mixed_row(&mut self, x: i32, y: i32, cells: &[hayatty_vt::Cell], ink: u32) -> Option<()> {
+        use hayatty_vt::WidthKind::{Narrow, WideLeft, WideRight};
+        let mono = Font::Mono as usize;
+        let ja = mono + 2;
+        let table = self.ascii_glyphs(mono);
+        let widths = self.ascii_widths.get()?.as_ref()?;
+        let mut ascii = InkRun {
+            ink,
+            ..InkRun::EMPTY
+        };
+        let mut units = [0u16; paint::MAX_RUN];
+        let mut positions = [0; paint::MAX_RUN];
+        let mut n = 0;
+        let mut col = 0;
+        while col < cells.len() {
+            let cell = cells[col];
+            if cell.style() != cells[0].style() || cell.is_cluster() {
+                return None;
+            }
+            let at = x + col as i32 * self.cell.0;
+            match (cell.kind(), cell.codepoint()) {
+                (Narrow, ch @ 32..=126) => {
+                    let i = ch as usize - 32;
+                    let (left, next) = (self.x(at), self.x(at + self.cell.0));
+                    let abc = widths[i];
+                    // 全角を先に描く。直後の全角にかかる可能性があれば順序を変えない。
+                    if left + abc.abcA + abc.abcB as i32 > next {
+                        return None;
+                    }
+                    ascii.push(table[i], left, next)?;
+                    col += 1;
+                }
+                (WideLeft, ch)
+                    if paint::wide_glyph(ch) && cells.get(col + 1)?.kind() == WideRight =>
+                {
+                    *units.get_mut(n)? = ch as u16;
+                    positions[n] = at;
+                    n += 1;
+                    col += 2;
+                }
+                _ => return None,
+            }
+        }
+        if n == 0 || ascii.len == 0 {
+            return None;
+        }
+        let (ascii_top, _) = self.text_origin(mono, y);
+        let mut glyphs = [0; paint::MAX_RUN];
+        let mut bounds = [ABC::default(); paint::MAX_RUN];
+        // SAFETY: 先頭 n 個に収まる BMP 文字・字形・幅の配列を渡す。
+        unsafe {
+            if SelectObject(self.dc, self.fonts[ja]).is_null()
+                || GetGlyphIndicesW(
+                    self.dc,
+                    units.as_ptr(),
+                    n as i32,
+                    glyphs.as_mut_ptr(),
+                    GGI_MARK_NONEXISTING_GLYPHS,
+                ) != n as u32
+                || glyphs[..n].iter().any(|&g| matches!(g, 0 | 0xffff))
+                || GetCharABCWidthsI(self.dc, 0, n as u32, glyphs.as_ptr(), bounds.as_mut_ptr())
+                    == 0
+            {
+                return None;
+            }
+        }
+        let (top, advance) = self.text_origin(ja, y);
+        let mut wide = InkRun {
+            ink,
+            ..InkRun::EMPTY
+        };
+        for i in 0..n {
+            let at = positions[i];
+            let left = self.wide_left(at, advance);
+            if left + bounds[i].abcA < self.x(at) {
+                return None;
+            }
+            wide.push(
+                glyphs[i],
+                left,
+                self.wide_left(at + 2 * self.cell.0, advance),
+            )?;
+        }
+        // SAFETY: 描画先と選択する書体はこの Surface が借用している。
+        (wide.draw(self.dc, top)
+            && !unsafe { SelectObject(self.dc, self.fonts[mono]) }.is_null()
+            && ascii.draw(self.dc, ascii_top))
+        .then_some(())
+    }
 }
 
 impl Canvas for Surface<'_> {
-    fn colored_ascii(
+    fn grouped_row(
         &mut self,
         x: i32,
         y: i32,
@@ -673,9 +789,22 @@ impl Canvas for Surface<'_> {
         styles: &[hayatty_vt::Style],
         fg: u32,
     ) -> bool {
-        // 単色や短い行には通常の連続描画を使う。
-        if cells.len() < 16 || cells.iter().take(32).all(|c| c.style() == cells[0].style()) {
+        if cells.len() < 16 {
             return false;
+        }
+        let head = &cells[..cells.len().min(32)];
+        let single_style = head.iter().all(|c| c.style() == cells[0].style());
+        if single_style {
+            // 先頭で書体が 2 回以上切り替わる行だけ調べる。
+            let narrow = |cell: &hayatty_vt::Cell| cell.kind() == hayatty_vt::WidthKind::Narrow;
+            let first = narrow(&head[0]);
+            if !head
+                .iter()
+                .skip_while(|c| narrow(c) == first)
+                .any(|c| narrow(c) == first)
+            {
+                return false;
+            }
         }
         let font = Font::Mono as usize;
         // SAFETY: フォントを選択した後、描画中に一度だけ印字可能な 95 文字の幅を取得する。
@@ -689,6 +818,16 @@ impl Canvas for Surface<'_> {
         }) else {
             return false;
         };
+        if single_style {
+            let Some(style) = styles.get(cells[0].style() as usize) else {
+                return false;
+            };
+            return style.attrs == 0
+                && style.bg == hayatty_vt::Color::DEFAULT
+                && self
+                    .mixed_row(x, y, cells, paint::color(style.fg, fg))
+                    .is_some();
+        }
         let glyphs = self.ascii_glyphs(font);
         let mut storage = [InkRun::EMPTY; 4];
         let Some(runs) = InkRun::group(&mut storage, cells, styles, fg, glyphs, widths, |col| {
@@ -697,26 +836,7 @@ impl Canvas for Surface<'_> {
             return false;
         };
         let (top, _) = self.text_origin(font, y);
-        // SAFETY: 全セルの検査を終えてから、字形と送りを同じ個数だけ渡す。
-        for run in runs {
-            unsafe {
-                SetTextColor(self.dc, rgb(run.ink));
-                if ExtTextOutW(
-                    self.dc,
-                    run.left,
-                    top,
-                    ETO_GLYPH_INDEX,
-                    null(),
-                    run.glyphs.as_ptr(),
-                    run.len as u32,
-                    run.dx.as_ptr(),
-                ) == 0
-                {
-                    return false;
-                }
-            }
-        }
-        true
+        runs.iter().all(|run| run.draw(self.dc, top))
     }
     fn wide_run(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str) -> bool {
         let index = font as usize + 2;
