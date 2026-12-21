@@ -21,6 +21,7 @@ use objc2_app_kit::{
     NSPasteboardTypeString, NSStringDrawing, NSTextInputClient, NSView, NSWindow, NSWindowDelegate,
     NSWindowStyleMask as Mask,
 };
+use objc2_core_foundation::{CFRange, CFString};
 use objc2_core_graphics::CGContext;
 use objc2_core_text::CTFont;
 use objc2_foundation::{
@@ -223,14 +224,7 @@ impl AsciiGlyphs {
     fn for_font(font: &CTFont) -> Self {
         let mut chars: [u16; 95] = std::array::from_fn(|i| b' ' as u16 + i as u16);
         let mut glyphs = [0; 95];
-        // SAFETY: both buffers have exactly 95 entries. Missing glyphs map to zero.
-        unsafe {
-            font.glyphs_for_characters(
-                NonNull::from(&mut chars).cast(),
-                NonNull::from(&mut glyphs).cast(),
-                chars.len() as _,
-            );
-        }
+        map_glyphs(font, &mut chars, &mut glyphs);
         Self(glyphs)
     }
 
@@ -244,41 +238,112 @@ impl AsciiGlyphs {
         bytes: &[u8],
     ) -> bool {
         let mut glyphs = [0; paint::MAX_RUN];
-        let mut positions = [NSPoint::default(); paint::MAX_RUN];
         for (i, &byte) in bytes.iter().enumerate() {
             let glyph = self.0[usize::from(byte - b' ')];
             if glyph == 0 {
                 return false;
             }
             glyphs[i] = glyph;
-            positions[i] = NSPoint::new(origin.x + f64::from(i as i32 * cw), -origin.y);
         }
-        // The view has a downward Y axis. Core Text expects a baseline and an
-        // upward Y axis. The text matrix is separate from the saved graphics state.
-        let cg = Some(context);
-        let matrix = CGContext::text_matrix(cg);
-        CGContext::save_g_state(cg);
-        rgb(color).setFill();
-        // NSString drawing may have left both a flip and a translation here.
-        // SAFETY: this is the immutable identity transform exported by Core Graphics.
-        CGContext::set_text_matrix(cg, unsafe {
-            objc2_core_graphics::CGAffineTransformIdentity
-        });
-        CGContext::scale_ctm(cg, 1.0, -1.0);
-        // SAFETY: both stack arrays hold bytes.len() entries for this font.
-        // The context is current for the duration of this drawing pass.
-        unsafe {
-            font.draw_glyphs(
-                NonNull::from(&mut glyphs).cast(),
-                NonNull::from(&mut positions).cast(),
-                bytes.len(),
-                context,
-            );
-        }
-        CGContext::restore_g_state(cg);
-        CGContext::set_text_matrix(cg, matrix);
+        draw_glyphs(font, context, origin, cw, color, &mut glyphs[..bytes.len()]);
         true
     }
+}
+
+fn map_glyphs(font: &CTFont, chars: &mut [u16], glyphs: &mut [u16]) -> bool {
+    assert_eq!(chars.len(), glyphs.len());
+    // SAFETY: the buffers are disjoint and equally long. Missing glyphs map to zero.
+    unsafe {
+        font.glyphs_for_characters(
+            NonNull::from(&mut *chars).cast(),
+            NonNull::from(glyphs).cast(),
+            chars.len() as _,
+        )
+    }
+}
+
+// CellRun only groups single BMP characters that each occupy two cells.
+// Resolve the entire run before drawing so a failed lookup can fall back to AppKit.
+fn draw_wide(
+    face: &NSFont,
+    symbols: &crate::symbol_fonts::SymbolFonts,
+    context: &CGContext,
+    origin: NSPoint,
+    step: i32,
+    color: u32,
+    text: &str,
+) -> bool {
+    let mut chars = [0u16; paint::MAX_RUN];
+    let mut len = 0;
+    for ch in text.chars() {
+        if len == chars.len() || ch.len_utf16() != 1 || symbols.for_char(ch, face, false).is_some()
+        {
+            return false;
+        }
+        chars[len] = ch as u16;
+        len += 1;
+    }
+    if len == 0 {
+        return false;
+    }
+    let mut glyphs = [0u16; paint::MAX_RUN];
+    let glyphs = &mut glyphs[..len];
+    let chars = &mut chars[..len];
+    let mut font: &CTFont = face.as_ref();
+    let fallback;
+    if !map_glyphs(font, chars, glyphs) {
+        // Never replace glyphs present in a user-selected font with another face.
+        if glyphs.iter().any(|&g| g != 0) {
+            return false;
+        }
+        let string = CFString::from_str(text);
+        // SAFETY: the run contains exactly len UTF-16 code units.
+        fallback = unsafe { font.for_string(&string, CFRange::new(0, len as _)) };
+        if !map_glyphs(&fallback, chars, glyphs) {
+            return false;
+        }
+        font = &fallback;
+    }
+    draw_glyphs(font, context, origin, step, color, glyphs);
+    true
+}
+
+fn draw_glyphs(
+    font: &CTFont,
+    context: &CGContext,
+    origin: NSPoint,
+    step: i32,
+    color: u32,
+    glyphs: &mut [u16],
+) {
+    let mut positions = [NSPoint::default(); paint::MAX_RUN];
+    for (i, position) in positions[..glyphs.len()].iter_mut().enumerate() {
+        *position = NSPoint::new(origin.x + f64::from(i as i32 * step), -origin.y);
+    }
+    // The view has a downward Y axis. Core Text expects a baseline and an
+    // upward Y axis. The text matrix is separate from the saved graphics state.
+    let cg = Some(context);
+    let matrix = CGContext::text_matrix(cg);
+    CGContext::save_g_state(cg);
+    rgb(color).setFill();
+    // NSString drawing may have left both a flip and a translation here.
+    // SAFETY: this is the immutable identity transform exported by Core Graphics.
+    CGContext::set_text_matrix(cg, unsafe {
+        objc2_core_graphics::CGAffineTransformIdentity
+    });
+    CGContext::scale_ctm(cg, 1.0, -1.0);
+    // SAFETY: the position array has an entry for every glyph in this font.
+    // The context is current for the duration of this drawing pass.
+    unsafe {
+        font.draw_glyphs(
+            NonNull::from(&mut *glyphs).cast(),
+            NonNull::from(&mut positions).cast(),
+            glyphs.len(),
+            context,
+        );
+    }
+    CGContext::restore_g_state(cg);
+    CGContext::set_text_matrix(cg, matrix);
 }
 
 struct FontSet {
@@ -408,6 +473,31 @@ impl Canvas for AppKitSurface<'_> {
             self.settings.cell_width(),
             color,
             bytes,
+        )
+    }
+    fn wide_run(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str) -> bool {
+        let Some(context) = self
+            .context
+            .get_or_init(|| NSGraphicsContext::currentContext().map(|c| c.CGContext()))
+        else {
+            return false;
+        };
+        let index = font as usize;
+        let face = self
+            .set
+            .japanese
+            .as_ref()
+            .map_or(&self.set.fonts[index], |jp| {
+                &jp[index - Font::Mono as usize]
+            });
+        draw_wide(
+            face,
+            &self.settings.symbols,
+            context,
+            NSPoint::new(f64::from(x), f64::from(y) + self.set.baseline),
+            2 * self.settings.cell_width(),
+            color,
+            text,
         )
     }
     fn ui_icon(&mut self, x: i32, y: i32, kind: UiIcon, light: bool) {
@@ -1473,10 +1563,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn wide_runs_fall_back_before_drawing_any_cells() {
+        autoreleasepool(|_| {
+            let space = CGColorSpace::new_device_gray().unwrap();
+            // SAFETY: Core Graphics owns the grayscale buffer, with 128 bytes per row.
+            let cg = unsafe {
+                CGBitmapContextCreate(std::ptr::null_mut(), 128, 32, 8, 128, Some(&space), 0)
+            }
+            .unwrap();
+            CGContext::translate_ctm(Some(&cg), 0.0, 32.0);
+            CGContext::scale_ctm(Some(&cg), 1.0, -1.0);
+            let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(&cg, true);
+            NSGraphicsContext::saveGraphicsState_class();
+            NSGraphicsContext::setCurrentContext(Some(&graphics));
+            rgb(0).setFill();
+            NSBezierPath::fillRect(rect(0, 0, 128, 32));
+            let blank = || {
+                CGContext::flush(Some(&cg));
+                let data = CGBitmapContextGetData(Some(&cg));
+                assert!(!data.is_null());
+                // SAFETY: the buffer is read only while drawing is paused.
+                unsafe { std::slice::from_raw_parts(data.cast::<u8>(), 128 * 32) }
+                    .iter()
+                    .all(|&pixel| pixel == 0)
+            };
+            let face = NSFont::fontWithName_size(ns_string!("Menlo"), 16.0).unwrap();
+            let config = "[terminal-font-codepoint-map]\n'U+672C' = 'HiraginoSans-W3'";
+            let symbols = crate::symbol_fonts::SymbolFonts::from_config(&config.parse().unwrap());
+            let draw =
+                |s: &str| draw_wide(&face, &symbols, &cg, NSPoint::new(0., 21.), 20, 0xffffff, s);
+            assert!(!draw("日本")); // Explicit mapping on the second glyph.
+            assert!(!draw("A日")); // Partial coverage must not replace the first glyph.
+            assert!(!draw("日𠮷"));
+            assert!(!draw(&"日".repeat(paint::MAX_RUN + 1)));
+            assert!(blank());
+            assert!(draw("東京"));
+            assert!(!blank());
+            NSGraphicsContext::restoreGraphicsState_class();
+        });
+    }
+
     // Render both paths to the same flipped, synthetic surface. Exercise a capital
     // with a distinct top and a descender to catch mirrored or shifted glyphs.
     #[test]
-    fn ascii_run_matches_single_glyph_baselines_and_grid_positions() {
+    fn runs_match_single_glyph_baselines_and_grid_positions() {
         autoreleasepool(|_| {
             const W: usize = 128;
             const H: usize = 64;
@@ -1491,10 +1622,17 @@ mod tests {
             NSGraphicsContext::saveGraphicsState_class();
             NSGraphicsContext::setCurrentContext(Some(&graphics));
             let layout = NSLayoutManager::new();
-            for name in ["Menlo", "Menlo-Bold"] {
+            let symbols = crate::symbol_fonts::SymbolFonts::from_config(&Default::default());
+            for (name, text, step) in [
+                ("Menlo", "Fg=>iMW", 15),
+                ("Menlo-Bold", "Fg=>iMW", 15),
+                // Core Text may choose different fallback faces for Han and kana.
+                ("Menlo", "東京", 22),
+                ("Menlo-Bold", "東京", 22),
+                ("HiraginoSans-W3", "日本語あア", 22),
+            ] {
                 let face = NSFont::fontWithName_size(&NSString::from_str(name), 16.0).unwrap();
                 let font: &CTFont = (*face).as_ref();
-                let table = AsciiGlyphs::for_font(font);
                 // SAFETY: the attribute values match their AppKit keys.
                 let attrs = unsafe {
                     NSDictionary::<NSString, AnyObject>::from_slices(
@@ -1505,21 +1643,27 @@ mod tests {
                 rgb(0).setFill();
                 NSBezierPath::fillRect(rect(0, 0, W as i32, H as i32));
                 let baseline = 21.0;
-                let step = 15;
-                let bytes = b"Fg=>iMW";
+                let origin = NSPoint::new(4.0, baseline);
                 let matrix = CGContext::text_matrix(Some(&cg));
-                assert!(table.draw(
-                    font,
-                    &cg,
-                    NSPoint::new(4.0, baseline),
-                    step,
-                    0xffffff,
-                    bytes
-                ));
+                if text.is_ascii() {
+                    assert!(AsciiGlyphs::for_font(font).draw(
+                        font,
+                        &cg,
+                        origin,
+                        step,
+                        0xffffff,
+                        text.as_bytes()
+                    ));
+                } else {
+                    assert!(
+                        draw_wide(&face, &symbols, &cg, origin, step, 0xffffff, text),
+                        "{name} {text}"
+                    );
+                }
                 assert_eq!(CGContext::text_matrix(Some(&cg)), matrix);
                 let y = baseline + 32.0 - layout.defaultBaselineOffsetForFont(&face);
-                for (i, byte) in bytes.iter().enumerate() {
-                    let s = NSString::from_str(&char::from(*byte).to_string());
+                for (i, ch) in text.chars().enumerate() {
+                    let s = NSString::from_str(&ch.to_string());
                     let x = (4 + step * i as i32) as f64;
                     // SAFETY: the attributes above hold the matching font and ink.
                     unsafe {
@@ -1532,10 +1676,11 @@ mod tests {
                 // SAFETY: cg remains live, W bytes per row, no drawing during inspection.
                 let pixels = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), W * H) };
 
+                let step = step as usize;
                 let bounds = |i: usize, half: usize| {
                     let mut b = [W, H, 0, 0];
                     for y in 0..32 {
-                        for x in 4 + i * 15..4 + (i + 1) * 15 {
+                        for x in 4 + i * step..4 + (i + 1) * step {
                             if pixels[(y + half * 32) * W + x] > 96 {
                                 b[0] = b[0].min(x);
                                 b[1] = b[1].min(y);
@@ -1546,7 +1691,7 @@ mod tests {
                     }
                     b
                 };
-                for i in 0..bytes.len() {
+                for i in 0..text.chars().count() {
                     let (a, b) = (bounds(i, 0), bounds(i, 1));
                     assert!(a[0] < W && b[0] < W, "{name} {i} {a:?} {b:?}");
                     assert!(
