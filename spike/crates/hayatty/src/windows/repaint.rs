@@ -31,7 +31,8 @@ impl View {
             || !tab.history.rows.is_empty()
             || app.selection.is_some()
             || !app.marked.is_empty()
-            || app.holding_frame()
+            // 通常画面では保留中のプロンプトがステータスバーの操作にも影響する。
+            || (app.holding_frame() && !tab.term.alternate_screen())
         {
             return None;
         }
@@ -61,7 +62,7 @@ struct Band {
 pub(super) struct Repaint {
     view: Option<View>,
     cursor: usize,
-    scroll: u64,
+    scroll: Option<u64>,
     pending: Option<Band>,
     buffer: Option<Buffer>,
 }
@@ -74,7 +75,9 @@ impl Repaint {
         let term = &app.tab().term;
         let cursor = term.cursor().0;
         let mut rows = self.cursor.min(cursor)..self.cursor.max(cursor) + 1;
-        if self.scroll != term.scroll_generation() {
+        // 保留中は受信中の端末と表示する画面が異なる。前回か今回が
+        // 保留画面なら、変更行とカーソルの位置だけでは更新範囲を絞れない。
+        if app.holding_frame() || self.scroll != Some(term.scroll_generation()) {
             rows = 0..term.rows();
         } else {
             for row in 0..term.rows() {
@@ -104,7 +107,7 @@ impl Repaint {
     fn presented(&mut self, app: &mut App, dpi: f32) {
         self.view = View::current(app, dpi);
         self.cursor = app.tab().term.cursor().0;
-        self.scroll = app.tab().term.scroll_generation();
+        self.scroll = (!app.holding_frame()).then(|| app.tab().term.scroll_generation());
         app.chrome_dirty = false;
         app.tab_mut().term.clear_dirty_rows();
     }
@@ -362,6 +365,69 @@ mod tests {
         let actual = pixels(&a, 1., None);
         a.selection = Some(((0, 0), (0, 0)));
         assert!(actual == pixels(&a, 1., None));
+    }
+
+    #[test]
+    fn synchronized_alternate_frames_match_full_paint_through_release() {
+        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut a = app();
+            let tx = connect_output(a.tab_mut());
+            let mut repaint = Repaint::default();
+            repaint.presented(&mut a, dpi);
+            a.tab_mut().term.feed(b"\x1b[?1049h");
+            assert!(repaint.band(&a, dpi).is_none());
+            repaint.presented(&mut a, dpi);
+            let mut screen = pixels(&a, dpi, None);
+
+            // 直前に確定した行と、保留中に書き換えた行を別々にする。
+            for (output, held) in [
+                ("\x1b[2;1Hfirst\x1b[?2026h\x1b[12;1H\x1b[31m日本語", true),
+                ("\x1b[?2026l\x1b[?2026h\x1b[19;1Hlast\x1b[1;1H", true),
+                ("\x1b[?2026l", false),
+            ] {
+                tx.send(Output::from_bytes(output.as_bytes())).unwrap();
+                a.handle_wake();
+                assert_eq!(a.holding_frame(), held);
+                let band = repaint.band(&a, dpi).unwrap();
+                assert_eq!(band.rows, 0..a.tab().term.rows());
+                let r = band.rect;
+                let strip = pixels(&a, dpi, Some(&band));
+                let width = (r.right - r.left) as usize;
+                for (row, src) in screen
+                    .chunks_mut(r.right as usize)
+                    .skip(r.top as usize)
+                    .zip(strip.chunks_exact(width))
+                {
+                    row[r.left as usize..].copy_from_slice(src);
+                }
+                assert!(screen == pixels(&a, dpi, None), "dpi {dpi}, held {held}");
+                repaint.presented(&mut a, dpi);
+            }
+            a.tab_mut().term.feed(b"echo");
+            assert_eq!(repaint.band(&a, dpi).unwrap().rows, 0..1);
+            a.tab_mut().term.feed(b"\x1b[?1049l");
+            assert!(repaint.band(&a, dpi).is_none());
+        }
+    }
+
+    #[test]
+    fn surrounding_changes_still_force_full_paint_during_a_hold() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        a.tab_mut().term.feed(b"\x1b[?1049h");
+        let mut repaint = Repaint::default();
+        repaint.presented(&mut a, 1.);
+        tx.send(Output::from_bytes(b"done\x1b[?2026hpartial"))
+            .unwrap();
+        a.handle_wake();
+        assert!(a.holding_frame());
+        assert!(repaint.band(&a, 1.).is_some());
+        assert!(repaint.band(&a, 1.25).is_none());
+        a.chrome_dirty = true;
+        assert!(repaint.band(&a, 1.).is_none());
+        a.chrome_dirty = false;
+        a.tab_mut().term.feed(b"\x1b[?1049l");
+        assert!(repaint.band(&a, 1.).is_none());
     }
 
     #[test]
