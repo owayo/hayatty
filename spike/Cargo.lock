@@ -608,7 +608,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hayatty"
-version = "26.12.106"
+version = "26.12.107"
 dependencies = [
  "cc",
  "dispatch2",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "hayatty-bench"
-version = "26.12.106"
+version = "26.12.107"
 dependencies = [
  "alacritty_terminal",
  "ghostty-vt",
@@ -650,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "hayatty-icons"
-version = "26.12.106"
+version = "26.12.107"
 dependencies = [
  "icns",
  "image",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "hayatty-pty"
-version = "26.12.106"
+version = "26.12.107"
 dependencies = [
  "roxmltree",
  "windows-sys 0.101.0",
@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "hayatty-rec"
-version = "26.12.106"
+version = "26.12.107"
 dependencies = [
  "alacritty_terminal",
  "hayatty-pty",
@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "hayatty-vt"
-version = "26.12.106"
+version = "26.12.107"
 dependencies = [
  "lz4_flex",
  "unicode-width",
