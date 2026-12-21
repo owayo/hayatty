@@ -817,9 +817,17 @@ pub(crate) fn terminal_rows(app: &App, c: &mut impl Canvas, rows: std::ops::Rang
         }
         run.flush(&mut draw);
     }
-    let ((row, _), visible) = app.display_cursor();
+    let ((row, col), visible) = app.display_cursor();
     if visible && rows.contains(&row) && tab.history.rows.is_empty() && tab.shell.is_some() {
-        let (x, y) = app.cursor();
+        let (x, y) = if !app.marked.is_empty()
+            && app.rename.is_none()
+            && app.font.menu.is_none()
+            && tab.filter.is_none()
+        {
+            draw_preedit(app, c, row, col)
+        } else {
+            app.cursor()
+        };
         if app.focused {
             c.rect(x, y + 1, 2, app.font.line_height() - 2, 0, ui.accent);
         } else {
@@ -832,10 +840,72 @@ pub(crate) fn terminal_rows(app: &App, c: &mut impl Canvas, rows: std::ops::Rang
                 ui.muted,
             );
         }
-        if !app.marked.is_empty() {
-            terminal_line(app, c, x + 2, y, (ui.accent, ui.base), &app.marked);
-        }
     }
+}
+
+// IME の変換中は画面だけを覆う。シェルが入力を確定するまで端末のセルは変えない。
+fn draw_preedit(app: &App, c: &mut impl Canvas, mut row: usize, mut col: usize) -> (i32, i32) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let (cw, lh) = (app.font.cell_width(), app.font.line_height());
+    let (cols, rows) = (app.tab().term.cols(), app.tab().term.rows());
+    let left = app.left() + PAD;
+    let ui = app.colors();
+    let mut text = app.marked.as_str();
+    let mut caret = app.cursor();
+    while row < rows && !text.is_empty() {
+        // 最終行では下に折り返せないので、収まらない分だけ開始位置を左に寄せる。
+        let limit = if row + 1 == rows {
+            cols
+        } else {
+            cols.saturating_sub(col)
+        };
+        let (mut bytes, mut width) = (0, 0);
+        for cluster in text.graphemes(true) {
+            let cells = usize::from(hayatty_vt::width::char_width(
+                cluster.chars().next().unwrap(),
+            ));
+            if width + cells > limit {
+                break;
+            }
+            bytes += cluster.len();
+            width += cells;
+        }
+        if width > 0 {
+            col = col.min(cols - width);
+            let end = col + width;
+            let cells = app.display_row(row).0;
+            // 覆う範囲の端が既存の全角文字を分断する場合は、残り半分も隠す。
+            let right_half = |i: usize| {
+                cells
+                    .get(i)
+                    .is_some_and(|cell| cell.kind() == WidthKind::WideRight)
+            };
+            let start = col.saturating_sub(usize::from(right_half(col)));
+            let stop = end + usize::from(right_half(end));
+            let y = TOP + row as i32 * lh;
+            c.rect(
+                left + start as i32 * cw,
+                y,
+                (stop - start) as i32 * cw,
+                lh,
+                0,
+                ui.base,
+            );
+            let x = terminal_line(
+                app,
+                c,
+                left + col as i32 * cw,
+                y,
+                (ui.accent, ui.base),
+                &text[..bytes],
+            );
+            caret = (x.min(left + cols as i32 * cw - 2), y);
+        }
+        text = &text[bytes..];
+        row += 1;
+        col = 0;
+    }
+    caret
 }
 
 // Leave both ends visible so branches with the same prefix stay distinguishable.
@@ -1691,6 +1761,79 @@ mod tests {
                 ("すべてのタブを閉じる", Target::Menu(5), false),
             ]
         );
+    }
+
+    #[test]
+    fn ime_preedit_covers_existing_text_only_until_composition_ends() {
+        #[derive(Default)]
+        struct Visible(Vec<(i32, i32, String)>);
+        impl Canvas for Visible {
+            fn ui_icon(&mut self, _: i32, _: i32, _: UiIcon, _: bool) {
+                unreachable!()
+            }
+            fn text_width(&self, _: Font, _: &str) -> i32 {
+                unreachable!()
+            }
+            fn text(&mut self, x: i32, y: i32, _: Font, _: u32, text: &str) {
+                self.0.push((x, y, text.to_owned()));
+            }
+            fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, _: i32, _: u32) {
+                self.0
+                    .retain(|(gx, gy, _)| !(x..x + w).contains(gx) || !(y..y + h).contains(gy));
+            }
+        }
+        let mut a = crate::app::tests::app();
+        let _tx = crate::app::tests::connect_output(a.tab_mut());
+        let draw = |a: &App| {
+            let mut visible = Visible::default();
+            terminal(a, &mut visible);
+            visible.0.sort_by_key(|g| (g.1, g.0));
+            visible.0.into_iter().map(|g| g.2).collect::<String>()
+        };
+        for (existing, marked, expected) in [
+            ("\x1b[2mexample", "ほげ", ">ほげple"),
+            ("ほげ後", "ふが", ">ふが後"),
+            ("ほげ後", "aか\u{3099}", ">aか\u{3099}後"),
+        ] {
+            a.tab_mut().term = hayatty_vt::Terminal::new(16, 2, Default::default());
+            a.tab_mut()
+                .term
+                .feed(format!(">{existing}\r\x1b[C").as_bytes());
+            let original = draw(&a);
+            a.marked = marked.into();
+            assert_eq!(draw(&a), expected);
+            a.marked.clear();
+            assert_eq!(draw(&a), original);
+            assert_eq!(a.tab().term.cursor(), (0, 1));
+        }
+    }
+
+    #[test]
+    fn ime_preedit_wraps_whole_clusters_and_stays_on_the_grid() {
+        let mut a = crate::app::tests::app();
+        let _tx = crate::app::tests::connect_output(a.tab_mut());
+        a.tab_mut().term = hayatty_vt::Terminal::new(6, 2, Default::default());
+        a.tab_mut().term.feed(b"12345");
+        a.marked = "か\u{3099}a".into();
+        let (cw, lh) = (a.font.cell_width(), a.font.line_height());
+        let left = a.left() + PAD;
+        for (row, x) in [(0, left), (1, left + 3 * cw)] {
+            if row == 1 {
+                a.tab_mut().term.feed(b"\x1b[2;6H");
+            }
+            let mut c = Grid::default();
+            terminal(&a, &mut c);
+            assert!(
+                c.rects
+                    .contains(&(x, TOP + lh, 3 * cw, lh, a.colors().base))
+            );
+            let last = &c.glyphs[c.glyphs.len() - 2..];
+            assert_eq!(
+                (last[0].0, last[0].1, last[0].4.as_str()),
+                (x, TOP + lh, "か\u{3099}")
+            );
+            assert_eq!(last[1].0, x + 2 * cw);
+        }
     }
 
     #[test]
