@@ -219,14 +219,39 @@ pub fn fonts(target: FontTarget) -> Vec<String> {
 }
 type Attributes = Retained<NSDictionary<NSString, AnyObject>>;
 
-struct AsciiGlyphs([u16; 95]);
+struct AsciiGlyphs {
+    ids: [u16; 95],
+    // Minimum cell width for a glyph to stay inside its own column.
+    min_width: [i32; 95],
+}
 
 impl AsciiGlyphs {
     fn for_font(font: &CTFont) -> Self {
         let mut chars: [u16; 95] = std::array::from_fn(|i| b' ' as u16 + i as u16);
         let mut glyphs = [0; 95];
         map_glyphs(font, &mut chars, &mut glyphs);
-        Self(glyphs)
+        let mut bounds = [NSRect::default(); 95];
+        // SAFETY: both buffers contain 95 entries for this exact font and size.
+        unsafe {
+            font.bounding_rects_for_glyphs(
+                objc2_core_text::CTFontOrientation::Horizontal,
+                NonNull::from(&mut glyphs).cast(),
+                bounds.as_mut_ptr(),
+                bounds.len() as _,
+            );
+        }
+        let min_width = std::array::from_fn(|i| {
+            let b = bounds[i];
+            if glyphs[i] == 0 || b.origin.x < 0.0 {
+                i32::MAX
+            } else {
+                (b.origin.x + b.size.width).ceil() as i32
+            }
+        });
+        Self {
+            ids: glyphs,
+            min_width,
+        }
     }
 
     fn draw(
@@ -240,7 +265,7 @@ impl AsciiGlyphs {
     ) -> bool {
         let mut glyphs = [0; paint::MAX_RUN];
         for (i, &byte) in bytes.iter().enumerate() {
-            let glyph = self.0[usize::from(byte - b' ')];
+            let glyph = self.ids[usize::from(byte - b' ')];
             if glyph == 0 {
                 return false;
             }
@@ -321,6 +346,17 @@ fn draw_glyphs(
     for (i, position) in positions[..glyphs.len()].iter_mut().enumerate() {
         *position = NSPoint::new(origin.x + f64::from(i as i32 * step), -origin.y);
     }
+    draw_positioned(font, pass, color, glyphs, &mut positions[..glyphs.len()]);
+}
+
+fn draw_positioned(
+    font: &CTFont,
+    pass: &mut GlyphPass,
+    color: &NSColor,
+    glyphs: &mut [u16],
+    positions: &mut [NSPoint],
+) {
+    assert_eq!(glyphs.len(), positions.len());
     let context = pass.begin();
     color.setFill();
     // SAFETY: the position array has an entry for every glyph in this font.
@@ -328,7 +364,7 @@ fn draw_glyphs(
     unsafe {
         font.draw_glyphs(
             NonNull::from(&mut *glyphs).cast(),
-            NonNull::from(&mut positions).cast(),
+            NonNull::from(positions).cast(),
             glyphs.len(),
             context,
         );
@@ -483,25 +519,82 @@ impl FontSet {
         }
     }
 }
+// Keep two inks on the current row. Flush before a third ink, a change
+// of face, or any operation that could cover the buffered pixels.
+struct InkGlyphs {
+    ink: u32,
+    len: usize,
+    glyphs: [u16; paint::MAX_RUN],
+    positions: [NSPoint; paint::MAX_RUN],
+}
+
+impl Default for InkGlyphs {
+    fn default() -> Self {
+        Self {
+            ink: 0,
+            len: 0,
+            glyphs: [0; paint::MAX_RUN],
+            positions: [NSPoint::default(); paint::MAX_RUN],
+        }
+    }
+}
+
 struct AppKitSurface<'a> {
     settings: &'a crate::preferences::Fonts,
     set: Rc<FontSet>,
     pass: Option<GlyphPass>,
     colors: FrameColors,
+    inks: [InkGlyphs; 2],
+    row: Option<(usize, i32)>,
+    next_x: i32,
     // 描画中にだけ保持し、出力の色数に比例して増やさない。
     last_attributes: Option<(usize, u32, Attributes)>,
     ascii: [OnceCell<Retained<NSString>>; 95],
 }
 impl<'a> AppKitSurface<'a> {
     fn new(settings: &'a crate::preferences::Fonts) -> Self {
+        Self::with_fonts(settings, FontSet::current(settings))
+    }
+
+    fn with_fonts(settings: &'a crate::preferences::Fonts, set: Rc<FontSet>) -> Self {
         Self {
             settings,
-            set: FontSet::current(settings),
+            set,
             pass: GlyphPass::current(),
             colors: FrameColors::default(),
+            inks: Default::default(),
+            row: None,
+            next_x: 0,
             last_attributes: None,
             ascii: std::array::from_fn(|_| OnceCell::new()),
         }
+    }
+    fn flush_ascii(&mut self) {
+        let Some((index, _)) = self.row.take() else {
+            return;
+        };
+        let pass = self
+            .pass
+            .as_mut()
+            .expect("glyphs queued with a graphics context");
+        let face: &CTFont = (*self.set.fonts[index]).as_ref();
+        for batch in &mut self.inks {
+            if batch.len > 0 {
+                let n = std::mem::take(&mut batch.len);
+                draw_positioned(
+                    face,
+                    pass,
+                    self.colors.get(batch.ink),
+                    &mut batch.glyphs[..n],
+                    &mut batch.positions[..n],
+                );
+            }
+        }
+    }
+}
+impl Drop for AppKitSurface<'_> {
+    fn drop(&mut self) {
+        self.flush_ascii();
     }
 }
 impl Canvas for AppKitSurface<'_> {
@@ -509,24 +602,61 @@ impl Canvas for AppKitSurface<'_> {
         if self.settings.symbols.maps_ascii() {
             return false;
         }
-        let Some(pass) = self.pass.as_mut() else {
+        if self.pass.is_none() {
             return false;
-        };
+        }
         let index = font as usize;
-        let face: &CTFont = (*self.set.fonts[index]).as_ref();
+        let set = Rc::clone(&self.set);
+        let face: &CTFont = (*set.fonts[index]).as_ref();
         let glyphs =
-            self.set.ascii[index - Font::Mono as usize].get_or_init(|| AsciiGlyphs::for_font(face));
-        let origin = NSPoint::new(f64::from(x), f64::from(y) + self.set.baseline);
-        glyphs.draw(
-            face,
-            pass,
-            origin,
-            self.settings.cell_width(),
-            self.colors.get(color),
-            bytes,
-        )
+            set.ascii[index - Font::Mono as usize].get_or_init(|| AsciiGlyphs::for_font(face));
+        let cw = self.settings.cell_width();
+        let baseline = f64::from(y) + set.baseline;
+        if bytes.len() >= paint::MAX_RUN / 2
+            || bytes
+                .iter()
+                .any(|b| glyphs.min_width[usize::from(b - b' ')] > cw)
+        {
+            self.flush_ascii();
+            return glyphs.draw(
+                face,
+                self.pass.as_mut().unwrap(),
+                NSPoint::new(f64::from(x), baseline),
+                cw,
+                self.colors.get(color),
+                bytes,
+            );
+        }
+        if self.row != Some((index, y)) || x < self.next_x {
+            self.flush_ascii();
+        }
+        let slot = self
+            .inks
+            .iter()
+            .position(|b| b.len > 0 && b.ink == color)
+            .or_else(|| self.inks.iter().position(|b| b.len == 0));
+        let slot = match slot {
+            Some(i) if self.inks[i].len + bytes.len() <= paint::MAX_RUN => i,
+            _ => {
+                self.flush_ascii();
+                0
+            }
+        };
+        self.row = Some((index, y));
+        let batch = &mut self.inks[slot];
+        batch.ink = color;
+        let mut px = x;
+        for &b in bytes {
+            batch.glyphs[batch.len] = glyphs.ids[usize::from(b - b' ')];
+            batch.positions[batch.len] = NSPoint::new(f64::from(px), -baseline);
+            batch.len += 1;
+            px += cw;
+        }
+        self.next_x = px;
+        true
     }
     fn wide_run(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str) -> bool {
+        self.flush_ascii();
         let Some(pass) = self.pass.as_mut() else {
             return false;
         };
@@ -549,6 +679,7 @@ impl Canvas for AppKitSurface<'_> {
         )
     }
     fn ui_icon(&mut self, x: i32, y: i32, kind: UiIcon, light: bool) {
+        self.flush_ascii();
         if let Some(pass) = &mut self.pass {
             pass.finish();
         }
@@ -604,6 +735,7 @@ impl Canvas for AppKitSurface<'_> {
             .ceil() as i32
     }
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, col: u32) {
+        self.flush_ascii();
         if let Some(pass) = &mut self.pass {
             if r == 0 {
                 self.colors.get(col).setFill();
@@ -621,6 +753,7 @@ impl Canvas for AppKitSurface<'_> {
         .fill();
     }
     fn text(&mut self, x: i32, y: i32, font: Font, col: u32, text: &str) {
+        self.flush_ascii();
         if let Some(pass) = &mut self.pass {
             pass.finish();
         }
@@ -741,6 +874,7 @@ fn wake() {
 }
 
 thread_local! {
+    static DISPLAY_INTERVAL: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     static FRAMES: RefCell<crate::output_frames::OutputFrames> = RefCell::default();
 }
 
@@ -766,13 +900,18 @@ fn request_output_frame(view: &View, timer: bool, immediate: bool) {
 }
 
 fn display_interval(view: &View) -> Duration {
-    let seconds = view
-        .window()
-        .and_then(|window| window.screen())
-        .map(|screen| screen.minimumRefreshInterval())
-        .filter(|sec| (0.001..=1.0).contains(sec))
-        .unwrap_or(1.0 / 60.0);
-    Duration::from_secs_f64(seconds)
+    if let Some(interval) = DISPLAY_INTERVAL.get() {
+        return interval;
+    }
+    if let Some(screen) = view.window().and_then(|w| w.screen()) {
+        let seconds = screen.minimumRefreshInterval();
+        if (0.001..=1.0).contains(&seconds) {
+            let interval = Duration::from_secs_f64(seconds);
+            DISPLAY_INTERVAL.set(Some(interval));
+            return interval;
+        }
+    }
+    Duration::from_secs_f64(1.0 / 60.0)
 }
 
 fn process_output(timer: bool) {
@@ -782,7 +921,7 @@ fn process_output(timer: bool) {
             DispatchQueue::main().exec_async(move || process_output(timer));
             return;
         };
-        let immediate = timer || app.awaiting_echo();
+        let echo = app.awaiting_echo();
         let repaint = app.output_event(timer, |delay| {
             DispatchTime::try_from(delay).is_ok_and(|when| {
                 DispatchQueue::main()
@@ -792,7 +931,17 @@ fn process_output(timer: bool) {
         });
         drop(app);
         if repaint {
-            request_output_frame(view, false, immediate);
+            request_output_frame(view, false, timer || echo);
+            // Complete a visible input echo in this main-queue turn, including
+            // when AppKit has already coalesced an output invalidation.
+            if echo
+                && view.window().is_some_and(|w| {
+                    w.occlusionState()
+                        .contains(objc2_app_kit::NSWindowOcclusionState::Visible)
+                })
+            {
+                view.displayIfNeeded();
+            }
         }
     });
 }
@@ -804,6 +953,10 @@ define_class!(
     struct View;
     unsafe impl NSObjectProtocol for View {}
     unsafe impl NSApplicationDelegate for View {
+        #[unsafe(method(applicationDidChangeScreenParameters:))]
+        fn screen_parameters_changed(&self, _note: &NSNotification) {
+            DISPLAY_INTERVAL.set(None);
+        }
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn reopen(&self, sender: &NSApplication, _visible: bool) -> bool {
             self.show_window(sender);
@@ -811,6 +964,10 @@ define_class!(
         }
     }
     unsafe impl NSWindowDelegate for View {
+        #[unsafe(method(windowDidChangeScreen:))]
+        fn screen_changed(&self, _note: &NSNotification) {
+            DISPLAY_INTERVAL.set(None);
+        }
         #[unsafe(method(windowDidBecomeKey:))]
         fn became_key(&self, _note: &NSNotification) {
             crate::window_launch::became_key();
@@ -851,6 +1008,8 @@ define_class!(
         fn will_close(&self,_note:&NSNotification){NSApplication::sharedApplication(self.mtm()).stop(None);}
     }
     impl View {
+        #[unsafe(method(isOpaque))]
+        fn opaque(&self)->bool{true}
         #[unsafe(method(isFlipped))]
         fn flipped(&self)->bool{true}
         #[unsafe(method(acceptsFirstResponder))]
@@ -1726,6 +1885,86 @@ mod tests {
             pass.fill_rect(4, 3, 24, 2);
             assert!(blank());
             NSGraphicsContext::restoreGraphicsState_class();
+        });
+    }
+
+    #[test]
+    fn grouped_ascii_preserves_ink_order_across_overlays_and_overlapping_positions() {
+        autoreleasepool(|_| {
+            const W: usize = 256;
+            const H: usize = 64;
+            let settings = crate::preferences::Fonts::defaults();
+            let cw = settings.cell_width();
+            // FontManager is main-thread-only. Use explicit faces for this bitmap test.
+            let face = NSFont::fontWithName_size(ns_string!("Menlo"), 13.).unwrap();
+            let bold = NSFont::fontWithName_size(ns_string!("Menlo-Bold"), 13.).unwrap();
+            let set = Rc::new(FontSet {
+                names: Default::default(),
+                sizes: [13; 2],
+                fonts: std::array::from_fn(|i| {
+                    if i == Font::Bold as usize {
+                        bold.clone()
+                    } else {
+                        face.clone()
+                    }
+                }),
+                japanese: None,
+                terminal_offsets: [0.; 4],
+                baseline: 13.,
+                ascii: Default::default(),
+                measures: Default::default(),
+            });
+            let pixels = |immediate: bool| {
+                let space = CGColorSpace::new_device_rgb().unwrap();
+                // SAFETY: Core Graphics allocates the 32-bit surface with this row stride.
+                let cg = unsafe {
+                    CGBitmapContextCreate(std::ptr::null_mut(), W, H, 8, W * 4, Some(&space), 5)
+                }
+                .unwrap();
+                CGContext::translate_ctm(Some(&cg), 0., H as f64);
+                CGContext::scale_ctm(Some(&cg), 1., -1.);
+                let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(&cg, true);
+                NSGraphicsContext::saveGraphicsState_class();
+                NSGraphicsContext::setCurrentContext(Some(&graphics));
+                let mut surface = AppKitSurface::with_fonts(&settings, set.clone());
+                surface.rect(0, 0, W as i32, H as i32, 0, 0x101820);
+                let run = |s: &mut AppKitSurface<'_>, col, y, face, ink, text: &[u8]| {
+                    assert!(s.ascii_run(2 + col * cw, y, face, ink, text));
+                    if immediate {
+                        s.flush_ascii();
+                    }
+                };
+                let red = 0xc03020;
+                let green = 0x40e070;
+                for (col, ink) in [(0, red), (4, green), (8, red)] {
+                    run(&mut surface, col, 1, Font::Mono, ink, b"abcd");
+                }
+                if !immediate {
+                    assert_eq!(surface.inks.each_ref().map(|b| b.len), [8, 4]);
+                }
+                run(&mut surface, 12, 1, Font::Mono, 0xf0b020, b"ij");
+                surface.rect(2, 3, 12 * cw, 3, 0, 0x8040b0);
+                run(&mut surface, 1, 1, Font::Bold, green, b"AB");
+                run(&mut surface, 0, 1, Font::Bold, red, b"FG");
+                run(&mut surface, 0, 24, Font::Mono, red, b"12");
+                surface.text(2 + cw, 24, Font::Mono, green, "界");
+                run(&mut surface, 4, 24, Font::Mono, red, b"34");
+                drop(surface);
+                CGContext::flush(Some(&cg));
+                let data = CGBitmapContextGetData(Some(&cg));
+                assert!(!data.is_null());
+                // SAFETY: the owned bitmap stays live while we copy its RGB pixels.
+                let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), W * H * 4) };
+                let result: Vec<_> = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&[r, g, b, _]| [r, g, b])
+                    .collect();
+                NSGraphicsContext::restoreGraphicsState_class();
+                result
+            };
+            assert!(pixels(true) == pixels(false));
         });
     }
 
