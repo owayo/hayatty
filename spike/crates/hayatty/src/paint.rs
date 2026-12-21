@@ -394,7 +394,15 @@ impl NameBuffer {
     }
 }
 // U+2580..U+259F は比率と象限をセルの端から求める。隣の文字との間に余白を残さない。
-fn block_element(c: &mut impl Canvas, ch: char, x: i32, y: i32, w: i32, h: i32, ink: u32) {
+fn block_element(
+    c: &mut impl Canvas,
+    ch: char,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    (ink, background): (u32, u32),
+) {
     let code = ch as i32;
     let (mx, my) = ((w + 1) / 2, h / 2);
     let mut fill = |dx, dy, width, height| c.rect(x + dx, y + dy, width, height, 0, ink);
@@ -407,20 +415,10 @@ fn block_element(c: &mut impl Canvas, ch: char, x: i32, y: i32, w: i32, h: i32, 
         '▉'..='▏' => fill(0, 0, (w * (0x2590 - code) + 4) / 8, h),
         '▐' => fill(mx, 0, w - mx, h),
         '░'..='▓' => {
-            let density = code - 0x2590;
-            let step = if density == 2 { 2 } else { 4 };
-            let run = if density == 2 { 1 } else { density };
-            for row in 0..h {
-                let mut col = (row % 2) * (step / 2) - step;
-                while col < w {
-                    let begin = col.max(0);
-                    let end = (col + run).min(w);
-                    if end > begin {
-                        fill(begin, row, end - begin, 1);
-                    }
-                    col += step;
-                }
-            }
+            // Ghostty と同じ 8 ビットの濃度で、選択や反転を反映した背景に重ねる。
+            let alpha = (ch as u32 - 0x2590) * 0x40;
+            let shade = crate::theme::mix_ratio(background, ink, alpha, 255);
+            c.rect(x, y, w, h, 0, shade);
         }
         '▔' => fill(0, 0, w, (h + 4) / 8),
         '▕' => {
@@ -490,7 +488,7 @@ fn terminal_text(
                 return;
             };
             if ('▀'..='▟').contains(&ch) && text.len() == 3 {
-                return block_element(c, ch, x, y, w, h, ink);
+                return block_element(c, ch, x, y, w, h, colors);
             }
             if matches!(ch,'\u{1f000}'..='\u{1faff}' | '\u{2300}'..='\u{27ff}')
                 && hayatty_vt::width::char_width(ch) == 2
@@ -1942,7 +1940,7 @@ mod tests {
             let h = 2 * w;
             let mask = |ch| {
                 let mut canvas = Cells::default();
-                block_element(&mut canvas, ch, 0, 0, w, h, 1);
+                block_element(&mut canvas, ch, 0, 0, w, h, (1, 0));
                 let mut pixels = vec![false; (w * h) as usize];
                 for (x, y, width, height) in canvas.0 {
                     assert!(x >= 0 && y >= 0 && x + width <= w && y + height <= h);

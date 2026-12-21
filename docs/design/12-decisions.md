@@ -819,3 +819,9 @@ Windows x64 の `make measure-ui` で、4 文字ごとに前景色が切り替�
 NuGet の `PackageVersion` を `packaging/Directory.Packages.props` に置き、パッケージ全体と x64 の DLL・EXE の SHA-256 を子要素 `DepupSha256` に記録する。depup が3件を計算できた場合だけ版と一緒に更新する。取得元の変更に備え、配布時に両ファイルの Microsoft 署名も検証する。
 
 同じファイルから `hayatty-pty` のビルド時に DLL・EXE のハッシュを埋め込む。端末の起動時に XML 解析や通信は発生しない。利用者が同梱版を選択した場合も、ファイルがない場合や照合に失敗した場合は OS 標準を使う。既定を変更する条件は ADR-10 に従う。
+
+## ADR-70 網掛け文字は前景色と背景色を混ぜてセル全体を塗る
+
+ゲージの空き部分に `░` を並べると、点と点の隙間が目立つ。そこで macOS と Windows の共通描画では、[Ghostty のブロック要素](https://github.com/ghostty-org/ghostty/blob/v1.4.0/src/font/sprite/draw/block.zig#L73-L77)と同じように `░`、`▒`、`▓` のセル全体を均一に塗る。テーマ、ANSI 色、選択、反転、減光を反映した前景色を、[それぞれ 64、128、192（最大 255）の不透明度](https://github.com/ghostty-org/ghostty/blob/v1.4.0/src/font/sprite/draw/common.zig#L40-L45)で背景色に重ねる。
+
+9 × 18 のセルで `░` を描くとき、従来は点を描くために矩形が 45 個必要だった。混色した色でセル全体を塗れば、矩形 1 個で済む。新たなヒープ確保やキャッシュは不要である。
