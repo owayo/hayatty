@@ -781,6 +781,9 @@ impl Surface<'_> {
 }
 
 impl Canvas for Surface<'_> {
+    // 色の境界で 1 字だけ残る区切り記号にも、取得済みの ASCII 字形を使う。
+    const SINGLE_GLYPH_RUNS: bool = true;
+
     fn grouped_row(
         &mut self,
         x: i32,
@@ -2757,6 +2760,27 @@ mod tests {
                             &mut id,
                             GGI_MARK_NONEXISTING_GLYPHS,
                         );
+                        // 区切り記号と単独の全角文字を、従来の TextOutW と比較する。
+                        for ch in [':', '=', '1', 'g', '時'] {
+                            if ch == '時' && matches!(id, 0 | 0xffff) {
+                                continue;
+                            }
+                            let mut unit = [0; 4];
+                            let s = ch.encode_utf8(&mut unit);
+                            let mut draw = |run: bool| {
+                                c.rect(0, 0, 80, 80, 0, 0);
+                                if !run {
+                                    c.text(3, 4, font, 0xffffff, s);
+                                } else if ch.is_ascii() {
+                                    assert!(c.ascii_run(3, 4, font, 0xffffff, s.as_bytes()));
+                                } else {
+                                    assert!(c.wide_run(3, 4, font, 0xffffff, s));
+                                }
+                                GdiFlush();
+                                std::slice::from_raw_parts(bits.cast::<u32>(), 80 * 80).to_vec()
+                            };
+                            assert!(draw(false) == draw(true), "{ch} {size} {scale}");
+                        }
                         let mut bounds = |ch: char| {
                             c.rect(0, 0, 80, 80, 0, 0);
                             c.text(4, 4, font, 0xffffff, ch.encode_utf8(&mut [0; 4]));
