@@ -48,6 +48,8 @@ mod macos_tests;
 mod pty;
 #[cfg(target_os = "macos")]
 use pty::InputEvent;
+#[cfg(windows)]
+mod output_wake;
 
 // 1 キーの入力やエコーはキューの要素に直接収める。
 // 貼り付けや端末の応答で既に確保した Vec はそのまま渡す。
@@ -335,7 +337,12 @@ struct Sink {
     wake: Wake,
 }
 impl Sink {
+    #[cfg(any(target_os = "macos", test))]
     fn bytes(&self, bytes: &[u8]) -> bool {
+        self.bytes_with(bytes, || (self.wake)())
+    }
+
+    fn bytes_with(&self, bytes: &[u8], notify: impl FnOnce()) -> bool {
         #[cfg(feature = "measure-ui")]
         if crate::measure::pipeline::active() {
             use crate::measure::pipeline;
@@ -345,19 +352,26 @@ impl Sink {
                 return true;
             }
             pipeline::queued(bytes.len());
-            match self.output.try_send(Output::from_bytes(bytes)) {
-                Ok(()) => (self.wake)(),
-                Err(mpsc::TrySendError::Full(event)) => {
-                    let start = std::time::Instant::now();
-                    let sent = self.send(event);
-                    pipeline::stalled(start);
-                    return sent;
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => return false,
-            }
-            return true;
         }
-        self.send(Output::from_bytes(bytes))
+        match self.output.try_send(Output::from_bytes(bytes)) {
+            Ok(()) => {
+                notify();
+                true
+            }
+            Err(mpsc::TrySendError::Full(event)) => {
+                // Wake before blocking, even if the last notification was deferred.
+                (self.wake)();
+                #[cfg(feature = "measure-ui")]
+                let start = crate::measure::pipeline::active().then(std::time::Instant::now);
+                let sent = self.send(event);
+                #[cfg(feature = "measure-ui")]
+                if let Some(start) = start {
+                    crate::measure::pipeline::stalled(start);
+                }
+                sent
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        }
     }
 
     fn send(&self, event: Output) -> bool {
@@ -528,32 +542,70 @@ impl InputEvent {
         Ok(())
     }
 
-    fn wait_for_input(&self, child: &hayatty_pty::OwnedHandle) -> io::Result<bool> {
+    fn wait_for_input(
+        &self,
+        child: &hayatty_pty::OwnedHandle,
+        timer: Option<&output_wake::Timer>,
+    ) -> io::Result<bool> {
         use windows_sys::Win32::{
             Foundation::{WAIT_FAILED, WAIT_OBJECT_0},
             System::Threading::{INFINITE, WaitForMultipleObjects},
         };
         // 同時に通知されたら、終了した子プロセスに入力を書き込まないよう終了を優先する。
-        let handles = [child.as_raw(), self.handle.as_raw()];
-        // SAFETY: 子プロセスとイベントを借用し、どちらも待ち終わるまで閉じない。
-        match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) } {
-            WAIT_OBJECT_0 => Ok(false),
-            n if n == WAIT_OBJECT_0 + 1 => Ok(true),
-            WAIT_FAILED => Err(io::Error::last_os_error()),
-            _ => Err(io::Error::other("Unexpected process wait result")),
+        let mut handles = [child.as_raw(), self.handle.as_raw(), std::ptr::null_mut()];
+        let count = if let Some(t) = timer {
+            handles[2] = t.handle.as_raw();
+            3
+        } else {
+            2
+        };
+        loop {
+            // SAFETY: 先頭 count 個はすべて待ち終わるまで借用する。
+            match unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, INFINITE) } {
+                WAIT_OBJECT_0 => return Ok(false),
+                n if n == WAIT_OBJECT_0 + 1 => return Ok(true),
+                n if n == WAIT_OBJECT_0 + 2 => timer.unwrap().expire(),
+                WAIT_FAILED => return Err(io::Error::last_os_error()),
+                _ => return Err(io::Error::other("Unexpected process wait result")),
+            }
         }
     }
 }
 
-#[cfg(windows)]
-impl hayatty_pty::OutputSink for Sink {
-    fn data(&mut self, _: i64, bytes: &[u8]) {
-        self.bytes(bytes);
-    }
-    fn end(self: Box<Self>, _: i64) {
-        #[cfg(feature = "measure-ui")]
-        crate::measure::pipeline::reader_finished();
-    }
+#[test]
+fn a_full_queue_wakes_before_blocking_and_disconnect_releases_the_reader() {
+    use std::time::Duration;
+    let (output, data) = mpsc::sync_channel(1);
+    let (tx, wakes) = mpsc::channel();
+    let sink = Sink {
+        output,
+        wake: Arc::new(move || tx.send(()).unwrap()),
+    };
+    assert!(sink.bytes_with(b"first", || {}));
+    let reader = std::thread::spawn(move || sink.bytes(b"second"));
+    wakes.recv_timeout(Duration::from_secs(2)).unwrap();
+    let Output::Data(first) = data.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(first.as_slice(), b"first");
+    assert!(reader.join().unwrap());
+    wakes.recv_timeout(Duration::from_secs(2)).unwrap();
+    let Output::Data(second) = data.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(second.as_slice(), b"second");
+
+    let (output, data) = mpsc::sync_channel(1);
+    let (tx, wakes) = mpsc::channel();
+    let sink = Sink {
+        output,
+        wake: Arc::new(move || tx.send(()).unwrap()),
+    };
+    assert!(sink.bytes_with(b"full", || {}));
+    let reader = std::thread::spawn(move || sink.bytes(b"last"));
+    wakes.recv_timeout(Duration::from_secs(2)).unwrap();
+    drop(data);
+    assert!(!reader.join().unwrap());
 }
 
 #[cfg(all(windows, test))]
@@ -632,11 +684,16 @@ fn run_conpty(
     options.cwd = Some(&launch.dir);
     options.cols = cols;
     options.rows = rows;
-    let session = Session::start_with_sink(&options, Some(Box::new(sink.clone())))?;
+    let timer = output_wake::Timer::new(sink.wake.clone());
+    let reader = output_wake::Reader::new(sink.clone(), timer.clone());
+    let session = Session::start_with_sink(&options, Some(Box::new(reader)))?;
     ready
         .child_pid
         .store(session.child().pid(), std::sync::atomic::Ordering::Relaxed);
-    while ready.wait_for_input(session.child().handle())? {
+    while ready.wait_for_input(session.child().handle(), timer.as_deref())? {
+        if let Some(t) = &timer {
+            t.begin_input();
+        }
         // 自動リセットイベントでは複数の送信が一つの通知にまとまる。
         let mut deferred = None;
         while let Some(input) = deferred.take().or_else(|| commands.try_recv().ok()) {
@@ -653,6 +710,9 @@ fn run_conpty(
                 }
                 Input::Close => return Ok(()),
             }
+        }
+        if let Some(t) = &timer {
+            t.end_input();
         }
     }
     // Closing ConPTY drains the reader before publishing the exit code.
@@ -808,8 +868,8 @@ mod tests {
         let exited = InputEvent::new().unwrap();
         exited.signal().unwrap();
         ready.signal().unwrap();
-        assert!(!ready.wait_for_input(&exited.handle).unwrap());
-        assert!(ready.wait_for_input(&exited.handle).unwrap());
+        assert!(!ready.wait_for_input(&exited.handle, None).unwrap());
+        assert!(ready.wait_for_input(&exited.handle, None).unwrap());
     }
 
     #[test]
@@ -856,7 +916,8 @@ mod tests {
             output: tx,
             wake: Arc::new(|| {}),
         };
-        let session = Session::start_with_sink(&options, Some(Box::new(sink))).unwrap();
+        let reader = output_wake::Reader::new(sink, None);
+        let session = Session::start_with_sink(&options, Some(Box::new(reader))).unwrap();
         let wait_for = |needle: &str| {
             let mut raw = Vec::new();
             while let Ok(Output::Data(bytes)) = rx.recv_timeout(Duration::from_secs(5)) {
