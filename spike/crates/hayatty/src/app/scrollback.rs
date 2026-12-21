@@ -7,6 +7,7 @@ impl App {
         let mut repaint = false;
         loop {
             let mut total = 0;
+            let mut reserve = 0;
             let mut largest = None;
             let mut max = 0;
             for (i, space) in self.spaces.iter().enumerate() {
@@ -14,12 +15,15 @@ impl App {
                     let history = tab.term.history();
                     let bytes = history.shared_budget_bytes();
                     total += bytes;
+                    reserve += history.compression_reserve();
                     if bytes > max && history.line_count() > 0 {
                         largest = Some((i, j));
                         max = bytes;
                     }
                 }
             }
+            // All terminals share a single cap on outstanding raw bytes.
+            total -= reserve.saturating_sub(crate::compression::GLOBAL_LIMIT);
             if total <= self.scrollback.total {
                 break;
             }

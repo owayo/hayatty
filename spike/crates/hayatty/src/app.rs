@@ -185,7 +185,13 @@ impl Tab {
         budget: &mut OutputBudget,
     ) -> TabUpdate {
         let active = display.is_some();
-        let mut update = TabUpdate::default();
+        let previous_first = self.term.history().first_id();
+        let installed = self.term.history_mut().install_ready();
+        let evicted = installed && self.term.history().first_id() != previous_first;
+        let mut update = TabUpdate {
+            repaint: active && evicted,
+            ..TabUpdate::default()
+        };
         let streaming = self.filter.as_ref().is_some_and(|f| {
             self.term
                 .commands()
@@ -271,15 +277,18 @@ impl Tab {
             }
         }
         update.received = received != 0;
-        update.history_changed = pushed != self.term.history().stats().pushed_rows;
+        update.history_changed = installed || pushed != self.term.history().stats().pushed_rows;
         if update.received && (update.prompt || self.shell.is_none()) {
             self.term.history_mut().trim();
             self.trim_after = None;
-        } else if update.history_changed && self.term.history().stats().sealed_blocks > 0 {
+        } else if update.received
+            && update.history_changed
+            && self.term.history().stats().sealed_blocks > 0
+        {
             self.trim_after = Some(Instant::now() + sync_output::HOLD);
         }
         update.full_batch = (received == limit || budget.exhausted()) && self.shell.is_some();
-        if received > 0
+        if (received > 0 || installed)
             && let Some(top) = self.history.rows.first()
         {
             if self.term.alternate_screen() || self.term.history().line_count() == 0 {
@@ -301,10 +310,10 @@ impl Tab {
                 self.share = Some(share);
             }
         }
-        if received > 0
+        if (received > 0 || evicted)
             && let Some(f) = &mut self.filter
         {
-            f.pending |= streaming;
+            f.pending |= streaming || evicted;
             if f.pending && display.is_some_and(|screen| !screen.hidden) {
                 self.refresh_filter();
             }
@@ -928,6 +937,14 @@ impl App {
         // A script holding a closed tab's ID must never target its replacement.
         let id = ws.next_tab;
         ws.next_tab += 1;
+        let mut term = Terminal::new(
+            cols,
+            rows,
+            HistoryConfig::with_budget(self.scrollback.per_terminal),
+        );
+        if !deferred {
+            crate::compression::enable(&mut term, &self.wake);
+        }
         ws.tabs.push(Tab {
             id,
             share: None,
@@ -942,11 +959,7 @@ impl App {
             shell,
             deferred,
             trim_after: None,
-            term: Terminal::new(
-                cols,
-                rows,
-                HistoryConfig::with_budget(self.scrollback.per_terminal),
-            ),
+            term,
             status: None,
             unread: false,
             history: ViewRows::new(),
@@ -970,6 +983,7 @@ impl App {
             rows,
             HistoryConfig::with_budget(self.scrollback.per_terminal),
         );
+        crate::compression::enable(&mut tab.term, &self.wake);
         tab.shell = Some(Shell::open(
             launch,
             cols as u16,

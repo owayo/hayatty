@@ -177,6 +177,8 @@ CPU は 1 コアを 100% とし、メモリは各区間の約 2 秒後に取得�
 
 Windows と macOS の両方で `make measure-pty` を使います。4 種類の合成ログを各約 150 MB、5 巡測り、結果を `spike/target/hayatty-pty-<時刻>-<PID>.json` に保存します。`HAYATTY_PTY_MB`（1〜150）と `HAYATTY_PTY_ROUNDS`（1〜100）で短縮できます。端末の操作は控えてください。Windows では OS 標準の ConPTY に接続した cmd.exe から hayatty-emit を実行します。macOS は /bin/cat の出力を、通知ごとに 1 回読む `single`、最大 64 回読み都度渡す `drain`、まとめて渡す `batch`、最大 4 回読み直す `retry`、さらに QoS を指定する `native` で比べます。キューの上限は共通です。
 
+`HAYATTY_PTY_INPUT=ascii` と `HAYATTY_PTY_STAGE=window` で、入力と段階を絞れます。`core` と `history` にも本体と同じ圧縮処理を使います。`make measure-history` では ASCII 150 MB の端末コアについて、同期圧縮と本体の方式を 5 巡比べ、圧縮待ちを毎回解消した場合の保持行数と照合します。他プロセスの負荷が 8% を超えた測定は最大 5 回までやり直します。中央値には 8% 以下の行を使ってください。
+
 | 段階 | 計時する範囲 |
 |---|---|
 | core | メモリ上の入力を 64 KiB ずつ端末コアに渡す。履歴を含む |
