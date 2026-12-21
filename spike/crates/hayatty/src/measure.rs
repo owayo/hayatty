@@ -274,6 +274,25 @@ pub fn drive(post: impl Fn(Option<u8>) + Send + 'static) {
     }
 }
 
+fn typing_trial(post: &impl Fn(Option<u8>), pause_ms: impl Fn(usize) -> u64) -> Option<Value> {
+    let start = samples().counts;
+    for i in 1..=KEYS {
+        post(Some(b'x'));
+        wait(|s| s.keys.len() >= i)?;
+        thread::sleep(Duration::from_millis(pause_ms(i)));
+    }
+    let mut s = samples();
+    if s.keys.len() != KEYS {
+        return None;
+    }
+    let keys = std::mem::take(&mut s.keys);
+    Some(json!({
+        "count": KEYS, "echo_ms": distribution(keys),
+        "paints_per_key": (s.counts.paints - start.paints) as f64 / KEYS as f64,
+        "events": s.counts.delta(start)
+    }))
+}
+
 fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     wait(|s| s.first_ns.is_some())?;
     let first = samples().first_ns?;
@@ -283,11 +302,10 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     if initial.git == 0 {
         return None;
     }
-    for i in 1..=KEYS {
-        post(Some(b'x'));
-        wait(|s| s.keys.len() >= i)?;
-        thread::sleep(Duration::from_millis(35 + (i * 13 % 31) as u64));
-    }
+    let typing = typing_trial(post, |i| 35 + (i * 13 % 31) as u64)?;
+    // On a 60 Hz display, these echoes can arrive within the previous frame interval.
+    let rapid_typing = typing_trial(post, |i| 8 + (i * 13 % 7) as u64)?;
+    thread::sleep(Duration::from_millis(35));
     let before = samples().counts;
     let start = Instant::now();
     post(Some(b'!'));
@@ -302,9 +320,6 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     let elapsed = start.elapsed().as_secs_f64();
     let (cpu_end, wake_end) = platform::usage()?;
     let s = samples();
-    if s.keys.len() != KEYS {
-        return None;
-    }
     Some(json!({
         "schema": 1,
         "os": env::consts::OS, "arch": env::consts::ARCH, "version": crate::version(),
@@ -313,9 +328,7 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
         "launch_to_first_paint_ms": first.checked_sub(*START.get()?)? as f64 / 1e6,
         "process_to_first_paint_ms": first.checked_sub(process)? as f64 / 1e6,
         "initial_git_children": initial.git,
-        "typing": { "count": KEYS, "echo_ms": distribution(s.keys.clone()),
-            "paints_per_key": (before.paints - initial.paints) as f64 / KEYS as f64,
-            "events": before.delta(initial) },
+        "typing": typing, "rapid_typing": rapid_typing,
         "output": { "lines": BURST, "seconds": burst_s,
             "paints_per_s": (after.paints - before.paints) as f64 / burst_s,
             "events": after.delta(before) },

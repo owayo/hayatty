@@ -723,6 +723,8 @@ pub struct App {
     presentation: Presentation,
     #[cfg(windows)]
     pub(crate) chrome_dirty: bool,
+    #[cfg(windows)]
+    pub(crate) input_response: bool,
     wheel_remainder: f64,
     wheel_sidebar: bool,
     pinned: Option<PinnedOutput>,
@@ -797,6 +799,8 @@ impl App {
             presentation: Presentation::default(),
             #[cfg(windows)]
             chrome_dirty: true,
+            #[cfg(windows)]
+            input_response: false,
             wheel_remainder: 0.0,
             wheel_sidebar: false,
             pinned: None,
@@ -1295,6 +1299,16 @@ impl App {
             OutputBudget::EVENTS,
             &mut OutputBudget::new(slice),
         );
+        #[cfg(windows)]
+        {
+            // 背面の未読表示だけでも再描画は起きる。入力直後の枠を消費する前に、
+            // 今回の通知で前面のタブに表示できる出力が届いたかを区別する。
+            self.input_response = slice.is_some()
+                && self.input_wakes_left != 0
+                && foreground.received
+                && foreground.repaint
+                && tab.shell.is_some();
+        }
         if tab.shell.is_none() || previous != tab.term.mouse_mode() {
             if let Some(shell) = &tab.shell {
                 shell.discard_motion();
@@ -3184,6 +3198,36 @@ pub(crate) mod tests {
         assert_eq!(a.spaces[0].tabs[0].term.row_text(0), "abc");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn only_the_first_visible_foreground_response_gets_input_priority() {
+        let mut a = app();
+        let active = connect_output(a.tab_mut());
+        let bg = connect_output(&mut a.spaces[0].tabs[0]);
+        assert!(!a.write("x"));
+        bg.send(Output::from_bytes(b"unread")).unwrap();
+        assert!(a.output_event(false, |_| panic!()));
+        assert!(!a.input_response);
+        active.send(Output::from_bytes(b"x")).unwrap();
+        assert!(a.output_event(false, |_| panic!()));
+        assert!(a.input_response);
+        active.send(Output::from_bytes(b"stream")).unwrap();
+        assert!(a.output_event(false, |_| panic!()));
+        assert!(!a.input_response);
+
+        assert!(!a.write("y"));
+        active.send(Output::from_bytes(b"\x1b[?2026h")).unwrap();
+        assert!(!a.output_event(false, |_| true));
+        assert!(!a.input_response);
+        assert!(!a.write("z"));
+        active.send(Output::from_bytes(b"partial")).unwrap();
+        assert!(!a.output_event(false, |_| panic!()));
+        assert!(!a.input_response);
+        active.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
+        assert!(a.output_event(false, |_| panic!()));
+        assert!(!a.input_response);
+    }
+
     #[test]
     fn a_key_limits_background_work_until_the_first_foreground_packet() {
         let mut a = app();
@@ -3226,6 +3270,8 @@ pub(crate) mod tests {
         a.write("x");
         for i in 1..=8 {
             a.drain_output(Some(Duration::MAX));
+            #[cfg(windows)]
+            assert!(!a.input_response);
             assert_eq!(a.spaces[0].tabs[0].term.cursor(), (0, 2 * i));
             assert!(a.wake_pending.load(Ordering::Acquire));
         }
@@ -3253,6 +3299,8 @@ pub(crate) mod tests {
         a.write("y");
         a.select_tab(0);
         a.drain_output(Some(Duration::MAX));
+        #[cfg(windows)]
+        assert!(!a.input_response);
         assert_eq!(a.tab().term.cursor(), (0, 10));
         assert_eq!(a.spaces[1].tabs[0].term.cursor(), (0, 10));
     }
