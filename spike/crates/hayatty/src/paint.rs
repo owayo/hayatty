@@ -581,6 +581,7 @@ struct CellRun {
     start: usize,
     len: usize,
     wide: bool,
+    fill: Option<char>,
     style: Style,
     selected: bool,
 }
@@ -606,13 +607,21 @@ impl CellRun {
                 text.chars().next(),
                 Some('\u{2e80}'..='\u{d7ff}' | '\u{f900}'..='\u{ffef}')
             );
-        if !(wide || (cells == 1 && matches!(text.as_bytes(), [b' '..=b'~']))) {
+        let fill = if cells == 1 && text.len() == 3 {
+            text.chars()
+                .next()
+                .filter(|ch| matches!(ch, '█' | '░'..='▓'))
+        } else {
+            None
+        };
+        if !(wide || fill.is_some() || (cells == 1 && matches!(text.as_bytes(), [b' '..=b'~']))) {
             self.flush(draw);
             draw(col, cells, style, text, false);
             return;
         }
         if self.len == MAX_RUN
             || self.wide != wide
+            || self.fill != fill
             || self.start + self.cells() != col
             || self.style != style
             || self.selected != selected
@@ -622,8 +631,14 @@ impl CellRun {
         if self.len == 0 {
             self.start = col;
             self.wide = wide;
+            self.fill = fill;
             self.style = style;
             self.selected = selected;
+        }
+        // Identical full cells only need one copy of the character.
+        if fill.is_some() && self.len > 0 {
+            self.len += 1;
+            return;
         }
         let offset = self.len * text.len();
         self.bytes[offset..offset + text.len()].copy_from_slice(text.as_bytes());
@@ -632,7 +647,11 @@ impl CellRun {
 
     fn flush(&mut self, draw: &mut impl FnMut(usize, usize, Style, &str, bool)) {
         if self.len > 0 {
-            let end = self.len * if self.wide { 3 } else { 1 };
+            let end = if self.fill.is_some() {
+                3
+            } else {
+                self.len * if self.wide { 3 } else { 1 }
+            };
             let text = std::str::from_utf8(&self.bytes[..end]).expect("セル単位の UTF-8");
             draw(self.start, self.cells(), self.style, text, self.wide);
             self.len = 0;
@@ -657,6 +676,7 @@ pub(crate) fn terminal_rows(app: &App, c: &mut impl Canvas, rows: std::ops::Rang
         start: 0,
         len: 0,
         wide: false,
+        fill: None,
         style: Style::default(),
         selected: false,
     };
@@ -747,6 +767,8 @@ pub(crate) fn terminal_rows(app: &App, c: &mut impl Canvas, rows: std::ops::Rang
                             );
                         }
                     }
+                } else if cells > 1 && matches!(text, "█" | "░" | "▒" | "▓") {
+                    block_element(c, text.chars().next().unwrap(), x, y, width, lh, (fg, bg));
                 } else if text.len() > 1 && text.is_ascii() {
                     ascii_text(c, x, y, cw, font, fg, text);
                 } else {
@@ -2075,6 +2097,34 @@ mod tests {
         fn text(&mut self, _: i32, _: i32, _: Font, _: u32, _: &str) {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn gauges_split_at_selection_style_and_shade_boundaries() {
+        let mut a = crate::app::tests::app();
+        a.tab_mut()
+            .term
+            .feed("███░░░░\x1b[4m░░\x1b[0m▒▓█".as_bytes());
+        a.selection = Some(((0, 4), (0, 6)));
+        let cw = a.font.cell_width();
+        let h = a.font.line_height();
+        let x = a.left() + PAD;
+        let mut c = Grid {
+            cw,
+            ..Default::default()
+        };
+        terminal(&a, &mut c);
+        let fg = a.colors().fg;
+        let shade = |bg| crate::theme::mix_ratio(bg, fg, 64, 255);
+        let cells =
+            |col, width, color| c.rects.contains(&(x + col * cw, TOP, width * cw, h, color));
+        assert!(cells(0, 3, fg));
+        assert!(cells(3, 1, shade(a.colors().base)));
+        assert!(cells(4, 2, shade(a.colors().selection)));
+        assert!(cells(6, 1, shade(a.colors().base)));
+        assert!(cells(7, 2, shade(a.colors().base)));
+        assert!(c.rects.contains(&(x + 7 * cw, TOP + h - 3, 2 * cw, 1, fg)));
+        assert!(cells(11, 1, fg));
     }
 
     #[test]

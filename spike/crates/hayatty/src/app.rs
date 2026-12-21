@@ -1233,6 +1233,10 @@ impl App {
         self.sidebar = !self.sidebar;
         self.resize(self.width, self.height);
     }
+    #[cfg(target_os = "macos")]
+    pub fn awaiting_echo(&self) -> bool {
+        self.input_wakes_left != 0
+    }
     pub fn handle_wake(&mut self) -> bool {
         self.drain_output(Some(Duration::from_millis(2)))
     }
