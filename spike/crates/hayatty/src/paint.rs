@@ -1883,6 +1883,42 @@ mod tests {
         assert_eq!(c.calls, 6);
     }
 
+    #[test]
+    fn gauge_shades_fill_each_cell_with_one_blended_color() {
+        let app = crate::app::tests::app();
+        let (w, h) = (app.font.cell_width(), app.font.line_height());
+        let mut grid = Grid::default();
+        terminal_line(&app, &mut grid, 5, 7, (0xffffff, 0), "░▒▓█");
+        assert_eq!(grid.rects.len(), 4);
+        for (i, color) in [0x404040, 0x808080, 0xc0c0c0, 0xffffff]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(grid.rects[i], (5 + i as i32 * w, 7, w, h, color));
+        }
+    }
+
+    #[test]
+    fn ansi_gauge_uses_the_visible_cell_background() {
+        let mut app = crate::app::tests::app();
+        app.spaces[0].tabs[1]
+            .term
+            .feed("\x1b[38;5;35m█\x1b[38;5;242;48;2;16;16;16m░░\x1b[7m░".as_bytes());
+        app.selection = Some(((0, 2), (0, 3)));
+        let mut grid = Grid::default();
+        terminal(&app, &mut grid);
+        let (w, h) = (app.font.cell_width(), app.font.line_height());
+        let selected = crate::theme::mix_ratio(app.colors().selection, 0x6c6c6c, 64, 255);
+        for (i, color) in [0x00af5f, 0x272727, selected, 0x555555]
+            .into_iter()
+            .enumerate()
+        {
+            let x = app.left() + PAD + i as i32 * w;
+            let last = grid.rects.iter().rfind(|r| r.0 == x && r.1 == TOP);
+            assert_eq!(last, Some(&(x, TOP, w, h, color)));
+        }
+    }
+
     #[derive(Default)]
     struct Cells(Vec<(i32, i32, i32, i32)>);
     impl Canvas for Cells {

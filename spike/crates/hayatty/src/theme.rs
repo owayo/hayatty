@@ -78,8 +78,13 @@ pub fn brightness(rgb: u32) -> u32 {
 }
 
 pub(crate) fn mix(a: u32, b: u32, percent: u32) -> u32 {
+    mix_ratio(a, b, percent, 100)
+}
+
+pub(crate) fn mix_ratio(a: u32, b: u32, amount: u32, scale: u32) -> u32 {
     let channel = |shift: u32| {
-        (((a >> shift) & 255) * (100 - percent) + ((b >> shift) & 255) * percent + 50) / 100
+        (((a >> shift) & 255) * (scale - amount) + ((b >> shift) & 255) * amount + scale / 2)
+            / scale
     };
     channel(16) << 16 | channel(8) << 8 | channel(0)
 }
