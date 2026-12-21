@@ -22,6 +22,7 @@ const KEYS: usize = 40;
 const BURST: usize = 400;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const STAMP: &str = "HAYATTY_MEASURE_START_NS";
+const PROMPT: &[u8] = b"$ ";
 const END: &[u8] = b"\r\ndone";
 
 fn now_ns() -> u128 {
@@ -115,6 +116,7 @@ impl Counts {
 #[derive(Default)]
 struct Samples {
     counts: Counts,
+    prompt_received: bool,
     first_ns: Option<u128>,
     pending: Option<Instant>,
     echoed: bool,
@@ -173,7 +175,7 @@ pub fn trial() -> ExitCode {
 }
 
 pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
-    send(Output::from_bytes(b"$ "));
+    send(Output::from_bytes(PROMPT));
     for command in input {
         let Input::Write(bytes) = command else {
             continue;
@@ -217,6 +219,7 @@ pub fn key() {
 pub fn received(bytes: &[u8]) {
     if active() && !pipeline::active() {
         let mut s = samples();
+        s.prompt_received |= bytes == PROMPT;
         s.echoed |= bytes == b"x";
         s.end_received |= bytes == END;
     }
@@ -231,7 +234,11 @@ pub fn painted(begin: Instant) {
     let mut s = samples();
     s.counts.paints += 1;
     s.counts.paint_time += end.duration_since(begin);
-    s.first_ns.get_or_insert_with(now_ns);
+    // A window background alone does not complete the synthetic echo trial.
+    // The PTY pipeline starts its writer only after the first frame.
+    if s.prompt_received || pipeline::active() {
+        s.first_ns.get_or_insert_with(now_ns);
+    }
     if s.echoed
         && let Some(key) = s.pending.take()
     {

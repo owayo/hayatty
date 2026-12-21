@@ -1254,6 +1254,15 @@ impl App {
         // 外部コマンドは非表示のタブも参照する。予約済みの UI 通知は消費しない。
         self.drain_output(None);
     }
+    #[cfg(target_os = "macos")]
+    pub fn prepare_first_frame(&mut self) -> bool {
+        if !self.wake_pending.load(Ordering::Acquire) {
+            return false;
+        }
+        // 予約済みの通知で後続の出力と同期出力のタイマーを処理する。
+        self.sync_output();
+        (0..self.tab().term.rows()).any(|row| self.display_row(row).1 != 0)
+    }
     fn background_budget(&mut self, slice: Option<Duration>, received: bool) -> OutputBudget {
         let mut budget = OutputBudget::new(slice);
         // キーのエコーは、前面を読み終えた直後に届くことがある。
@@ -3246,6 +3255,24 @@ pub(crate) mod tests {
         a.drain_output(Some(Duration::MAX));
         assert_eq!(a.tab().term.cursor(), (0, 10));
         assert_eq!(a.spaces[1].tabs[0].term.cursor(), (0, 10));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn first_frame_waits_for_visible_output_and_keeps_the_queued_wake() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        assert!(!a.prepare_first_frame());
+        tx.send(Output::from_bytes(b"\x1b[?2026hready")).unwrap();
+        (a.wake)();
+        assert!(!a.prepare_first_frame());
+        tx.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
+        assert!(a.prepare_first_frame());
+        assert_eq!(a.tab().term.row_text(0), "ready");
+        assert!(a.wake_pending.load(Ordering::Acquire));
+        tx.send(Output::from_bytes(b"!")).unwrap();
+        assert!(a.handle_wake());
+        assert_eq!(a.tab().term.row_text(0), "ready!");
     }
 
     #[test]
