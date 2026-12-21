@@ -178,6 +178,24 @@ impl Tab {
         }
     }
 
+    fn replies(shell: &Option<Shell>) -> impl FnMut(Vec<u8>) {
+        |reply| {
+            if let Some(shell) = shell {
+                let _ = shell.send(Input::Write(PtyBytes::Owned(reply)));
+            }
+        }
+    }
+
+    fn feed_output(&mut self, bytes: &[u8]) {
+        self.term
+            .feed_with_replies(bytes, Self::replies(&self.shell));
+    }
+
+    fn feed_segment(&mut self, bytes: &[u8]) -> usize {
+        self.term
+            .feed_display_segment_with_replies(bytes, Self::replies(&self.shell))
+    }
+
     fn update(
         &mut self,
         mut display: Option<&mut Presentation>,
@@ -215,25 +233,11 @@ impl Tab {
                         crate::measure::pipeline::consumed(bytes.len());
                         Instant::now()
                     });
-                    // Drain replies well below the core's 4 KiB cap, even when a
-                    // single PTY read contains thousands of queries. Plain text
-                    // cannot start a new query and stays on the fast path.
-                    let step = if bytes.len() > 256 && bytes.contains(&0x1b) {
-                        256
+                    if let Some(screen) = &mut display {
+                        update.repaint |= screen.feed(self, bytes);
                     } else {
-                        usize::MAX
-                    };
-                    for part in bytes.chunks(step) {
-                        if let Some(screen) = &mut display {
-                            update.repaint |= screen.feed(self, part);
-                        } else {
-                            update.repaint |= !self.unread;
-                            self.term.feed(part);
-                        }
-                        if self.term.has_replies() {
-                            let reply = self.term.take_replies();
-                            self.send(Input::Write(PtyBytes::Owned(reply)));
-                        }
+                        update.repaint |= !self.unread;
+                        self.feed_output(bytes);
                     }
                     #[cfg(feature = "measure-ui")]
                     if let Some(start) = start {
