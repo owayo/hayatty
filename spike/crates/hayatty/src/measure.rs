@@ -330,11 +330,14 @@ pub fn offscreen(app: &mut App) {
         return;
     }
     let mut cases = Vec::new();
-    for (w, h) in [(1120, 710), (1920, 1080), (3840, 2160)] {
+    let grid = app
+        .grid_window_size(120, 40, (0, 0), (i32::MAX, i32::MAX))
+        .expect("120x40 grid");
+    for (w, h) in [grid, (1120, 710), (1920, 1080), (3840, 2160)] {
         app.resize(w, h);
         let cols = app.tab().term.cols();
         let rows = app.tab().term.rows();
-        for scene in ["prompt", "ascii", "color", "japanese", "markers"] {
+        for scene in ["prompt", "ascii", "color", "gauge", "japanese", "markers"] {
             let mut term = hayatty_vt::Terminal::new(cols, rows, Default::default());
             let width = cols * 4 / 5;
             let line = match scene {
@@ -346,11 +349,32 @@ pub fn offscreen(app: &mut App) {
             if scene == "markers" {
                 term.feed(b"\x1b]133;A\x07\x1b]133;B\x07a\x1b]133;C\x07\r");
             }
-            term.feed(
-                vec![line; if scene == "prompt" { 1 } else { rows }]
-                    .join("\r\n")
-                    .as_bytes(),
-            );
+            if scene == "gauge" {
+                for row in 0..rows {
+                    let n = row % 13;
+                    let color = match n {
+                        0..=8 => 35,
+                        9..=10 => 208,
+                        _ => 196,
+                    };
+                    if row != 0 {
+                        term.feed(b"\r\n");
+                    }
+                    let gauge = format!(
+                        "  week   \x1b[38;5;{color}m{}\x1b[38;5;242m{}\x1b[0m   {:3}%  reset  4h 25m",
+                        "█".repeat(n),
+                        "░".repeat(12 - n),
+                        n * 100 / 12
+                    );
+                    term.feed(gauge.as_bytes());
+                }
+            } else {
+                term.feed(
+                    vec![line; if scene == "prompt" { 1 } else { rows }]
+                        .join("\r\n")
+                        .as_bytes(),
+                );
+            }
             app.tab_mut().term = term;
             let markers = app.visible_blocks().filter(Option::is_some).count();
             assert_eq!(markers, if scene == "markers" { rows } else { 0 });

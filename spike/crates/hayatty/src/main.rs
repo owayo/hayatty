@@ -14,6 +14,8 @@ mod emoji;
 mod mcp;
 #[cfg(feature = "measure-ui")]
 mod measure;
+#[cfg(any(target_os = "macos", test))]
+mod output_frames;
 mod paint;
 mod palette;
 #[cfg(windows)]

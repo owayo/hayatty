@@ -35,6 +35,7 @@ use std::{
     ptr::NonNull,
     rc::Rc,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 // キーコードが配列に依存しない特殊キーだけをここで変換する。
@@ -231,10 +232,10 @@ impl AsciiGlyphs {
     fn draw(
         &self,
         font: &CTFont,
-        context: &CGContext,
+        pass: &mut GlyphPass,
         origin: NSPoint,
         cw: i32,
-        color: u32,
+        color: &NSColor,
         bytes: &[u8],
     ) -> bool {
         let mut glyphs = [0; paint::MAX_RUN];
@@ -245,7 +246,7 @@ impl AsciiGlyphs {
             }
             glyphs[i] = glyph;
         }
-        draw_glyphs(font, context, origin, cw, color, &mut glyphs[..bytes.len()]);
+        draw_glyphs(font, pass, origin, cw, color, &mut glyphs[..bytes.len()]);
         true
     }
 }
@@ -267,10 +268,10 @@ fn map_glyphs(font: &CTFont, chars: &mut [u16], glyphs: &mut [u16]) -> bool {
 fn draw_wide(
     face: &NSFont,
     symbols: &crate::symbol_fonts::SymbolFonts,
-    context: &CGContext,
+    pass: &mut GlyphPass,
     origin: NSPoint,
     step: i32,
-    color: u32,
+    color: &NSColor,
     text: &str,
 ) -> bool {
     let mut chars = [0u16; paint::MAX_RUN];
@@ -304,34 +305,24 @@ fn draw_wide(
         }
         font = &fallback;
     }
-    draw_glyphs(font, context, origin, step, color, glyphs);
+    draw_glyphs(font, pass, origin, step, color, glyphs);
     true
 }
 
 fn draw_glyphs(
     font: &CTFont,
-    context: &CGContext,
+    pass: &mut GlyphPass,
     origin: NSPoint,
     step: i32,
-    color: u32,
+    color: &NSColor,
     glyphs: &mut [u16],
 ) {
     let mut positions = [NSPoint::default(); paint::MAX_RUN];
     for (i, position) in positions[..glyphs.len()].iter_mut().enumerate() {
         *position = NSPoint::new(origin.x + f64::from(i as i32 * step), -origin.y);
     }
-    // The view has a downward Y axis. Core Text expects a baseline and an
-    // upward Y axis. The text matrix is separate from the saved graphics state.
-    let cg = Some(context);
-    let matrix = CGContext::text_matrix(cg);
-    CGContext::save_g_state(cg);
-    rgb(color).setFill();
-    // NSString drawing may have left both a flip and a translation here.
-    // SAFETY: this is the immutable identity transform exported by Core Graphics.
-    CGContext::set_text_matrix(cg, unsafe {
-        objc2_core_graphics::CGAffineTransformIdentity
-    });
-    CGContext::scale_ctm(cg, 1.0, -1.0);
+    let context = pass.begin();
+    color.setFill();
     // SAFETY: the position array has an entry for every glyph in this font.
     // The context is current for the duration of this drawing pass.
     unsafe {
@@ -342,8 +333,69 @@ fn draw_glyphs(
             context,
         );
     }
-    CGContext::restore_g_state(cg);
-    CGContext::set_text_matrix(cg, matrix);
+}
+
+// Adjacent Core Text runs share one flipped transform. AppKit drawing and
+// the end of a frame must see the original CTM and the separate text matrix.
+struct GlyphPass {
+    context: Retained<CGContext>,
+    matrix: Option<objc2_core_foundation::CGAffineTransform>,
+}
+
+impl GlyphPass {
+    fn current() -> Option<Self> {
+        Some(Self {
+            context: NSGraphicsContext::currentContext()?.CGContext(),
+            matrix: None,
+        })
+    }
+
+    fn begin(&mut self) -> &CGContext {
+        if self.matrix.is_none() {
+            let cg = Some(&*self.context);
+            self.matrix = Some(CGContext::text_matrix(cg));
+            CGContext::save_g_state(cg);
+            // SAFETY: immutable identity transform exported by Core Graphics.
+            CGContext::set_text_matrix(cg, unsafe {
+                objc2_core_graphics::CGAffineTransformIdentity
+            });
+            CGContext::scale_ctm(cg, 1., -1.);
+        }
+        &self.context
+    }
+
+    fn fill_rect(&self, x: i32, y: i32, w: i32, h: i32) {
+        let top = if self.matrix.is_some() { -y - h } else { y };
+        CGContext::fill_rect(Some(&self.context), rect(x, top, w, h));
+    }
+
+    fn finish(&mut self) {
+        if let Some(matrix) = self.matrix.take() {
+            let cg = Some(&*self.context);
+            CGContext::restore_g_state(cg);
+            CGContext::set_text_matrix(cg, matrix);
+        }
+    }
+}
+
+impl Drop for GlyphPass {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+#[derive(Default)]
+struct FrameColors([Option<(u32, Retained<NSColor>)>; 32]);
+
+impl FrameColors {
+    fn get(&mut self, color: u32) -> &NSColor {
+        let index = color.wrapping_mul(0x9e3779b9) >> 27;
+        let slot = &mut self.0[index as usize];
+        if slot.as_ref().is_none_or(|(key, _)| *key != color) {
+            *slot = Some((color, rgb(color)));
+        }
+        &slot.as_ref().unwrap().1
+    }
 }
 
 struct FontSet {
@@ -434,7 +486,8 @@ impl FontSet {
 struct AppKitSurface<'a> {
     settings: &'a crate::preferences::Fonts,
     set: Rc<FontSet>,
-    context: OnceCell<Option<Retained<CGContext>>>,
+    pass: Option<GlyphPass>,
+    colors: FrameColors,
     // 描画中にだけ保持し、出力の色数に比例して増やさない。
     last_attributes: Option<(usize, u32, Attributes)>,
     ascii: [OnceCell<Retained<NSString>>; 95],
@@ -444,7 +497,8 @@ impl<'a> AppKitSurface<'a> {
         Self {
             settings,
             set: FontSet::current(settings),
-            context: OnceCell::new(),
+            pass: GlyphPass::current(),
+            colors: FrameColors::default(),
             last_attributes: None,
             ascii: std::array::from_fn(|_| OnceCell::new()),
         }
@@ -455,10 +509,7 @@ impl Canvas for AppKitSurface<'_> {
         if self.settings.symbols.maps_ascii() {
             return false;
         }
-        let Some(context) = self
-            .context
-            .get_or_init(|| NSGraphicsContext::currentContext().map(|c| c.CGContext()))
-        else {
+        let Some(pass) = self.pass.as_mut() else {
             return false;
         };
         let index = font as usize;
@@ -468,18 +519,15 @@ impl Canvas for AppKitSurface<'_> {
         let origin = NSPoint::new(f64::from(x), f64::from(y) + self.set.baseline);
         glyphs.draw(
             face,
-            context,
+            pass,
             origin,
             self.settings.cell_width(),
-            color,
+            self.colors.get(color),
             bytes,
         )
     }
     fn wide_run(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str) -> bool {
-        let Some(context) = self
-            .context
-            .get_or_init(|| NSGraphicsContext::currentContext().map(|c| c.CGContext()))
-        else {
+        let Some(pass) = self.pass.as_mut() else {
             return false;
         };
         let index = font as usize;
@@ -493,14 +541,17 @@ impl Canvas for AppKitSurface<'_> {
         draw_wide(
             face,
             &self.settings.symbols,
-            context,
+            pass,
             NSPoint::new(f64::from(x), f64::from(y) + self.set.baseline),
             2 * self.settings.cell_width(),
-            color,
+            self.colors.get(color),
             text,
         )
     }
     fn ui_icon(&mut self, x: i32, y: i32, kind: UiIcon, light: bool) {
+        if let Some(pass) = &mut self.pass {
+            pass.finish();
+        }
         fn load(bytes: &[u8]) -> Option<Retained<NSImage>> {
             use objc2::AnyThread;
             NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes))
@@ -553,7 +604,15 @@ impl Canvas for AppKitSurface<'_> {
             .ceil() as i32
     }
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, col: u32) {
-        rgb(col).setFill();
+        if let Some(pass) = &mut self.pass {
+            if r == 0 {
+                self.colors.get(col).setFill();
+                pass.fill_rect(x, y, w, h);
+                return;
+            }
+            pass.finish();
+        }
+        self.colors.get(col).setFill();
         NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
             rect(x, y, w, h),
             r as f64,
@@ -562,6 +621,9 @@ impl Canvas for AppKitSurface<'_> {
         .fill();
     }
     fn text(&mut self, x: i32, y: i32, font: Font, col: u32, text: &str) {
+        if let Some(pass) = &mut self.pass {
+            pass.finish();
+        }
         let mut index = font as usize;
         let mut face = &self.set.fonts[index];
         let mut top = f64::from(y + 1);
@@ -585,7 +647,7 @@ impl Canvas for AppKitSurface<'_> {
                 return crate::symbol_fonts::draw(
                     text,
                     symbol,
-                    &rgb(col),
+                    self.colors.get(col),
                     face.pointSize(),
                     rect(x, y, width, self.settings.line_height()),
                 );
@@ -601,7 +663,7 @@ impl Canvas for AppKitSurface<'_> {
                 path.lineToPoint(NSPoint::new(tip, y + height / 2.0));
                 path.lineToPoint(NSPoint::new(base, y + height));
                 path.closePath();
-                rgb(col).setFill();
+                self.colors.get(col).setFill();
                 path.fill();
                 return;
             }
@@ -613,7 +675,7 @@ impl Canvas for AppKitSurface<'_> {
                 let attrs = unsafe {
                     NSDictionary::<NSString, AnyObject>::from_slices(
                         &[NSFontAttributeName, NSForegroundColorAttributeName],
-                        &[face, &rgb(col)],
+                        &[face, self.colors.get(col)],
                     )
                 };
                 &self.last_attributes.insert((index, col, attrs)).2
@@ -678,6 +740,41 @@ fn wake() {
     DispatchQueue::main().exec_async(|| process_output(false));
 }
 
+thread_local! {
+    static FRAMES: RefCell<crate::output_frames::OutputFrames> = RefCell::default();
+}
+
+fn request_output_frame(view: &View, timer: bool, immediate: bool) {
+    let invalidate = FRAMES.with_borrow_mut(|frames| {
+        frames.request(Instant::now(), timer, immediate, |delay| {
+            DispatchTime::try_from(delay).is_ok_and(|when| {
+                DispatchQueue::main()
+                    .after(when, || {
+                        VIEW.with_borrow(|slot| {
+                            if let Some(view) = slot {
+                                request_output_frame(view, true, false);
+                            }
+                        });
+                    })
+                    .is_ok()
+            })
+        })
+    });
+    if invalidate {
+        view.setNeedsDisplay(true);
+    }
+}
+
+fn display_interval(view: &View) -> Duration {
+    let seconds = view
+        .window()
+        .and_then(|window| window.screen())
+        .map(|screen| screen.minimumRefreshInterval())
+        .filter(|sec| (0.001..=1.0).contains(sec))
+        .unwrap_or(1.0 / 60.0);
+    Duration::from_secs_f64(seconds)
+}
+
 fn process_output(timer: bool) {
     VIEW.with_borrow(|slot| {
         let Some(view) = slot else { return };
@@ -685,6 +782,7 @@ fn process_output(timer: bool) {
             DispatchQueue::main().exec_async(move || process_output(timer));
             return;
         };
+        let immediate = timer || app.awaiting_echo();
         let repaint = app.output_event(timer, |delay| {
             DispatchTime::try_from(delay).is_ok_and(|when| {
                 DispatchQueue::main()
@@ -694,7 +792,7 @@ fn process_output(timer: bool) {
         });
         drop(app);
         if repaint {
-            view.setNeedsDisplay(true);
+            request_output_frame(view, false, immediate);
         }
     });
 }
@@ -758,10 +856,15 @@ define_class!(
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts(&self)->bool{true}
         #[unsafe(method(drawRect:))]
-        fn draw(&self,_dirty:NSRect){
-            #[cfg(feature = "measure-ui")]
-            let begin = std::time::Instant::now();
-            let size=self.bounds().size;
+        fn draw(&self,dirty:NSRect){
+            let begin = Instant::now();
+            let bounds=self.bounds();
+            let interval=display_interval(self);
+            let full = dirty.origin.x <= bounds.origin.x && dirty.origin.y <= bounds.origin.y
+                && dirty.origin.x + dirty.size.width >= bounds.origin.x + bounds.size.width
+                && dirty.origin.y + dirty.size.height >= bounds.origin.y + bounds.size.height;
+            FRAMES.with_borrow_mut(|frames|frames.painting(begin,interval,full));
+            let size=bounds.size;
             let mut app=self.ivars().borrow_mut();
             let (w,h)=(size.width as i32,size.height as i32);
             if (w,h)!=(app.width,app.height){app.resize(w,h);}
@@ -1591,8 +1694,18 @@ mod tests {
             let face = NSFont::fontWithName_size(ns_string!("Menlo"), 16.0).unwrap();
             let config = "[terminal-font-codepoint-map]\n'U+672C' = 'HiraginoSans-W3'";
             let symbols = crate::symbol_fonts::SymbolFonts::from_config(&config.parse().unwrap());
-            let draw =
-                |s: &str| draw_wide(&face, &symbols, &cg, NSPoint::new(0., 21.), 20, 0xffffff, s);
+            let mut pass = GlyphPass::current().unwrap();
+            let mut draw = |s: &str| {
+                draw_wide(
+                    &face,
+                    &symbols,
+                    &mut pass,
+                    NSPoint::new(0., 21.),
+                    20,
+                    &rgb(0xffffff),
+                    s,
+                )
+            };
             assert!(!draw("日本")); // Explicit mapping on the second glyph.
             assert!(!draw("A日")); // Partial coverage must not replace the first glyph.
             assert!(!draw("日𠮷"));
@@ -1600,6 +1713,18 @@ mod tests {
             assert!(blank());
             assert!(draw("東京"));
             assert!(!blank());
+            // A decoration drawn between Core Text runs lands at exactly the
+            // same pixels as a fill in the original AppKit coordinates.
+            rgb(0).setFill();
+            pass.fill_rect(0, 0, 128, 32);
+            assert!(blank());
+            rgb(0xffffff).setFill();
+            pass.fill_rect(4, 3, 24, 2);
+            assert!(!blank());
+            pass.finish();
+            rgb(0).setFill();
+            pass.fill_rect(4, 3, 24, 2);
+            assert!(blank());
             NSGraphicsContext::restoreGraphicsState_class();
         });
     }
@@ -1645,21 +1770,29 @@ mod tests {
                 let baseline = 21.0;
                 let origin = NSPoint::new(4.0, baseline);
                 let matrix = CGContext::text_matrix(Some(&cg));
+                let mut pass = GlyphPass::current().unwrap();
                 if text.is_ascii() {
-                    assert!(AsciiGlyphs::for_font(font).draw(
-                        font,
-                        &cg,
-                        origin,
-                        step,
-                        0xffffff,
-                        text.as_bytes()
-                    ));
+                    let glyphs = AsciiGlyphs::for_font(font);
+                    for (i, part) in text.as_bytes().chunks(3).enumerate() {
+                        let pos =
+                            NSPoint::new(origin.x + f64::from(step) * 3.0 * i as f64, origin.y);
+                        assert!(glyphs.draw(font, &mut pass, pos, step, &rgb(0xffffff), part));
+                    }
                 } else {
                     assert!(
-                        draw_wide(&face, &symbols, &cg, origin, step, 0xffffff, text),
+                        draw_wide(
+                            &face,
+                            &symbols,
+                            &mut pass,
+                            origin,
+                            step,
+                            &rgb(0xffffff),
+                            text
+                        ),
                         "{name} {text}"
                     );
                 }
+                pass.finish();
                 assert_eq!(CGContext::text_matrix(Some(&cg)), matrix);
                 let y = baseline + 32.0 - layout.defaultBaselineOffsetForFont(&face);
                 for (i, ch) in text.chars().enumerate() {

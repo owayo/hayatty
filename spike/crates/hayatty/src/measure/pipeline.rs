@@ -337,7 +337,9 @@ fn snapshot(seconds: f64) -> Option<Value> {
         "feed_ms":s.feed.as_secs_f64()*1000.,"terminal":s.terminal,
         "reader_cpu_ms":READER_CPU.load(Relaxed) as f64/1e6,
         "consumer_cpu_ms":s.cpu_end.saturating_sub(s.cpu_start) as f64/1e6,
-        "paints":counts.paints,"paint_ms":counts.paint_time.as_secs_f64()*1000.}),
+        "paints":counts.paints,"paint_ms":counts.paint_time.as_secs_f64()*1000.,
+        "paints_per_s":counts.paints as f64 / seconds,
+        "mean_paint_ms":counts.paint_time.as_secs_f64()*1000. / counts.paints.max(1) as f64}),
     )
 }
 
