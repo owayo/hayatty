@@ -2174,8 +2174,8 @@ fn window_class(settings: &std::path::Path) -> String {
 pub fn run(launch: Launch) -> ExitCode {
     // Read first so migration can create the settings directory before lookup.
     let single =
-        !launch.is_batch() && crate::preferences::read(crate::preferences::Setting::SingleWindow);
-    let name = if launch.is_batch() {
+        !launch.transient() && crate::preferences::read(crate::preferences::Setting::SingleWindow);
+    let name = if launch.transient() {
         "Hayatty.Batch".to_owned()
     } else {
         crate::preferences::settings_dir()

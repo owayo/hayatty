@@ -1,5 +1,6 @@
 use std::{
     cell::Cell,
+    ffi::OsString,
     io,
     path::PathBuf,
     sync::{
@@ -42,6 +43,7 @@ pub fn wait_for_shutdown() {
         .unwrap();
 }
 
+mod log;
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests;
 #[cfg(target_os = "macos")]
@@ -238,14 +240,45 @@ pub struct Launch {
     pub explicit: bool,
     pub dir: PathBuf,
     command: PathBuf,
+    log_args: Option<Vec<OsString>>,
     #[cfg(windows)]
     batch: Option<PathBuf>,
 }
 
 impl Launch {
-    #[cfg(windows)]
-    pub fn is_batch(&self) -> bool {
-        self.batch.is_some()
+    pub fn transient(&self) -> bool {
+        #[cfg(windows)]
+        if self.batch.is_some() {
+            return true;
+        }
+        self.is_log()
+    }
+
+    pub fn is_log(&self) -> bool {
+        self.log_args.is_some()
+    }
+
+    pub fn log(command: PathBuf, args: Vec<OsString>) -> io::Result<Self> {
+        let name = command.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        #[cfg(windows)]
+        if command
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Specify an executable. Use --batch for .bat or .cmd files.",
+            ));
+        }
+        Ok(Self {
+            name: format!("Log · {}", name.to_string_lossy()),
+            explicit: true,
+            dir: std::env::current_dir()?,
+            command,
+            log_args: Some(args),
+            #[cfg(windows)]
+            batch: None,
+        })
     }
     pub fn directory(path: PathBuf) -> io::Result<Self> {
         let dir = std::path::absolute(path)?;
@@ -301,6 +334,7 @@ impl Launch {
             name,
             explicit: false,
             command,
+            log_args: None,
             dir,
             #[cfg(windows)]
             batch: None,
@@ -327,6 +361,7 @@ impl Launch {
             command: PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default())
                 .join(r"System32\cmd.exe"),
             batch: Some(path),
+            log_args: None,
         })
     }
 }
@@ -337,7 +372,6 @@ struct Sink {
     wake: Wake,
 }
 impl Sink {
-    #[cfg(any(target_os = "macos", test))]
     fn bytes(&self, bytes: &[u8]) -> bool {
         self.bytes_with(bytes, || (self.wake)())
     }
@@ -383,8 +417,13 @@ impl Sink {
     }
 }
 
+enum Destination {
+    Pty(Sender<Input>),
+    Log(log::Control),
+}
+
 pub struct Shell {
-    input: Sender<Input>,
+    input: Destination,
     motion: Cell<Option<Motion>>,
     #[cfg(windows)]
     ready: Option<Arc<InputEvent>>,
@@ -421,10 +460,20 @@ impl Shell {
     #[cfg(test)]
     pub fn mock(input: Sender<Input>, output: Receiver<Output>) -> Self {
         Self {
-            input,
+            input: Destination::Pty(input),
             motion: Cell::new(None),
             output,
             ready: None,
+        }
+    }
+
+    pub fn is_log(&self) -> bool {
+        matches!(self.input, Destination::Log(_))
+    }
+
+    pub fn cancel_log(&self) {
+        if let Destination::Log(control) = &self.input {
+            control.cancel();
         }
     }
 
@@ -450,16 +499,21 @@ impl Shell {
     }
 
     fn enqueue(&self, command: Input) -> io::Result<()> {
-        self.input
-            .send(command)
-            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        let Destination::Pty(input) = &self.input else {
+            // Automation must not report that it sent input to a read-only log.
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        input.send(command).map_err(|_| io::ErrorKind::BrokenPipe)?;
         if let Some(ready) = &self.ready {
             ready.signal()?;
         }
         Ok(())
     }
 
-    pub fn open(launch: Launch, cols: u16, rows: u16, wake: Wake) -> Self {
+    pub fn open(mut launch: Launch, cols: u16, rows: u16, wake: Wake) -> Self {
+        if let Some(args) = launch.log_args.take() {
+            return log::open(launch.command, args, launch.dir, wake);
+        }
         let (input, commands) = mpsc::channel();
         let (tx, output) = mpsc::sync_channel(OUTPUT_SLOTS);
         let sink = Sink { output: tx, wake };
@@ -467,7 +521,7 @@ impl Shell {
         if crate::measure::active() && !crate::measure::pipeline::active() {
             std::thread::spawn(move || crate::measure::echo(commands, |event| sink.send(event)));
             return Self {
-                input,
+                input: Destination::Pty(input),
                 output,
                 motion: Cell::new(None),
                 ready: None,
@@ -491,7 +545,7 @@ impl Shell {
             }
         });
         Self {
-            input,
+            input: Destination::Pty(input),
             motion: Cell::new(None),
             output,
             ready,
@@ -501,6 +555,7 @@ impl Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
+        self.cancel_log();
         // タブを閉じたときも、子プロセスと入力を待っているスレッドを起こす。
         #[cfg(target_os = "macos")]
         if let Some(ready) = &self.ready {
@@ -847,7 +902,7 @@ mod tests {
         let (input, commands) = mpsc::channel();
         let (_, output) = mpsc::channel();
         let shell = Shell {
-            input,
+            input: Destination::Pty(input),
             motion: Cell::new(None),
             output,
             ready: Some(ready.clone()),

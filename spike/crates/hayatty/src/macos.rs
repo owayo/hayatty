@@ -1616,17 +1616,21 @@ fn spawn_window(dir: std::path::PathBuf) -> std::io::Result<()> {
 }
 
 pub fn run(launch: Launch) -> ExitCode {
-    let single = crate::preferences::read(crate::preferences::Setting::SingleWindow);
-    let _endpoint = match crate::window_launch::register_or_forward(
-        &launch.dir,
-        single,
-        open_forwarded_directory,
-    ) {
-        Ok(Some(endpoint)) => endpoint,
-        Ok(None) => return ExitCode::SUCCESS,
-        Err(err) => {
-            error(&format!("ウィンドウを開けません: {err}"));
-            return ExitCode::FAILURE;
+    let _endpoint = if launch.transient() {
+        None
+    } else {
+        let single = crate::preferences::read(crate::preferences::Setting::SingleWindow);
+        match crate::window_launch::register_or_forward(
+            &launch.dir,
+            single,
+            open_forwarded_directory,
+        ) {
+            Ok(Some(endpoint)) => Some(endpoint),
+            Ok(None) => return ExitCode::SUCCESS,
+            Err(err) => {
+                error(&format!("ウィンドウを開けません: {err}"));
+                return ExitCode::FAILURE;
+            }
         }
     };
     let mtm = MainThreadMarker::new().expect("AppKit needs the main thread");

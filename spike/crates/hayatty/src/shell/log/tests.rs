@@ -1,0 +1,167 @@
+use super::*;
+use crate::{
+    app::App,
+    shell::{Input, Launch, PtyBytes},
+};
+use std::{
+    fs, thread,
+    time::{Duration, Instant},
+};
+
+const TIMEOUT: Duration = Duration::from_secs(8);
+
+fn script(line: &str) -> Launch {
+    #[cfg(windows)]
+    let (program, args) = ("cmd.exe", vec!["/d".into(), "/c".into(), line.into()]);
+    #[cfg(target_os = "macos")]
+    let (program, args) = ("/bin/sh", vec!["-c".into(), line.into()]);
+    Launch::log(program.into(), args).unwrap()
+}
+
+fn collect(shell: &Shell) -> (Vec<u8>, String) {
+    let mut data = Vec::new();
+    loop {
+        match shell.recv_output(TIMEOUT).unwrap() {
+            Output::Data(bytes) => data.extend_from_slice(bytes.as_slice()),
+            Output::End(status) => return (data, status),
+        }
+    }
+}
+
+#[test]
+fn drains_both_streams_in_pipe_order_through_the_unterminated_tail() {
+    let dir = std::env::temp_dir().join(format!("hayatty log 日本語 {}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    #[cfg(windows)]
+    let mut launch = script("type first & type second 1>&2 & type last & exit /b 7");
+    #[cfg(target_os = "macos")]
+    let mut launch = script("cat first; cat second >&2; cat last; exit 7");
+    launch.dir = dir.clone();
+    let first = "abcdefghijklmno\n".repeat(140_000);
+    let second = "\x1b[32m日本語\x1b[0m\r\n".repeat(140_000);
+    let last = "末尾";
+    fs::write(dir.join("first"), &first).unwrap();
+    fs::write(dir.join("second"), &second).unwrap();
+    fs::write(dir.join("last"), last).unwrap();
+    let shell = Shell::open(launch.clone(), 80, 24, Arc::new(|| {}));
+    let (bytes, status) = collect(&shell);
+    assert_eq!(status, "Exit 7");
+    assert!(bytes == format!("{first}{second}{last}").as_bytes());
+
+    fs::write(dir.join("first"), "start\n").unwrap();
+    fs::write(dir.join("second"), "\x1b[32m日本語\x1b[0m\r\n").unwrap();
+    let mut app = App::new(800, 600, Arc::new(|| {}), launch);
+    assert!(app.transient);
+    let start = Instant::now();
+    while app.tab().status.is_none() {
+        assert!(start.elapsed() < TIMEOUT);
+        app.sync_output();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(app.tab().status.as_deref(), Some("Exit 7"));
+    let term = &app.tab().term;
+    assert_eq!(term.row_text(0).trim_end(), "start");
+    assert_eq!(term.row_text(1).trim_end(), "日本語");
+    assert_eq!(term.row_text(2).trim_end(), last);
+    assert_eq!(
+        term.style_of(term.row_cells(1)[0]).fg,
+        hayatty_vt::Color::indexed(2)
+    );
+    assert!(!app.tab().shell_launch().is_log());
+    for file in ["first", "second", "last"] {
+        fs::remove_file(dir.join(file)).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn interrupt_and_close_release_inherited_writers() {
+    #[cfg(windows)]
+    let launch = script(
+        "powershell.exe -NoProfile -NonInteractive -Command Write-Output READY; Start-Sleep -Seconds 30",
+    );
+    #[cfg(target_os = "macos")]
+    let launch = script("sleep 30 & echo READY; wait");
+    for close in [false, true] {
+        let shell = Shell::open(launch.clone(), 80, 24, Arc::new(|| {}));
+        let mut output = Vec::new();
+        while !output.windows(5).any(|w| w == b"READY") {
+            let Output::Data(bytes) = shell.recv_output(TIMEOUT).unwrap() else {
+                panic!("child did not start: {output:?}");
+            };
+            output.extend_from_slice(bytes.as_slice());
+        }
+        let Destination::Log(control) = &shell.input else {
+            panic!()
+        };
+        let control = control.clone();
+        assert!(shell.send(Input::Write(PtyBytes::copy(b"x"))).is_err());
+        assert!(shell.send(Input::Resize(40, 12)).is_err());
+        if close {
+            drop(shell);
+        } else {
+            use crate::app::{KeyModifiers, TerminalKey, tests::app};
+            let mut a = app();
+            a.tab_mut().shell = Some(shell);
+            a.tab_mut().term.feed(b"\x1b[>1u");
+            a.paste("ignored");
+            a.send_key(
+                TerminalKey::Character('c'),
+                KeyModifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(collect(a.tab().shell.as_ref().unwrap()).1, "Cancelled");
+        }
+        let start = Instant::now();
+        while !matches!(*control.0.lock().unwrap(), State::Finished) {
+            assert!(start.elapsed() < TIMEOUT);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn dropping_a_full_queue_unblocks_the_reader() {
+    #[cfg(windows)]
+    let launch = script("for /l %i in (1,1,1000000) do @echo %i");
+    #[cfg(target_os = "macos")]
+    let launch = script("exec /usr/bin/yes");
+    let (tx, rx) = mpsc::channel();
+    let shell = Shell::open(
+        launch,
+        80,
+        24,
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    );
+    // The extra wake precedes the blocking send on a full queue.
+    for _ in 0..=super::SLOTS {
+        rx.recv_timeout(TIMEOUT).unwrap();
+    }
+    let Destination::Log(control) = &shell.input else {
+        panic!()
+    };
+    let control = control.clone();
+    drop(shell);
+    assert!(matches!(
+        rx.recv_timeout(TIMEOUT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert!(matches!(*control.0.lock().unwrap(), State::Finished));
+}
+
+#[test]
+fn invalid_program_ends_the_log_without_opening_an_interactive_shell() {
+    assert!(Launch::log("".into(), vec![]).is_err());
+    #[cfg(windows)]
+    assert!(Launch::log("task.CMD".into(), vec![]).is_err());
+    let missing = std::env::current_exe().unwrap().join("missing");
+    let launch = Launch::log(missing, vec![]).unwrap();
+    let shell = Shell::open(launch, 80, 24, Arc::new(|| {}));
+    let (bytes, status) = collect(&shell);
+    assert!(bytes.is_empty());
+    assert!(!status.is_empty() && !status.starts_with("Exit"));
+}

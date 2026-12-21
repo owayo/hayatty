@@ -36,6 +36,12 @@ Enable **起動時に前回のワークスペースを復元** to restore worksp
 
 **Appearance (外観)** covers themes and the sidebar. **Controls (操作)** covers copying and filtering. **Windows 連携** only appears on Windows.
 
+## Log windows
+
+`hayatty --log <program> [args...]` opens a separate window even in single-window mode. Arguments go directly to the program. Hayatty does not interpret shell syntax such as pipelines or redirections. See the [Windows and Mac examples](../README.en.md#view-build-logs-directly).
+
+The log tab is read-only. Standard input returns EOF. Standard output and standard error appear as UTF-8 in arrival order. Press `Ctrl+C` to stop the command and see `Cancelled`. When the command exits normally, the tab shows `Exit` and the exit code. Closing the tab also stops the command. New tabs open regular shells. Hayatty skips the entire log window, including any tabs added to it, when restoring workspaces.
+
 ## Fonts
 
 Open **Settings (設定) → Fonts (フォント)** to choose a UI font and size (default 14), separate Japanese and Latin terminal fonts, and a shared terminal size (default 13). Type part of a font name and click a result or use the arrow keys and Enter. The preview and the terminal update immediately.
