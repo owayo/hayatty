@@ -88,9 +88,9 @@ pub trait Canvas {
         self.rect(x, y, w, h, 1, ink);
     }
     fn text(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str);
-    // 色だけが切り替わる行をまとめられない場合は、従来どおり連続するセルを描く。
+    // 文字色や書体ごとにまとめられない行は、左から連続するセルを描く。
     #[cfg(windows)]
-    fn colored_ascii(
+    fn grouped_row(
         &mut self,
         _x: i32,
         _y: i32,
@@ -579,6 +579,11 @@ fn terminal_line(
     ascii(c, x, &text[start..])
 }
 
+// 全角用の書体で 1 字形ずつ配置できる BMP の範囲。結合文字は呼び出し側で除く。
+pub(crate) fn wide_glyph(ch: u32) -> bool {
+    matches!(ch, 0x2e80..=0xd7ff | 0xf900..=0xffef)
+}
+
 struct CellRun {
     bytes: [u8; 3 * MAX_RUN],
     start: usize,
@@ -606,10 +611,7 @@ impl CellRun {
     ) {
         let wide = cells == 2
             && text.len() == 3
-            && matches!(
-                text.chars().next(),
-                Some('\u{2e80}'..='\u{d7ff}' | '\u{f900}'..='\u{ffef}')
-            );
+            && text.chars().next().is_some_and(|ch| wide_glyph(ch as u32));
         let fill = if cells == 1 && text.len() == 3 {
             text.chars()
                 .next()
@@ -725,7 +727,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
         #[cfg(windows)]
         if let Some((cells, used, _)) = live
             && selection.is_none()
-            && c.colored_ascii(x0, y, &cells[..used.min(cells.len())], styles, ui.fg)
+            && c.grouped_row(x0, y, &cells[..used.min(cells.len())], styles, ui.fg)
         {
             continue;
         }

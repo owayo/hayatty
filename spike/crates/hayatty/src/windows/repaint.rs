@@ -325,6 +325,46 @@ mod tests {
     }
 
     #[test]
+    fn mixed_fonts_match_sequential_paint_across_scales_and_styles() {
+        let mut a = app();
+        a.resize(1600, 480);
+        let term = &mut a.tab_mut().term;
+        for line in [
+            "12:34:56 [情報] id=0042 処理完了 0512 件を記録中",
+            "時1分2秒3、完了0件。 123g試験",
+            "\x1b[32mabc日123本xyz語   。完了 1 件",
+            "\x1b[1mabc日123本xyz語   。完了 1 件",
+            "\x1b[44mabc日123本xyz語   。完了 1 件",
+            "abc日123本xyz語   。完了 1 件 文字色の変更\x1b[34m末尾",
+            "abc日123本xyz語   。完了 1 件 e\u{301}𠮷",
+        ] {
+            term.feed(line.as_bytes());
+            term.feed(b"\x1b[0m\r\n");
+        }
+        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+            a.selection = None;
+            let grouped = pixels(&a, dpi, None);
+            // 空の選択で書体ごとの一括描画を無効にする。
+            a.selection = Some(((0, 0), (0, 0)));
+            assert!(grouped == pixels(&a, dpi, None), "dpi {dpi}");
+        }
+    }
+
+    #[test]
+    fn long_mixed_rows_fall_back_before_drawing_a_prefix() {
+        let mut a = app();
+        a.resize(3000, 320);
+        let term = &mut a.tab_mut().term;
+        assert!(term.cols() > 2 * paint::MAX_RUN + 8);
+        for suffix in ["日".repeat(paint::MAX_RUN), "a".repeat(2 * paint::MAX_RUN)] {
+            term.feed(format!("a日b{suffix}\r\n").as_bytes());
+        }
+        let actual = pixels(&a, 1., None);
+        a.selection = Some(((0, 0), (0, 0)));
+        assert!(actual == pixels(&a, 1., None));
+    }
+
+    #[test]
     fn echo_matches_full_paint_at_fractional_scale() {
         for dpi in [1.0, 1.25, 1.5] {
             let mut a = app();
