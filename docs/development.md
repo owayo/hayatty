@@ -199,7 +199,7 @@ Each run writes a new `spike/target/hayatty-ui-<timestamp>-<pid>.json`. Set `CAR
 
 | Field | Interpretation |
 |---|---|
-| `process_to_first_paint_ms` | OS process creation to the end of the first paint handler. `launch_to_first_paint_ms` starts when the parent requests launch. |
+| `process_to_first_paint_ms` | OS process creation to the end of the first paint that includes the synthetic prompt. `launch_to_first_paint_ms` starts when the parent requests launch. |
 | `typing` | For 40 characters, `echo_ms` measures receipt to the paint containing the echo. `paints_per_key` includes extra redraws. |
 | `output` | Paint rate during 400 lines of output paced at roughly 4 ms per line. Each phase's `events` gives the paint count and total duration, coalesced UI notifications and Git launches. |
 | `idle` | Process CPU time, wakes, paints and Git launches over 10 seconds after a 2-second settling period. Git is the only child the app launches in this scenario. Windows counts returns from `GetMessageW`. macOS counts process interrupt wakeups. |

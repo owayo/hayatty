@@ -206,7 +206,7 @@ make measure-ui
 
 | 項目 | 読み方 |
 |---|---|
-| `process_to_first_paint_ms` | OS が記録したプロセスの開始から最初の描画処理が戻るまで。`launch_to_first_paint_ms` は親が起動を要求した時点から測ります。 |
+| `process_to_first_paint_ms` | OS が記録したプロセスの開始から、疑似シェルのプロンプトを初めて描き終えるまで。`launch_to_first_paint_ms` は親が起動を要求した時点から測ります。 |
 | `typing` | 40 回の文字入力。受け取りからエコーを反映した描画までの時間が `echo_ms`、余分な描画を含む 1 打鍵あたりの回数が `paints_per_key` です。 |
 | `output` | 4 ms 間隔を目安に 400 行流した間の描画頻度。`events` は描画の回数と合計時間、まとめて送った UI 通知の回数、Git の起動数です。 |
 | `idle` | 2 秒待ってから 10 秒間のプロセス CPU 時間、起床、描画、Git の起動数を測ります。子プロセスはこの条件で本体が起動する Git だけを数えます。Windows は `GetMessageW` が戻った回数、macOS はプロセスの割り込みによる起床です。 |

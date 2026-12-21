@@ -1657,7 +1657,13 @@ pub fn run(launch: Launch) -> ExitCode {
         ns.setMainMenu(Some(&menu));
         let (width, height) = crate::session::window_size().unwrap_or((1080, 660));
         let frame = rect(0, 0, width, height);
+        // 保存したサイズで端末を先に開き、ウィンドウの生成中にシェルを起動する。
+        let _mcp_window = crate::mcp::WindowGuard::register().ok();
+        let app = App::new(width, height, Arc::new(wake), launch);
         // SAFETY: the view and window are main-thread objects retained throughout the run loop.
+        let view = View::alloc(mtm).set_ivars(RefCell::new(app));
+        let view: Retained<View> = unsafe { msg_send![super(view), initWithFrame:frame] };
+        VIEW.with(|slot| *slot.borrow_mut() = Some(view.clone()));
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
@@ -1674,15 +1680,6 @@ pub fn run(launch: Launch) -> ExitCode {
         unsafe {
             window.setReleasedWhenClosed(false);
         }
-        let _mcp_window = crate::mcp::WindowGuard::register().ok();
-        let view = View::alloc(mtm).set_ivars(RefCell::new(App::new(
-            width,
-            height,
-            Arc::new(wake),
-            launch,
-        )));
-        let view: Retained<View> = unsafe { msg_send![super(view), initWithFrame:frame] };
-        VIEW.with(|slot| *slot.borrow_mut() = Some(view.clone()));
         window.setTitle(ns_string!("Hayatty"));
         window.setTitlebarAppearsTransparent(true);
         window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);
@@ -1696,6 +1693,17 @@ pub fn run(launch: Launch) -> ExitCode {
         window.makeKeyAndOrderFront(None);
         #[allow(deprecated)]
         ns.activateIgnoringOtherApps(true);
+        // 起動時だけ、届いている端末内容を AppKit の起動完了前に描く。
+        // flush は drawRect: に再入するため、先に App の借用を解く。
+        let ready = view.ivars().borrow_mut().prepare_first_frame();
+        if ready {
+            #[link(name = "QuartzCore", kind = "framework")]
+            unsafe extern "C" {}
+            // SAFETY: +[CATransaction flush] takes no arguments and returns void.
+            unsafe {
+                let _: () = msg_send![objc2::class!(CATransaction), flush];
+            }
+        }
         #[cfg(feature = "measure-ui")]
         crate::measure::drive(|key| {
             DispatchQueue::main().exec_async(move || VIEW.with_borrow(|slot| {
