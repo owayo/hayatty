@@ -12,13 +12,26 @@
 //! 右半分、右端の詰め物、サロゲートや範囲の外のコードポイントが、これにあたる。呼び出し側は、
 //! その行を 1 セルずつ直す経路に任せる。こうして、珍しい並びの扱いを 1 か所にまとめている。
 //!
-//! x86_64 では、8 セルずつの処理に SSE2 を使う。ほかの CPU では、同じ結果を返す 1 個ずつの版を使う。
+//! 8 セルずつの処理に x86_64 では SSE2、Apple silicon では NEON を使う。ほかに 1 個ずつの版を持つ。
 
 use std::mem::MaybeUninit;
 
 use crate::cell::Cell;
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+use self::neon as blocks;
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )
+)))]
 use self::scalar as blocks;
 #[cfg(target_arch = "x86_64")]
 use self::sse2 as blocks;
@@ -68,18 +81,40 @@ pub(crate) fn append_row(
     text: &mut Vec<u8>,
     runs: &mut Vec<StyleRun>,
 ) -> Option<RowText> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        )
+    ))]
     {
-        // SAFETY: SSE2 は x86_64 の基本機能で、必ず使える。
+        // SAFETY: x86_64 の基本機能 SSE2 またはコンパイル時に有効な NEON だけを使う。
         unsafe { append_row_impl(row, take, text, runs) }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        )
+    )))]
     {
         append_row_impl(row, take, text, runs)
     }
 }
 
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+#[cfg_attr(
+    all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ),
+    target_feature(enable = "neon")
+)]
 fn append_row_impl(
     row: &[Cell],
     take: usize,
@@ -299,11 +334,21 @@ fn put4(out: &mut [MaybeUninit<u8>], at: usize, word: u32) {
     out[at..at + 4].copy_from_slice(&word.to_le_bytes().map(MaybeUninit::new));
 }
 
-/// 8 セルずつ直す処理の、1 個ずつの版。SSE2 版の正しさを確かめる基準にも使う。
+/// 8 セルずつ直す処理の、1 個ずつの版。SIMD 版の正しさを確かめる基準にも使う。
 ///
 /// どちらの関数も、先頭から数えて「直せるセル」が続く数を返す。返したバイト列のうち、
 /// その数に対応する先頭の部分だけが意味を持つ。
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        )
+    ))
+))]
 mod scalar {
     use super::{Cell, encode3};
 
@@ -348,6 +393,87 @@ mod scalar {
         head.copy_from_slice(&out[..8]);
         tail.copy_from_slice(&out[8..]);
         (head, tail, valid)
+    }
+}
+
+/// 8 セルずつ直す NEON 版。返り値の意味はスカラー版と同じ。
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+mod neon {
+    use super::Cell;
+    use std::arch::aarch64::{
+        uint32x4_t, uint64x2_t, vandq_u32, vbicq_u32, vbsl_u8, vceq_u8, vceqq_u32, vcltq_u32,
+        vcombine_u8, vcreate_u8, vdup_n_u8, vdupq_n_u32, vdupq_n_u64, veorq_u64, vget_lane_u64,
+        vgetq_lane_u64, vld1q_u64_x4, vld2q_u64, vmovn_u32, vorrq_u32, vqmovn_high_u32,
+        vqmovn_high_u64, vqmovn_u16, vqmovn_u32, vqmovn_u64, vqtbl1q_u8, vreinterpret_u64_u8,
+        vreinterpret_u64_u16, vreinterpretq_u8_u32, vreinterpretq_u64_u8, vshlq_n_u32, vshrq_n_u32,
+        vsubq_u32,
+    };
+
+    // 飽和させて縮めると、上位ビットにあるスタイルの違いも範囲外の値として残る。
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn narrow(a: uint64x2_t, b: uint64x2_t, expected: u64) -> uint32x4_t {
+        let m = vdupq_n_u64(expected);
+        vqmovn_high_u64(vqmovn_u64(veorq_u64(a, m)), veorq_u64(b, m))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(super) fn ascii_x8(cells: &[Cell; 8], meta: u64) -> ([u8; 8], usize) {
+        // SAFETY: Cell は u64 と同じ表現。配列からちょうど 8 個読む。
+        let v = unsafe { vld1q_u64_x4(cells.as_ptr().cast()) };
+        let lo = narrow(v.0, v.1, meta);
+        let hi = narrow(v.2, v.3, meta);
+        let bytes = vqmovn_u16(vqmovn_high_u32(vqmovn_u32(lo), hi));
+        let high = vget_lane_u64::<0>(vreinterpret_u64_u8(bytes)) & 0x8080_8080_8080_8080;
+        let valid = high.trailing_zeros() / 8;
+        let padded = vbsl_u8(vceq_u8(bytes, vdup_n_u8(0)), vdup_n_u8(b' '), bytes);
+        (
+            vget_lane_u64::<0>(vreinterpret_u64_u8(padded)).to_le_bytes(),
+            valid as usize,
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(super) fn wide3_x4(cells: &[Cell; 8], meta: u64) -> ([u8; 8], [u8; 8], usize) {
+        // SAFETY: Cell は u64 と同じ表現。4 個ずつ 2 回読み、偶数番と奇数番を分ける。
+        let (a, b) = unsafe {
+            (
+                vld2q_u64(cells.as_ptr().cast()),
+                vld2q_u64(cells.as_ptr().add(4).cast()),
+            )
+        };
+        let cp = narrow(a.0, b.0, meta | Cell::WIDE_LEFT);
+        let spacer = narrow(a.1, b.1, meta | Cell::WIDE_RIGHT);
+        let in_range = vcltq_u32(vsubq_u32(cp, vdupq_n_u32(0x800)), vdupq_n_u32(0xf800));
+        let surrogate = vceqq_u32(vandq_u32(cp, vdupq_n_u32(0xf800)), vdupq_n_u32(0xd800));
+        let ok = vandq_u32(
+            vbicq_u32(in_range, surrogate),
+            vceqq_u32(spacer, vdupq_n_u32(0)),
+        );
+        // 有効な組は 16 ビットすべてが 1 になる。先頭から連続する組だけを数える。
+        let valid = vget_lane_u64::<0>(vreinterpret_u64_u16(vmovn_u32(ok))).trailing_ones() / 16;
+
+        // encode3 と同じ 3 バイトを各レーンに作り、2 文字ずつ 8 バイトの枠に詰める。
+        let b0 = vorrq_u32(vdupq_n_u32(0x0080_80e0), vshrq_n_u32::<12>(cp));
+        let b1 = vshlq_n_u32::<2>(vandq_u32(cp, vdupq_n_u32(0xfc0)));
+        let b2 = vshlq_n_u32::<16>(vandq_u32(cp, vdupq_n_u32(0x3f)));
+        let words = vreinterpretq_u8_u32(vorrq_u32(b0, vorrq_u32(b1, b2)));
+        let indices = vcombine_u8(
+            vcreate_u8(u64::from_le_bytes([0, 1, 2, 4, 5, 6, 255, 255])),
+            vcreate_u8(u64::from_le_bytes([8, 9, 10, 12, 13, 14, 255, 255])),
+        );
+        let packed = vreinterpretq_u64_u8(vqtbl1q_u8(words, indices));
+        (
+            vgetq_lane_u64::<0>(packed).to_le_bytes(),
+            vgetq_lane_u64::<1>(packed).to_le_bytes(),
+            valid as usize,
+        )
     }
 }
 
@@ -556,7 +682,14 @@ mod tests {
     }
 
     /// 試験用の、種を固定した乱数。
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        )
+    ))]
     fn next(state: &mut u64) -> u64 {
         *state ^= *state << 13;
         *state ^= *state >> 7;
@@ -911,7 +1044,14 @@ mod tests {
 
     /// 乱数で、8 セルの並びを作る。先頭の何個かは直せる並びで、その後ろに、直せないセルや
     /// どのビットも立ちうる値を置く。
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        )
+    ))]
     fn random_block(state: &mut u64, meta: u64, wide: bool) -> [Cell; 8] {
         let mut block = [Cell::EMPTY; 8];
         let good = (next(state) % 9) as usize;
@@ -957,9 +1097,16 @@ mod tests {
         block
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        )
+    ))]
     #[test]
-    fn sse2_blocks_agree_with_scalar_blocks() {
+    fn simd_blocks_agree_with_scalar_blocks() {
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         for round in 0..200_000u32 {
             let meta = match round % 4 {
@@ -969,15 +1116,15 @@ mod tests {
                 _ => (0xFF_FFFF << Cell::STYLE_SHIFT) | (1 << 63),
             };
             let block = random_block(&mut state, meta, false);
-            // SAFETY: SSE2 は x86_64 の基本機能で、必ず使える。
-            let (fast, fast_valid) = unsafe { sse2::ascii_x8(&block, meta) };
+            // SAFETY: x86_64 の基本機能 SSE2 またはコンパイル時に有効な NEON だけを使う。
+            let (fast, fast_valid) = unsafe { blocks::ascii_x8(&block, meta) };
             let (slow, slow_valid) = scalar::ascii_x8(&block, meta);
             assert_eq!(fast_valid, slow_valid, "ascii {block:?}");
             assert_eq!(fast[..fast_valid], slow[..slow_valid], "ascii {block:?}");
 
             let block = random_block(&mut state, meta, true);
             // SAFETY: 同上。
-            let (fast_head, fast_tail, fast_valid) = unsafe { sse2::wide3_x4(&block, meta) };
+            let (fast_head, fast_tail, fast_valid) = unsafe { blocks::wide3_x4(&block, meta) };
             let (slow_head, slow_tail, slow_valid) = scalar::wide3_x4(&block, meta);
             assert_eq!(fast_valid, slow_valid, "wide {block:?}");
             let join = |head: [u8; 8], tail: [u8; 8]| {
