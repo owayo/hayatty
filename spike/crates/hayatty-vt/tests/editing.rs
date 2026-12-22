@@ -533,3 +533,80 @@ fn compacting_the_style_table_keeps_the_hidden_screen_valid() {
     }
     assert_eq!(t.style_of(t.row_cells(0)[3]).fg, Color::DEFAULT);
 }
+
+#[test]
+fn selective_erase_limits_rows_and_columns_and_keeps_protected_text() {
+    for (op, rows, dirty) in [
+        ("?K", ["abc", "ab", "abc"], &[1][..]),
+        ("?1K", ["abc", " bc", "abc"], &[1]),
+        ("?2K", ["abc", " b", "abc"], &[1]),
+        ("?0J", ["abc", "ab", " b"], &[1, 2]),
+        ("?1J", [" b", " bc", "abc"], &[0, 1]),
+        ("?2J", [" b", " b", " b"], &[0, 1, 2]),
+        ("2K", ["abc", "", "abc"], &[1]),
+        ("2J", ["", "", ""], &[0, 1, 2]),
+    ] {
+        let mut t = term(3, 3);
+        for &byte in b"a\x1b[1\"qb\x1b[0\"qc".repeat(3).iter() {
+            t.feed(&[byte]);
+        }
+        t.feed(b"\x1b[2;2H");
+        t.clear_dirty_rows();
+        for byte in format!("\x1b[{op}").bytes() {
+            t.feed(&[byte]);
+        }
+        assert_eq!(rows_of(&t), rows, "{op}");
+        assert_eq!(t.take_dirty_rows(), dirty, "{op}");
+        assert_eq!(t.cursor(), (1, 1));
+    }
+}
+
+#[test]
+fn selective_erase_preserves_both_halves_and_combining_marks() {
+    for op in ["\x1b[3G\x1b[?K", "\x1b[2G\x1b[?1K"] {
+        let mut t = term(8, 2);
+        t.feed("a\x1b[1\"q界\u{301}\x1b[2\"qb".as_bytes());
+        t.feed(op.as_bytes());
+        assert_eq!(t.cell_text(0, 1), "界\u{301}");
+        assert_eq!(t.row_cells(0)[2].kind(), WidthKind::WideRight);
+        t.feed(b"\x1b[44m\x1b[?2K");
+        assert_eq!(t.row_text(0), " 界\u{301}");
+        for i in [0, 3, 7] {
+            assert_eq!(t.style_of(t.row_cells(0)[i]).bg, Color::indexed(4));
+        }
+        assert_eq!(t.style_of(t.row_cells(0)[2]).bg, Color::DEFAULT);
+
+        let mut t = term(8, 2);
+        t.feed("a界b\x1b[44m".as_bytes());
+        t.feed(op.as_bytes());
+        for &cell in &t.row_cells(0)[1..3] {
+            assert!(cell.is_unwritten());
+            assert_eq!(t.style_of(cell).bg, Color::indexed(4));
+        }
+    }
+}
+
+#[test]
+fn protection_survives_cursor_restore_sgr_reset_and_reflow_from_history() {
+    let mut t = term(4, 2);
+    t.feed(b"\x1b[1\"qA\x1b7\x1b[\"qX\x1b8\x1b[0mB\x1b[mCD\x1b[2\"qefghi");
+    t.resize(10, 2);
+    t.feed(b"\x1b[?2J");
+    assert_eq!(t.row_text(0), "ABCD");
+    t.feed(b"\x1b[1\"q\x1bcX\x1b[?2K");
+    assert_eq!(t.row_text(0), "");
+}
+
+#[test]
+fn selective_erase_skips_unchanged_rows_and_cancels_wrap() {
+    let mut t = term(4, 2);
+    t.feed(b"\x1b[1\"qABC ");
+    assert!(t.pending_wrap());
+    t.clear_dirty_rows();
+    t.feed(b"\x1b[?3J\x1b[?1;2K");
+    assert!(t.pending_wrap());
+    t.feed(b"\x1b[?2J");
+    assert!(!t.pending_wrap());
+    assert_eq!(t.row_text(0), "ABC ");
+    assert!(t.take_dirty_rows().is_empty());
+}

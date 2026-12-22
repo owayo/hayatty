@@ -13,7 +13,7 @@ use crate::audit::{Outcome, SeqKey, SeqKind};
 use crate::cell::{Cell, WidthKind};
 use crate::row::row_flag;
 use crate::scan;
-use crate::style::{Color, Style, attr};
+use crate::style::{Color, attr};
 use crate::term::{MouseTracking, Terminal};
 use crate::width::char_width;
 
@@ -1293,6 +1293,10 @@ impl Terminal {
         let mode = if n > 0 { params[0] } else { 0 };
         match final_byte {
             b'h' | b'l' => self.set_modes(b'?', &params[..n], final_byte == b'h'),
+            b'J' | b'K' if n <= 1 && mode <= 2 => {
+                self.selective_erase(mode, final_byte == b'J');
+                Outcome::Executed
+            }
             b'n' => match mode {
                 6 => self.reply_cursor_position(true),
                 // 配色の明暗。1 は暗い配色、2 は明るい配色。
@@ -1373,6 +1377,16 @@ impl Terminal {
             0
         };
         match (private, interm, final_byte) {
+            // DECSCA。以後に印字する文字を選択消去から保護する。
+            (0, [b'"', 0], b'q') if self.parser.nparams <= 1 && mode <= 2 => {
+                if mode == 1 {
+                    self.cur_style.attrs |= attr::PROTECTED;
+                } else {
+                    self.cur_style.attrs &= !attr::PROTECTED;
+                }
+                self.style_dirty = true;
+                Outcome::Executed
+            }
             // モードの問い合わせ（DECRQM）。
             (b'?', [b'$', 0], b'p') => {
                 let state = self.private_mode_state(mode);
@@ -1500,7 +1514,7 @@ impl Terminal {
     fn sgr<const AUDIT: bool>(&mut self, params: &[u16], sub_mask: u32) -> Outcome {
         self.style_dirty = true;
         if params.is_empty() {
-            self.cur_style = Style::default();
+            self.cur_style = self.cur_style.reset_sgr();
             if AUDIT {
                 self.note_slow(SeqKey::sgr(0), Outcome::Executed);
             }
@@ -1521,7 +1535,7 @@ impl Terminal {
             let mut skip = 0;
             let mut outcome = Outcome::Executed;
             match p {
-                0 => st = Style::default(),
+                0 => st = st.reset_sgr(),
                 1 => st.attrs |= attr::BOLD,
                 2 => st.attrs |= attr::DIM,
                 3 => st.attrs |= attr::ITALIC,
