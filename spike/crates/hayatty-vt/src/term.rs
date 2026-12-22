@@ -74,12 +74,38 @@ pub struct TextPos {
     pub cell: u32,
 }
 
+/// G0 と G1 それぞれの文字集合と、SI・SO による選択。初期値は両方 ASCII で G0 を使う。
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Charsets {
+    pub(crate) dec_special: [bool; 2],
+    pub(crate) use_g1: bool,
+}
+
+impl Charsets {
+    pub(crate) fn graphics(self) -> bool {
+        self.dec_special[usize::from(self.use_g1)]
+    }
+}
+
+/// DEC 特殊図形の 0x5F〜0x7E。下線の位置は空白で、制御文字の絵もすべて幅 1 である。
+fn dec_special_graphic(b: u8) -> char {
+    const GRAPHICS: [char; 32] = [
+        ' ', '◆', '▒', '␉', '␌', '␍', '␊', '°', '±', '␤', '␋', '┘', '┐', '┌', '└', '┼', '⎺', '⎻',
+        '─', '⎼', '⎽', '├', '┤', '┴', '┬', '│', '≤', '≥', 'π', '≠', '£', '·',
+    ];
+    match b {
+        b'_'..=b'~' => GRAPHICS[usize::from(b - b'_')],
+        _ => char::from(b),
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SavedCursor {
     row: usize,
     col: usize,
     pending_wrap: bool,
     style: Style,
+    charsets: Charsets,
 }
 
 /// 表示していないほうの画面の中身。大きさは、表示しているほうと同じに保つ。
@@ -347,6 +373,7 @@ pub struct Terminal {
     /// 変わらない。忘れるのは、端末を初期状態に戻したとき（RIS）だけである。
     pub(crate) last_printed: Option<char>,
     pub(crate) mouse: MouseMode,
+    pub(crate) charsets: Charsets,
 }
 
 impl Terminal {
@@ -400,6 +427,7 @@ impl Terminal {
             pext: ParserExt::new(),
             last_printed: None,
             mouse: MouseMode::default(),
+            charsets: Charsets::default(),
         }
     }
 
@@ -755,11 +783,33 @@ impl Terminal {
     /// 出力のほとんどが通る。呼び出し元（`feed`）がどれだけ大きくなっても、必ずその中に展開させる。
     /// 展開されるかどうかをコンパイラに任せると、関係のない所を変えただけで、速さが数 % 変わる。
     #[inline(always)]
-    pub(crate) fn print_ascii(&mut self, mut s: &[u8]) {
-        // REP のために、最後に書く文字を覚える。連なりの最後の 1 バイトだけで足りる。
-        // 書き込みは、連なり 1 つにつき 1 回である。
+    pub(crate) fn print_ascii(&mut self, s: &[u8]) {
+        if self.charsets.graphics() {
+            self.print_dec_special(s);
+        } else {
+            self.write_narrow_run::<false>(s);
+        }
+    }
+
+    // 通常の ASCII の経路に変換表を使うループまで展開しない。
+    #[inline(never)]
+    fn print_dec_special(&mut self, s: &[u8]) {
+        self.write_narrow_run::<true>(s);
+    }
+
+    /// 1 バイトが 1 セルになる区間を書く。文字集合の分岐はコンパイル時に決まる。
+    #[inline(always)]
+    fn write_narrow_run<const GRAPHICS: bool>(&mut self, mut s: &[u8]) {
+        let decode = |b| {
+            if GRAPHICS {
+                dec_special_graphic(b)
+            } else {
+                char::from(b)
+            }
+        };
+        // REP では、文字集合を変えた後も同じ文字を繰り返す。
         if let Some(&last) = s.last() {
-            self.last_printed = Some(char::from(last));
+            self.last_printed = Some(decode(last));
         }
         if self.style_dirty {
             self.sync_style();
@@ -779,7 +829,16 @@ impl Terminal {
             if meta.flags & row_flag::HAS_WIDE != 0 {
                 fix_wide(&mut self.cells[base..base + cols], meta, col, end);
             }
-            bulk::write_ascii(&mut self.cells[base + col..base + end], &s[..n], tmpl);
+            let dst = &mut self.cells[base + col..base + end];
+            if GRAPHICS {
+                for (cell, &b) in dst.iter_mut().zip(&s[..n]) {
+                    *cell = Cell(tmpl | u64::from(decode(b) as u32));
+                }
+                // 履歴へ送るときに、変換したセルを UTF-8 として取り出す。
+                meta.flags |= row_flag::NON_ASCII;
+            } else {
+                bulk::write_ascii(dst, &s[..n], tmpl);
+            }
             meta.hw = meta.hw.max(end as u16);
             meta.out_width = cols as u16;
             meta.flags |= row_flag::DIRTY;
@@ -795,7 +854,7 @@ impl Terminal {
                     self.pending_wrap = true;
                 } else if let Some(&last) = s.last() {
                     // 折り返さないモードでは、残りの文字は最終桁に重ねて書かれる。
-                    self.cells[base + cols - 1] = Cell(tmpl | u64::from(last));
+                    self.cells[base + cols - 1] = Cell(tmpl | u64::from(decode(last) as u32));
                     s = &[];
                 }
             } else {
@@ -1192,6 +1251,7 @@ impl Terminal {
             col: self.col,
             pending_wrap: self.pending_wrap,
             style: self.cur_style,
+            charsets: self.charsets,
         };
         if self.alternate_screen() {
             self.saved_alt = saved;
@@ -1212,6 +1272,7 @@ impl Terminal {
             self.saved
         };
         self.cursor_to(s.row, s.col);
+        self.charsets = s.charsets;
         self.pending_wrap = s.pending_wrap && self.autowrap && self.col + 1 == self.cols;
         // DECRC restores graphic rendition, not the OSC 8 scope.
         self.cur_style = Style {
@@ -1309,6 +1370,7 @@ impl Terminal {
         self.region_bot = self.rows - 1;
         self.saved = SavedCursor::default();
         self.saved_alt = SavedCursor::default();
+        self.charsets = Charsets::default();
         self.screen = ScreenState::default();
         self.modes = Modes::default();
         self.keyboard_stack = [0; 2];
@@ -1776,13 +1838,12 @@ impl Terminal {
             return;
         };
         if c.is_ascii() {
-            // ASCII の文字は、まとめ書きの経路で書いたものである。同じ文字を並べた連なりにして、
-            // 同じ経路へ渡す。1 文字ずつ渡した場合と、結果は同じである。
+            // 現在の文字集合で変換し直さず、保存済みの文字をまとめて書く。
             let run = [c as u8; 64];
             let mut left = n;
             while left > 0 {
                 let take = left.min(run.len());
-                self.print_ascii(&run[..take]);
+                self.write_narrow_run::<false>(&run[..take]);
                 left -= take;
             }
         } else {

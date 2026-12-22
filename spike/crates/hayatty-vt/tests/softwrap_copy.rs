@@ -136,6 +136,24 @@ fn long_command() -> String {
 }
 
 #[test]
+fn dec_special_graphics_copy_across_wraps_and_history_with_japanese_text() {
+    let mut t = Terminal::new(4, 3, HistoryConfig::default());
+    t.feed("\x1b(0lqqqk日\x1b(B本語".as_bytes());
+    assert_eq!(t.row_text(0), "┌───");
+    assert_eq!(t.row_text(1), "┐日");
+    assert!(t.row_meta(1).has_wide_pad());
+    assert_eq!(t.row_text(2), "本語");
+    let expected = "┌───┐日本語";
+    assert_eq!(whole_line(&mut t, 0), expected);
+    t.feed(b"\r\n");
+    assert_eq!(whole_line(&mut t, 0), expected);
+    t.feed(b"\r\n\r\n");
+    assert_eq!(t.history_mut().line_text(0).unwrap(), expected);
+    t.resize(6, 3);
+    assert_eq!(whole_line(&mut t, 0), expected);
+}
+
+#[test]
 fn long_line_at_width_80_copies_as_a_single_line() {
     let long = long_command();
     assert!(long.len() > 240 && !long.contains('\n'));

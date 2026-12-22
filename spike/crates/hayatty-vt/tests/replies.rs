@@ -669,11 +669,11 @@ fn sequences_that_are_not_executed_are_counted() {
     assert_eq!(c(SeqKey::osc(9999), Outcome::Unsupported), 1);
     assert_eq!(c(SeqKey::osc(0), Outcome::Ignored), 0);
     assert_eq!(c(SeqKey::osc(133), Outcome::Dropped), 1);
-    assert_eq!(c(SeqKey::esc([b'(', 0], b'0'), Outcome::Unsupported), 1);
-    assert_eq!(c(SeqKey::esc([b'(', 0], b'B'), Outcome::Ignored), 1);
+    assert_eq!(c(SeqKey::esc([b'(', 0], b'0'), Outcome::Unsupported), 0);
+    assert_eq!(c(SeqKey::esc([b'(', 0], b'B'), Outcome::Ignored), 0);
     assert_eq!(c(csi(0, [b' ', 0], b'q'), Outcome::Ignored), 0);
     assert_eq!(c(SeqKey::c0(0x07), Outcome::Ignored), 0);
-    assert_eq!(c(SeqKey::c0(0x0E), Outcome::Unsupported), 1);
+    assert_eq!(c(SeqKey::c0(0x0E), Outcome::Unsupported), 0);
     assert_eq!(
         c(
             SeqKey::string(SeqKind::Apc, [b'G', 0], 0),
@@ -702,6 +702,17 @@ fn sequences_that_are_not_executed_are_counted() {
     t.feed(b"\x1b[1;31mhello\x1b[0m\r\n\x1b[2J\x1b[H\x1b[?25l\x1b[?25h\x1b[K\x1b[3;4r\x1b[r");
     assert_eq!(t.unhandled().iter().count(), 0);
     assert_eq!(t.unhandled().sequences(), 0);
+}
+
+#[test]
+fn charset_designations_and_shifts_are_audited_as_executed() {
+    let mut t = term();
+    t.set_audit(true);
+    t.feed(b"\x1b(0\x1b)0\x0e\x0f\x1b(B\x1b)B");
+    let records = t.take_audit();
+    assert_eq!(records.len(), 6);
+    assert!(records.iter().all(|r| r.outcome == Outcome::Executed));
+    assert_eq!(t.unhandled().iter().count(), 0);
 }
 
 #[test]

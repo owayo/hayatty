@@ -296,16 +296,6 @@ const MAX_UNHANDLED_KEYS: usize = 1024;
 /// [`crate::Counters::audit_dropped`] で分かる。0 でなければ、取り出した記録は全部ではない。
 pub const MAX_AUDIT_RECORDS: usize = 1 << 20;
 
-/// C0 制御文字を、実行しなかったときの扱い。文字コードで決まる。
-pub(crate) fn c0_outcome(code: u8) -> Outcome {
-    match code {
-        // SO と SI は、文字集合を切り替える。この試作は、文字集合を持たない。
-        0x0E | 0x0F => Outcome::Unsupported,
-        // NUL など。画面には影響しない。
-        _ => Outcome::Ignored,
-    }
-}
-
 /// 実行しなかったシーケンスの件数。
 ///
 /// シーケンスの件数と、その中の指定（SGR の番号、モードの番号）の件数を、両方持つ。
@@ -357,7 +347,7 @@ impl Unhandled {
             .iter()
             .enumerate()
             .filter(|&(_, &n)| n != 0)
-            .map(|(code, &n)| (SeqKey::c0(code as u8), c0_outcome(code as u8), n));
+            .map(|(code, &n)| (SeqKey::c0(code as u8), Outcome::Ignored, n));
         let utf8 = (self.invalid_utf8 != 0).then_some((
             SeqKey::utf8(),
             Outcome::Malformed,
@@ -373,7 +363,7 @@ impl Unhandled {
     /// あるシーケンスの、ある扱いの件数。
     pub fn count(&self, key: SeqKey, outcome: Outcome) -> u64 {
         match key.kind {
-            SeqKind::C0 if c0_outcome(key.final_byte) == outcome => {
+            SeqKind::C0 if outcome == Outcome::Ignored => {
                 self.c0[usize::from(key.final_byte & 0x1F)]
             }
             SeqKind::Utf8 if outcome == Outcome::Malformed => self.invalid_utf8,
@@ -499,13 +489,13 @@ mod tests {
         for _ in 0..3 {
             u.bump_c0(0x07);
         }
-        u.bump_c0(0x0E);
+        u.bump_c0(0x00);
         u.bump_utf8();
         u.bump(SeqKey::sgr(53), Outcome::Unsupported);
         u.bump(SeqKey::csi(0, [0; 2], b'm'), Outcome::Partly);
         assert_eq!(u.count(SeqKey::c0(0x07), Outcome::Ignored), 3);
         assert_eq!(u.count(SeqKey::c0(0x07), Outcome::Unsupported), 0);
-        assert_eq!(u.count(SeqKey::c0(0x0E), Outcome::Unsupported), 1);
+        assert_eq!(u.count(SeqKey::c0(0x00), Outcome::Ignored), 1);
         assert_eq!(u.count(SeqKey::utf8(), Outcome::Malformed), 1);
         // シーケンスの中の指定は、シーケンスの件数に含めない。
         assert_eq!(u.sequences(), 1);

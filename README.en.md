@@ -40,6 +40,7 @@ Hayatty combines **hayate** (疾風, a swift wind) with **tty**, a term for a te
 |---|---|
 | Workspaces | Group tabs by project. Give each workspace a name and an emoji. |
 | Working directory | New tabs inherit the selected tab’s working directory. Mac also supports shells that send OSC 7. |
+| Line drawing | Table borders drawn with DEC Special Graphics stay intact when you copy them. |
 | Cursor | Editors can select a steady block, underline or bar with DECSCUSR. |
 | Tab titles | Tabs show the title set by the app with OSC 0 or 2. A name you set takes precedence. |
 | Tab progress | See the progress of tools that send OSC 9;4 next to the tab name. |
