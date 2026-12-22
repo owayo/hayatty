@@ -105,6 +105,27 @@ fn send(test: &str, mode: u32, input: impl FnOnce(&mut App)) {
 }
 
 #[test]
+fn palette_replies_reach_the_console_with_both_terminators() {
+    const REPLIES: &[u8] =
+        b"\x1b]4;1;rgb:ffff/7373/7f7f\x1b\\\x1b]4;1;rgb:ffff/7373/7f7f\x07\x1b[?997;2n";
+    if let Ok(mode) = std::env::var(CHILD_MODE) {
+        assert_eq!(receive(mode.parse().unwrap()), REPLIES);
+        return;
+    }
+    send(
+        "shell::conpty_tests::palette_replies_reach_the_console_with_both_terminators",
+        ENABLE_VIRTUAL_TERMINAL_INPUT,
+        |a| {
+            a.spaces[0].tabs[1]
+                .shell
+                .as_ref()
+                .unwrap()
+                .send_reply(REPLIES.to_vec())
+        },
+    );
+}
+
+#[test]
 fn extended_keys_reach_the_console() {
     if let Ok(mode) = std::env::var(CHILD_MODE) {
         let mode = mode.parse().unwrap();

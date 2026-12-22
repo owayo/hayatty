@@ -80,6 +80,8 @@ Under **Theme (テーマ)**, choose Dark, Blue, Plum or Light. **Custom (カス�
 
 Themes change the interface and the terminal’s default background and text. Colors set explicitly by commands stay the same.
 
+When an editor queries the terminal, Hayatty reports the saved theme’s text, background and cursor colors and its light or dark setting. Previewing changes keeps the previous replies. The Windows system version of ConPTY can intercept color queries. If your editor misses them, enable bundled ConPTY under **Windows 連携** and start a new shell.
+
 The right side shows added and deleted lines for the repository in the active tab’s working directory. Counts compare tracked files with `HEAD`, including staged edits and excluding untracked files.
 
 The status bar shows the repository name and current branch for the active tab, even when Git line counts are off. With a detached `HEAD`, it shows the short commit ID. Both icons disappear outside a Git working tree. The status bar follows the UI font size. On Windows, it uses Segoe UI with the default settings and respects a custom UI font.

@@ -19,6 +19,40 @@ fn ask(t: &mut Terminal, input: &str) -> String {
 }
 
 #[test]
+fn color_scheme_reports_only_subscribed_transitions_in_reply_order() {
+    let mut t = term();
+    let dark = *t.reply_config();
+    let light = ReplyConfig {
+        dark: false,
+        ..dark
+    };
+    t.set_reply_config(light);
+    assert_eq!(ask(&mut t, "\x1b[?2031$p"), "\x1b[?2031;2$y");
+    assert_eq!(
+        ask(&mut t, "\x1b[?2031h\x1b[?2031h\x1b[?2031$p"),
+        "\x1b[?2031;1$y"
+    );
+    t.feed(b"\x1b[5n");
+    t.set_reply_config(dark);
+    t.set_reply_config(dark);
+    t.set_reply_config(ReplyConfig {
+        cursor: (0, 1, 2),
+        ..dark
+    });
+    t.set_reply_config(light);
+    assert_eq!(
+        ask(&mut t, "\x1b[?996n"),
+        "\x1b[0n\x1b[?997;1n\x1b[?997;2n\x1b[?997;2n"
+    );
+    t.feed(b"\x1b[?2031l");
+    t.set_reply_config(dark);
+    assert!(!t.has_replies());
+    t.feed(b"\x1b[?2031h\x1bc");
+    t.set_reply_config(light);
+    assert_eq!(ask(&mut t, "\x1b[?2031$p"), "\x1b[?2031;2$y");
+}
+
+#[test]
 fn status_and_cursor_reports() {
     let mut t = term();
     assert_eq!(ask(&mut t, "\x1b[5n"), "\x1b[0n");

@@ -207,7 +207,7 @@ impl Tab {
     fn replies(shell: &Option<Shell>) -> impl FnMut(Vec<u8>) {
         |reply| {
             if let Some(shell) = shell {
-                let _ = shell.send(Input::Write(PtyBytes::Owned(reply)));
+                shell.send_reply(reply);
             }
         }
     }
@@ -2259,6 +2259,9 @@ impl App {
     fn refresh_terminal_colors(&mut self) {
         for tab in self.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
             configure_colors(&mut tab.term, self.appearance.selected);
+            if tab.term.has_replies() {
+                Tab::replies(&tab.shell)(tab.term.take_replies());
+            }
         }
     }
 
@@ -2715,6 +2718,72 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(a.appearance.selected.base, 0x123456);
+    }
+
+    #[test]
+    fn color_replies_match_rendered_theme_including_inactive_and_deferred_tabs() {
+        let mut a = app();
+        a.append_tab(Launch::shell(), true);
+        for theme in [
+            THEMES[3],
+            THEMES[0],
+            Theme::custom([0xddeeff, 0x111122, 0xad2200]),
+        ] {
+            a.appearance.selected = theme;
+            a.refresh_terminal_colors();
+            for tab in a.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
+                let term = &mut tab.term;
+                term.feed(b"\x1b]10;?\x07\x1b]11;?\x1b\\\x1b]12;?\x07\x1b[?996n");
+                let rgb = |c: u32| {
+                    let [_, r, g, b] = c.to_be_bytes();
+                    format!("rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}")
+                };
+                let expected = format!(
+                    "\x1b]10;{}\x07\x1b]11;{}\x1b\\\x1b]12;{}\x07\x1b[?997;{}n",
+                    rgb(theme.fg),
+                    rgb(theme.base),
+                    rgb(theme.accent),
+                    if theme.light { 2 } else { 1 }
+                );
+                assert_eq!(term.take_replies(), expected.as_bytes());
+                for i in 0..=255 {
+                    term.feed(format!("\x1b]4;{i};?\x1b\\").as_bytes());
+                    let color = term
+                        .palette()
+                        .resolve(hayatty_vt::Color::indexed(i), theme.fg);
+                    let expected = format!("\x1b]4;{i};{}\x1b\\", rgb(color));
+                    assert_eq!(term.take_replies(), expected.as_bytes());
+                }
+            }
+        }
+        a.append_tab(Launch::shell(), true);
+        assert_eq!(a.tab().term.reply_config().background, (0xdd, 0xee, 0xff));
+    }
+
+    #[test]
+    fn only_subscribed_shells_receive_committed_brightness_changes() {
+        let mut a = app();
+        a.appearance = Appearance::decode("blue");
+        a.refresh_terminal_colors();
+        let (tx, keys) = std::sync::mpsc::channel();
+        for space in &mut a.spaces {
+            for tab in &mut space.tabs {
+                tab.shell = Some(Shell::mock(tx.clone(), std::sync::mpsc::channel().1));
+            }
+        }
+        a.spaces[1].tabs[0].feed_output(b"\x1b[?2031h");
+        a.appearance = Appearance::decode("light");
+        a.refresh_terminal_colors();
+        a.appearance = Appearance::decode("light");
+        a.refresh_terminal_colors();
+        let Input::Write(bytes) = keys.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(bytes.as_slice(), b"\x1b[?997;2n");
+        a.spaces[1].tabs[0].feed_output(b"\x1b[?2031l");
+        a.appearance = Appearance::decode("blue");
+        a.refresh_terminal_colors();
+        assert!(keys.try_recv().is_err());
     }
 
     #[test]

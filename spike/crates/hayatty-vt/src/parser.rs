@@ -980,6 +980,14 @@ impl Terminal {
         self.reply(text.as_bytes())
     }
 
+    pub(crate) fn reply_color_scheme(&mut self) -> Outcome {
+        self.reply(if self.reply_config.dark {
+            b"\x1b[?997;1n"
+        } else {
+            b"\x1b[?997;2n"
+        })
+    }
+
     /// 端末の種類（DA1）。VT220 相当で、色が使えると答える。
     fn reply_primary_attributes(&mut self) -> Outcome {
         self.reply(b"\x1b[?62;22c")
@@ -1013,6 +1021,7 @@ impl Terminal {
             1006 => flag(self.mouse.sgr),
             2004 => flag(self.modes.bracketed_paste),
             2026 => flag(self.modes.sync_output),
+            2031 => flag(self.modes.color_scheme_updates),
             _ => 0,
         }
     }
@@ -1444,10 +1453,7 @@ impl Terminal {
             b'n' => match mode {
                 6 => self.reply_cursor_position(true),
                 // 配色の明暗。1 は暗い配色、2 は明るい配色。
-                996 => {
-                    let v = if self.reply_config.dark { 1 } else { 2 };
-                    self.reply_fmt(format_args!("\x1b[?997;{v}n"))
-                }
+                996 => self.reply_color_scheme(),
                 _ => Outcome::Unsupported,
             },
             // 応答の CSI ? flags u を問い直さない。
@@ -1643,6 +1649,7 @@ impl Terminal {
             }
             2004 => self.modes.bracketed_paste = on,
             2026 => self.modes.sync_output = on,
+            2031 => self.modes.color_scheme_updates = on,
             // カーソルの点滅、その他の座標形式、代替スクロール（1007。代替画面で、ホイールを矢印キーとして
             // 送る）、Windows のキー入力の形式。描画と入力の側の話である。
             12 | 1005 | 1007 | 1015 | 1016 | 9001 => {
