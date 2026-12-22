@@ -163,8 +163,12 @@ impl Presentation {
 }
 
 impl Tab {
+    pub(crate) fn shows_command_guides(&self) -> bool {
+        !self.term.commands().is_empty() && !self.term.alternate_screen()
+    }
+
     fn live_guides(&self, rows: Range<usize>) -> impl Iterator<Item = Option<Guide>> {
-        let hidden = self.term.commands().is_empty() || self.term.alternate_screen();
+        let hidden = !self.shows_command_guides();
         // 折り返しの位置だけを対象行まで進める。履歴の行には既に開始位置がある。
         let history = self.history.rows.len();
         let mut starts = self
