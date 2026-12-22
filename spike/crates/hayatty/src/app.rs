@@ -87,6 +87,7 @@ impl OutputBudget {
 #[derive(Default)]
 struct TabUpdate {
     bell_changed: bool,
+    progress_changed: bool,
     history_changed: bool,
     prompt: bool,
     directory_changed: bool,
@@ -189,6 +190,11 @@ fn configure_colors(term: &mut Terminal, theme: Theme) {
 }
 
 impl Tab {
+    pub(crate) fn progress(&self) -> Option<hayatty_vt::Progress> {
+        self.shell.as_ref()?;
+        self.term.progress()
+    }
+
     pub(crate) fn shell_launch(&self) -> Launch {
         let mut launch = Launch::shell();
         if self.dir.is_absolute() && self.dir.is_dir() {
@@ -245,6 +251,7 @@ impl Tab {
     ) -> TabUpdate {
         let active = display.is_some();
         let had_bell = self.term.has_bell();
+        let progress = self.progress();
         let previous_first = self.term.history().first_id();
         let installed = self.term.history_mut().install_ready();
         let evicted = installed && self.term.history().first_id() != previous_first;
@@ -275,8 +282,8 @@ impl Tab {
                         crate::measure::pipeline::consumed(bytes.len());
                         Instant::now()
                     });
-                    if self.term.is_bell_run(bytes) {
-                        // 画面と未読印は変えず、バッチの最後にベルの変化だけを反映する。
+                    if self.term.is_bell_run(bytes) || self.term.is_progress_run(bytes) {
+                        // 表示行と未読印は変えず、バッチの最後にタブ表示の差分だけを反映する。
                         self.feed_output(bytes);
                     } else if let Some(screen) = &mut display {
                         update.repaint |= screen.feed(self, bytes);
@@ -327,6 +334,7 @@ impl Tab {
         }
         update.received = received != 0;
         update.bell_changed = had_bell != self.term.has_bell();
+        update.progress_changed = progress != self.progress();
         update.history_changed = installed || pushed != self.term.history().stats().pushed_rows;
         if update.received && (update.prompt || self.shell.is_none()) {
             self.term.history_mut().trim();
@@ -1514,8 +1522,9 @@ impl App {
         }
         let away = !self.focused || self.presentation.hidden;
         let notice = foreground.received && self.notices.collect(ws.id, tab, !away, away);
-        self.chrome_dirty |= foreground.bell_changed || notice;
-        let mut repaint = expired || foreground.repaint || foreground.bell_changed || notice;
+        let header = foreground.bell_changed || foreground.progress_changed || notice;
+        self.chrome_dirty |= header;
+        let mut repaint = expired || foreground.repaint || header;
         let mut more = foreground.full_batch;
         let mut history_changed = foreground.history_changed;
         if foreground.directory_changed && ws.active == 0 {
@@ -1535,6 +1544,9 @@ impl App {
         // 背面全体の枠を使い切ったら、次の通知で未処理のタブから再開する。
         // 前回からタブが減っている場合も、現在の順序で一巡する。
         let start = self.background_cursor % count;
+        let ws = self.workspace();
+        let base = active - ws.active;
+        let visible_tabs = base + ws.first..base + (ws.first + self.capacity()).min(ws.tabs.len());
         let mut budget = self.background_budget(slice, foreground.received);
         'scan: for range in [start..count, 0..start] {
             for (index, (space, t, emoji)) in self
@@ -1561,7 +1573,10 @@ impl App {
                     self.directory_emojis.apply(emoji, &t.dir);
                 }
                 let notice = background.received && self.notices.collect(space, t, false, away);
-                let changed = background.repaint || background.bell_changed || notice;
+                let changed = background.repaint
+                    || background.bell_changed
+                    || notice
+                    || (background.progress_changed && visible_tabs.contains(&index));
                 self.chrome_dirty |= changed;
                 repaint |= changed;
                 history_changed |= background.history_changed;

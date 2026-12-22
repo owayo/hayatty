@@ -404,6 +404,7 @@ fn draw_tabs(app: &App, c: &mut impl Canvas, names: &mut NameBuffer) {
         if active {
             c.rect(x, BAR, width, 2, 0, ui.accent);
         }
+        let progress = t.progress();
         if let Some(share) = &t.share {
             use crate::mcp::Phase;
             let phase = share.phase();
@@ -420,7 +421,7 @@ fn draw_tabs(app: &App, c: &mut impl Canvas, names: &mut NameBuffer) {
                 Phase::Verify => c.text(x + 15, BAR + 9, Font::Strong, ui.warning, "?"),
                 Phase::Closed => {}
             }
-        } else {
+        } else if progress.is_none() {
             c.text(
                 x + 11,
                 BAR + 9,
@@ -429,14 +430,34 @@ fn draw_tabs(app: &App, c: &mut impl Canvas, names: &mut NameBuffer) {
                 ">_",
             );
         }
+        let mut name_left = 38;
+        if let Some(progress) = progress {
+            use hayatty_vt::Progress;
+            use std::fmt::Write;
+            let (symbol, value, ink) = match progress {
+                Progress::Running(n) => ("", Some(n), ui.accent),
+                Progress::Error(n) => ("!", n, ui.negative),
+                Progress::Indeterminate => ("…", None, ui.accent),
+                Progress::Paused(n) => ("Ⅱ", n, ui.warning),
+            };
+            let start = if t.share.is_some() { 38 } else { 11 };
+            let text = &mut names.candidate;
+            text.clear();
+            text.push_str(symbol);
+            if let Some(n) = value {
+                let _ = write!(text, "{n}%");
+            }
+            c.text(x + start, BAR + 11, Font::Status, ink, text);
+            name_left = name_left.max(start + c.text_width(Font::Status, text) + 7);
+        }
         let label = t.display_name();
         let bell = t.term.has_bell() || app.notices.unread((ws.id, t.id));
-        let name = names.fit_name(c, &label, width - if bell { 90 } else { 74 });
+        let name = names.fit_name(c, &label, width - name_left - if bell { 52 } else { 36 });
         if bell {
             draw_bell(c, x + width - 48, BAR + 13, ui.warning);
         }
         c.text(
-            x + 38,
+            x + name_left,
             BAR + 10,
             Font::Body,
             if active { ui.fg } else { ui.muted },
@@ -2202,6 +2223,50 @@ mod tests {
             }
             true
         }
+    }
+
+    #[test]
+    fn tab_progress_changes_only_the_visible_tab_header() {
+        let mut a = crate::app::tests::app();
+        let bg = crate::app::tests::connect_output(&mut a.spaces[0].tabs[0]);
+        let hidden = crate::app::tests::connect_output(&mut a.spaces[1].tabs[0]);
+        let fg = crate::app::tests::connect_output(a.tab_mut());
+        let output = crate::shell::Output::from_bytes;
+        let pump = |a: &mut App| a.output_event(false, |_| panic!("unexpected timer"));
+        let _ = pump(&mut a);
+        hidden.send(output(b"\x1b]9;4;1;77\x07")).unwrap();
+        assert!(!pump(&mut a));
+        for i in 0..1000 {
+            bg.send(output(b"\x1b]9;4;1;42\x07")).unwrap();
+            assert_eq!(pump(&mut a), i == 0);
+        }
+        assert!(!a.spaces[0].tabs[0].unread);
+        assert!(a.notices.latest().is_none());
+        let mut grid = Grid::default();
+        draw(&a, &mut grid);
+        assert_eq!(grid.glyphs.iter().filter(|g| g.4 == "42%").count(), 1);
+        assert!(!grid.glyphs.iter().any(|g| g.4 == "77%"));
+        for (payload, expected) in [("2;14", "!14%"), ("4;51", "Ⅱ51%"), ("3", "…")] {
+            bg.send(output(format!("\x1b]9;4;{payload}\x07").as_bytes()))
+                .unwrap();
+            assert!(pump(&mut a));
+            let mut grid = Grid::default();
+            draw(&a, &mut grid);
+            assert!(grid.glyphs.iter().any(|g| g.4 == expected));
+        }
+        for i in 0..1000 {
+            fg.send(output(b"\x1b]9;4;3\x07")).unwrap();
+            assert_eq!(pump(&mut a), i == 0);
+        }
+        fg.send(output(b"\x1b]9;4;0\x07")).unwrap();
+        bg.send(crate::shell::Output::End("Exit 0".into())).unwrap();
+        assert!(pump(&mut a));
+        let mut grid = Grid::default();
+        draw(&a, &mut grid);
+        assert!(a.spaces[0].tabs[0].progress().is_none());
+        assert!(!grid.glyphs.iter().any(|g| g.4 == "42%" || g.4 == "…"));
+        assert!(a.tab().term.progress().is_none());
+        assert!(!pump(&mut a));
     }
 
     #[test]

@@ -61,6 +61,9 @@ impl Terminal {
             return false;
         };
         let (mark, info) = text.split_once(';').unwrap_or((text, ""));
+        if matches!(mark, "A" | "D") {
+            self.pext.progress = None;
+        }
         let at = self.cursor_position();
         let first = self.history().first_id();
         let c = &mut self.commands;
