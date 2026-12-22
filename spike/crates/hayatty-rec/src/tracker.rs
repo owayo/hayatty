@@ -638,7 +638,7 @@ mod tests {
         let mut t = HayattyTracker::new(100, 30);
         let got = replies(
             &mut t,
-            b"\x1b[c\x1b[>c\x1b[5n\x1b[6n\x1b[?6n\x1b[?25$p\x1b[18t\x1b[14t\x1b]11;?\x07\x1b]10;?\x1b\\\x1b]4;1;?\x07\x1b[>0q\x1b[?996n\x1bP$qm\x1b\\\x1b[?u\x1b]52;c;?\x07",
+            b"\x1b[c\x1b[>c\x1b[5n\x1b[6n\x1b[?6n\x1b[?25$p\x1b[18t\x1b[14t\x1b]11;?\x07\x1b]10;?\x1b\\\x1b]4;1;?\x07\x1b[>0q\x1b[?996n\x1bP$qx\x1b\\\x1b[?u\x1b]52;c;?\x07",
         );
         let kinds: Vec<ReplyKind> = got.iter().map(|(k, _)| *k).collect();
         assert_eq!(
@@ -661,7 +661,15 @@ mod tests {
                 ReplyKind::Other,
             ]
         );
-        // 記録形式にキーボード専用の番号はない。Other として応答をそのまま残す。
+        assert_eq!(got[13].1, "\x1bP0$r\x1b\\");
+        // 記録形式に専用の番号がない設定の取得成功とキーボードの応答は Other に残す。
+        assert_eq!(
+            replies(&mut t, b"\x1bP$qm\x1b\\\x1bP$qr\x1b\\"),
+            [
+                (ReplyKind::Other, "\x1bP1$r0m\x1b\\".into()),
+                (ReplyKind::Other, "\x1bP1$r1;30r\x1b\\".into()),
+            ]
+        );
         assert_eq!(got[14].1, "\x1b[?0u");
         assert_eq!(
             replies(&mut t, b"\x1b[>1u\x1b[?u\x1b[>4;2m\x1b[?4m"),
