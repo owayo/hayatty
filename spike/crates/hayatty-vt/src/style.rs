@@ -34,6 +34,8 @@ pub mod attr {
     pub const REVERSE: u16 = 1 << 4;
     pub const HIDDEN: u16 = 1 << 5;
     pub const STRIKE: u16 = 1 << 6;
+    /// DECSCA の消去保護。SGR で変更する表示属性とは独立している。
+    pub(crate) const PROTECTED: u16 = 1 << 15;
 }
 
 /// 1 件のスタイル（16 バイト）。
@@ -51,6 +53,14 @@ pub struct Style {
 }
 
 impl Style {
+    /// SGR 0 は文字の消去保護を解除しない。
+    pub(crate) fn reset_sgr(self) -> Self {
+        Self {
+            attrs: self.attrs & attr::PROTECTED,
+            ..Self::default()
+        }
+    }
+
     /// ブロックに書き出すときの大きさ。
     pub const ENCODED_LEN: usize = 16;
 

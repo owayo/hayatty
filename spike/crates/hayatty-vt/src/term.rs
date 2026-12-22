@@ -12,7 +12,7 @@ use crate::cell::{Cell, WidthKind};
 use crate::history::{History, HistoryConfig, OpenLine};
 use crate::parser::{Parser, ParserExt};
 use crate::row::{RowExtra, RowMeta, row_flag, row_take_len};
-use crate::style::{Color, Style, StyleTable};
+use crate::style::{Color, Style, StyleTable, attr};
 use crate::width::char_width;
 use crate::wrap;
 
@@ -1340,6 +1340,59 @@ impl Terminal {
         if to == cols {
             // 行末まで消した。右端のセルの中身が変わったので、次の行へ続く印も消す。
             meta.cut_wrap(&mut self.cells[base + cols - 1]);
+        }
+    }
+
+    /// DECSEL / DECSED。通常の消去経路には保護の判定を入れない。
+    pub(crate) fn selective_erase(&mut self, mode: u16, display: bool) {
+        self.pending_wrap = false;
+        if self.style_dirty {
+            self.sync_style();
+        }
+        let first = if display && mode != 0 { 0 } else { self.row };
+        let last = if display && mode != 1 {
+            self.rows - 1
+        } else {
+            self.row
+        };
+        for r in first..=last {
+            let phys = self.phys(r);
+            let base = phys * self.cols;
+            let mut start = if r == self.row && mode == 0 {
+                self.col
+            } else {
+                0
+            };
+            let mut end = if r == self.row && mode == 1 {
+                self.col + 1
+            } else {
+                self.cols
+            };
+            // 全角の片側だけが範囲に入った場合も、背景色を含めて左右を一緒に扱う。
+            if start > 0 && self.cells[base + start].kind() == WidthKind::WideRight {
+                start -= 1;
+            }
+            if end < self.cols && self.cells[base + end].kind() == WidthKind::WideRight {
+                end += 1;
+            }
+            // 連続した未保護部分だけを消す。空白も背景色が変わる場合は描き直す。
+            let mut run_start = start;
+            let mut changed = false;
+            for col in start..end {
+                let cell = self.cells[base + col];
+                if !cell.is_unwritten() && self.style_of(cell).attrs & attr::PROTECTED != 0 {
+                    if changed {
+                        self.erase_range(phys, run_start, col);
+                        changed = false;
+                    }
+                    run_start = col + 1;
+                } else {
+                    changed |= cell != self.erase_cell;
+                }
+            }
+            if changed {
+                self.erase_range(phys, run_start, end);
+            }
         }
     }
 
