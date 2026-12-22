@@ -3,11 +3,16 @@ use std::alloc::Layout;
 
 pub(crate) fn clipboard_layout(text: &str) -> Option<Layout> {
     // UTF-8 の先頭バイトごとに 1 単位。4 バイト文字のサロゲートペアと、
-    // LF の前に挿入する CR がそれぞれもう 1 単位を使う。末尾には NUL が必要。
+    // 単独の LF の前に挿入する CR がそれぞれもう 1 単位を使う。末尾には NUL が必要。
     // 各バイトで最大 2 単位なので、長さが isize::MAX 以下なら合計は usize に収まる。
+    let mut cr = false;
     let units = text
         .bytes()
-        .map(|b| usize::from(b & 0xc0 != 0x80) + usize::from(b >= 0xf0 || b == b'\n'))
+        .map(|b| {
+            let extra = b >= 0xf0 || (b == b'\n' && !cr);
+            cr = b == b'\r';
+            usize::from(b & 0xc0 != 0x80) + usize::from(extra)
+        })
         .sum::<usize>();
     Layout::array::<u16>(units + 1).ok()
 }
@@ -15,10 +20,12 @@ pub(crate) fn clipboard_layout(text: &str) -> Option<Layout> {
 pub(crate) fn encode_clipboard(text: &str, out: &mut [u16]) -> bool {
     fn write_units(units: impl Iterator<Item = u16>, out: &mut [u16]) -> Option<()> {
         let mut dest = out.iter_mut();
+        let mut cr = false;
         for unit in units {
-            if unit == u16::from(b'\n') {
+            if unit == u16::from(b'\n') && !cr {
                 *dest.next()? = u16::from(b'\r');
             }
+            cr = unit == u16::from(b'\r');
             *dest.next()? = unit;
         }
         *dest.next()? = 0;
@@ -37,6 +44,7 @@ mod tests {
 
     fn check(text: &str) {
         let expected: Vec<_> = text
+            .replace("\r\n", "\n")
             .replace('\n', "\r\n")
             .encode_utf16()
             .chain(Some(0))

@@ -141,6 +141,7 @@ enum StringPart {
 /// 文字を書く経路が触る状態（[`Parser`]）とは別の場所に置く。[`Parser`] の大きさと並びを
 /// 変えないためである。
 pub(crate) struct ParserExt {
+    pub(crate) clipboard: crate::clipboard::Clipboard,
     /// 中間バイトの、先頭の 2 つ。`Parser::ninterm` より後ろの値は、前のシーケンスの残りである。
     interm: [u8; 2],
     /// 上限を超えて中身を捨てたときに、先に読み取っておいた OSC の番号。
@@ -156,6 +157,7 @@ pub(crate) struct ParserExt {
 impl ParserExt {
     pub(crate) fn new() -> Self {
         ParserExt {
+            clipboard: Default::default(),
             interm: [0; 2],
             osc_number: SeqKey::NO_NUMBER,
             string_kind: SeqKind::Dcs,
@@ -612,6 +614,7 @@ impl Terminal {
                             self.parser.state = State::Csi;
                         }
                         b']' => {
+                            self.pext.clipboard.begin();
                             self.parser.osc.clear();
                             self.parser.osc_overflow = false;
                             self.parser.state = State::Osc;
@@ -671,6 +674,7 @@ impl Terminal {
                         // OSC は打ち切る。この ESC から新しいシーケンスが始まるので、b は読み直す。
                         let number = self.parser.osc_leading_number();
                         self.note(Outcome::Malformed, || SeqKey::osc(number));
+                        self.pext.clipboard.cancel();
                         self.parser.osc.clear();
                         self.parser.state = State::Escape;
                     }
@@ -853,6 +857,10 @@ impl Terminal {
                 .unwrap_or(input.len() - i);
             if run != 0 {
                 let p = &mut self.parser;
+                if !p.osc_overflow && self.pext.clipboard.consume(&mut p.osc, &input[i..i + run]) {
+                    i += run;
+                    continue;
+                }
                 if !p.osc_overflow && p.osc.len() + run <= OSC_MAX_BYTES {
                     p.osc.extend_from_slice(&input[i..i + run]);
                 } else {
@@ -881,12 +889,13 @@ impl Terminal {
                 0x18 | 0x1A => {
                     let number = self.parser.osc_leading_number();
                     self.note(Outcome::Malformed, || SeqKey::osc(number));
+                    self.pext.clipboard.cancel();
                     self.parser.osc.clear();
                     self.parser.state = State::Ground;
                     return i;
                 }
-                // そのほかの C0 制御文字は捨てる。
-                _ => {}
+                // 他の OSC は従来どおり C0 を無視する。Base64 の中では認めない。
+                _ => self.pext.clipboard.cancel(),
             }
         }
         i
@@ -1054,13 +1063,14 @@ impl Terminal {
 
     /// OSC を読み終えた。`bel` は、終端が BEL だったか（偽なら ST）。
     fn osc_end(&mut self, bel: bool) {
+        let clipboard = self.pext.clipboard.finish();
         let overflow = self.parser.osc_overflow;
         let number = if overflow {
             self.pext.osc_number
         } else {
             self.parser.osc_leading_number()
         };
-        let outcome = if overflow {
+        let outcome = if overflow || clipboard == Some(Outcome::Dropped) {
             if number == 8 {
                 self.set_link(0);
             }
@@ -1068,7 +1078,7 @@ impl Terminal {
             Outcome::Dropped
         } else {
             self.counters.osc_accepted += 1;
-            self.osc_dispatch(number, bel)
+            clipboard.unwrap_or_else(|| self.osc_dispatch(number, bel))
         };
         self.note(outcome, || SeqKey::osc(number));
         self.parser.osc.clear();

@@ -11,6 +11,7 @@ pub enum Setting {
     MatchFolder,
     Restore,
     Confirm,
+    ClipboardWrite,
     Sidebar,
     Git,
     Case,
@@ -34,6 +35,10 @@ pub const SETTINGS: &[(Setting, &str)] = &[
     (Setting::MatchFolder, "先頭タブと同じフォルダならタブで開く"),
     (Setting::Restore, "起動時に前回のワークスペースを復元"),
     (Setting::Confirm, "ワークスペースを閉じる前に確認"),
+    (
+        Setting::ClipboardWrite,
+        "端末からクリップボードへの書き込みを許可",
+    ),
     (Setting::Sidebar, "起動時にサイドバーを表示"),
     (Setting::Git, "タイトルバーに Git の追加・削除行数を表示"),
     (Setting::Case, "フィルタで大文字と小文字を区別"),
@@ -82,7 +87,11 @@ pub const PAGES: &[(Page, &str)] = &[
 impl Setting {
     pub fn page(self) -> Page {
         match self {
-            Self::SingleWindow | Self::MatchFolder | Self::Restore | Self::Confirm => Page::General,
+            Self::SingleWindow
+            | Self::MatchFolder
+            | Self::Restore
+            | Self::Confirm
+            | Self::ClipboardWrite => Page::General,
             Self::Sidebar | Self::Git => Page::Appearance,
             Self::Case
             | Self::CopyOnSelect
@@ -125,6 +134,7 @@ fn key_name(key: Setting) -> Option<&'static str> {
         Setting::Git => "show-git-diff",
         Setting::Case => "case-sensitive",
         Setting::CopyOnSelect => "copy-on-select",
+        Setting::ClipboardWrite => "clipboard-write",
         Setting::CopyPrompt => "copy-prompt-symbol",
         Setting::Mouse => "mouse-reporting",
         Setting::MouseMotion => "mouse-motion",

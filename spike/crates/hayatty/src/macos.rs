@@ -1127,6 +1127,7 @@ fn process_output(timer: bool) {
                     .is_ok()
             })
         });
+        let copy = app.take_clipboard_write();
         if repaint {
             let visible = echo.then(|| view.window()).flatten().filter(|w| {
                 w.occlusionState()
@@ -1151,6 +1152,11 @@ fn process_output(timer: bool) {
                     view.setNeedsDisplay(true);
                 }
             }
+        } else {
+            drop(app);
+        }
+        if let Some(text) = copy {
+            View::put_text(&text);
         }
     });
 }

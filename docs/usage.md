@@ -65,6 +65,7 @@ match-first-tab-folder = false
 restore-workspaces = false
 bundled-conpty = false # Windows
 copy-on-select = true
+clipboard-write = true
 ```
 
 On Mac, Hayatty looks up missing private-use symbols, such as the Apple and folder icons in shell prompts, in the order set by `terminal-symbol-fonts`. The defaults are Symbols Nerd Font Mono and MesloLGS NF when installed. To draw specific characters with a dedicated font, map a single code point or an inclusive range as shown below. Use fonts installed on your Mac and reopen the app after editing.
@@ -141,6 +142,8 @@ By default, moving the pointer without pressing a button sends nothing. If an ap
 When an app requests pointer movement, the indicator changes to **移動も送信中**. Each time the pointer enters a different terminal cell, Hayatty sends its row and column to the app. Over SSH, the remote host receives this information too. Click the indicator to pause all mouse reporting for the tab.
 
 ## Copy commands and filter output
+
+An app in the focused tab can copy text to your clipboard using OSC 52. Screen wrapping adds no line breaks. Programs running over SSH can also overwrite the clipboard. To block writes, turn off **端末からクリップボードへの書き込みを許可** under **設定 → 一般**. Writes are on by default and limited to 1 MiB of UTF-8 text. Hayatty never answers clipboard read requests.
 
 Drag to select terminal text. Releasing the mouse copies the selection by default. Turn off **選択した文字を自動でコピー** in **Settings → Controls** to disable automatic copying. Manual copy is always available with `Ctrl` + `Shift` + `C` on Windows or `⌘` + `C` on Mac.
 
