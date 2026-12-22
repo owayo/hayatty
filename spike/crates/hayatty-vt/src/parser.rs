@@ -9,11 +9,13 @@
 //! 端末への問い合わせには、解釈した順に応答を作る。応答は端末がためておき、呼び出し側が
 //! [`Terminal::take_replies`] で取り出して、PTY へ書く。
 
+use std::io::{self, Write};
+
 use crate::audit::{Outcome, SeqKey, SeqKind};
 use crate::cell::{Cell, WidthKind};
 use crate::row::row_flag;
 use crate::scan;
-use crate::style::{Color, attr};
+use crate::style::{Color, Style, attr};
 use crate::term::{MouseTracking, Terminal};
 use crate::width::char_width;
 
@@ -24,6 +26,33 @@ fn mouse_tracking_mode(mode: u16) -> Option<MouseTracking> {
         1003 => Some(MouseTracking::Any),
         _ => None,
     }
+}
+
+/// 既定値から現在の書式を再現する。DECSCA の消去保護は SGR には含めない。
+fn write_sgr_reply(out: &mut impl Write, style: Style) -> io::Result<()> {
+    out.write_all(b"\x1bP1$r0")?;
+    for (flag, code) in [
+        (attr::BOLD, b";1".as_slice()),
+        (attr::DIM, b";2"),
+        (attr::ITALIC, b";3"),
+        (attr::UNDERLINE, b";4"),
+        (attr::REVERSE, b";7"),
+        (attr::HIDDEN, b";8"),
+        (attr::STRIKE, b";9"),
+        (attr::OVERLINE, b";53"),
+    ] {
+        if style.attrs & flag != 0 {
+            out.write_all(code)?;
+        }
+    }
+    for (code, color) in [(38, style.fg), (48, style.bg), (58, style.ul)] {
+        match color.0.to_be_bytes() {
+            [1, _, _, index] => write!(out, ";{code}:5:{index}")?,
+            [2, r, g, b] => write!(out, ";{code}:2::{r}:{g}:{b}")?,
+            _ => {}
+        }
+    }
+    out.write_all(b"m\x1b\\")
 }
 
 /// CSI のパラメータの数の上限。超えた CSI は、先頭のぶんだけを使わずに、指示の全体を捨てる。
@@ -62,7 +91,7 @@ pub(crate) enum State {
     Osc,
     /// OSC の中で ESC が来た。次が `\` なら終端。
     OscEscape,
-    /// DCS、SOS、PM、APC。中身を使わず、終端（ST）まで読み飛ばす。
+    /// DCS、SOS、PM、APC。設定の問い合わせだけを識別し、終端（ST）まで読む。
     IgnoreString,
     /// 読み飛ばす文字列の中で ESC が来た。
     IgnoreStringEscape,
@@ -94,6 +123,18 @@ pub(crate) struct Parser {
     osc_overflow: bool,
 }
 
+/// DECRQSS は引数のないヘッダーに続く 1 バイトだけを受け付ける。
+/// 入力の断片をためず、余分なバイトを読んだら終端まで読み飛ばす。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringPart {
+    Head,
+    OtherHead,
+    Setting,
+    Sgr,
+    Margins,
+    Skip,
+}
+
 /// パーサの状態のうち、めったに使わないもの。
 ///
 /// 文字を書く経路が触る状態（[`Parser`]）とは別の場所に置く。[`Parser`] の大きさと並びを
@@ -108,8 +149,7 @@ pub(crate) struct ParserExt {
     string_head: [u8; 2],
     string_nhead: u8,
     string_final: u8,
-    /// まだ先頭の印を読んでいる途中か。
-    string_in_head: bool,
+    string_part: StringPart,
 }
 
 impl ParserExt {
@@ -121,7 +161,7 @@ impl ParserExt {
             string_head: [0; 2],
             string_nhead: 0,
             string_final: 0,
-            string_in_head: false,
+            string_part: StringPart::Skip,
         }
     }
 }
@@ -625,8 +665,12 @@ impl Terminal {
                 }
                 State::IgnoreString => {
                     // 先頭の印を読む。DCS では、終端バイトまでの中間バイトと、終端バイトを覚える。
-                    // そのほかでは、最初の 1 バイトを覚える。中身は使わない。
-                    while self.pext.string_in_head && i < input.len() {
+                    // そのほかでは、最初の 1 バイトを覚える。
+                    while matches!(
+                        self.pext.string_part,
+                        StringPart::Head | StringPart::OtherHead
+                    ) && i < input.len()
+                    {
                         let h = input[i];
                         if matches!(h, 0x1B | 0x18 | 0x1A) {
                             break;
@@ -635,7 +679,7 @@ impl Terminal {
                         let p = &mut self.pext;
                         if p.string_kind != SeqKind::Dcs {
                             p.string_head[0] = h;
-                            p.string_in_head = false;
+                            p.string_part = StringPart::Skip;
                         } else {
                             match h {
                                 0x20..=0x2F => {
@@ -646,28 +690,40 @@ impl Terminal {
                                 }
                                 0x40..=0x7E => {
                                     p.string_final = h;
-                                    p.string_in_head = false;
+                                    p.string_part = if h == b'q'
+                                        && p.string_head == [b'$', 0]
+                                        && p.string_part == StringPart::Head
+                                    {
+                                        StringPart::Setting
+                                    } else {
+                                        StringPart::Skip
+                                    };
                                 }
-                                // パラメータ（数字と区切り）と、そのほかのバイトは読み飛ばす。
-                                _ => {}
+                                _ => p.string_part = StringPart::OtherHead,
                             }
                         }
                     }
                     // 終端の候補（ESC、CAN、SUB）まで読み飛ばす。
-                    match input[i..]
+                    let len = input[i..]
                         .iter()
                         .position(|&x| matches!(x, 0x1B | 0x18 | 0x1A))
-                    {
-                        Some(off) => {
-                            if input[i + off] == 0x1B {
-                                self.parser.state = State::IgnoreStringEscape;
-                            } else {
-                                self.string_end(false);
-                                self.parser.state = State::Ground;
-                            }
-                            i += off + 1;
+                        .unwrap_or(input.len() - i);
+                    if len > 0 {
+                        self.pext.string_part = match (self.pext.string_part, &input[i..i + len]) {
+                            (StringPart::Setting, b"m") => StringPart::Sgr,
+                            (StringPart::Setting, b"r") => StringPart::Margins,
+                            _ => StringPart::Skip,
+                        };
+                        i += len;
+                    }
+                    if i < input.len() {
+                        if input[i] == 0x1B {
+                            self.parser.state = State::IgnoreStringEscape;
+                        } else {
+                            self.string_end(false);
+                            self.parser.state = State::Ground;
                         }
-                        None => i = input.len(),
+                        i += 1;
                     }
                 }
                 State::IgnoreStringEscape => {
@@ -831,7 +887,7 @@ impl Terminal {
         p.string_head = [0; 2];
         p.string_nhead = 0;
         p.string_final = 0;
-        p.string_in_head = true;
+        p.string_part = StringPart::Head;
         self.parser.state = State::IgnoreString;
     }
 
@@ -1063,13 +1119,8 @@ impl Terminal {
             Outcome::Malformed
         } else {
             match (kind, head, final_byte) {
-                // 設定の問い合わせ（DECRQSS）と、terminfo の問い合わせ（XTGETTCAP）。
-                // 中身は見ずに、「無効」と答える。問い合わせた側を待たせないためで、中身には
-                // 対応していない。
-                (SeqKind::Dcs, [b'$', 0], b'q') => match self.reply(b"\x1bP0$r\x1b\\") {
-                    Outcome::Executed => Outcome::Unsupported,
-                    other => other,
-                },
+                (SeqKind::Dcs, [b'$', 0], b'q') => self.reply_setting(),
+                // terminfo の問い合わせ（XTGETTCAP）には「無効」と答える。
                 (SeqKind::Dcs, [b'+', 0], b'q') => match self.reply(b"\x1bP0+r\x1b\\") {
                     Outcome::Executed => Outcome::Unsupported,
                     other => other,
@@ -1081,7 +1132,32 @@ impl Terminal {
             }
         };
         self.note(outcome, || SeqKey::string(kind, head, final_byte));
-        self.pext.string_in_head = false;
+    }
+
+    /// DECRQSS。全属性と 3 色分の RGB を付けても 96 バイトに収まる。
+    /// 完成した応答だけを渡すので、上限を超えても途中まで送ることはない。
+    fn reply_setting(&mut self) -> Outcome {
+        let mut bytes = [0; 96];
+        let mut out = io::Cursor::new(bytes.as_mut_slice());
+        let result = match self.pext.string_part {
+            StringPart::Sgr => write_sgr_reply(&mut out, self.cur_style),
+            StringPart::Margins => {
+                let (top, bottom) = self.scroll_region();
+                write!(out, "\x1bP1$r{};{}r\x1b\\", top + 1, bottom + 1)
+            }
+            _ => {
+                return match self.reply(b"\x1bP0$r\x1b\\") {
+                    Outcome::Executed => Outcome::Unsupported,
+                    other => other,
+                };
+            }
+        };
+        if result.is_err() {
+            self.counters.replies_dropped += 1;
+            return Outcome::Dropped;
+        }
+        let len = out.position() as usize;
+        self.reply(&bytes[..len])
     }
 
     /// ESC に続く 1 バイトのシーケンスを実行する。

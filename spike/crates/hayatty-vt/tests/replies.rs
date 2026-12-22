@@ -311,10 +311,64 @@ fn some_queries_are_never_answered() {
 }
 
 #[test]
-fn setting_queries_get_the_invalid_reply() {
+fn setting_queries_report_current_attributes_and_margins() {
     let mut t = term();
-    // DECRQSS と XTGETTCAP。中身には対応していないが、問い合わせた側を待たせないように答える。
-    assert_eq!(ask(&mut t, "\x1bP$qm\x1b\\"), "\x1bP0$r\x1b\\");
+    let both = "\x1bP$qm\x1b\\\x1bP$qr\x1b\\";
+    let defaults = "\x1bP1$r0m\x1b\\\x1bP1$r1;24r\x1b\\";
+    assert_eq!(ask(&mut t, both), defaults);
+    t.feed(b"\x1b[2;4r\x1b[1m");
+    assert_eq!(ask(&mut t, both), "\x1bP1$r0;1m\x1b\\\x1bP1$r2;4r\x1b\\");
+
+    // 消去保護は SGR に含めない。直後の文字がまだ無くても現在の書式を答える。
+    t.feed(b"\x1b[1\"q\x1b[3;4;7;9;53;38;5;200;48;2;1;2;3;58:2::255:0:128m");
+    let expected = "0;1;3;4;7;9;53;38:5:200;48:2::1:2:3;58:2::255:0:128m";
+    let style = t.current_style();
+    assert_eq!(
+        ask(&mut t, "\x1bP$qm\x1b\\"),
+        format!("\x1bP1$r{expected}\x1b\\")
+    );
+    assert_eq!(t.current_style(), style);
+    t.feed(format!("\x1b[{expected}").as_bytes());
+    assert_eq!(t.current_style(), style);
+    t.feed(b"\x1b[0m\x1b[r");
+    assert_eq!(ask(&mut t, both), defaults);
+}
+
+#[test]
+fn setting_queries_during_sync_keep_order_and_respect_reply_limits() {
+    let mut t = term();
+    t.feed(b"\x1b[?2026h\x1b[1;2;3;4;7;8;9;53;38;2;255;255;255;48;2;255;255;255;58;2;255;255;255m");
+    let query = b"\x1bP$qm\x1b\\";
+    let reply =
+        b"\x1bP1$r0;1;2;3;4;7;8;9;53;38:2::255:255:255;48:2::255:255:255;58:2::255:255:255m\x1b\\";
+    let mut got = Vec::new();
+    for b in b"\x1bP$qr\x1b\\\x1b[5n".iter().chain(query) {
+        let used = t.feed_display_segment_with_replies(&[*b], |bytes| got.extend(bytes));
+        assert_eq!(used, 1);
+    }
+    assert_eq!(
+        got,
+        [b"\x1bP1$r1;24r\x1b\\\x1b[0n".as_slice(), reply].concat()
+    );
+    assert!(t.modes().sync_output);
+
+    let count = REPLY_BUFFER_MAX / reply.len();
+    t.feed(&query.repeat(count + 1));
+    assert_eq!(t.take_replies(), reply.repeat(count));
+    assert_eq!(t.counters().replies_dropped, 1);
+    let mut streamed = Vec::new();
+    t.feed_with_replies(&query.repeat(200), |bytes| {
+        assert!(bytes.len() <= REPLY_BUFFER_MAX);
+        streamed.extend(bytes);
+    });
+    assert_eq!(streamed, reply.repeat(200));
+    assert_eq!(t.counters().replies_dropped, 1);
+}
+
+#[test]
+fn unsupported_setting_queries_never_echo_input() {
+    let mut t = term();
+    assert_eq!(ask(&mut t, "\x1bP$qx\x1b\\"), "\x1bP0$r\x1b\\");
     assert_eq!(ask(&mut t, "\x1bP$q q\x1b\\"), "\x1bP0$r\x1b\\");
     assert_eq!(ask(&mut t, "\x1bP+q544e;636f\x1b\\"), "\x1bP0+r\x1b\\");
     let u = t.unhandled();
@@ -332,6 +386,21 @@ fn setting_queries_get_the_invalid_reply() {
         ),
         1
     );
+    for input in ["\x1bP$q", "\x1bP1$qm", "\x1bP$qmm", "\x1bP$qmr"] {
+        for byte in input.bytes() {
+            t.feed(&[byte]);
+        }
+        assert!(!t.has_replies());
+        assert_eq!(ask(&mut t, "\x1b\\"), "\x1bP0$r\x1b\\");
+    }
+    t.feed(b"\x1bP$qm");
+    t.feed(&vec![b'r'; 65_536]);
+    assert_eq!(
+        ask(&mut t, "\x1b\\\x1bP$qm\x1b\\"),
+        "\x1bP0$r\x1b\\\x1bP1$r0m\x1b\\"
+    );
+    assert_eq!(ask(&mut t, "\x1bP1;2qmr\x1b\\"), "");
+    assert_eq!(ask(&mut t, "\x1bP$qr\x1a"), "");
     // 終端（ST）が来ないまま打ち切られた問い合わせには、答えない。
     assert_eq!(ask(&mut t, "\x1bP$qm\x18"), "");
     assert_eq!(ask(&mut t, "\x1bP$qm\x1b[0m"), "");
