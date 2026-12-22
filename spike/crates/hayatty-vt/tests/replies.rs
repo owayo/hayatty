@@ -50,6 +50,49 @@ fn device_attributes_and_version() {
 }
 
 #[test]
+fn screen_mode_reports_track_each_number_independently() {
+    fn check(t: &mut Terminal, expected: [u8; 4]) {
+        let cursor = t.cursor();
+        let screen = t.alternate_screen();
+        for (mode, state) in [47, 1047, 1048, 1049].into_iter().zip(expected) {
+            for b in format!("\x1b[?{mode}$p").bytes() {
+                t.feed(&[b]);
+            }
+            assert_eq!(
+                t.take_replies(),
+                format!("\x1b[?{mode};{state}$y").as_bytes()
+            );
+        }
+        assert_eq!(ask(t, "\x1b[?9999$p"), "\x1b[?9999;0$y");
+        assert_eq!(t.cursor(), cursor);
+        assert_eq!(t.alternate_screen(), screen);
+    }
+
+    let mut t = term();
+    check(&mut t, [2; 4]);
+    for (index, mode) in [47, 1047, 1048, 1049].into_iter().enumerate() {
+        t.feed(b"\x1b[3;5H");
+        for byte in format!("\x1b[?{mode}h").bytes() {
+            t.feed(&[byte]);
+        }
+        t.feed(b"\x1b[6;7H");
+        let mut states = [2; 4];
+        states[index] = 1;
+        check(&mut t, states);
+        assert_eq!(t.alternate_screen(), mode != 1048);
+        t.feed(format!("\x1b[?{mode}l").as_bytes());
+        check(&mut t, [2; 4]);
+        assert!(!t.alternate_screen());
+        assert_eq!(t.cursor(), if mode >= 1048 { (2, 4) } else { (5, 6) });
+    }
+    t.feed(b"\x1b[?47;1047;1048;1049h\x1b[?47l");
+    assert!(!t.alternate_screen());
+    check(&mut t, [2, 1, 1, 1]);
+    t.feed(b"\x1bc");
+    check(&mut t, [2; 4]);
+}
+
+#[test]
 fn mode_reports_tell_what_the_core_really_tracks() {
     let mut t = term();
     // 状態を持っているモードは、いまの状態（1: 設定、2: 解除）を答える。

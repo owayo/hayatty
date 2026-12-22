@@ -943,12 +943,14 @@ impl Terminal {
     /// この試作が持っていないモードには、0 を返す。2 を返すと「設定できる」と答えたことになる。
     fn private_mode_state(&self, mode: u16) -> u8 {
         let flag = |on: bool| if on { 1 } else { 2 };
+        if let Some(on) = self.screen.report(mode) {
+            return flag(on);
+        }
         match mode {
             1 => flag(self.modes.app_cursor_keys),
             7 => flag(self.autowrap),
             25 => flag(self.modes.cursor_visible),
             66 => flag(self.modes.app_keypad),
-            47 | 1047 | 1049 => flag(self.alt_active),
             1000 | 1002 | 1003 => flag(mouse_tracking_mode(mode) == Some(self.mouse.tracking)),
             1004 => flag(self.modes.focus_events),
             1006 => flag(self.mouse.sgr),
@@ -1346,7 +1348,7 @@ impl Terminal {
             }
             (b'>', b'm' | b'n') => Outcome::Ignored,
             (b'>' | b'<' | b'=', b'u') => {
-                let stack = &mut self.keyboard_stack[self.alt_active as usize];
+                let stack = &mut self.keyboard_stack[self.alternate_screen() as usize];
                 // 実装しているフラグ 1 だけを受け入れる。満杯なら最古の値が落ちる。
                 let flag = mode & 1;
                 match (private, self.parser.nparams) {
@@ -1430,6 +1432,7 @@ impl Terminal {
     }
 
     fn set_private_mode(&mut self, mode: u16, on: bool) -> Outcome {
+        self.screen.record(mode, on);
         if let Some(tracking) = mouse_tracking_mode(mode) {
             if on != (self.mouse.tracking == tracking) {
                 self.mouse.cancel_gesture();
@@ -1464,7 +1467,7 @@ impl Terminal {
                 if on {
                     self.enter_alt_screen();
                 } else {
-                    if self.alt_active {
+                    if self.alternate_screen() {
                         self.erase_display(2);
                     }
                     self.leave_alt_screen();

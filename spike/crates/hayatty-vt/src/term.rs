@@ -209,6 +209,39 @@ impl Default for ReplyConfig {
     }
 }
 
+/// 表示中の画面と、各モードの最終指定を別のビットに保つ。
+/// 例えば 1049 を設定して 47 を解除すると、主画面に戻っても 1049 は設定のまま。
+#[derive(Default)]
+pub(crate) struct ScreenState(u8);
+
+impl ScreenState {
+    const ALT_ACTIVE: u8 = 1;
+
+    fn mode_bit(mode: u16) -> Option<u8> {
+        match mode {
+            47 => Some(1 << 1),
+            1047 => Some(1 << 2),
+            1048 => Some(1 << 3),
+            1049 => Some(1 << 4),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn record(&mut self, mode: u16, on: bool) {
+        if let Some(bit) = Self::mode_bit(mode) {
+            if on {
+                self.0 |= bit;
+            } else {
+                self.0 &= !bit;
+            }
+        }
+    }
+
+    pub(crate) fn report(&self, mode: u16) -> Option<bool> {
+        Self::mode_bit(mode).map(|bit| self.0 & bit != 0)
+    }
+}
+
 pub struct Terminal {
     pub(crate) cols: usize,
     pub(crate) rows: usize,
@@ -271,8 +304,7 @@ pub struct Terminal {
     // ように、末尾に置いてある。
     /// 表示していないほうの画面。代替画面を初めて使うときに作る。
     off: Option<Box<OffScreen>>,
-    /// 代替画面を表示しているか。
-    pub(crate) alt_active: bool,
+    pub(crate) screen: ScreenState,
     /// 代替画面で保存したカーソル。
     saved_alt: SavedCursor,
     /// パーサの状態のうち、めったに使わないもの。
@@ -329,7 +361,7 @@ impl Terminal {
             audit_on: false,
             audit: Vec::new(),
             off: None,
-            alt_active: false,
+            screen: ScreenState::default(),
             saved_alt: SavedCursor::default(),
             pext: ParserExt::new(),
             last_printed: None,
@@ -375,7 +407,7 @@ impl Terminal {
 
     /// 前面の画面で Kitty の曖昧なキーを区別するモードが有効か。
     pub fn disambiguate_keys(&self) -> bool {
-        self.keyboard_stack[self.alt_active as usize] & 1 != 0
+        self.keyboard_stack[self.alternate_screen() as usize] & 1 != 0
     }
 
     /// xterm の modifyOtherKeys。0 は無効、1 と 2 は修飾キーの報告レベル。
@@ -404,7 +436,7 @@ impl Terminal {
 
     /// 代替画面を表示しているか。
     pub fn alternate_screen(&self) -> bool {
-        self.alt_active
+        self.screen.0 & ScreenState::ALT_ACTIVE != 0
     }
 
     /// スクロール領域（表示上の行、両端を含む）。
@@ -998,7 +1030,7 @@ impl Terminal {
             pending_wrap: self.pending_wrap,
             style: self.cur_style,
         };
-        if self.alt_active {
+        if self.alternate_screen() {
             self.saved_alt = saved;
         } else {
             self.saved = saved;
@@ -1011,7 +1043,7 @@ impl Terminal {
     /// 折り返しが有効なときにだけ戻す。保存した後に画面を広げた場合は、復元した位置が行の途中に
     /// なる。そこで保留を戻すと、行の途中で折り返してしまう。
     pub(crate) fn restore_cursor(&mut self) {
-        let s = if self.alt_active {
+        let s = if self.alternate_screen() {
             self.saved_alt
         } else {
             self.saved
@@ -1047,10 +1079,10 @@ impl Terminal {
     /// 切り替えたときは、折り返しの保留を解除する。保留は、書いた行の右端にいることを表す。
     /// 切り替えた先の画面の行とは、関係が無い。
     pub(crate) fn enter_alt_screen(&mut self) {
-        if !self.alt_active {
+        if !self.alternate_screen() {
             self.mouse.cancel_gesture();
             self.swap_screens();
-            self.alt_active = true;
+            self.screen.0 |= ScreenState::ALT_ACTIVE;
             self.pending_wrap = false;
             // 代替画面の行は、履歴へ送らない。
             self.hist_on = false;
@@ -1059,10 +1091,10 @@ impl Terminal {
 
     /// 主画面へ戻る。すでに主画面なら、何もしない。切り替えたときは、折り返しの保留を解除する。
     pub(crate) fn leave_alt_screen(&mut self) {
-        if self.alt_active {
+        if self.alternate_screen() {
             self.mouse.cancel_gesture();
             self.swap_screens();
-            self.alt_active = false;
+            self.screen.0 &= !ScreenState::ALT_ACTIVE;
             self.pending_wrap = false;
             self.hist_on = self.hist.enabled();
         }
@@ -1103,6 +1135,7 @@ impl Terminal {
         self.region_bot = self.rows - 1;
         self.saved = SavedCursor::default();
         self.saved_alt = SavedCursor::default();
+        self.screen = ScreenState::default();
         self.modes = Modes::default();
         self.keyboard_stack = [0; 2];
         self.modify_other_keys = 0;
@@ -1601,7 +1634,7 @@ impl Terminal {
         if new_cols == self.cols && new_rows == self.rows {
             return;
         }
-        if !self.alt_active {
+        if !self.alternate_screen() {
             // 次に代替画面に入るまで空の画面を持たない。
             self.off = None;
             self.resize_primary(new_cols, new_rows);
@@ -1795,7 +1828,7 @@ impl Terminal {
     /// 代替画面の行の番号は、表示している間だけ意味を持つ。主画面へ戻れば、同じ番号は、主画面の
     /// 行を指す。
     pub fn first_screen_line_id(&self) -> u64 {
-        if self.alt_active {
+        if self.alternate_screen() {
             return self.hist.next_id();
         }
         self.hist
@@ -1807,7 +1840,7 @@ impl Terminal {
     ///
     /// 代替画面を表示しているときは、0 である。開いた行の続きは、表示していない主画面にある。
     fn open_cells_before_screen(&self) -> u32 {
-        if self.alt_active {
+        if self.alternate_screen() {
             0
         } else {
             self.hist.open_cells()
@@ -1869,7 +1902,7 @@ impl Terminal {
             return self.hist.line_text(id);
         }
         let mut out = String::new();
-        if !self.alt_active && id == first_screen && self.hist.open_line_id().is_some() {
+        if !self.alternate_screen() && id == first_screen && self.hist.open_line_id().is_some() {
             // 履歴に移ったぶんの後ろに、画面に残っているぶんをつなげる。
             out = self.hist.line_text(id)?;
         }
@@ -1899,7 +1932,7 @@ impl Terminal {
                 .unwrap_or(false)
         } else {
             // 履歴の次の番号の行は、主画面の先頭の行である。代替画面の行は、履歴の続きではない。
-            !self.alt_active && id == self.hist.next_id() && self.hist.next_line_continues()
+            !self.alternate_screen() && id == self.hist.next_id() && self.hist.next_line_continues()
         }
     }
 
@@ -1978,7 +2011,7 @@ impl Terminal {
         }
         let mut id = screen;
         let mut line = String::new();
-        if first <= screen && !self.alt_active && self.hist.open_line_id().is_some() {
+        if first <= screen && !self.alternate_screen() && self.hist.open_line_id().is_some() {
             self.hist.with_line(screen, |l| line.push_str(l.text));
         }
         let mut continued = id > first && self.line_continues_previous(id);
@@ -2033,7 +2066,7 @@ impl Terminal {
             self.newline_mode,
             self.region_top,
             self.region_bot,
-            self.alt_active,
+            self.alternate_screen(),
             self.modes,
             self.cur_style,
             self.last_printed,
