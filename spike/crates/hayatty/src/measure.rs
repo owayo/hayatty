@@ -129,6 +129,7 @@ struct Samples {
     end_received: bool,
     end_painted: bool,
     keys: Vec<Duration>,
+    burst_paints: Option<Vec<Duration>>,
     report: Option<Value>,
 }
 
@@ -184,6 +185,21 @@ fn fixed_log() -> bool {
     env::var_os("HAYATTY_MEASURE_LOG").is_some()
 }
 
+// Keep the same four glyphs in every run. Only the number of inks varies.
+fn log_line(colors: u8, width: usize) -> String {
+    match colors {
+        0 => String::new(),
+        1 => "abcd".repeat(width / 4),
+        _ => {
+            let mut line = String::new();
+            for i in 0..width / 4 {
+                line.push_str(&format!("\x1b[3{}mabcd", 1 + i % usize::from(colors)));
+            }
+            line + "\x1b[0m"
+        }
+    }
+}
+
 pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
     send(Output::from_bytes(PROMPT));
     for command in input {
@@ -194,12 +210,8 @@ pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
             b"x" => {
                 send(Output::from_bytes(b"x"));
             }
-            [scene @ (b'0' | b'1' | b'3')] => {
-                let line = match scene {
-                    b'0' => String::new(),
-                    b'1' => "abcd".repeat(24),
-                    _ => "\x1b[31mabcd\x1b[32mabcd\x1b[33mabcd".repeat(8) + "\x1b[0m",
-                };
+            [scene @ b'0'..=b'6'] => {
+                let line = log_line(scene - b'0', 96);
                 let screen = format!("\x1b[0m\x1b[2J\x1b[H{}$ ", (line + "\r\n").repeat(39));
                 send(Output::from_bytes(screen.as_bytes()));
             }
@@ -252,7 +264,11 @@ pub fn painted(begin: Instant, app: &App) {
     pipeline::first_frame();
     let mut s = samples();
     s.counts.paints += 1;
-    s.counts.paint_time += end.duration_since(begin);
+    let duration = end.duration_since(begin);
+    s.counts.paint_time += duration;
+    if let Some(paints) = &mut s.burst_paints {
+        paints.push(duration);
+    }
     // A window background alone does not complete the synthetic echo trial.
     // The PTY pipeline starts its writer only after the first frame.
     if s.prompt_received || pipeline::active() {
@@ -333,7 +349,7 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     }
     if fixed_log() {
         let mut runs = Vec::new();
-        for &scene in b"013" {
+        for scene in b'0'..=b'6' {
             {
                 let mut s = samples();
                 s.end_received = false;
@@ -351,11 +367,16 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     // On a 60 Hz display, these echoes can arrive within the previous frame interval.
     let rapid_typing = typing_trial(post, |i| 8 + (i * 13 % 7) as u64)?;
     thread::sleep(Duration::from_millis(35));
-    let before = samples().counts;
+    let before = {
+        let mut s = samples();
+        s.burst_paints = Some(Vec::with_capacity(BURST + 1));
+        s.counts
+    };
     let start = Instant::now();
     post(Some(b'!'));
     let after = wait(|s| s.end_painted)?;
     let burst_s = start.elapsed().as_secs_f64();
+    let burst_draw = distribution(samples().burst_paints.take()?);
     // Let the paint buffer and history timers expire before the idle sample.
     thread::sleep(Duration::from_secs(2));
     let idle = samples().counts;
@@ -374,7 +395,7 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
         "process_to_first_paint_ms": first.checked_sub(process)? as f64 / 1e6,
         "initial_git_children": initial.git,
         "typing": typing, "rapid_typing": rapid_typing,
-        "output": { "lines": BURST, "seconds": burst_s,
+        "output": { "lines": BURST, "seconds": burst_s, "draw_ms": burst_draw,
             "paints_per_s": (after.paints - before.paints) as f64 / burst_s,
             "events": after.delta(before) },
         "idle": { "seconds": elapsed, "cpu_ms": cpu_end - cpu, "wakes": wake_end - wakes,
@@ -391,13 +412,32 @@ fn distribution(mut durations: Vec<Duration>) -> Value {
 }
 
 pub fn offscreen(app: &mut App) {
-    if !active() || pipeline::active() || fixed_log() || samples().report.is_none() {
+    if !active() || pipeline::active() || samples().report.is_none() {
         return;
     }
     let mut cases = Vec::new();
     let grid = app
         .grid_window_size(120, 40, (0, 0), (i32::MAX, i32::MAX))
         .expect("120x40 grid");
+    if fixed_log() {
+        for ((w, h), width) in [(grid, 96), ((3840, 2160), 384)] {
+            app.resize(w, h);
+            let cols = app.tab().term.cols();
+            let rows = app.tab().term.rows();
+            assert!(cols >= width);
+            for colors in 1..=6 {
+                let mut term = hayatty_vt::Terminal::new(cols, rows, Default::default());
+                term.feed(vec![log_line(colors, width); rows].join("\r\n").as_bytes());
+                app.tab_mut().term = term;
+                let times = platform::draw_samples(app);
+                cases.push(json!({"width": w, "height": h, "cols": cols, "rows": rows,
+                    "colors": colors, "cells": width, "count": times.len(),
+                    "draw_ms": distribution(times)}));
+            }
+        }
+        samples().report.as_mut().unwrap()["offscreen"] = Value::Array(cases);
+        return;
+    }
     for (w, h) in [grid, (1120, 710), (1920, 1080), (3840, 2160)] {
         app.resize(w, h);
         let cols = app.tab().term.cols();

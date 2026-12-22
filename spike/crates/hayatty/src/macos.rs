@@ -532,13 +532,16 @@ impl FontSet {
         }
     }
 }
-// Keep two inks on the current row. Flush before a third ink, a change
-// of face, or any operation that could cover the buffered pixels.
+// One row and face share a baseline. Store only x and materialize the
+// Core Text points for one ink at a time, within the old two-ink budget.
+const INK_CAPACITY: usize = 96;
+const INKS: usize = 5;
+
 struct InkGlyphs {
     ink: u32,
     len: usize,
-    glyphs: [u16; paint::MAX_RUN],
-    positions: [NSPoint; paint::MAX_RUN],
+    glyphs: [u16; INK_CAPACITY],
+    x: [i32; INK_CAPACITY],
 }
 
 impl Default for InkGlyphs {
@@ -546,11 +549,15 @@ impl Default for InkGlyphs {
         Self {
             ink: 0,
             len: 0,
-            glyphs: [0; paint::MAX_RUN],
-            positions: [NSPoint::default(); paint::MAX_RUN],
+            glyphs: [0; INK_CAPACITY],
+            x: [0; INK_CAPACITY],
         }
     }
 }
+
+const _: () = assert!(INK_CAPACITY >= paint::MAX_RUN / 2);
+const _: () =
+    assert!(size_of::<[InkGlyphs; INKS]>() + size_of::<[NSPoint; INK_CAPACITY]>() <= 4640);
 
 // CellRun passes three UTF-8 bytes per wide cell pair. Match the entire run:
 // even a font covering every character can be the wrong fallback for another run.
@@ -589,7 +596,11 @@ struct AppKitSurface<'a> {
     set: Rc<FontSet>,
     pass: Option<GlyphPass>,
     colors: FrameColors,
-    inks: [InkGlyphs; 2],
+    inks: [InkGlyphs; INKS],
+    #[cfg(test)]
+    immediate: bool,
+    #[cfg(test)]
+    ink_draws: usize,
     row: Option<(usize, i32)>,
     next_x: i32,
     // 描画中にだけ保持し、出力の色数に比例して増やさない。
@@ -610,6 +621,10 @@ impl<'a> AppKitSurface<'a> {
             pass: GlyphPass::current(),
             colors: FrameColors::default(),
             inks: Default::default(),
+            #[cfg(test)]
+            immediate: false,
+            #[cfg(test)]
+            ink_draws: 0,
             row: None,
             next_x: 0,
             last_attributes: None,
@@ -618,25 +633,35 @@ impl<'a> AppKitSurface<'a> {
             next_wide: 0,
         }
     }
+    fn flush_ink(&mut self, slot: usize, index: usize, y: i32) {
+        let batch = &mut self.inks[slot];
+        #[cfg(test)]
+        {
+            self.ink_draws += 1;
+        }
+        let n = std::mem::take(&mut batch.len);
+        let baseline = -(f64::from(y) + self.set.baseline);
+        let mut points = [NSPoint::default(); INK_CAPACITY];
+        for (point, &x) in points[..n].iter_mut().zip(&batch.x) {
+            *point = NSPoint::new(f64::from(x), baseline);
+        }
+        draw_positioned(
+            (*self.set.fonts[index]).as_ref(),
+            self.pass
+                .as_mut()
+                .expect("glyphs queued with a graphics context"),
+            self.colors.get(batch.ink),
+            &mut batch.glyphs[..n],
+            &mut points[..n],
+        );
+    }
+
     fn flush_ascii(&mut self) {
-        let Some((index, _)) = self.row.take() else {
-            return;
-        };
-        let pass = self
-            .pass
-            .as_mut()
-            .expect("glyphs queued with a graphics context");
-        let face: &CTFont = (*self.set.fonts[index]).as_ref();
-        for batch in &mut self.inks {
-            if batch.len > 0 {
-                let n = std::mem::take(&mut batch.len);
-                draw_positioned(
-                    face,
-                    pass,
-                    self.colors.get(batch.ink),
-                    &mut batch.glyphs[..n],
-                    &mut batch.positions[..n],
-                );
+        if let Some((index, y)) = self.row.take() {
+            for slot in 0..INKS {
+                if self.inks[slot].len > 0 {
+                    self.flush_ink(slot, index, y);
+                }
             }
         }
     }
@@ -681,29 +706,32 @@ impl Canvas for AppKitSurface<'_> {
         if self.row != Some((index, y)) || x < self.next_x {
             self.flush_ascii();
         }
+        // Only non-overlapping glyphs reach this point. Keep the first
+        // inks even when more colours cycle through the last slot.
         let slot = self
             .inks
             .iter()
-            .position(|b| b.len > 0 && b.ink == color)
-            .or_else(|| self.inks.iter().position(|b| b.len == 0));
-        let slot = match slot {
-            Some(i) if self.inks[i].len + bytes.len() <= paint::MAX_RUN => i,
-            _ => {
-                self.flush_ascii();
-                0
-            }
-        };
+            .position(|b| b.len == 0 || b.ink == color)
+            .unwrap_or(INKS - 1);
+        let batch = &self.inks[slot];
+        if batch.len > 0 && (batch.ink != color || batch.len + bytes.len() > INK_CAPACITY) {
+            self.flush_ink(slot, index, y);
+        }
         self.row = Some((index, y));
         let batch = &mut self.inks[slot];
         batch.ink = color;
         let mut px = x;
         for &b in bytes {
             batch.glyphs[batch.len] = glyphs.ids[usize::from(b - b' ')];
-            batch.positions[batch.len] = NSPoint::new(f64::from(px), -baseline);
+            batch.x[batch.len] = px;
             batch.len += 1;
             px += cw;
         }
         self.next_x = px;
+        #[cfg(test)]
+        if self.immediate {
+            self.flush_ascii();
+        }
         true
     }
     fn wide_run(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str) -> bool {
@@ -2235,6 +2263,49 @@ mod tests {
     }
 
     #[test]
+    fn alternating_inks_reuse_space_and_match_immediate_drawing() {
+        autoreleasepool(|_| {
+            let mut a = crate::app::tests::app();
+            let fonts = test_fonts();
+            let cw = a.font.cell_width();
+            let palette = [0x912345, 0x4455ee, 0x123456, 0xabcdef, 0x00ff00, 0xee9900];
+            a.width = 400 * cw + a.left() + 2 * PAD;
+            a.tab_mut().term = hayatty_vt::Terminal::new(400, 8, Default::default());
+            a.tab_mut().term.feed(
+                "\x1b[31mabcd\x1b[32mefgh\x1b[33mijkl\x1b[34mmnop\x1b[35mqrst\x1b[36muvwx\r\n\
+                 \x1b[1;4;44mBold\x1b[0m日本語\x1b[9mstrike"
+                    .as_bytes(),
+            );
+            a.selection = Some(((0, 5), (1, 2)));
+            let pixels = |immediate: bool| {
+                bitmap(a.width as usize, 256, 1, || {
+                    let mut surface = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                    surface.immediate = immediate;
+                    surface.rect(0, 0, a.width, 256, 0, a.colors().base);
+                    // 384 letters per row, in four-character runs. The two excess inks
+                    // alternate in the last slot without evicting the first four.
+                    for (row, expected) in [4, 4, 6, 4, 5, 36].into_iter().enumerate() {
+                        surface.ink_draws = 0;
+                        for i in 0..96 {
+                            assert!(surface.ascii_run(
+                                2 + 4 * i as i32 * cw,
+                                row as i32 * 15,
+                                Font::Mono,
+                                palette[i % (row + 1)],
+                                b"abcd"
+                            ));
+                        }
+                        surface.flush_ascii();
+                        assert_eq!(surface.ink_draws, if immediate { 96 } else { expected });
+                    }
+                    paint::terminal_rows(&a, &mut surface, 0..2);
+                })
+            };
+            assert!(pixels(false) == pixels(true));
+        });
+    }
+
+    #[test]
     fn grouped_ascii_preserves_ink_order_across_overlays_and_overlapping_positions() {
         autoreleasepool(|_| {
             const W: usize = 256;
@@ -2258,7 +2329,7 @@ mod tests {
                         run(&mut surface, col, 1, Font::Mono, ink, b"abcd");
                     }
                     if !immediate {
-                        assert_eq!(surface.inks.each_ref().map(|b| b.len), [8, 4]);
+                        assert_eq!(surface.inks.each_ref().map(|b| b.len), [8, 4, 0, 0, 0]);
                     }
                     run(&mut surface, 12, 1, Font::Mono, 0xf0b020, b"ij");
                     surface.rect(2, 3, 12 * cw, 3, 0, 0x8040b0);
