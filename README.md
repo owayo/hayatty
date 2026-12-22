@@ -16,8 +16,14 @@
 </p>
 
 <p align="center">
-  <a href="README.en.md">English</a> |
-  <a href="README.md">日本語</a>
+  <a href="https://github.com/owayo/hayatty/actions/workflows/ci.yml"><img src="https://github.com/owayo/hayatty/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/owayo/hayatty/releases/latest"><img src="https://img.shields.io/github/v/release/owayo/hayatty" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License"></a>
+</p>
+
+<p align="center">
+  <a href="README.md">日本語</a> |
+  <a href="README.en.md">English</a>
 </p>
 
 ---
