@@ -537,7 +537,9 @@ fn terminal_text(
                 return block_element(c, ch, x, y, w, h, colors);
             }
             if matches!(ch,'\u{1f000}'..='\u{1faff}' | '\u{2300}'..='\u{27ff}')
-                && hayatty_vt::width::char_width(ch) == 2
+                && (hayatty_vt::width::char_width(ch) == 2
+                    || text.contains('\u{fe0f}')
+                    || text.contains('\u{200d}'))
                 && !text.contains('\u{fe0e}')
             {
                 return c.emoji_at_size(x, y, Some(h), ink, background, text);
@@ -890,22 +892,15 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
             };
             let Some((cells, used, extra)) = live else {
                 let mut col = 0;
-                let text = tab.history.row_text(row);
-                let mut chars = text.char_indices().peekable();
+                let mut chars = tab.history.row_cells(row);
                 for span in tab.history.row_spans(row) {
                     let end = col + usize::from(span.cells);
                     while col < end {
-                        let Some((start, ch)) = chars.next() else {
+                        let Some((unit, width)) = chars.next() else {
                             break;
                         };
-                        let cells = usize::from(hayatty_vt::width::char_width(ch));
-                        // 文字幅が 0 の結合文字は直前のセルと一緒に描く。
-                        while chars
-                            .next_if(|&(_, c)| hayatty_vt::width::char_width(c) == 0)
-                            .is_some()
-                        {}
-                        let stop = chars.peek().map_or(text.len(), |&(i, _)| i);
-                        paint_cell(col, cells, span.style, &text[start..stop]);
+                        let cells = usize::from(width);
+                        paint_cell(col, cells, span.style, unit);
                         col += cells;
                     }
                 }
@@ -2224,6 +2219,27 @@ mod tests {
             assert_eq!(draw(&a), original);
             assert_eq!(a.tab().term.cursor(), (0, 1));
         }
+    }
+
+    #[test]
+    fn grapheme_width_matches_the_candidate_anchor_and_history_paint() {
+        let mut a = crate::app::tests::app();
+        let _tx = crate::app::tests::connect_output(a.tab_mut());
+        a.tab_mut().term = hayatty_vt::Terminal::new(8, 2, Default::default());
+        a.tab_mut().term.feed("👩‍💻X".as_bytes());
+        let cw = a.font.cell_width();
+        let x = a.left() + PAD;
+        assert_eq!(a.cursor(), (x + 3 * cw, TOP));
+        a.marked = "入力".into();
+        let mut grid = Grid::default();
+        terminal(&a, &mut grid);
+        assert!(grid.glyphs.iter().any(|g| g.0 == x + 3 * cw && g.4 == "入"));
+        a.marked.clear();
+        a.tab_mut().term.feed(b"\r\nnext\r\n");
+        a.scroll(false, 1);
+        let mut grid = Grid::default();
+        terminal(&a, &mut grid);
+        assert!(grid.glyphs.iter().any(|g| g.0 == x + 2 * cw && g.4 == "X"));
     }
 
     #[test]

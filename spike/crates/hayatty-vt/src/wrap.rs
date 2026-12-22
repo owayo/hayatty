@@ -3,6 +3,7 @@
 //! 履歴は論理行のまま持ち、表示する行だけをここで折り返す。保存してあるデータは読むだけで、
 //! 書き換えない。幅の数え方は、画面へ書くときと同じ関数（`width::char_width`）を使う。
 
+use crate::clusters::Clusters;
 use crate::width::char_width;
 
 /// 論理行を折り返したときの、表示上の 1 行。
@@ -23,6 +24,7 @@ pub struct RowSeg {
 
 /// 論理行を先頭から順に折り返す反復子。空の論理行も、表示上は 1 行になる。
 pub struct Wrap<'a> {
+    clusters: Clusters<'a>,
     text: &'a str,
     ascii: bool,
     width: usize,
@@ -37,12 +39,18 @@ impl<'a> Wrap<'a> {
     pub fn new(text: &'a str, ascii: bool, width: u16) -> Self {
         Wrap {
             text,
+            clusters: Clusters::default(),
             ascii,
             width: usize::from(width.max(1)),
             byte: 0,
             cell: 0,
             started: false,
         }
+    }
+
+    pub fn with_clusters(mut self, clusters: Clusters<'a>) -> Self {
+        self.clusters = clusters;
+        self
     }
 }
 
@@ -86,16 +94,33 @@ impl Iterator for Wrap<'_> {
         let mut col = 0usize;
         let mut end = start;
         let mut pad = false;
-        for (off, c) in self.text[start..].char_indices() {
-            let w = usize::from(char_width(c));
+        let mut consume = |bytes: usize, w: usize| {
             // 幅 0 の文字（結合文字など）は、直前の文字と同じ行に置く。
             if w > 0 && col + w > self.width && col > 0 {
                 pad = col < self.width;
-                break;
+                return false;
             }
             // 幅 1 の表示に全角文字が来た場合。進まなくなるのを避け、1 文字だけ置く。
             col += w;
-            end = start + off + c.len_utf8();
+            end += bytes;
+            true
+        };
+        if self.clusters.is_empty() {
+            for ch in self.text[start..].chars() {
+                if !consume(ch.len_utf8(), usize::from(char_width(ch))) {
+                    break;
+                }
+            }
+        } else {
+            for (unit, width) in self
+                .clusters
+                .range(start as u32, len as u32)
+                .cells(&self.text[start..])
+            {
+                if !consume(unit.len(), usize::from(width)) {
+                    break;
+                }
+            }
         }
         self.byte = end;
         self.cell += col as u32;
@@ -124,6 +149,16 @@ pub fn row_count(text: &str, ascii: bool, width: u16) -> u32 {
 /// 幅 0 の文字は、直前の文字に付いているものとして扱う。全角文字の途中を指した位置は、
 /// その文字の先頭に寄せる。
 pub fn slice_by_cells(text: &str, ascii: bool, from: u32, to: u32) -> &str {
+    slice_with_clusters(text, ascii, from, to, Clusters::default())
+}
+
+pub(crate) fn slice_with_clusters<'a>(
+    text: &'a str,
+    ascii: bool,
+    from: u32,
+    to: u32,
+    clusters: Clusters<'_>,
+) -> &'a str {
     if from >= to {
         return "";
     }
@@ -135,8 +170,9 @@ pub fn slice_by_cells(text: &str, ascii: bool, from: u32, to: u32) -> &str {
     let mut cell = 0u32;
     let mut start = None;
     let mut end = text.len();
-    for (off, c) in text.char_indices() {
-        let w = u32::from(char_width(c));
+    let mut off = 0;
+    for (unit, width) in clusters.cells(text) {
+        let w = u32::from(width);
         if w > 0 {
             if start.is_none() && cell + w > from {
                 start = Some(off);
@@ -147,6 +183,7 @@ pub fn slice_by_cells(text: &str, ascii: bool, from: u32, to: u32) -> &str {
             }
         }
         cell += w;
+        off += unit.len();
     }
     match start {
         Some(s) if s < end => &text[s..end],

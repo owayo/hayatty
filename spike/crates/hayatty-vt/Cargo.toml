@@ -14,6 +14,7 @@ measure-stages = []
 [dependencies]
 base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 # 文字幅の表。曖昧幅を広くする表（cjk）は使わない。
+unicode-segmentation = "1.14.0"
 unicode-width = { version = "0.2.3", default-features = false }
 # 履歴ブロックの圧縮。ブロック形式だけを使い、速い実装（unsafe を含む）を選ぶ。
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std"] }

@@ -1,7 +1,7 @@
 //! Resolve the displayed cell, not the rounded selection boundary. Never scan
 //! output as it arrives, and never pass terminal text to a command interpreter.
 use super::{App, PAD, Point, TOP, Target};
-use hayatty_vt::{OSC_MAX_BYTES, style::attr, width::char_width};
+use hayatty_vt::{OSC_MAX_BYTES, style::attr};
 
 mod target;
 pub(crate) use target::Destination;
@@ -150,11 +150,12 @@ impl App {
                     i = end;
                 }
                 i = 0;
-                for ch in history.row_text(r).chars() {
+                for (text, width) in history.row_cells(r) {
                     if i >= cols {
                         break;
                     }
-                    let width = usize::from(char_width(ch));
+                    let width = usize::from(width);
+                    let ch = text.chars().next().unwrap();
                     if width > 0 && chars[i] != '\x01' {
                         chars[i] = ch;
                         if width == 2 && i + 1 < cols {

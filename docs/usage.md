@@ -58,6 +58,8 @@ When an editor requests italics (SGR 3), characters keep their cell widths. Ital
 
 **Reset** resets both terminal fonts and the terminal size while preserving the UI settings. To reset a single font, choose the first entry marked **Default** in its list.
 
+Emoji sequences such as 👩‍💻 occupy two cells by default. Terminal applications can send `CSI ? 2027 l` to count individual character widths and `CSI ? 2027 h` to restore grapheme mode. The system version of ConPTY on Windows may reposition text or intercept queries for mode and cursor position.
+
 ## Configuration file
 
 Hayatty imports older settings on first use and writes `~/.config/hayatty/config.toml` on both systems. An absolute `XDG_CONFIG_HOME` overrides `~/.config`. The same folder holds `window-size.json` and, when enabled, `workspaces.json`. The standalone edition stores Explorer associations in the Windows registry.

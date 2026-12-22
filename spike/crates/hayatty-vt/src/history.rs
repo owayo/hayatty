@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use crate::bulk;
 use crate::cell::Cell;
+use crate::clusters::{Cluster, Clusters};
 use crate::convert::{self, StyleRun};
 use crate::row::{RowExtra, RowMeta, row_flag, row_take_len};
 use crate::style::{Style, StyleMap, StyleTable};
@@ -133,6 +134,7 @@ pub struct Span {
 /// 展開した状態のブロック。
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BlockData {
+    pub clusters: Vec<Cluster>,
     /// 最初の論理行の通し番号。
     pub first_id: u64,
     pub text: Vec<u8>,
@@ -146,6 +148,7 @@ impl BlockData {
     fn with_capacity(first_id: u64, text: usize, lines: usize, spans: usize) -> Self {
         BlockData {
             first_id,
+            clusters: Vec::new(),
             text: Vec::with_capacity(text),
             lines: Vec::with_capacity(lines),
             spans: Vec::with_capacity(spans),
@@ -156,6 +159,7 @@ impl BlockData {
     /// 実際に確保しているバイト数。
     pub fn allocated_bytes(&self) -> usize {
         self.text.capacity()
+            + self.clusters.capacity() * std::mem::size_of::<Cluster>()
             + self.lines.capacity() * std::mem::size_of::<LineEntry>()
             + self.spans.capacity() * std::mem::size_of::<Span>()
             + self.styles.capacity() * std::mem::size_of::<Style>()
@@ -164,6 +168,7 @@ impl BlockData {
     /// 中身が使っているバイト数。ブロックを閉じる判定に使う。
     pub fn used_bytes(&self) -> usize {
         self.text.len()
+            + self.clusters.len() * std::mem::size_of::<Cluster>()
             + self.lines.len() * std::mem::size_of::<LineEntry>()
             + self.spans.len() * std::mem::size_of::<Span>()
             + self.styles.len() * std::mem::size_of::<Style>()
@@ -188,6 +193,7 @@ impl BlockData {
         };
         LineView {
             id: self.first_id + index as u64,
+            clusters: Clusters::new(&self.clusters).range(text_start as u32, entry.text_end),
             text,
             spans: &self.spans[span_start..entry.span_end as usize],
             styles: &self.styles,
@@ -200,6 +206,7 @@ impl BlockData {
 /// 論理行 1 つを読むための参照。
 #[derive(Clone, Copy, Debug)]
 pub struct LineView<'a> {
+    pub clusters: Clusters<'a>,
     /// 通し番号。
     pub id: u64,
     pub text: &'a str,
@@ -243,7 +250,7 @@ impl LineView<'_> {
 // ブロックの直列化
 // ---------------------------------------------------------------------------
 
-const FORMAT_VERSION: u8 = 1;
+const FORMAT_VERSION: u8 = 2;
 
 /// 直列化したブロックを読めなかった。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -345,6 +352,14 @@ pub fn encode_block(block: &BlockData, out: &mut Vec<u8>) {
     }
     for st in &block.styles {
         st.encode(out);
+    }
+    put_varint(out, block.clusters.len() as u64);
+    let mut previous = 0;
+    for unit in &block.clusters {
+        put_varint(out, u64::from(unit.byte - previous));
+        previous = unit.byte;
+        out.push(unit.len);
+        out.push(unit.width);
     }
     out.extend_from_slice(&block.text);
 }
@@ -454,16 +469,50 @@ fn decode_into(decoder: &mut BlockDecoder, first_id: u64, data: &[u8]) -> Result
         styles.push(Style::decode(raw));
     }
 
+    let count = r.count()?;
+    prepare_buffer(&mut block.clusters, count);
+    let mut byte = 0u32;
+    for _ in 0..count {
+        let delta = u32::try_from(r.varint()?).map_err(|_| CodecError::Inconsistent)?;
+        byte = byte.checked_add(delta).ok_or(CodecError::Inconsistent)?;
+        let pair = r.bytes(2)?;
+        block.clusters.push(Cluster {
+            byte,
+            len: pair[0],
+            width: pair[1],
+        });
+    }
     let text = r.bytes(text_len)?;
-    if r.pos != data.len() || std::str::from_utf8(text).is_err() {
+    let utf8 = std::str::from_utf8(text).map_err(|_| CodecError::Inconsistent)?;
+    if r.pos != data.len() {
         return Err(CodecError::Inconsistent);
     }
+    let mut units = block.clusters.iter().peekable();
+    let mut end = 0;
     // 行の境目が文字の途中に来ていないことも確かめる。
     for l in lines {
         let at = l.text_end as usize;
         if at < text.len() && (text[at] & 0xC0) == 0x80 {
             return Err(CodecError::Inconsistent);
         }
+        while let Some(unit) = units.next_if(|c| c.byte < l.text_end) {
+            let start = unit.byte as usize;
+            let stop = start + usize::from(unit.len);
+            if start < end
+                || stop > at
+                || unit.len == 0
+                || usize::from(unit.len) > RowExtra::MAX_CLUSTER_BYTES
+                || !(1..=2).contains(&unit.width)
+                || utf8.get(start..stop).is_none()
+                || l.flags & line_flag::ASCII != 0
+            {
+                return Err(CodecError::Inconsistent);
+            }
+            end = stop;
+        }
+    }
+    if units.next().is_some() {
+        return Err(CodecError::Inconsistent);
     }
     prepare_buffer(&mut block.text, text_len);
     block.text.extend_from_slice(text);
@@ -604,6 +653,7 @@ pub struct ViewSpan {
 #[derive(Default, Debug)]
 pub struct ViewRows {
     pub text: String,
+    clusters: Vec<Cluster>,
     pub spans: Vec<ViewSpan>,
     pub rows: Vec<ViewRow>,
 }
@@ -615,6 +665,7 @@ impl ViewRows {
 
     pub fn clear(&mut self) {
         self.text.clear();
+        self.clusters.clear();
         self.spans.clear();
         self.rows.clear();
     }
@@ -624,6 +675,13 @@ impl ViewRows {
         &self.text[r.text_start as usize..r.text_end as usize]
     }
 
+    pub fn row_cells(&self, index: usize) -> impl Iterator<Item = (&str, u8)> {
+        let r = &self.rows[index];
+        Clusters::new(&self.clusters)
+            .range(r.text_start, r.text_end)
+            .cells(self.row_text(index))
+    }
+
     pub fn row_spans(&self, index: usize) -> &[ViewSpan] {
         let r = &self.rows[index];
         &self.spans[r.span_start as usize..r.span_end as usize]
@@ -631,6 +689,9 @@ impl ViewRows {
 
     fn push(&mut self, view: &LineView<'_>, row: u32, seg: RowSeg, cursor: &mut SpanCursor<'_>) {
         let text_start = self.text.len() as u32;
+        view.clusters
+            .range(seg.byte_start, seg.byte_end)
+            .append_to(&mut self.clusters, self.text.len());
         self.text
             .push_str(&view.text[seg.byte_start as usize..seg.byte_end as usize]);
         let span_start = self.spans.len() as u32;
@@ -838,6 +899,7 @@ pub struct HistoryMemory {
 #[derive(Debug, Default)]
 pub struct OpenLine {
     pub text: String,
+    pub clusters: Vec<Cluster>,
     /// スタイルと、それが続くセル数。
     pub spans: Vec<(Style, u16)>,
     pub out_width: u16,
@@ -1254,6 +1316,9 @@ impl History {
                 // 結合文字つきのセル。長さが決まっていないので、ここだけ伸ばし直す。
                 let s = extra.map_or("", |e| e.cluster(c.codepoint()));
                 let s = if s.is_empty() { " " } else { s };
+                if !s.is_ascii() {
+                    self.active.clusters.push(Cluster::new(at, s, c));
+                }
                 ascii &= s.is_ascii();
                 self.active.text.truncate(at);
                 self.active.text.extend_from_slice(s.as_bytes());
@@ -1585,6 +1650,7 @@ impl History {
         }
         if let Ok(mut block) = Arc::try_unwrap(data) {
             block.text.clear();
+            block.clusters.clear();
             block.lines.clear();
             block.spans.clear();
             block.styles.clear();
@@ -1928,7 +1994,15 @@ impl History {
 
     /// その論理行が、ある幅で何行になるか。
     pub fn row_count(&mut self, id: u64, width: u16) -> Option<u32> {
-        self.with_line(id, |l| wrap::row_count(l.text, l.is_ascii(), width))
+        self.with_line(id, |l| {
+            if l.clusters.is_empty() {
+                wrap::row_count(l.text, l.is_ascii(), width)
+            } else {
+                Wrap::new(l.text, false, width)
+                    .with_clusters(l.clusters)
+                    .count() as u32
+            }
+        })
     }
 
     /// 履歴の末尾の次の位置。
@@ -2042,6 +2116,8 @@ impl History {
             }
             out.rows.pop();
             out.text.truncate(last.text_start as usize);
+            out.clusters
+                .truncate(out.clusters.partition_point(|c| c.byte < last.text_start));
             out.spans.truncate(last.span_start as usize);
         }
         top
@@ -2074,6 +2150,15 @@ impl History {
                 )
             })
             .collect();
+        let mut clusters = Vec::new();
+        let first = self
+            .active
+            .clusters
+            .partition_point(|c| (c.byte as usize) < text_start);
+        for mut c in self.active.clusters.drain(first..) {
+            c.byte -= text_start as u32;
+            clusters.push(c);
+        }
         self.active.text.truncate(text_start);
         self.active.spans.truncate(span_start);
         self.open = false;
@@ -2083,6 +2168,7 @@ impl History {
         self.pending_cont = entry.flags & line_flag::CONT != 0;
         Some(OpenLine {
             text,
+            clusters,
             spans,
             out_width: entry.out_width,
         })
@@ -2103,7 +2189,9 @@ fn emit_rows(
     while index < block.lines.len() {
         let view = block.line(index);
         let mut cursor = SpanCursor::new(&view);
-        for (row, seg) in (0u32..).zip(Wrap::new(view.text, view.is_ascii(), width)) {
+        for (row, seg) in
+            (0u32..).zip(Wrap::new(view.text, view.is_ascii(), width).with_clusters(view.clusters))
+        {
             if row >= pos.row {
                 out.push(&view, row, seg, &mut cursor);
                 if out.rows.len() >= limit {
