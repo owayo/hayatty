@@ -579,6 +579,10 @@ pub fn offscreen(app: &mut App) {
         let rows = app.tab().term.rows();
         let extra = [
             "bold",
+            #[cfg(windows)]
+            "mixed-color",
+            #[cfg(windows)]
+            "mixed-bold",
             "background",
             "theme",
             "box",
@@ -633,6 +637,8 @@ pub fn offscreen(app: &mut App) {
                 "emoji" => format!("✅ {}", "a".repeat(width - 3)),
                 "color" => "\x1b[31mabcd\x1b[32mefgh\x1b[0m".repeat(width / 8),
                 "japanese" => "日本語".repeat(width / 6),
+                "mixed-color" => "\x1b[31m12:34:56 \x1b[32m[情報] \x1b[33mid=0042 \x1b[34m処理完了 0512 件を記録中\x1b[0m".repeat(width/48),
+                "mixed-bold" => "\x1b[31m12:34:56 \x1b[1;32m[情報] \x1b[0;31mid=0042 \x1b[1;32m処理完了 0512 件を記録中\x1b[0m".repeat(width/48),
                 "mixed" | "grouped" => {
                     // Keep the same characters and cell count, varying only run boundaries.
                     let line =

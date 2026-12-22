@@ -139,6 +139,9 @@ impl Surface<'_> {
                     cyrillic = true;
                     self.cyrillic()[(ch - 0x400) as usize]
                 }
+                _ if cell.kind() == hayatty_vt::WidthKind::WideLeft => {
+                    return self.colored_mixed_row(x, y, cells, styles, colors);
+                }
                 _ => return None,
             };
             previous = Some((heavy, ink));
