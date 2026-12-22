@@ -1099,6 +1099,7 @@ impl Terminal {
             1000 | 1002 | 1003 => flag(mouse_tracking_mode(mode) == Some(self.mouse.tracking)),
             1004 => flag(self.modes.focus_events),
             1006 => flag(self.mouse.sgr),
+            1007 => flag(self.modes.alternate_scroll),
             2004 => flag(self.modes.bracketed_paste),
             2026 => flag(self.modes.sync_output),
             2027 => flag(self.modes.graphemes),
@@ -1732,13 +1733,22 @@ impl Terminal {
                     self.mouse.sgr = on;
                 }
             }
+            1007 => {
+                // キーへ変換中の端数だけを捨てる。マウス報告中のドラッグは継続する。
+                if self.modes.alternate_scroll != on
+                    && self.mouse.tracking == MouseTracking::Off
+                    && self.alternate_screen()
+                {
+                    self.mouse.cancel_gesture();
+                }
+                self.modes.alternate_scroll = on;
+            }
             2004 => self.modes.bracketed_paste = on,
             2026 => self.modes.sync_output = on,
             2027 => self.modes.graphemes = on,
             2031 => self.modes.color_scheme_updates = on,
-            // カーソルの点滅、その他の座標形式、代替スクロール（1007。代替画面で、ホイールを矢印キーとして
-            // 送る）、Windows のキー入力の形式。描画と入力の側の話である。
-            12 | 1005 | 1007 | 1015 | 1016 | 9001 => {
+            // カーソルの点滅、その他の座標形式、Windows のキー入力の形式。
+            12 | 1005 | 1015 | 1016 | 9001 => {
                 return Outcome::Ignored;
             }
             // 原点モード、画面の反転、書記素クラスタのモードなど。

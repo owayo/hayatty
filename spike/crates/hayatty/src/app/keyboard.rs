@@ -57,6 +57,12 @@ fn keypad(key: u8) -> (u8, u16) {
 }
 
 impl App {
+    pub(super) fn cursor_key(&self, end: u8) -> [u8; 3] {
+        let term = &self.tab().term;
+        let ss3 = term.modes().app_cursor_keys && !term.disambiguate_keys();
+        [27, if ss3 { b'O' } else { b'[' }, end]
+    }
+
     // 数値を含む最長のキーも PTY キューに直接収まる。途中で別の打鍵を挟まない。
     fn write_key_sequence(&mut self, args: std::fmt::Arguments<'_>) -> bool {
         let mut bytes = [0; 15];
@@ -102,16 +108,16 @@ impl App {
         };
         match key {
             Cursor(_) | Function(1..=4) => {
-                let (end, ss3) = match key {
-                    Cursor(code) => (code as u8, modes.app_cursor_keys && !kitty),
+                let sequence = match key {
+                    Cursor(code) => self.cursor_key(code as u8),
                     Function(3) if kitty => return tilde(self, 13),
-                    Function(n) => (b'P' + (n - 1), !kitty),
+                    Function(n) => [27, if kitty { b'[' } else { b'O' }, b'P' + (n - 1)],
                     _ => unreachable!(),
                 };
                 if modified {
-                    self.write([27, b'[', b'1', b';', b'0' + modifier, end])
+                    self.write([27, b'[', b'1', b';', b'0' + modifier, sequence[2]])
                 } else {
-                    self.write([27, if ss3 { b'O' } else { b'[' }, end])
+                    self.write(sequence)
                 }
             }
             Function(n @ 5..=12) => {

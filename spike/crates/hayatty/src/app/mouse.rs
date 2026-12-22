@@ -26,6 +26,8 @@ impl MouseModifiers {
 
 type Cell = (u16, u16);
 
+const MAX_WHEEL_STEPS: usize = 32;
+
 #[derive(Default)]
 pub(super) struct MouseState {
     pressed: Option<MouseButton>,
@@ -103,20 +105,21 @@ impl App {
     }
 
     fn mouse_cell(&self, x: i32, y: i32) -> Option<Cell> {
+        let mode = self.tab().term.mouse_mode();
+        if mode.tracking == MouseTracking::Off {
+            return None;
+        }
+        self.terminal_mouse_cell(x, y)
+            .filter(|&(col, row)| mode.sgr || (col <= 223 && row <= 223))
+    }
+
+    fn terminal_mouse_cell(&self, x: i32, y: i32) -> Option<Cell> {
         let tab = self.tab();
-        let mode = tab.term.mouse_mode();
-        if mode.tracking == MouseTracking::Off
-            || self.searching()
-            || !self.mouse_enabled
+        if !self.mouse_enabled
             || tab.mouse_paused
             || tab.shell.is_none()
-            || tab.filter.is_some()
             || !tab.history.rows.is_empty()
-            || self.settings
-            || self.menu.is_some()
-            || self.mcp_panel.is_some()
-            || self.grid_picker.is_some()
-            || self.rename.is_some()
+            || !self.terminal_input_active()
             || !self.marked.is_empty()
             || self.presentation.hidden
             || self.selecting
@@ -130,8 +133,7 @@ impl App {
         // Selection rounds to a boundary. Mouse reports use the cell under the pointer.
         let col = ((x - left) / self.font.cell_width()) as usize + 1;
         let row = ((y - TOP) / self.font.line_height()) as usize + 1;
-        if col > tab.term.cols() || row > tab.term.rows() || (!mode.sgr && (col > 223 || row > 223))
-        {
+        if col > tab.term.cols() || row > tab.term.rows() {
             return None;
         }
         Some((col as u16, row as u16))
@@ -237,18 +239,36 @@ impl App {
         } else {
             dy
         };
-        if self.focused
-            && !mods.local
-            && let Some(cell) = self.mouse_cell(x, y)
-        {
+        let term = &self.tab().term;
+        let arrows = term.modes().alternate_scroll
+            && term.alternate_screen()
+            && term.mouse_mode().tracking == MouseTracking::Off;
+        let target = if !self.focused || mods.local {
+            None
+        } else if arrows {
+            self.terminal_mouse_cell(x, y)
+        } else {
+            self.mouse_cell(x, y)
+        };
+        if let Some(cell) = target {
             self.wheel_remainder = 0.0;
             if self.mouse.wheel.signum() != units.signum() {
                 self.mouse.wheel = 0.0;
             }
             let total = self.mouse.wheel + units;
             self.mouse.wheel = total.fract();
-            let count = total.abs().min(32.0) as usize;
+            let count = total.abs().min(MAX_WHEEL_STEPS as f64) as usize;
             if count > 0 {
+                if arrows {
+                    // One queue entry per event. Up to five steps fit inline in PtyBytes.
+                    let key = self.cursor_key(if total > 0.0 { b'A' } else { b'B' });
+                    let mut packet = [0; 3 * MAX_WHEEL_STEPS];
+                    let data = &mut packet[..count * key.len()];
+                    for step in data.chunks_exact_mut(key.len()) {
+                        step.copy_from_slice(&key);
+                    }
+                    return self.write(data);
+                }
                 let button = if total > 0.0 { 64 } else { 65 };
                 report(self.tab(), cell, button + mods.bits(), false, count);
             }
@@ -560,6 +580,10 @@ mod tests {
         assert!(a.mouse_down(next, TOP, Right, mods));
         check_bytes(&keys, b"\x1b[<2;224;1M");
         assert!(keys.try_recv().is_err());
+        // Arrow keys carry no coordinates. The legacy mouse limit does not apply.
+        a.tab_mut().term.feed(b"\x1b[?1002;1006l\x1b[?1049;1007h");
+        a.pointer_wheel(next, TOP, 1.0, false, mods);
+        check_bytes(&keys, b"\x1b[A");
         assert_eq!(
             encode(&mut [0; 20], (u16::MAX, u16::MAX), 89, false, true),
             b"\x1b[<89;65535;65535M"
@@ -584,6 +608,115 @@ mod tests {
         a.select_tab(0);
         a.select_tab(1);
         assert!(!a.pointer_wheel(x, TOP, 0.5, false, mods));
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn alternate_scroll_uses_cursor_keys_only_without_mouse_tracking() {
+        let (mut a, keys, _) = mouse_app(b"\x1b[?1007h");
+        let x = a.left() + PAD;
+        let mods = MouseModifiers::default();
+        a.pointer_wheel(x, TOP, 1.0, false, mods);
+        assert!(keys.try_recv().is_err());
+        a.tab_mut().term.feed(b"\x1b[?1049h");
+        assert!(!a.mouse_down(x, TOP, Left, mods));
+        a.pointer_wheel(x, TOP, 1.0, false, mods);
+        check_bytes(&keys, b"\x1b[A");
+        a.tab_mut().term.feed(b"\x1b[?1h");
+        a.pointer_wheel(x, TOP, -2.0, false, mods);
+        check_bytes(&keys, b"\x1bOB\x1bOB");
+        a.tab_mut().term.feed(b"\x1b[>1u");
+        a.pointer_wheel(x, TOP, 1.0, false, mods);
+        check_bytes(&keys, b"\x1b[A");
+        a.tab_mut().term.feed(b"\x1b[?1000;1006h");
+        a.pointer_wheel(x, TOP, -1.0, false, mods);
+        check_bytes(&keys, b"\x1b[<65;1;1M");
+        a.tab_mut().mouse_paused = true;
+        a.pointer_wheel(x, TOP, 1.0, false, mods);
+        a.tab_mut().mouse_paused = false;
+        a.tab_mut().term.feed(b"\x1b[?1000;1007l");
+        a.pointer_wheel(x, TOP, 1.0, false, mods);
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn alternate_scroll_obeys_pointer_boundaries_and_local_input() {
+        let (mut a, keys, _) = mouse_app(b"\x1b[?1049;1007h");
+        let x = a.left() + PAD;
+        let mods = MouseModifiers::default();
+        let local = MouseModifiers {
+            local: true,
+            ..mods
+        };
+        for (u, v) in [
+            (0, TOP),
+            (x - 1, TOP),
+            (x, TOP - 1),
+            (a.width - PAD, TOP),
+            (x, a.height - BOTTOM),
+        ] {
+            a.pointer_wheel(u, v, 1.0, false, mods);
+        }
+        a.pointer_wheel(x, TOP, 1.0, false, local);
+        a.focused = false;
+        a.pointer_wheel(x, TOP, 1.0, false, mods);
+        a.focused = true;
+        a.mouse_enabled = false;
+        a.pointer_wheel(x, TOP, 1.0, false, mods);
+        a.mouse_enabled = true;
+        a.tab_mut().mouse_paused = true;
+        a.pointer_wheel(x, TOP, 1.0, false, mods);
+        a.tab_mut().mouse_paused = false;
+        a.marked = "入力".to_string();
+        a.pointer_wheel(x, TOP, 1.0, false, mods);
+        a.marked.clear();
+        a.open_settings();
+        a.pointer_wheel(x, TOP, 1.0, false, mods);
+        a.open_settings();
+        a.tab_mut().term.feed(b"\x1b[?1049l");
+        a.toggle_history_search();
+        a.tab_mut().term.feed(b"\x1b[?1049h");
+        assert!(a.searching());
+        a.pointer_wheel(x, TOP, 1.0, false, mods);
+        a.close_search();
+        a.tab_mut().term.feed(b"\x1b[?1049l");
+        a.tab_mut().term.feed(&b"line\r\n".repeat(40));
+        a.pointer_wheel(x, TOP, 1.0, false, mods);
+        assert!(!a.tab().history.rows.is_empty());
+        a.tab_mut().term.feed(b"\x1b[?1049h");
+        a.pointer_wheel(x, TOP, 1.0, false, mods);
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn alternate_scroll_batches_bounded_steps_and_discards_stale_fractions() {
+        let (mut a, keys, events) = mouse_app(b"\x1b[?1049;1007h");
+        let x = a.left() + PAD;
+        let half = f64::from(a.font.line_height()) / 2.0;
+        let mods = MouseModifiers::default();
+        for dy in [0.0, f64::NAN, f64::INFINITY, half, -half] {
+            a.pointer_wheel(x, TOP, dy, true, mods);
+        }
+        assert!(keys.try_recv().is_err());
+        a.pointer_wheel(x, TOP, -half, true, mods);
+        check_bytes(&keys, b"\x1b[B");
+        a.pointer_wheel(x, TOP, -half, true, mods);
+        for data in [
+            b"\x1b[?1007l\x1b[?1007h".as_slice(),
+            b"\x1b[?1049l\x1b[?1049h",
+            b"\x1b[?1002h\x1b[?1002l",
+        ] {
+            events.send(Output::from_bytes(data)).unwrap();
+            a.sync_output();
+            a.pointer_wheel(x, TOP, -half, true, mods);
+        }
+        assert!(keys.try_recv().is_err());
+        a.pointer_wheel(x, TOP, -half, true, mods);
+        check_bytes(&keys, b"\x1b[B");
+        a.pointer_wheel(x, TOP, f64::MAX, false, mods);
+        a.write(b"x");
+        check_bytes(&keys, &b"\x1b[A".repeat(32));
+        check_bytes(&keys, b"x");
         assert!(keys.try_recv().is_err());
     }
 

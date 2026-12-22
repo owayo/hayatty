@@ -163,6 +163,10 @@ When you enable mouse support in Vim or tmux, **Mouse on** appears in the bottom
 
 Click **Mouse on** to pause reporting for the current tab and **Mouse off** to resume. To disable it across tabs, turn off **Send mouse events to terminal apps** in **Settings → Input**.
 
+If an app enables mode 1007 on the alternate screen, scrolling sends up and down arrow keys while mouse tracking is off. The mode is off by default. Hayatty suppresses these keys when reporting is paused, while you hold `Shift`, or during IME composition.
+
+In our Windows tests, the system ConPTY filtered out mode 1007 commands and queries. The bundled ConPTY passed both through. Enable it under **Settings → Windows** and open a new tab.
+
 By default, moving the pointer without pressing a button sends nothing. If an app responds when you hover over an item, enable **Send pointer motion without clicks** in **Input**. This also requires **Send mouse events to terminal apps** to be on.
 
 When an app requests pointer movement, the indicator changes to **All motion**. Each time the pointer enters a different terminal cell, Hayatty sends its row and column to the app. Over SSH, the remote host receives this information too. Click the indicator to pause all mouse reporting for the tab.

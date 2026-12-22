@@ -214,6 +214,31 @@ fn mouse_tracking_is_exclusive_and_encoding_is_independent() {
 }
 
 #[test]
+fn alternate_scroll_is_independent_of_tracking_and_resets_on_ris() {
+    let mut t = term();
+    assert_eq!(ask(&mut t, "\x1b[?1007$p"), "\x1b[?1007;2$y");
+    t.feed(b"\x1b[?1049;1007h");
+    assert_eq!(ask(&mut t, "\x1b[?1007$p"), "\x1b[?1007;1$y");
+    let enabled = t.mouse_mode();
+    t.feed(b"\x1b[?1007h");
+    assert_eq!(t.mouse_mode(), enabled);
+    t.feed(b"\x1b[?1007l\x1b[?1007h");
+    assert_ne!(t.mouse_mode(), enabled);
+    t.feed(b"\x1b[?1000;1006h");
+    let tracking = t.mouse_mode();
+    t.feed(b"\x1b[?1007l\x1b[?1007h");
+    assert_eq!(t.mouse_mode(), tracking);
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(ask(&mut t, "\x1b[?1007$p"), "\x1b[?1007;1$y");
+    t.feed(b"\x1b[?1007l");
+    assert_eq!(ask(&mut t, "\x1b[?1007$p"), "\x1b[?1007;2$y");
+    assert_eq!(t.mouse_mode().tracking, hayatty_vt::MouseTracking::Buttons);
+    assert!(t.mouse_mode().sgr);
+    t.feed(b"\x1b[?1007h\x1bc");
+    assert_eq!(ask(&mut t, "\x1b[?1007$p"), "\x1b[?1007;2$y");
+}
+
+#[test]
 fn modes_are_tracked_and_reset() {
     let mut t = term();
     assert_eq!(*t.modes(), Modes::default());
@@ -645,21 +670,15 @@ fn sequences_that_are_not_executed_are_counted() {
 
 #[test]
 fn sequences_seen_in_agent_cli_sessions_are_recognised() {
-    // エージェント CLI の記録に出てきたもの。画面の文字には関係しないので、何もしない。
-    // 知らないものとは分けて数える。
+    // OSC 7501 は無視し、代替スクロールの設定だけを反映する。
     let mut t = term();
     t.feed(b"\x1b]7501;state=working:app=codex\x07\x1b]7501;state=idle:app=codex\x1b\\");
     t.feed(b"\x1b[?1007l\x1b[?1007h");
     let u = t.unhandled();
     assert_eq!(u.count(SeqKey::osc(7501), Outcome::Ignored), 2);
     assert_eq!(u.count(SeqKey::osc(7501), Outcome::Unsupported), 0);
-    assert_eq!(
-        u.count(SeqKey::mode(b'?', 1007, false), Outcome::Ignored),
-        1
-    );
-    assert_eq!(u.count(SeqKey::mode(b'?', 1007, true), Outcome::Ignored), 1);
-    // 状態は持たないので、問い合わせには 0（知らない）と答える。
-    assert_eq!(ask(&mut t, "\x1b[?1007$p"), "\x1b[?1007;0$y");
+    assert_eq!(u.sequences(), 2);
+    assert_eq!(ask(&mut t, "\x1b[?1007$p"), "\x1b[?1007;1$y");
     assert_eq!(t.row_text(0), "");
 }
 
