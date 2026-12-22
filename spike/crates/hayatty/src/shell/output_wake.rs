@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const DELAY: Duration = Duration::from_micros(400);
-const BATCH: usize = 8;
+const BATCH: u8 = 8;
 
 const IDLE: u8 = 0;
 const ARMED: u8 = 1;
@@ -100,7 +100,8 @@ pub(super) struct Reader {
     sink: Sink,
     timer: Option<Arc<Timer>>,
     last: Option<Instant>,
-    remaining: usize,
+    remaining: u8,
+    prefix: Prefix,
 }
 
 impl Reader {
@@ -110,37 +111,77 @@ impl Reader {
             timer,
             last: None,
             remaining: 0,
+            prefix: Prefix::Text,
         }
     }
 }
 
-// Treat likely terminal queries as urgent, including a final byte separated
-// from the introducer. False positives only produce an earlier wake.
-fn urgent(bytes: &[u8]) -> bool {
-    if !(17..=1024).contains(&bytes.len()) {
-        return true;
-    }
-    // Status and position reports, device attributes, window reports, mode
-    // queries and control strings. Avoid decoding VT on the reader thread.
-    bytes.iter().enumerate().any(|(i, &b)| match b {
-        7 | b'\\' | b'Z' => b == 7 || i == 0 || bytes[i - 1] == 27,
-        b'n' | b'c' | b't' | b'p' | b'u' | b'q' | b'm' => {
-            i == 0
-                || matches!(bytes[i - 1], b'[' | b'?' | b'>' | b'$')
-                || (b != b'm' && bytes[i - 1].is_ascii_digit())
-                || (b == b'm' && bytes[..i].ends_with(b"?4"))
+// 応答が要り得る制御列の途中かだけを覚える。パラメーターの解釈は端末側に任せる。
+#[derive(Clone, Copy)]
+enum Prefix {
+    Text,
+    Escape,
+    Csi,
+    Private,
+    Unknown,
+}
+
+impl Prefix {
+    fn urgent(&mut self, bytes: &[u8]) -> bool {
+        use Prefix::*;
+        if bytes.len() > 1024 {
+            // 大きな読み取りは走査しない。続きは ESC 直後と CSI の途中の両方を考慮する。
+            *self = Unknown;
+            return true;
         }
-        _ => false,
-    })
+        // 即時通知する場合も、末尾に別の問い合わせの先頭があり得る。
+        let mut wake = bytes.len() <= 16;
+        let mut rest = bytes.iter().copied();
+        loop {
+            let next = if matches!(self, Text) {
+                rest.find(|b| matches!(b, 7 | 0x1b))
+            } else {
+                rest.next()
+            };
+            let Some(b) = next else { break };
+            *self = match (*self, b) {
+                (_, 0x1b) => Escape,
+                (_, 7) => {
+                    wake = true;
+                    *self
+                }
+                (_, 0x18 | 0x1a) => Text,
+                (_, 0..=0x1f | 0x7f) => *self,
+                (Text, _) => Text,
+                (Escape | Unknown, b'[') => Csi,
+                (Escape | Unknown, b'Z' | b'\\') => {
+                    wake = true;
+                    Text
+                }
+                (Escape, _) => Text,
+                (_, b'?') => Private,
+                (_, 0x20..=0x3f) => *self,
+                (prefix, _) => {
+                    // 通常の m は色や書式の指定。?4m などの問い合わせだけを急ぐ。
+                    wake |= matches!(b, b'n' | b'c' | b't' | b'p' | b'u' | b'q')
+                        || (b == b'm' && matches!(prefix, Private | Unknown));
+                    Text
+                }
+            };
+        }
+        wake || !matches!(self, Text)
+    }
 }
 
 impl OutputSink for Reader {
     fn data(&mut self, _: i64, bytes: &[u8]) {
+        // 満杯のキューでは通知用のクロージャが呼ばれない。その場合も続きの判定を保つ。
+        let urgent = self.timer.is_none() || self.prefix.urgent(bytes);
         let sink = &self.sink;
         sink.bytes_with(bytes, || {
             if let Some(timer) = &self.timer
                 && self.remaining != 0
-                && !urgent(bytes)
+                && !urgent
                 && self.last.is_some_and(|t| t.elapsed() < DELAY)
                 && timer.defer()
             {
@@ -195,22 +236,100 @@ mod tests {
     }
 
     #[test]
+    fn batch_resets_and_hexadecimal_text() {
+        let mut prefix = Prefix::Text;
+        for bytes in [
+            b"\x1b[32mnormal progress\x1b[m".as_slice(),
+            b"\x1b[32mnormal progress\x1b[0m",
+            b"3cd0f9c2bfc03878ad3c55cacf20941a23eaaff5",
+            b"c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+            b"abcdef1234567890 4m 0n 1t 2q 3c 4p 5u",
+        ] {
+            assert!(!prefix.urgent(bytes), "{bytes:?}");
+        }
+    }
+
+    #[test]
     fn prioritize_short_echoes_queries_and_large_reads() {
-        assert!(urgent("入力".as_bytes()));
-        assert!(urgent(&[b'x'; 1025]));
-        assert!(!urgent(b"\x1b[32mnormal progress\x1b[0m"));
+        assert!(Prefix::Text.urgent("入力".as_bytes()));
+        assert!(Prefix::Text.urgent(&[b'x'; 1025]));
         for query in [
             b"\x1b[5n".as_slice(),
+            b"\x1b[6n",
             b"\x1b[?6n",
             b"\x1b[18t",
             b"\x1b[c",
+            b"\x1b[>0c",
             b"\x1b[?4m",
+            b"\x1b[?2026$p",
+            b"\x1b[?u",
+            b"\x1b[>q",
+            b"\x1bZ",
+            b"\x1b]10;?\x07",
+            b"\x1bP$qm\x1b\\",
         ] {
-            assert!(urgent(&[b"some long output first ", query].concat()));
-            assert!(urgent(
-                &[&query[query.len() - 1..], b"some long output after"].concat()
-            ));
+            for cut in 0..query.len() {
+                for len in [0, 48, 1025] {
+                    let mut prefix = Prefix::Text;
+                    let mut first = vec![b'x'; len];
+                    first.extend_from_slice(&query[..cut]);
+                    prefix.urgent(&first);
+                    let rest = [&query[cut..], b"some long output after"].concat();
+                    assert!(prefix.urgent(&rest), "{query:?} at {cut} after {len}");
+                }
+            }
+            let mut prefix = Prefix::Text;
+            for b in &query[..query.len() - 1] {
+                assert!(prefix.urgent(std::slice::from_ref(b)));
+            }
+            assert!(
+                prefix.urgent(&[&query[query.len() - 1..], b"some long output after"].concat())
+            );
         }
+    }
+
+    #[test]
+    fn track_partial_queries_even_when_the_read_needs_an_immediate_wake() {
+        let mut prefix = Prefix::Text;
+        assert!(prefix.urgent(b"some long output first \x1b["));
+        assert!(prefix.urgent(b"3c and a long line of text"));
+        assert!(!prefix.urgent(b"3c and a long line of text"));
+        assert!(prefix.urgent(b"\x1b[c first query, second \x1b[?"));
+        assert!(prefix.urgent(b"4"));
+        assert!(prefix.urgent(b"m and a long line of text"));
+        assert!(!prefix.urgent(b"m and a long line of text"));
+    }
+
+    #[test]
+    fn batch_eight_reads_but_wake_for_queries_and_input() {
+        let (tx, rx) = mpsc::channel();
+        let (output, data) = mpsc::sync_channel(1);
+        let wake: Wake = Arc::new(move || tx.send(()).unwrap());
+        let timer = Timer::new(wake.clone()).unwrap();
+        let mut reader = Box::new(Reader::new(Sink { output, wake }, Some(timer.clone())));
+        // タイマーを消費するスレッドは起動せず、経過時間の判定を 0 に固定する。
+        let mut read = |bytes: &[u8]| {
+            reader.last = Some(Instant::now() + Duration::from_secs(60));
+            reader.data(0, bytes);
+            assert!(data.try_recv().is_ok());
+            rx.try_recv().is_ok()
+        };
+        let line = b"\x1b[31mabc3c0123456789\x1b[m";
+        for n in 0..=8 {
+            assert_eq!(read(line), n == 0 || n == 8);
+        }
+        assert!(read(b"some long output first \x1b[?"));
+        assert!(read(b"4m some long output after"));
+        assert!(read(b"x"));
+        assert!(!read(line));
+        timer.begin_input();
+        rx.try_recv().unwrap();
+        assert!(read(line));
+        timer.end_input();
+        assert!(read(line));
+        assert!(!read(line));
+        reader.end(0);
+        rx.try_recv().unwrap();
     }
 
     #[test]
