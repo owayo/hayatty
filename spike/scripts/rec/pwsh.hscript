@@ -17,7 +17,7 @@ key Esc
 sleep 300
 
 # 日本語のファイルを表示する
-type "Get-Content docs/design/01-concept.md -TotalCount 30" 20
+type "Get-Content docs/adr/01-concept.md -TotalCount 30" 20
 key Enter
 wait-quiet 600 15000
 

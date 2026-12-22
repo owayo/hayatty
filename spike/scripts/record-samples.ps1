@@ -47,9 +47,9 @@ $samples = @(
        # 利用者の履歴を読み書きしないように、履歴の場所を作業用のファイルに変え、保存もしない。
        Raw = "pwsh -NoLogo -NoProfile -NoExit -Command `"Set-PSReadLineOption -HistorySavePath '$history' -HistorySaveStyle SaveNothing; [Microsoft.PowerShell.PSConsoleReadLine]::ClearHistory()`"" },
     @{ Name = 'cmd-type-65001'; Cwd = $repo; Extra = @();
-       Raw = 'cmd /c "chcp 65001 >nul & type docs\design\07-japanese.md"' },
+       Raw = 'cmd /c "chcp 65001 >nul & type docs\adr\07-japanese.md"' },
     @{ Name = 'cmd-type-932'; Cwd = $repo; Extra = @();
-       Raw = 'cmd /c "type docs\design\07-japanese.md"' },
+       Raw = 'cmd /c "type docs\adr\07-japanese.md"' },
     @{ Name = 'vim'; Cwd = $repo; Extra = @('--script', (Join-Path $scripts 'vim.hscript'), '--idle-timeout', '5000');
        # 読み取り専用。スワップファイルも、設定も、履歴のファイルも使わない。
        Args = @($vim, '-R', '-n', '-i', 'NONE', '-u', 'NONE', '--cmd', 'set encoding=utf-8', 'spike\RESULTS.md') }

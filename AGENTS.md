@@ -15,4 +15,4 @@ If a proposed feature conflicts with these goals, explain the expected impact an
 - Keep terminal recordings and screen dumps outside the repository. They can contain private output. Use synthetic data for tests.
 - Keep Hayatty's memory footprint low. Avoid increasing idle memory when adding features. Load optional resources on demand, render only visible items, bound caches and release temporary data when the feature closes. Reuse system fonts and shared resources across tabs. Review allocation and lifetime changes even when measurements are out of scope.
 - Keep performance measurements separate from setup, tests and CI. Run `make measure-ui` on an idle desktop before and after UI changes. Compare the same scene, size and scaling across several runs.
-- Keep the default Japanese `README.md` and English `README.en.md` in sync. Record design decisions in `docs/design/12-decisions.md`.
+- Keep the default Japanese `README.md` and English `README.en.md` in sync. Record design decisions in `docs/adr/12-decisions.md`.
