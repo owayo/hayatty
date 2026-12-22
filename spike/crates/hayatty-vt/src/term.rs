@@ -792,7 +792,13 @@ impl Terminal {
     /// ASCII 以外の 1 文字を書く。
     pub(crate) fn print_char(&mut self, c: char) {
         let w = usize::from(char_width(c));
-        if self.modes.graphemes && (w > 0 || c == '\u{fe0f}') && self.extend_grapheme(c) {
+        // U+0900 未満の幅のある文字は、既存の書記素を延ばすときだけ前のセルを見る。
+        // 幅 0 の結合文字は下で処理する。VS16 はセル幅を変え得るのでここで調べる。
+        if self.modes.graphemes
+            && (w > 0 || c == '\u{fe0f}')
+            && (c >= '\u{900}' || self.meta[self.cur_phys].flags & row_flag::HAS_EXTRA != 0)
+            && self.extend_grapheme(c)
+        {
             return;
         }
         if w == 0 {
@@ -901,6 +907,8 @@ impl Terminal {
 
     // A double-width scalar can still be part of the preceding emoji. Check
     // before consuming pending_wrap, including when the bytes arrived separately.
+    // 個別に書く普通の文字には、書記素を組み立てるスタック領域を持たせない。
+    #[inline(never)]
     fn extend_grapheme(&mut self, c: char) -> bool {
         use unicode_segmentation::GraphemeCursor;
         use unicode_width::UnicodeWidthStr;
