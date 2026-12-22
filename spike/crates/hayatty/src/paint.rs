@@ -673,6 +673,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
     let (w, left) = (app.width, app.left());
     let tab = app.tab();
     let styles = app.display_styles();
+    let link = app.hovered_link();
     let x0 = left + PAD;
     let selection = app.range();
     let (cw, lh) = (app.font.cell_width(), app.font.line_height());
@@ -724,10 +725,12 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
         let live = row
             .checked_sub(tab.history.rows.len())
             .map(|r| app.display_row(r));
+        let highlight = link.filter(|link| (link.start.0..=link.end.0).contains(&row));
         #[cfg(windows)]
         if let Some((cells, used, _)) = live
             && selection.is_none()
             && row_bg == ui.base
+            && highlight.is_none()
             && c.grouped_row(x0, y, &cells[..used.min(cells.len())], styles, ui.fg)
         {
             continue;
@@ -793,7 +796,18 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                 c.rect(x, y, width, 1, 0, fg);
             }
         };
-        let mut paint_cell = |col, cells, style, text: &str| {
+        let mut paint_cell = |col, cells, mut style: Style, text: &str| {
+            if let Some(link) = highlight
+                && (link.start..=link.end).contains(&(row, col))
+            {
+                style.attrs |= attr::UNDERLINE;
+                style.ul = Color::DEFAULT;
+                style.fg = if style.fg == Color::DEFAULT {
+                    Color(0x0200_0000 | ui.accent)
+                } else {
+                    Color::DEFAULT
+                };
+            }
             run.push(col, cells, style, text, selected(col), &mut draw);
         };
         let Some((cells, used, extra)) = live else {
@@ -979,6 +993,13 @@ fn status_bar(app: &App, c: &mut impl Canvas) {
     let repo = app.changes.value.as_ref();
     c.rect(left, y, app.width - left, BOTTOM, 0, ui.bar);
     c.rect(left, y, app.width - left, 1, 0, ui.line);
+
+    if let Some(link) = app.hovered_link() {
+        app.grid_button.set(None);
+        let label = fit_label(c, link.destination.preview(), right - x);
+        c.text(x, text_top, Font::Status, ui.accent, &label);
+        return;
+    }
 
     let mut buttons = app.status_actions().peekable();
     let actions = buttons.peek().is_some();
@@ -1983,6 +2004,53 @@ mod tests {
                 assert!(rules.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn link_hover_highlights_only_the_label_and_previews_the_actual_target() {
+        let mut a = crate::app::tests::app();
+        a.tab_mut()
+            .term
+            .feed(b"x\x1b]8;;https://example.com/94\x07Issue #94\x1b]8;;\x07y");
+        let x = a.left() + PAD;
+        let cw = a.font.cell_width();
+        let draw = |a: &App| {
+            let mut grid = Grid {
+                cw,
+                ..Default::default()
+            };
+            terminal(a, &mut grid);
+            status_bar(a, &mut grid);
+            grid
+        };
+        let before = draw(&a);
+        assert!(a.update_hover(Target::Screen, x + cw, TOP + 1));
+        let hover = draw(&a);
+        let visible: Vec<_> = hover.glyphs.iter().filter(|g| g.1 == TOP).collect();
+        assert_eq!(
+            visible.iter().map(|g| g.4.as_str()).collect::<String>(),
+            "xIssue#94y"
+        );
+        for glyph in visible {
+            let inside = (x + cw..x + 10 * cw).contains(&glyph.0);
+            assert_eq!(
+                glyph.3,
+                if inside {
+                    a.colors().accent
+                } else {
+                    a.colors().fg
+                }
+            );
+        }
+        assert!(
+            hover
+                .rects
+                .iter()
+                .any(|r| r.0 == x + cw && r.2 == 9 * cw && r.3 == 1)
+        );
+        assert!(hover.glyphs.iter().any(|g| g.4 == "https://example.com/94"));
+        assert!(a.update_hover(Target::None, 0, 0));
+        assert_eq!(draw(&a).glyphs, before.glyphs);
     }
 
     #[test]

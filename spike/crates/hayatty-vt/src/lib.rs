@@ -18,6 +18,7 @@ pub mod cell;
 mod commands;
 mod convert;
 pub mod history;
+mod hyperlinks;
 mod parser;
 pub mod row;
 pub mod scan;

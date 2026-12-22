@@ -269,6 +269,7 @@ pub struct Terminal {
     pub(crate) region_bot: usize,
 
     pub(crate) styles: StyleTable,
+    pub(crate) hyperlinks: Option<Box<crate::hyperlinks::Links>>,
     pub(crate) cur_style: Style,
     /// `cur_style` を変えた後、`tmpl` と `erase_cell` をまだ作り直していない。
     pub(crate) style_dirty: bool,
@@ -341,6 +342,7 @@ impl Terminal {
             region_top: 0,
             region_bot: rows - 1,
             styles: StyleTable::new(),
+            hyperlinks: None,
             cur_style: Style::default(),
             style_dirty: false,
             tmpl: 0,
@@ -1064,7 +1066,11 @@ impl Terminal {
         };
         self.cursor_to(s.row, s.col);
         self.pending_wrap = s.pending_wrap && self.autowrap && self.col + 1 == self.cols;
-        self.cur_style = s.style;
+        // DECRC restores graphic rendition, not the OSC 8 scope.
+        self.cur_style = Style {
+            link: self.cur_style.link,
+            ..s.style
+        };
         self.style_dirty = true;
     }
 
@@ -1072,6 +1078,7 @@ impl Terminal {
 
     /// 表示している画面と、していない画面を入れ替える。カーソルは動かさない。
     fn swap_screens(&mut self) {
+        self.set_link(0);
         let (cols, rows) = (self.cols, self.rows);
         let off = self
             .off
@@ -1138,6 +1145,7 @@ impl Terminal {
         self.leave_alt_screen();
         self.off = None;
         self.hist.clear();
+        self.hyperlinks = None;
         self.cur_style = Style::default();
         self.sync_style();
         for p in 0..self.rows {

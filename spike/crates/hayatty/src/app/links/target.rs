@@ -1,0 +1,209 @@
+use hayatty_vt::OSC_MAX_BYTES;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Destination {
+    Web(String),
+    File(String),
+}
+
+impl Destination {
+    pub(super) fn parse(uri: &str) -> Option<Self> {
+        if uri.len() > OSC_MAX_BYTES || unsafe_text(uri) || uri.contains('\\') {
+            return None;
+        }
+        if let Some((scheme, address)) = uri.split_once(':')
+            && scheme.eq_ignore_ascii_case("mailto")
+            && !address.split('?').next()?.is_empty()
+            && !address.contains(char::is_whitespace)
+        {
+            return Some(Self::Web(uri.into()));
+        }
+        let (scheme, rest) = uri.split_once("://")?;
+        if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") {
+            let host = rest.split(['/', '?', '#']).next()?;
+            if host.is_empty() || host.contains('@') || uri.contains(char::is_whitespace) {
+                return None;
+            }
+            return Some(Self::Web(uri.into()));
+        }
+        if !scheme.eq_ignore_ascii_case("file") {
+            return None;
+        }
+        let (host, path) = rest.split_once('/')?;
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        if path.contains(['?', '#']) {
+            return None;
+        }
+        let mut bytes = path.bytes();
+        let mut raw = Vec::with_capacity(path.len());
+        while let Some(b) = bytes.next() {
+            raw.push(if b == b'%' {
+                let hi = char::from(bytes.next()?).to_digit(16)?;
+                let lo = char::from(bytes.next()?).to_digit(16)?;
+                (hi * 16 + lo) as u8
+            } else {
+                b
+            });
+        }
+        let path = String::from_utf8(raw).ok()?;
+        if unsafe_text(&path) || path.starts_with('/') || path.contains('\\') {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            // Accept local drive paths only. Exclude UNC, device paths and streams.
+            if !matches!(path.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', b'/', ..])
+                || path[2..].contains(':')
+            {
+                return None;
+            }
+            Some(Self::File(path.replace('/', "\\")))
+        }
+        #[cfg(target_os = "macos")]
+        Some(Self::File(format!("/{path}")))
+    }
+
+    // Resolve against the tab's directory, never the terminal process's cwd.
+    // Filesystem access waits until mouse-up, even on a network-backed volume.
+    pub(super) fn path(text: &str, cwd: &Path) -> Option<Self> {
+        if text.is_empty()
+            || text.len() > OSC_MAX_BYTES
+            || unsafe_text(text)
+            || text.starts_with("//")
+            || text.starts_with("\\\\")
+        {
+            return None;
+        }
+        let mut path = text;
+        for _ in 0..2 {
+            if let Some((base, suffix)) = path.rsplit_once(':')
+                && !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit())
+            {
+                path = base;
+            }
+        }
+        let absolute = if let Some(relative) = path.strip_prefix("~/") {
+            std::env::home_dir()?.join(relative)
+        } else if Path::new(path).is_absolute() {
+            PathBuf::from(path)
+        } else {
+            if !path.starts_with("./")
+                && !path.starts_with("../")
+                && !(path.contains(['/', '\\']) && Path::new(path).extension().is_some())
+            {
+                return None;
+            }
+            cwd.join(path)
+        };
+        local_path(&absolute).map(Self::File)
+    }
+
+    pub(crate) fn checked(self) -> Option<Self> {
+        let Self::File(path) = self else {
+            return Some(self);
+        };
+        let real = std::fs::canonicalize(path).ok()?;
+        let meta = real.metadata().ok()?;
+        if !(meta.is_file() || meta.is_dir()) {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+                return None;
+            }
+        }
+        let ext = real
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        #[cfg(windows)]
+        if matches!(
+            ext.as_str(),
+            "js" | "py" | "pyw" | "reg" | "msp" | "msix" | "application" | "gadget"
+        ) {
+            return None;
+        }
+        if matches!(
+            ext.as_str(),
+            "app"
+                | "action"
+                | "command"
+                | "pkg"
+                | "mpkg"
+                | "scpt"
+                | "applescript"
+                | "workflow"
+                | "terminal"
+                | "tool"
+                | "webloc"
+                | "inetloc"
+                | "mobileconfig"
+                | "jar"
+                | "desktop"
+                | "sh"
+                | "zsh"
+                | "bash"
+                | "run"
+                | "exe"
+                | "msi"
+                | "com"
+                | "ps1"
+                | "bat"
+                | "cmd"
+                | "scr"
+                | "lnk"
+                | "url"
+                | "pif"
+                | "vbs"
+                | "vbe"
+                | "hta"
+                | "wsf"
+                | "wsh"
+                | "cpl"
+                | "msc"
+                | "jse"
+        ) {
+            return None;
+        }
+        local_path(&real).map(Self::File)
+    }
+
+    pub(crate) fn preview(&self) -> &str {
+        match self {
+            Self::Web(s) | Self::File(s) => s,
+        }
+    }
+}
+
+fn unsafe_text(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_control() || matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
+}
+
+fn local_path(path: &Path) -> Option<String> {
+    let s = path.to_str()?;
+    if !path.is_absolute() || unsafe_text(s) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+        if !matches!(
+            s.as_bytes(),
+            [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
+        ) || s[2..].contains(':')
+        {
+            return None;
+        }
+        Some(s.replace('/', "\\"))
+    }
+    #[cfg(target_os = "macos")]
+    Some(s.to_owned())
+}

@@ -151,6 +151,10 @@ impl Repaint {
         } else {
             None
         };
+        let highlight = slide
+            .as_ref()
+            .and_then(|_| app.hovered_link())
+            .map(|link| link.start.0..=link.end.0);
         runs(
             band.rows.clone(),
             |r| {
@@ -163,6 +167,14 @@ impl Repaint {
                         r == s.target.start
                             || r == s.area.end
                             || (s.area.contains(&r) && !s.target.contains(&r))
+                            // The pointer stays put when identical links scroll past it.
+                            // Redraw the hovered row and erase the moved underline.
+                            || highlight.as_ref().is_some_and(|rows| {
+                                rows.contains(&r)
+                                    || (s.target.contains(&r)
+                                        && r.checked_add_signed(-s.shift)
+                                            .is_some_and(|src| rows.contains(&src)))
+                            })
                     })
             },
             &mut visit,
@@ -368,6 +380,27 @@ mod tests {
     use super::*;
     use crate::app::tests::{app, connect_output};
     use crate::shell::Output;
+
+    #[test]
+    fn scrolling_identical_links_repaints_the_pointer_and_the_moved_highlight() {
+        let mut a = app();
+        let _tx = connect_output(a.tab_mut());
+        let mut repaint = Repaint::default();
+        let line = b"https://example.com\r\n";
+        a.tab_mut().term.feed(&line.repeat(60));
+        let x = a.left() + PAD + 1;
+        let y = TOP + 4 * a.font.line_height() + 1;
+        a.update_hover(Target::Screen, x, y);
+        assert_eq!(a.hovered_link().unwrap().start.0, 4);
+        repaint.presented(&mut a, 1.);
+        a.tab_mut().term.feed(line);
+        let band = repaint.band(&a, 1.).unwrap();
+        let mut rows = Vec::new();
+        let slide = repaint.changes(&a, 1., &band, |_| true, |r| rows.extend(r));
+        assert_eq!(slide.unwrap().shift, -1);
+        assert!(rows.contains(&3) && rows.contains(&4));
+        assert!(!rows.contains(&2));
+    }
 
     #[test]
     fn repaint_when_source_pixels_are_unavailable_or_the_view_changes() {

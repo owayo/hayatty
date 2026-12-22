@@ -41,8 +41,7 @@ pub mod attr {
 
 /// 1 件のスタイル（16 バイト）。
 ///
-/// 下線の色とハイパーリンクの番号は、製品で要る欄として場所だけ取ってある。
-/// この試作では、下線の色だけを SGR 58 で受け取る。
+/// link は OSC 8 のリンク番号。0 はリンクなし。履歴にも同じ番号を保存する。
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 #[repr(C)]
 pub struct Style {
@@ -54,10 +53,11 @@ pub struct Style {
 }
 
 impl Style {
-    /// SGR 0 は文字の消去保護を解除しない。
+    /// SGR 0 は文字の消去保護と OSC 8 のリンクを維持する。
     pub(crate) fn reset_sgr(self) -> Self {
         Self {
             attrs: self.attrs & attr::PROTECTED,
+            link: self.link,
             ..Self::default()
         }
     }

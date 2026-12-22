@@ -1032,8 +1032,6 @@ impl Terminal {
     // ----- シーケンスの実行 -----
 
     /// OSC を読み終えた。`bel` は、終端が BEL だったか（偽なら ST）。
-    ///
-    /// この試作は、色の問い合わせにだけ答える。ほかの中身は使わず、件数を数える。
     fn osc_end(&mut self, bel: bool) {
         let overflow = self.parser.osc_overflow;
         let number = if overflow {
@@ -1042,6 +1040,9 @@ impl Terminal {
             self.parser.osc_leading_number()
         };
         let outcome = if overflow {
+            if number == 8 {
+                self.set_link(0);
+            }
             self.counters.osc_dropped += 1;
             Outcome::Dropped
         } else {
@@ -1063,6 +1064,7 @@ impl Terminal {
             None => &[],
         };
         let outcome = match number {
+            8 => self.osc_link(rest),
             133 | 633 if self.shell_mark(rest) => Outcome::Executed,
             // 文字、背景、カーソルの色。問い合わせには、尋ねたときの終端で答える。
             10..=12 if rest == b"?" => {
@@ -1104,7 +1106,6 @@ impl Terminal {
             0..=2 | 7 | 9 | 10..=19 | 52 | 104 | 110..=119 | 133 | 633 | 777 | 7501 => {
                 Outcome::Ignored
             }
-            // ハイパーリンクは、セルの属性になる。この試作は持っていない。
             _ => Outcome::Unsupported,
         };
         self.parser.osc = osc;

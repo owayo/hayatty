@@ -7,20 +7,21 @@ use crate::{
 };
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::{
-    ClassType, DefinedClass, MainThreadOnly, define_class, msg_send,
+    AnyThread, ClassType, DefinedClass, MainThreadOnly, define_class, msg_send,
     rc::{Retained, autoreleasepool},
     runtime::{AnyObject, ProtocolObject, Sel},
     sel,
 };
 use objc2_app_kit::{
     NSAlert, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSBackingStoreType, NSBezierPath, NSColor, NSCompositingOperation, NSDragOperation,
+    NSBackingStoreType, NSBezierPath, NSColor, NSCompositingOperation, NSCursor, NSDragOperation,
     NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventModifierFlags as Mods, NSFont,
     NSFontAttributeName, NSFontCharacterSetAttribute, NSFontDescriptor, NSFontManager,
     NSFontTraitMask, NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSLayoutManager,
     NSMenu, NSMenuItem, NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL,
-    NSPasteboardTypeString, NSStringDrawing, NSTextInputClient, NSView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask as Mask,
+    NSPasteboardTypeString, NSStringDrawing, NSTextInputClient, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask as Mask,
+    NSWorkspace,
 };
 use objc2_core_foundation::{CFRange, CFRetained, CFString, Type};
 use objc2_core_graphics::CGContext;
@@ -1332,6 +1333,10 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn click(&self,event:&NSEvent){
             let (x,y)=self.coords(event);
+            let command = event.modifierFlags().contains(Mods::Command);
+            if self.ivars().borrow_mut().press_link(x, y, command) {
+                return;
+            }
             if event.clickCount()>1 && self.ivars().borrow().mcp_panel.is_some() {
                 return;
             }
@@ -1395,6 +1400,12 @@ define_class!(
         #[unsafe(method(mouseUp:))]
         fn release_selection(&self,event:&NSEvent){
             let (x,y)=self.coords(event);
+            let command = event.modifierFlags().contains(Mods::Command);
+            let destination = self.ivars().borrow_mut().release_link(x, y, command);
+            if let Some(destination) = destination {
+                self.open_link(destination);
+                return;
+            }
             let text = {
                 let mut app = self.ivars().borrow_mut();
                 if app.mouse_up(x,y,MouseButton::Left){ return; }
@@ -1412,7 +1423,21 @@ define_class!(
             if target==Target::Screen && app.wants_hover() {
                 app.mouse_moved(x,y,mouse_modifiers(event));
             }
-            if target!=app.hover{app.hover=target; self.setNeedsDisplay(true);}
+            if app.update_hover(target, x, y) {
+                self.setNeedsDisplay(true);
+            }
+            if app.hovered_link().is_some() {
+                NSCursor::pointingHandCursor().set();
+            } else {
+                NSCursor::arrowCursor().set();
+            }
+        }
+        #[unsafe(method(mouseExited:))]
+        fn leave(&self, _event: &NSEvent) {
+            if self.ivars().borrow_mut().update_hover(Target::None, 0, 0) {
+                NSCursor::arrowCursor().set();
+                self.setNeedsDisplay(true);
+            }
         }
         #[unsafe(method(scrollWheel:))]
         fn scroll(&self,event:&NSEvent){
@@ -1513,6 +1538,7 @@ impl View {
     fn mouse_drag(&self, event: &NSEvent, left: bool) {
         let (x, y) = self.coords(event);
         let mut app = self.ivars().borrow_mut();
+        app.cancel_link_press();
         if app.reporting_drag() {
             app.mouse_moved(x, y, mouse_modifiers(event));
         } else if left && app.drag(x, y) {
@@ -1558,6 +1584,29 @@ impl View {
             (old_top.min(area.origin.y + area.size.height) - frame.size.height).max(area.origin.y);
         window.setFrame_display(frame, true);
         Ok(())
+    }
+    fn open_link(&self, destination: Destination) {
+        let Some(destination) = destination.checked() else {
+            error("実行ファイル、またはアクセスできないリンク先です。");
+            return;
+        };
+        let url = match destination {
+            Destination::Web(uri) => NSURL::URLWithString(&NSString::from_str(&uri)),
+            Destination::File(path) => {
+                let alert = NSAlert::new(self.mtm());
+                alert.setMessageText(ns_string!("既定のアプリでファイルを開きますか？"));
+                alert.setInformativeText(&NSString::from_str(&path));
+                alert.addButtonWithTitle(ns_string!("キャンセル"));
+                alert.addButtonWithTitle(ns_string!("開く"));
+                if alert.runModal() != objc2_app_kit::NSAlertSecondButtonReturn {
+                    return;
+                }
+                Some(NSURL::fileURLWithPath(&NSString::from_str(&path)))
+            }
+        };
+        if !url.is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url)) {
+            error("リンク先を開けませんでした。");
+        }
     }
     fn act(&self, action: Action) {
         match action {
@@ -2001,6 +2050,19 @@ pub fn run(launch: Launch) -> ExitCode {
         window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);
         window.setContentMinSize(NSSize::new(580.0, 370.0));
         window.setContentView(Some(&view));
+        // SAFETY: the owner implements mouseExited: and outlives its tracking area.
+        let tracking = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                frame,
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::ActiveInKeyWindow
+                    | NSTrackingAreaOptions::InVisibleRect,
+                Some(&view),
+                None,
+            )
+        };
+        view.addTrackingArea(&tracking);
         view.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
         window.setDelegate(Some(ProtocolObject::from_ref(&*view)));
         ns.setDelegate(Some(ProtocolObject::from_ref(&*view)));
