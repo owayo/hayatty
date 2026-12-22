@@ -31,7 +31,7 @@
 Hayattyの名前は、**疾風（はやて）** と端末を表す **tty** に由来します。複数のシェルで大量のログを扱っていても、文字入力やタブの切り替えが軽快なターミナルを目指しています。
 
 <p align="center">
-  <img src="docs/images/screenshot-windows.png" width="800" alt="Windows 版 Hayatty で PowerShell を開き、ステータスバーにリポジトリ名 hayatty、取得元 github.com、ブランチ main を表示した画面">
+  <img src="docs/images/screenshot-windows.png" width="800" alt="Windows 版 Hayatty。左側に3つのワークスペースが並び、「ライブラリ」の PowerShell タブには5件のテストがすべて成功したと表示されています。">
 </p>
 
 ## 機能
@@ -141,6 +141,16 @@ Hayatty のメモリ使用量は Ghostty に比べて、待機時は約 35% 少�
 
 ## インストール
 
+Apple Silicon 搭載の Mac では [Homebrew](https://github.com/owayo/homebrew-hayatty) でもインストールできます。
+
+```sh
+brew install --cask owayo/hayatty/hayatty
+```
+
+Mac 版は Apple の公証を受けていないため、初回起動時に [macOS の警告](https://support.apple.com/ja-jp/102445) が出ることがあります。
+
+### GitHub Releases からダウンロード
+
 [GitHub Releases](https://github.com/owayo/hayatty/releases/latest) の **Assets** から、お使いの OS に合うインストーラーをダウンロードします。
 
 | OS | ファイル | インストールと起動 |
@@ -219,6 +229,10 @@ PowerShell や zsh で `git st` と入力し、`git status --short` が候補に
 Windows で「シングルウィンドウモード」をオンにすると、エクスプローラーの「Hayatty で開く」で指定したフォルダは、同じ設定を使っている既存のウィンドウで開きます。更新後は開いている Hayatty を一度終了してから起動してください。
 
 既定では OS 標準の ConPTY を使います。「設定」→「Windows 連携」で「同梱版の ConPTY を使う（試験中）」をオンにすると、次に開くシェルから同梱版に切り替わります。
+
+## プライバシー
+
+[プライバシーポリシー](docs/privacy.md)に、設定や履歴の保存場所と MCP で共有する情報をまとめています。
 
 ## ライセンス
 

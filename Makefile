@@ -68,6 +68,11 @@ ifeq ($(OS),Windows_NT)
 compare-cmd: comparison-inputs ## Compare throughput, CPU and memory with Windows Command Prompt
 	$(RUN) cargo build $(CLI_FLAGS) --release --target-dir "$(CLI_TARGET)"
 	powershell.exe -NoProfile -NonInteractive -File scripts/compare-cmd.ps1 -Target "$(CLI_TARGET)" $(ARGS)
+
+.PHONY: store store-check
+store store-check: ## Build a Store MSIX or validate a test package with store-check
+	$(RUN) cargo build $(CLI_FLAGS) --release --features store --target-dir "$(CLI_TARGET)/store"
+	powershell.exe -NoProfile -NonInteractive -File packaging/store/package.ps1 -Binary "$(CLI_TARGET)/store/release/hayatty.exe" $(if $(filter store-check,$@),-TestOnly)
 endif
 
 ifneq ($(OS),Windows_NT)

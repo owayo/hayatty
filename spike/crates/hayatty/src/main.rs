@@ -146,7 +146,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
-        #[cfg(windows)]
+        #[cfg(all(windows, not(feature = "store")))]
         [flag, choice] if flag == "--folder-menu" && (choice == "on" || choice == "off") => {
             return if associations::set_folder_menu(choice == "on").is_ok() {
                 ExitCode::SUCCESS
@@ -162,7 +162,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
-        #[cfg(windows)]
+        #[cfg(all(windows, not(feature = "store")))]
         [flag] if flag == "--remove-batch-handler" => {
             return if associations::set(false).is_ok() {
                 ExitCode::SUCCESS

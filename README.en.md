@@ -31,7 +31,7 @@
 Hayatty combines **hayate** (疾風, a swift wind) with **tty**, a term for a terminal. The goal is to keep typing and switching tabs fast even when several shells are streaming logs.
 
 <p align="center">
-  <img src="docs/images/screenshot-windows.png" width="800" alt="Hayatty on Windows with a PowerShell tab open and the status bar showing the hayatty repository on github.com and its main branch">
+  <img src="docs/images/screenshot-windows.png" width="800" alt="Hayatty on Windows with three workspaces in the sidebar. The PowerShell tab in the selected Library workspace shows five passing tests.">
 </p>
 
 ## Features
@@ -141,6 +141,16 @@ Hayatty with bundled ConPTY used 2.96 MiB more memory at idle and 3.18 MiB more 
 
 ## Installation
 
+On Apple silicon Macs, you can also install Hayatty with [Homebrew](https://github.com/owayo/homebrew-hayatty).
+
+```sh
+brew install --cask owayo/hayatty/hayatty
+```
+
+Apple has not notarized the Mac build, so [macOS may show a warning](https://support.apple.com/102445) the first time you open it.
+
+### Download from GitHub Releases
+
 Download the installer for your system from **Assets** on the [latest GitHub release](https://github.com/owayo/hayatty/releases/latest).
 
 | OS | File | Install and launch |
@@ -219,6 +229,10 @@ Open **設定** to change themes, fonts, automatic copying and session restorati
 On Windows, turn on single-window mode to open folders from File Explorer in the existing Hayatty window that uses the same settings. After updating, close all Hayatty windows and start the app again.
 
 Hayatty uses inbox ConPTY by default. To try bundled ConPTY, turn on **同梱版の ConPTY を使う（試験中）** under **設定 → Windows 連携**. The setting applies to new shells.
+
+## Privacy
+
+See the [privacy policy](docs/privacy.md#hayatty-privacy-policy) for local settings, scrollback and data shared over MCP.
 
 ## License
 

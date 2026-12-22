@@ -28,7 +28,29 @@ fn checks_all_three_behaviors_and_rejects_unknown_options() {
     assert_eq!(invalid.status.code(), Some(2));
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(all(windows, feature = "store"))]
+#[test]
+fn store_build_rejects_installer_verbs_and_passes_msix_validation() {
+    for args in [
+        &["--folder-menu", "on"][..],
+        &["--folder-menu", "off"],
+        &["--remove-batch-handler"],
+    ] {
+        let output = Command::new(CLI).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../packaging/store/package.ps1");
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-File"])
+        .arg(script)
+        .args(["-Binary", CLI, "-TestOnly"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[cfg(any(all(windows, not(feature = "store")), target_os = "macos"))]
 #[test]
 fn installs_updates_and_removes_only_the_managed_binary() {
     use std::{env, fs, path::Path};

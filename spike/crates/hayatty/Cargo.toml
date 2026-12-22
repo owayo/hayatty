@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
+store = ["windows-sys/Win32_Storage_Packaging_Appx"]
 measure-ui = ["hayatty-vt/measure-stages", "objc2-core-graphics/CGBitmapContext", "objc2-core-graphics/CGColorSpace", "objc2-core-graphics/CGImage"]
 
 [dependencies]

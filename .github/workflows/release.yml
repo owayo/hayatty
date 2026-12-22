@@ -159,6 +159,27 @@ jobs:
             | jq -e --arg version "$HAYATTY_VERSION" 'all(.packages[]; .version == $version)'
           make ci
           make installer
+      - name: Validate Store packaging or build the reserved product
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          STORE_IDENTITY_NAME: ${{ vars.STORE_IDENTITY_NAME }}
+          STORE_PUBLISHER: ${{ vars.STORE_PUBLISHER }}
+          STORE_PUBLISHER_DISPLAY_NAME: ${{ vars.STORE_PUBLISHER_DISPLAY_NAME }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if ($env:DRY_RUN -eq 'true' -or !($env:STORE_IDENTITY_NAME -or $env:STORE_PUBLISHER -or $env:STORE_PUBLISHER_DISPLAY_NAME)) {
+            make store-check
+          } else {
+            make store
+          }
+      - name: Save the unsigned MSIX for Partner Center
+        if: runner.os == 'Windows' && !inputs.dry_run && vars.STORE_IDENTITY_NAME != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: store-msix
+          path: dist/store/hayatty-${{ env.HAYATTY_VERSION }}-windows-x64.msix
+          if-no-files-found: error
       - name: Verify installation and removal
         if: runner.os == 'Windows'
         shell: pwsh
