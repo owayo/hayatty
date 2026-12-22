@@ -1,4 +1,4 @@
-//! Resolve multi-clicks only when they reach the local terminal selection path.
+//! Resolve selection gestures after link handling and terminal mouse reporting.
 use super::{App, Point, Tab, TextPos};
 use hayatty_vt::clusters::Clusters;
 
@@ -6,6 +6,14 @@ use hayatty_vt::clusters::Clusters;
 pub(crate) enum Selection {
     // Alternate screen drags stay on the current grid.
     Drag(Point, Point),
+    // The columns stay relative to the grid. Only the rows scroll.
+    Rectangle {
+        anchor: TextPos,
+        end: TextPos,
+        columns: (u16, u16),
+        pointer: (i32, i32),
+        alternate: bool,
+    },
     Anchored {
         anchor: TextPos,
         end: TextPos,
@@ -23,6 +31,28 @@ impl App {
     pub fn range(&self) -> Option<(Point, Point)> {
         Some(match self.selection? {
             Selection::Drag(a, b) => (a.min(b), a.max(b)),
+            Selection::Rectangle {
+                anchor,
+                end,
+                columns: (a, b),
+                ..
+            } => {
+                if a == b {
+                    return None;
+                }
+                let mut visible = self
+                    .tab()
+                    .visible_rows()
+                    .enumerate()
+                    .filter(|(_, pos)| (anchor.min(end)..=anchor.max(end)).contains(pos))
+                    .map(|(row, _)| row);
+                let first = visible.next()?;
+                let last = visible.last().unwrap_or(first);
+                (
+                    (first, usize::from(a.min(b))),
+                    (last, usize::from(a.max(b))),
+                )
+            }
             Selection::Anchored { anchor, end, .. } => (
                 self.tab().visible_point(anchor.min(end)),
                 self.tab().visible_point(anchor.max(end)),
@@ -31,8 +61,25 @@ impl App {
         })
     }
 
+    pub(crate) fn rectangle_columns(&self) -> Option<std::ops::Range<u32>> {
+        if let Some(Selection::Rectangle {
+            columns: (a, b), ..
+        }) = self.selection
+        {
+            Some(u32::from(a.min(b))..u32::from(a.max(b)))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn text_range(&self) -> Option<(TextPos, TextPos)> {
         match self.selection? {
+            Selection::Rectangle {
+                anchor,
+                end,
+                columns: (a, b),
+                ..
+            } => (a != b).then_some((anchor.min(end), anchor.max(end))),
             Selection::Span { text, .. } => Some(text),
             Selection::Anchored { anchor, end, .. } => {
                 (anchor != end).then_some((anchor.min(end), anchor.max(end)))
@@ -41,6 +88,17 @@ impl App {
                 Some((self.tab().pos(a.min(b)), self.tab().pos(a.max(b))))
             }
             Selection::Drag(..) => None,
+        }
+    }
+
+    pub(super) fn begin_rectangle(&self, (row, col): Point, x: i32, y: i32) -> Selection {
+        let anchor = self.tab().pos((row, 0));
+        Selection::Rectangle {
+            anchor,
+            end: anchor,
+            columns: (col as u16, col as u16),
+            pointer: (x, y),
+            alternate: self.tab().term.alternate_screen(),
         }
     }
 
@@ -58,17 +116,33 @@ impl App {
 
     pub(super) fn drag_pointer(&self) -> Option<(i32, i32)> {
         match self.selection {
-            Some(Selection::Anchored { pointer, .. }) if self.selecting => Some(pointer),
+            Some(
+                Selection::Anchored { pointer, .. }
+                | Selection::Rectangle {
+                    pointer,
+                    alternate: false,
+                    ..
+                },
+            ) if self.selecting => Some(pointer),
             _ => None,
         }
     }
 
     pub(super) fn clear_expired_drag(&mut self) -> bool {
-        let Some(Selection::Anchored { anchor, end, .. }) = self.selection else {
-            return false;
+        let (anchor, end, alternate) = match self.selection {
+            Some(Selection::Anchored { anchor, end, .. }) => (anchor, end, false),
+            Some(Selection::Rectangle {
+                anchor,
+                end,
+                alternate,
+                ..
+            }) => (anchor, end, alternate),
+            _ => return false,
         };
         let term = &self.tab().term;
-        if term.alternate_screen() || anchor.line.min(end.line) < term.history().first_id() {
+        if term.alternate_screen() != alternate
+            || anchor.line.min(end.line) < term.history().first_id()
+        {
             // Do not silently copy a different range after history eviction.
             self.selection = None;
             self.selecting = false;
@@ -95,6 +169,24 @@ impl App {
                     pointer: (x, y),
                 });
                 next != end
+            }
+            Some(Selection::Rectangle {
+                anchor,
+                end,
+                columns,
+                alternate,
+                ..
+            }) => {
+                let (row, col) = self.point(x, y);
+                let next = self.tab().pos((row, 0));
+                self.selection = Some(Selection::Rectangle {
+                    anchor,
+                    end: next,
+                    columns: (columns.0, col as u16),
+                    pointer: (x, y),
+                    alternate,
+                });
+                next != end || col != usize::from(columns.1)
             }
             Some(Selection::Drag(start, end)) => {
                 let next = self.point(x, y);
@@ -177,17 +269,17 @@ impl App {
 }
 
 impl Tab {
-    pub(super) fn visible_point(&self, pos: TextPos) -> Point {
+    fn visible_rows(&self) -> impl Iterator<Item = TextPos> {
         let history = self.history.rows.iter().map(|r| TextPos {
             line: r.line,
             cell: r.cell_start,
         });
+        history.chain(self.term.row_starts()).take(self.term.rows())
+    }
+
+    pub(super) fn visible_point(&self, pos: TextPos) -> Point {
         let mut point = (0, 0);
-        for (row, start) in history
-            .chain(self.term.row_starts())
-            .take(self.term.rows())
-            .enumerate()
-        {
+        for (row, start) in self.visible_rows().enumerate() {
             if start > pos {
                 break;
             }
@@ -357,6 +449,66 @@ mod tests {
         let output = (0..20).map(|i| format!("{i:02}")).collect::<Vec<_>>();
         a.tab_mut().term.feed(output.join("\r\n").as_bytes());
         a
+    }
+
+    #[test]
+    fn rectangle_orders_axes_independently_and_leaves_regular_selection_linear() {
+        let mut a = drag_app();
+        a.tab_mut().term = Terminal::new(8, 5, Default::default());
+        a.tab_mut().term.feed(b"a 12 X\r\nb 34 Y");
+        let x = a.left() + PAD;
+        let w = a.font.cell_width();
+        let h = a.font.line_height();
+        let mods = crate::app::MouseModifiers {
+            alt: true,
+            ..Default::default()
+        };
+        for (left, right) in [(2, 4), (4, 2)] {
+            for (from, to) in [(0, 1), (1, 0)] {
+                a.local_click(x + left * w, TOP + from * h, 1, mods);
+                assert!(a.drag(x + right * w, TOP + to * h));
+                assert_eq!(a.range(), Some(((0, 2), (1, 4))));
+                assert!(a.finish_selection());
+                assert!(!a.finish_selection());
+                assert_eq!(a.copy(), "12\n34");
+            }
+        }
+        a.local_click(x + 2 * w, TOP, 1, mods);
+        a.drag(x + 2 * w, TOP + h);
+        assert!(!a.finish_selection());
+        assert!(a.copy().is_empty());
+        a.click(x + 2 * w, TOP);
+        a.drag(x + 4 * w, TOP + h);
+        assert_eq!(a.copy(), "12 X\nb 34");
+    }
+
+    #[test]
+    fn rectangle_follows_scrollback_with_shift_and_keeps_only_the_requested_column() {
+        let mut a = drag_app();
+        let x = a.left() + PAD;
+        let w = a.font.cell_width();
+        let mods = crate::app::MouseModifiers {
+            alt: true,
+            local: true,
+            ..Default::default()
+        };
+        a.tab_mut().term.feed(b"\x1b[?1000;1006h");
+        assert!(!a.mouse_down(x + w, TOP, crate::app::MouseButton::Left, mods));
+        a.local_click(x + 2 * w, a.grid_bottom() - 1, 1, mods);
+        a.drag(x + w, TOP - 1);
+        for _ in 0..15 {
+            assert!(a.selection_scroll_tick());
+        }
+        assert_eq!(a.range(), Some(((0, 1), (4, 2))));
+        assert!(a.finish_selection());
+        let expected = (0..20)
+            .map(|n| (n % 10).to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(a.copy(), expected);
+        a.tab_mut().term.history_mut().clear();
+        assert!(a.clear_expired_drag());
+        assert!(a.selection.is_none());
     }
 
     #[test]

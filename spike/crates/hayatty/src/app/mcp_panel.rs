@@ -328,6 +328,11 @@ impl App {
                     "Wait for the screen to refresh and reopen"
                 );
             } else if let Some((start, end)) = selection {
+                let columns = if visible_output {
+                    None
+                } else {
+                    self.rectangle_columns()
+                };
                 let tab = self.tab_mut();
                 if start.line < tab.term.history().first_id() {
                     panel.note = tr!(
@@ -337,12 +342,23 @@ impl App {
                     self.mcp_panel = Some(Box::new(panel));
                     return;
                 }
-                let Some(text) = tab.term.extract_text_bounded(
-                    start,
-                    end,
-                    MAX_SELECTION_BYTES,
-                    MAX_SELECTION_LINES,
-                ) else {
+                let text = if let Some(columns) = columns {
+                    tab.term.extract_rectangle_bounded(
+                        start,
+                        end,
+                        columns,
+                        MAX_SELECTION_BYTES,
+                        MAX_SELECTION_LINES,
+                    )
+                } else {
+                    tab.term.extract_text_bounded(
+                        start,
+                        end,
+                        MAX_SELECTION_BYTES,
+                        MAX_SELECTION_LINES,
+                    )
+                };
+                let Some(text) = text else {
                     panel.note = SELECTION_TOO_LARGE.get();
                     self.mcp_panel = Some(Box::new(panel));
                     return;
@@ -737,6 +753,30 @@ mod tests {
         };
         assert_eq!(screen, "one\ntwo\nthree");
         assert_eq!(tab.history.rows.len(), 2);
+    }
+
+    #[test]
+    fn rectangle_preview_only_includes_the_selected_columns() {
+        let mut a = crate::app::tests::app();
+        a.tab_mut().term.feed(b"a 12 X\r\nb 34 Y");
+        let x = a.left() + crate::app::PAD;
+        let w = a.font.cell_width();
+        let y = crate::app::TOP;
+        a.local_click(
+            x + 2 * w,
+            y,
+            1,
+            crate::app::MouseModifiers {
+                alt: true,
+                ..Default::default()
+            },
+        );
+        a.drag(x + 4 * w, y + a.font.line_height());
+        a.finish_selection();
+        a.open_mcp();
+        let panel = a.mcp_panel.as_ref().unwrap();
+        assert_eq!(panel.selection.as_deref(), Some("12\n34"));
+        assert!(!panel.live);
     }
 
     #[test]

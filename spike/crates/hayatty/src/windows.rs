@@ -2462,7 +2462,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         clicks = 3;
                     }
                 }
-                if let Some(action) = with_app(|a| a.click_count(x, y, clicks)) {
+                if let Some(action) = with_app(|a| a.local_click(x, y, clicks, mouse_modifiers(w)))
+                {
                     act(hwnd, action);
                 }
             }
