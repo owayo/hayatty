@@ -650,6 +650,53 @@ fn replies_do_not_depend_on_how_the_input_is_split() {
 }
 
 #[test]
+fn position_replies_match_at_each_decimal_boundary() {
+    for (width, height) in [(4096, 2), (2, 4096)] {
+        let mut t = Terminal::new(width, height, HistoryConfig::disabled());
+        for pos in [1, 9, 10, 99, 100, 999, 1000, 4096] {
+            let (row, col) = (height.min(pos), width.min(pos));
+            let seq = format!("\x1b[{row};{col}H\x1b[6n\x1b[?6n");
+            for b in seq.bytes() {
+                t.feed(&[b]);
+            }
+            let expected = format!("\x1b[{row};{col}R\x1b[?{row};{col};1R");
+            assert_eq!(t.take_replies(), expected.as_bytes());
+            assert_eq!(t.counters().replies_dropped, 0);
+        }
+    }
+}
+
+#[test]
+fn position_replies_fill_the_buffer_or_drop_one_whole_report() {
+    let mut t = Terminal::new(200, 2, HistoryConfig::disabled());
+    for (prefix, q, answer) in [
+        (123, "\x1b[6n", "\x1b[1;123R"),
+        (12, "\x1b[1G\x1b[?6n", "\x1b[?1;1;1R"),
+    ] {
+        let init = b"\x1b[5n".repeat((REPLY_BUFFER_MAX - 16) / 4);
+        let expected = [
+            "\x1b[0n".repeat(init.len() / 4),
+            format!("\x1b[1;{prefix}R"),
+        ]
+        .concat();
+        assert_eq!(expected.len() + answer.len(), REPLY_BUFFER_MAX);
+        let drops = t.counters().replies_dropped;
+        t.feed(&init);
+        t.feed(format!("\x1b[{prefix}G\x1b[6n{q}{q}").as_bytes());
+        assert_eq!(t.take_replies(), format!("{expected}{answer}").as_bytes());
+        assert_eq!(t.counters().replies_dropped, drops + 1);
+    }
+    // 残り 8 バイトに 9 バイトの応答を入れず、次の 8 バイトの応答をそのまま返す。
+    let drops = t.counters().replies_dropped;
+    t.feed(&b"\x1b[5n".repeat((REPLY_BUFFER_MAX - 8) / 4));
+    t.feed(b"\x1b[1G\x1b[?6n\x1b[123G\x1b[6n");
+    let replies = t.take_replies();
+    assert_eq!(replies.len(), REPLY_BUFFER_MAX);
+    assert!(replies.ends_with(b"\x1b[0n\x1b[1;123R"));
+    assert_eq!(t.counters().replies_dropped, drops + 1);
+}
+
+#[test]
 fn streaming_drains_pending_replies_before_the_largest_query() {
     let mut t = term();
     let palette = format!("\x1b]4{}\x1b\\", ";255;?".repeat(16));

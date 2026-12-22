@@ -1224,11 +1224,24 @@ impl Terminal {
             0
         };
         let (row, col) = (self.row.saturating_sub(top) + 1, self.col + 1);
-        if private {
-            self.reply_fmt(format_args!("\x1b[?{row};{col};1R"))
-        } else {
-            self.reply_fmt(format_args!("\x1b[{row};{col}R"))
+        // 行・列は 1 始まり。通常形の固定部分は ESC [ ; R、拡張形はさらに ? と ;1。
+        let digits = (row.ilog10() + col.ilog10()) as usize + 2;
+        let len = digits + if private { 7 } else { 4 };
+        if self.replies.len() + len > REPLY_BUFFER_MAX {
+            self.counters.replies_dropped += 1;
+            return Outcome::Dropped;
         }
+        // 1 件分を先に確保し、書きかけの応答を残さない。数値の一時文字列も不要。
+        let start = self.replies.len();
+        self.replies.reserve(len);
+        if private {
+            write!(self.replies, "\x1b[?{row};{col};1R")
+        } else {
+            write!(self.replies, "\x1b[{row};{col}R")
+        }
+        .expect("writing to a byte vector cannot fail");
+        debug_assert_eq!(self.replies.len() - start, len);
+        Outcome::Executed
     }
 
     /// モードの状態（DECRQM の応答に使う値）。1 は設定、2 は解除、0 は「知らない」。
