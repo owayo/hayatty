@@ -16,6 +16,31 @@ pub enum Font {
     UiMono,
     Mono,
     Bold,
+    Italic,
+    BoldItalic,
+}
+
+impl Font {
+    fn terminal(attrs: u16) -> Self {
+        match (attrs & attr::BOLD != 0, attrs & attr::ITALIC != 0) {
+            (false, false) => Self::Mono,
+            (true, false) => Self::Bold,
+            (false, true) => Self::Italic,
+            (true, true) => Self::BoldItalic,
+        }
+    }
+
+    pub fn upright(self) -> Self {
+        match self {
+            Self::Italic => Self::Mono,
+            Self::BoldItalic => Self::Bold,
+            other => other,
+        }
+    }
+
+    pub fn italic(self) -> bool {
+        matches!(self, Self::Italic | Self::BoldItalic)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UiIcon {
@@ -777,132 +802,151 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
         }
         let selected =
             |col| selection.is_some_and(|(start, end)| (row, col) >= start && (row, col) < end);
-        let mut draw = |col: usize, cells: usize, s: Style, text: &str, wide: bool| {
-            let x = x0 + col as i32 * cw;
-            let width = cells as i32 * cw;
-            let (mut fg, mut bg) = (palette.resolve(s.fg, ui.fg), palette.resolve(s.bg, ui.base));
-            if s.attrs & attr::REVERSE != 0 {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-            if selected(col) {
-                bg = ui.selection;
-            }
-            if bg != ui.base {
-                c.rect(x, y, width, lh, 0, bg);
-            } else {
-                bg = row_bg;
-            }
-            if s.attrs & attr::HIDDEN != 0 {
-                return;
-            }
-            if s.attrs & attr::DIM != 0 {
-                fg = crate::theme::mix(fg, bg, 50);
-            }
-            if !matches!(text, "" | " ") {
-                let font = if s.attrs & attr::BOLD != 0 {
-                    Font::Bold
-                } else {
-                    Font::Mono
-                };
-                if wide {
-                    if (!C::SINGLE_GLYPH_RUNS && cells == 2) || !c.wide_run(x, y, font, fg, text) {
-                        for (i, ch) in text.chars().enumerate() {
-                            c.text(
-                                x + i as i32 * 2 * cw,
-                                y,
-                                font,
-                                fg,
-                                ch.encode_utf8(&mut [0; 4]),
-                            );
-                        }
-                    }
-                } else if cells > 1 && matches!(text, "█" | "░" | "▒" | "▓") {
-                    block_element(c, text.chars().next().unwrap(), x, y, width, lh, (fg, bg));
-                } else if (text.len() > 1 && text.is_ascii())
-                    || (C::SINGLE_GLYPH_RUNS && matches!(text.as_bytes(), [b'!'..=b'~']))
-                {
-                    ascii_text(c, x, y, cw, font, fg, text);
-                } else {
-                    terminal_text(app, c, x, y, font, (fg, bg), text);
+        // Italic ink can cross into a neighbouring cell. Finish the row's
+        // backgrounds before painting that suffix, without buffering its text.
+        // Rows without italics still take one pass.
+        let mut paint_row = |replay: Option<usize>| {
+            let mut deferred = None;
+            let mut draw = |col: usize, cells: usize, s: Style, text: &str, wide: bool| {
+                if replay.is_some_and(|start| col < start) {
+                    return;
                 }
-            }
-            if s.attrs & attr::UNDERLINE != 0 {
-                c.rect(x, y + lh - 3, width, 1, 0, palette.resolve(s.ul, fg));
-            }
-            if s.attrs & attr::STRIKE != 0 {
-                c.rect(x, y + lh / 2, width, 1, 0, fg);
-            }
-            if s.attrs & attr::OVERLINE != 0 {
-                c.rect(x, y, width, 1, 0, fg);
-            }
-        };
-        let mut paint_cell = |col, cells, mut style: Style, text: &str| {
-            if let Some(link) = highlight
-                && (link.start..=link.end).contains(&(row, col))
-            {
-                style.attrs |= attr::UNDERLINE;
-                style.ul = Color::DEFAULT;
-                style.fg = if style.fg == Color::DEFAULT {
-                    Color(0x0200_0000 | ui.accent)
+                let x = x0 + col as i32 * cw;
+                let width = cells as i32 * cw;
+                let (mut fg, mut bg) =
+                    (palette.resolve(s.fg, ui.fg), palette.resolve(s.bg, ui.base));
+                if s.attrs & attr::REVERSE != 0 {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                if selected(col) {
+                    bg = ui.selection;
+                }
+                if bg != ui.base {
+                    if replay.is_none() {
+                        c.rect(x, y, width, lh, 0, bg);
+                    }
                 } else {
-                    Color::DEFAULT
-                };
-            }
-            run.push(col, cells, style, text, selected(col), &mut draw);
-        };
-        let Some((cells, used, extra)) = live else {
-            let mut col = 0;
-            let text = tab.history.row_text(row);
-            let mut chars = text.char_indices().peekable();
-            for span in tab.history.row_spans(row) {
-                let end = col + usize::from(span.cells);
-                while col < end {
-                    let Some((start, ch)) = chars.next() else {
-                        break;
+                    bg = row_bg;
+                }
+                if replay.is_none() && (deferred.is_some() || s.attrs & attr::ITALIC != 0) {
+                    deferred.get_or_insert(col);
+                    return;
+                }
+                if s.attrs & attr::HIDDEN != 0 {
+                    return;
+                }
+                if s.attrs & attr::DIM != 0 {
+                    fg = crate::theme::mix(fg, bg, 50);
+                }
+                if !matches!(text, "" | " ") {
+                    let font = Font::terminal(s.attrs);
+                    if wide {
+                        if (!C::SINGLE_GLYPH_RUNS && cells == 2)
+                            || !c.wide_run(x, y, font, fg, text)
+                        {
+                            for (i, ch) in text.chars().enumerate() {
+                                c.text(
+                                    x + i as i32 * 2 * cw,
+                                    y,
+                                    font,
+                                    fg,
+                                    ch.encode_utf8(&mut [0; 4]),
+                                );
+                            }
+                        }
+                    } else if cells > 1 && matches!(text, "█" | "░" | "▒" | "▓") {
+                        block_element(c, text.chars().next().unwrap(), x, y, width, lh, (fg, bg));
+                    } else if (text.len() > 1 && text.is_ascii())
+                        || (C::SINGLE_GLYPH_RUNS && matches!(text.as_bytes(), [b'!'..=b'~']))
+                    {
+                        ascii_text(c, x, y, cw, font, fg, text);
+                    } else {
+                        terminal_text(app, c, x, y, font, (fg, bg), text);
+                    }
+                }
+                if s.attrs & attr::UNDERLINE != 0 {
+                    c.rect(x, y + lh - 3, width, 1, 0, palette.resolve(s.ul, fg));
+                }
+                if s.attrs & attr::STRIKE != 0 {
+                    c.rect(x, y + lh / 2, width, 1, 0, fg);
+                }
+                if s.attrs & attr::OVERLINE != 0 {
+                    c.rect(x, y, width, 1, 0, fg);
+                }
+            };
+            let mut paint_cell = |col, cells, mut style: Style, text: &str| {
+                if let Some(link) = highlight
+                    && (link.start..=link.end).contains(&(row, col))
+                {
+                    style.attrs |= attr::UNDERLINE;
+                    style.ul = Color::DEFAULT;
+                    style.fg = if style.fg == Color::DEFAULT {
+                        Color(0x0200_0000 | ui.accent)
+                    } else {
+                        Color::DEFAULT
                     };
-                    let cells = usize::from(hayatty_vt::width::char_width(ch));
-                    // 文字幅が 0 の結合文字は直前のセルと一緒に描く。
-                    while chars
-                        .next_if(|&(_, c)| hayatty_vt::width::char_width(c) == 0)
-                        .is_some()
-                    {}
-                    let stop = chars.peek().map_or(text.len(), |&(i, _)| i);
-                    paint_cell(col, cells, span.style, &text[start..stop]);
-                    col += cells;
+                }
+                run.push(col, cells, style, text, selected(col), &mut draw);
+            };
+            let Some((cells, used, extra)) = live else {
+                let mut col = 0;
+                let text = tab.history.row_text(row);
+                let mut chars = text.char_indices().peekable();
+                for span in tab.history.row_spans(row) {
+                    let end = col + usize::from(span.cells);
+                    while col < end {
+                        let Some((start, ch)) = chars.next() else {
+                            break;
+                        };
+                        let cells = usize::from(hayatty_vt::width::char_width(ch));
+                        // 文字幅が 0 の結合文字は直前のセルと一緒に描く。
+                        while chars
+                            .next_if(|&(_, c)| hayatty_vt::width::char_width(c) == 0)
+                            .is_some()
+                        {}
+                        let stop = chars.peek().map_or(text.len(), |&(i, _)| i);
+                        paint_cell(col, cells, span.style, &text[start..stop]);
+                        col += cells;
+                    }
+                }
+                run.flush(&mut draw);
+                return deferred;
+            };
+            let end = if selection.is_some() {
+                cells.len()
+            } else {
+                used.min(cells.len())
+            };
+            for (col, cell) in cells[..end].iter().copied().enumerate() {
+                if (cell.0 == 0 && !selected(col)) || cell.kind() == WidthKind::WideRight {
+                    continue;
+                }
+                let width = if cell.kind() == WidthKind::WideLeft {
+                    2
+                } else {
+                    1
+                };
+                let style = styles
+                    .get(cell.style() as usize)
+                    .copied()
+                    .unwrap_or_default();
+                if cell.is_cluster() {
+                    let text = extra.map_or("", |e| e.cluster(cell.codepoint()));
+                    paint_cell(col, width, style, text);
+                } else if cell.codepoint() != 0 {
+                    let ch =
+                        char::from_u32(cell.codepoint()).unwrap_or(char::REPLACEMENT_CHARACTER);
+                    paint_cell(col, width, style, ch.encode_utf8(&mut [0; 4]));
+                } else {
+                    paint_cell(col, width, style, "");
                 }
             }
             run.flush(&mut draw);
-            continue;
+            deferred
         };
-        let end = if selection.is_some() {
-            cells.len()
-        } else {
-            used.min(cells.len())
-        };
-        for (col, cell) in cells[..end].iter().copied().enumerate() {
-            if (cell.0 == 0 && !selected(col)) || cell.kind() == WidthKind::WideRight {
-                continue;
-            }
-            let width = if cell.kind() == WidthKind::WideLeft {
-                2
-            } else {
-                1
-            };
-            let style = styles
-                .get(cell.style() as usize)
-                .copied()
-                .unwrap_or_default();
-            if cell.is_cluster() {
-                let text = extra.map_or("", |e| e.cluster(cell.codepoint()));
-                paint_cell(col, width, style, text);
-            } else if cell.codepoint() != 0 {
-                let ch = char::from_u32(cell.codepoint()).unwrap_or(char::REPLACEMENT_CHARACTER);
-                paint_cell(col, width, style, ch.encode_utf8(&mut [0; 4]));
-            } else {
-                paint_cell(col, width, style, "");
-            }
+        if let Some(first) = paint_row(None) {
+            paint_row(Some(first));
         }
-        run.flush(&mut draw);
     }
     let ((row, col), visible) = app.display_cursor();
     if visible && rows.contains(&row) && tab.history.rows.is_empty() && tab.shell.is_some() {
@@ -2445,6 +2489,54 @@ mod tests {
         assert_eq!(fallback.calls, 4800);
         assert_eq!(c.calls, 40);
         assert_eq!(c.glyphs, fallback.glyphs);
+    }
+
+    #[test]
+    fn italic_weight_resets_and_cell_positions_survive_selection_and_history() {
+        use Font::*;
+        let mut app = crate::app::tests::app();
+        let t = &mut app.spaces[0].tabs[1].term;
+        *t = hayatty_vt::Terminal::new(48, 3, Default::default());
+        t.feed(
+            "\x1b[3mIf\x1b[23mN\x1b[1;3m太字\x1b[22m日e\u{301}\x1b[1mB\x1b[23mC\x1b[3mD\x1b[0mZ"
+                .as_bytes(),
+        );
+        let check = |app: &mut App| {
+            app.selection = Some(crate::app::Selection::Drag((0, 1), (0, 7)));
+            for cw in [0, app.font.cell_width()] {
+                let mut grid = Grid {
+                    cw,
+                    ..Default::default()
+                };
+                terminal_rows(app, &mut grid, 0..1);
+                let expected = [
+                    (0, Italic, "I"),
+                    (1, Italic, "f"),
+                    (2, Mono, "N"),
+                    (3, BoldItalic, "太"),
+                    (5, BoldItalic, "字"),
+                    (7, Italic, "日"),
+                    (9, Italic, "e\u{301}"),
+                    (10, BoldItalic, "B"),
+                    (11, Bold, "C"),
+                    (12, BoldItalic, "D"),
+                    (13, Mono, "Z"),
+                ];
+                assert_eq!(grid.glyphs.len(), expected.len());
+                for ((x, y, index, _, text), (col, font, label)) in grid.glyphs.iter().zip(expected)
+                {
+                    assert_eq!(
+                        (*x, *y),
+                        (app.left() + PAD + col * app.font.cell_width(), TOP)
+                    );
+                    assert_eq!((*index, text.as_str()), (font as usize, label));
+                }
+            }
+        };
+        check(&mut app);
+        app.tab_mut().term.feed(b"\r\n\r\n\r\n");
+        app.scroll(false, 1);
+        check(&mut app);
     }
 
     #[test]

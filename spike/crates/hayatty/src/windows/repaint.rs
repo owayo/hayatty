@@ -606,6 +606,8 @@ mod tests {
     fn styled_text_and_fallbacks_match_sequential_paint() {
         for (case, line) in [
             "\x1b[1mabcd\x1b[22mefgh".repeat(10),
+            "\x1b[3mIf\x1b[1mfi\x1b[22m日本\x1b[23mXY".repeat(8),
+            "\x1b[3mIf\x1b[44;1m時e\u{301}\x1b[0mabc".repeat(8),
             "\x1b[48;5;236;31mabcd\x1b[32mefgh".repeat(10),
             format!("\x1b[48;5;236m{}\x1b[K", "a".repeat(60)),
             "│ item 0001   │ value 0002  ".repeat(3),
@@ -786,7 +788,9 @@ mod tests {
             let mut repaint = Repaint::default();
             a.tab_mut().term.feed(b"\x1b[5;2H");
             repaint.presented(&mut a, dpi);
-            a.tab_mut().term.feed("echo\x1b[1;4;44m日本語".as_bytes());
+            a.tab_mut()
+                .term
+                .feed("echo\x1b[3mf\x1b[1;4;44m日本語\x1b[0mN".as_bytes());
             let band = repaint.band(&a, dpi).unwrap();
             assert_eq!(band.rows, 4..5);
             let r = band.rect;

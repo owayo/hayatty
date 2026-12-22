@@ -449,6 +449,30 @@ impl FrameColors {
     }
 }
 
+// Core Text keeps the family, size and bold trait. If no italic face exists,
+// shear the original outline about its baseline without changing the grid.
+fn slanted(base: &CTFont) -> CFRetained<CTFont> {
+    use objc2_core_text::CTFontSymbolicTraits;
+    let italic = CTFontSymbolicTraits::TraitItalic;
+    // SAFETY: a null matrix preserves the source transform.
+    unsafe { base.copy_with_symbolic_traits(0., std::ptr::null(), italic, italic) }
+        .unwrap_or_else(|| sheared(base))
+}
+
+fn sheared(base: &CTFont) -> CFRetained<CTFont> {
+    // SAFETY: Core Text copies this matrix synchronously.
+    unsafe {
+        let mut transform = objc2_core_graphics::CGAffineTransformIdentity;
+        transform.c = 0.2;
+        base.copy_with_attributes(0., &transform, None)
+    }
+}
+
+struct ItalicFace {
+    font: CFRetained<CTFont>,
+    ascii: OnceCell<AsciiGlyphs>,
+}
+
 struct FontSet {
     names: [String; 3],
     sizes: [i32; 2],
@@ -457,10 +481,25 @@ struct FontSet {
     terminal_offsets: [f64; 4],
     baseline: f64,
     ascii: [OnceCell<AsciiGlyphs>; 2],
+    italics: [OnceCell<Box<ItalicFace>>; 4],
     measures: [OnceCell<Attributes>; 8],
 }
 
 impl FontSet {
+    fn italic(&self, slot: usize) -> &ItalicFace {
+        self.italics[slot].get_or_init(|| {
+            let base = if slot < 2 {
+                &self.fonts[Font::Mono as usize + slot]
+            } else {
+                &self.japanese.as_ref().unwrap()[slot - 2]
+            };
+            Box::new(ItalicFace {
+                font: slanted((**base).as_ref()),
+                ascii: OnceCell::new(),
+            })
+        })
+    }
+
     // 画面ごとに書体やベースラインを求め直さず、設定が変わったら一式を置き換える。
     fn current(ui: &crate::preferences::Fonts) -> Rc<Self> {
         thread_local! {
@@ -521,6 +560,7 @@ impl FontSet {
             terminal_offsets,
             baseline,
             ascii: Default::default(),
+            italics: Default::default(),
             fonts: [
                 make(name, size),
                 make(name, size + 2.0),
@@ -683,14 +723,20 @@ impl Canvas for AppKitSurface<'_> {
         if self.pass.is_none() {
             return false;
         }
-        let index = font as usize;
+        let index = font.upright() as usize;
+        let slot = index - Font::Mono as usize;
         let set = Rc::clone(&self.set);
-        let face: &CTFont = (*set.fonts[index]).as_ref();
-        let glyphs =
-            set.ascii[index - Font::Mono as usize].get_or_init(|| AsciiGlyphs::for_font(face));
+        let (face, table): (&CTFont, _) = if font.italic() {
+            let italic = set.italic(slot);
+            (&italic.font, &italic.ascii)
+        } else {
+            ((*set.fonts[index]).as_ref(), &set.ascii[slot])
+        };
+        let glyphs = table.get_or_init(|| AsciiGlyphs::for_font(face));
         let cw = self.settings.cell_width();
         let baseline = f64::from(y) + set.baseline;
-        if bytes.len() >= paint::MAX_RUN / 2
+        if font.italic()
+            || bytes.len() >= paint::MAX_RUN / 2
             || bytes
                 .iter()
                 .any(|b| glyphs.min_width[usize::from(b - b' ')] > cw)
@@ -773,11 +819,27 @@ impl Canvas for AppKitSurface<'_> {
             return true;
         }
         let set = Rc::clone(&self.set);
-        let face = set
-            .japanese
-            .as_ref()
-            .map_or(&set.fonts[index], |jp| &jp[index - Font::Mono as usize]);
+        let base = font.upright() as usize;
+        let slot = base - Font::Mono as usize;
+        let face: &NSFont = if font.italic() {
+            let slot = slot + if set.japanese.is_some() { 2 } else { 0 };
+            (*set.italic(slot).font).as_ref()
+        } else {
+            set.japanese
+                .as_ref()
+                .map_or(&set.fonts[base], |jp| &jp[slot])
+        };
+        let italic = font.italic();
         draw_wide(face, &self.settings.symbols, text, |font, glyphs| {
+            // A fallback selected for Japanese may have lost the italic trait.
+            // Preserve the mapped glyph IDs by transforming that same face.
+            let fallback;
+            let font = if italic && !std::ptr::eq(font, face.as_ref()) {
+                fallback = sheared(font);
+                &*fallback
+            } else {
+                font
+            };
             let left = (cacheable || self.row.is_some()) && extends_left(font, glyphs);
             if left {
                 self.flush_ascii();
@@ -841,6 +903,7 @@ impl Canvas for AppKitSurface<'_> {
     }
     fn text_width(&self, font: Font, text: &str) -> i32 {
         // SAFETY: NSFontAttributeName is paired with an NSFont, as in text().
+        let font = font.upright();
         let attrs = self.set.measures[font as usize].get_or_init(|| unsafe {
             NSDictionary::<NSString, AnyObject>::from_slices(
                 &[NSFontAttributeName],
@@ -875,13 +938,13 @@ impl Canvas for AppKitSurface<'_> {
         if let Some(pass) = &mut self.pass {
             pass.finish();
         }
-        let mut index = font as usize;
-        let mut face = &self.set.fonts[index];
+        let mut index = font.upright() as usize;
+        let mut face: &NSFont = &self.set.fonts[index];
         let mut top = f64::from(y + 1);
-        if matches!(font, Font::Mono | Font::Bold)
+        if matches!(font.upright(), Font::Mono | Font::Bold)
             && let Some(ch) = text.chars().next()
         {
-            let mut slot = font as usize - Font::Mono as usize;
+            let mut slot = index - Font::Mono as usize;
             if let Some(japanese) = &self.set.japanese
                 && (0x2e80..0x1f000).contains(&(ch as u32))
                 && !crate::symbol_fonts::private_use(ch)
@@ -891,6 +954,19 @@ impl Canvas for AppKitSurface<'_> {
                 slot += 2;
             }
             top = f64::from(y) + self.set.terminal_offsets[slot];
+            if font.italic() {
+                let italic = &self.set.italic(slot).font;
+                // A family can cover more characters in its upright face.
+                // Keep that face available before asking AppKit for fallback.
+                let mut units = [0; 2];
+                let chars = ch.encode_utf16(&mut units);
+                let mut ids = [0; 2];
+                let glyphs = &mut ids[..chars.len()];
+                if map_glyphs(italic, chars, glyphs) || !map_glyphs(face.as_ref(), chars, glyphs) {
+                    face = (**italic).as_ref();
+                    index += 4;
+                }
+            }
             let separator = matches!(text, "\u{e0b0}" | "\u{e0b2}");
             if let Some(symbol) = self.settings.symbols.for_char(ch, face, separator) {
                 let width =
@@ -1020,17 +1096,44 @@ impl EchoBand {
         // The faces share a baseline. Round outwards for antialiasing.
         let height = app.font.line_height();
         let mut extra = 0;
-        for (i, font) in [Font::Mono, Font::Bold].into_iter().enumerate() {
-            let face: &CTFont = (*fonts.fonts[font as usize]).as_ref();
-            let b = fonts.ascii[i]
-                .get_or_init(|| AsciiGlyphs::for_font(face))
-                .bounds?;
+        let mut include = |b: NSRect| {
             if b.origin.x < -f64::from(PAD) {
                 return None;
             }
             let above = b.origin.y + b.size.height - fonts.baseline;
             let below = fonts.baseline - b.origin.y - f64::from(height);
             extra = extra.max(above.max(below).ceil() as i32 + 1);
+            Some(())
+        };
+        // Check only damaged rows for a newly needed italic face. Include
+        // cached faces too, so erasing italic text clears its previous ink.
+        let styles = app.display_styles();
+        if styles.len() > 1 && fonts.italics[..2].iter().any(|slot| slot.get().is_none()) {
+            for row in rows.clone() {
+                let (cells, used, _) = app.display_row(row);
+                for cell in &cells[..used.min(cells.len())] {
+                    let attrs = styles.get(cell.style() as usize)?.attrs;
+                    if attrs & hayatty_vt::style::attr::ITALIC != 0 {
+                        fonts.italic(usize::from(attrs & hayatty_vt::style::attr::BOLD != 0));
+                    }
+                }
+            }
+        }
+        for (i, font) in [Font::Mono, Font::Bold].into_iter().enumerate() {
+            let face: &CTFont = (*fonts.fonts[font as usize]).as_ref();
+            include(
+                fonts.ascii[i]
+                    .get_or_init(|| AsciiGlyphs::for_font(face))
+                    .bounds?,
+            )?;
+            if let Some(italic) = fonts.italics[i].get() {
+                include(
+                    italic
+                        .ascii
+                        .get_or_init(|| AsciiGlyphs::for_font(&italic.font))
+                        .bounds?,
+                )?;
+            }
         }
         if extra * 2 > height {
             return None;
@@ -2211,7 +2314,7 @@ pub fn usage() -> Option<(f64, u64)> {
 }
 
 #[cfg(feature = "measure-ui")]
-pub fn draw_samples(app: &App) -> Vec<std::time::Duration> {
+pub fn draw_samples(app: &App) -> (std::time::Duration, Vec<std::time::Duration>) {
     use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace};
     let (w, h) = (app.width as usize, app.height as usize);
     let space = CGColorSpace::new_device_rgb().unwrap();
@@ -2371,6 +2474,7 @@ mod tests {
             terminal_offsets: [0.; 4],
             baseline: 13.,
             ascii: Default::default(),
+            italics: Default::default(),
             measures: Default::default(),
         })
     }
@@ -2452,6 +2556,8 @@ mod tests {
                 let mut screen = pixels(&a, None);
                 for bytes in [
                     "\x1b[4;1H\x1b[1;4;9;44mQgj\x1b[0m\x1b[6;1H",
+                    "\x1b[4;1H\x1b[3mf\x1b[1mjj\x1b[0;44mX\x1b[0m",
+                    "\x1b[4;1H\x1b[K",
                     "\x1b[5;1H",
                     "\x1b[20;1Hlast",
                     "\x1b[20;1H\x1b[K",
@@ -2470,6 +2576,45 @@ mod tests {
                     assert!(screen == pixels(&a, None), "scale {scale}, {bytes:?}");
                 }
             }
+        });
+    }
+
+    #[test]
+    fn italics_are_lazy_distinct_and_shared_until_fonts_change() {
+        autoreleasepool(|_| {
+            let app = crate::app::tests::app();
+            let set = test_fonts();
+            let render = |font| {
+                bitmap(184, 36, 1, || {
+                    let mut c = AppKitSurface::with_fonts(&app.font, set.clone());
+                    assert!(c.ascii_run(8, 4, font, 0xffffff, b"Ifgj"));
+                    assert!(c.wide_run(54, 4, font, 0xffffff, "日本"));
+                    c.text(100, 4, font, 0xffffff, "e\u{301}");
+                })
+            };
+            let regular = render(Font::Mono);
+            let bold = render(Font::Bold);
+            assert!(set.italics.iter().all(|slot| slot.get().is_none()));
+            let tilted = render(Font::Italic);
+            let differs = |area: std::ops::Range<usize>| {
+                regular
+                    .iter()
+                    .zip(&tilted)
+                    .enumerate()
+                    .any(|(i, (a, b))| area.contains(&(i % 184)) && a != b)
+            };
+            assert!(differs(8..48), "ASCII");
+            assert!(differs(54..94), "fallback CJK");
+            assert!(differs(100..120), "combining mark");
+            let first = set.italic(0) as *const _;
+            assert!(render(Font::Italic) == tilted);
+            assert_eq!(first, set.italic(0) as *const _);
+            assert!(set.italics[1].get().is_none());
+            let heavy = render(Font::BoldItalic);
+            assert!(heavy != tilted && heavy != bold);
+            let old = Rc::downgrade(&set);
+            drop(set);
+            assert!(old.upgrade().is_none());
         });
     }
 
