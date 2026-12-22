@@ -583,6 +583,9 @@ pub fn offscreen(app: &mut App) {
             "theme",
             "box",
             "line",
+            "line-history",
+            "line-corners",
+            "line-table",
             "cyrillic",
             "overline",
             "curly-partial",
@@ -619,7 +622,9 @@ pub fn offscreen(app: &mut App) {
                 "background" => "\x1b[48;5;236;31mabcd\x1b[32mefgh".repeat(width / 8) + "\x1b[0m",
                 "theme" => format!("\x1b[48;5;236m{}\x1b[K\x1b[0m", "a".repeat(width)),
                 "box" => "│ item 0001   │ value 0002  ".repeat(width / 28),
-                "line" => "─".repeat(width),
+                "line" | "line-history" => "─".repeat(width),
+                "line-corners" => format!("╭{}╮", "─".repeat(width - 2)),
+                "line-table" => "├────┤name│東京│".repeat(width / 16),
                 "cyrillic" => "Привет, мир! ".repeat(width / 13),
                 "emoji" => format!("✅ {}", "a".repeat(width - 3)),
                 "color" => "\x1b[31mabcd\x1b[32mefgh\x1b[0m".repeat(width / 8),
@@ -667,13 +672,28 @@ pub fn offscreen(app: &mut App) {
                         .as_bytes(),
                 );
             }
+            let history = scene == "line-history";
+            if history {
+                term.feed(&b"\r\n".repeat(rows));
+            }
             app.tab_mut().term = term;
+            if history {
+                app.scroll(false, rows as i32);
+                assert_eq!(app.tab().history.rows.len(), rows);
+            }
             let markers = app.visible_blocks().filter(Option::is_some).count();
             assert_eq!(markers, if scene == "markers" { rows } else { 0 });
+            let before = platform::usage();
             let (first, durations) = platform::draw_samples(app);
+            let cpu_ms = before
+                .zip(platform::usage())
+                .map(|((start, _), (end, _))| end - start);
+            if history {
+                app.scroll(false, -(rows as i32));
+            }
             let total = durations.iter().sum::<Duration>();
             cases.push(json!({ "width": w, "height": h, "cols": cols, "rows": rows,
-                "scene": scene, "first_draw_ms": first.as_secs_f64() * 1000.,
+                "scene": scene, "cpu_ms": cpu_ms, "first_draw_ms": first.as_secs_f64() * 1000.,
                 "count": durations.len(), "total_draw_ms": total.as_secs_f64() * 1000.,
                 "draw_ms": distribution(durations) }));
         }

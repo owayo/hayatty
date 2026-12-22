@@ -743,7 +743,7 @@ impl CellRun {
         let fill = if cells == 1 && text.len() == 3 {
             text.chars()
                 .next()
-                .filter(|ch| matches!(ch, '█' | '░'..='▓'))
+                .filter(|ch| matches!(ch, '─' | '█' | '░'..='▓'))
         } else {
             None
         };
@@ -752,7 +752,8 @@ impl CellRun {
             draw(col, cells, style, text, false);
             return;
         }
-        if self.len == MAX_RUN
+        // 横罫線は最初の 1 文字だけを格納するため、バッファの長さで分割しない。
+        if (self.len == MAX_RUN && self.fill != Some('─'))
             || self.wide != wide
             || self.fill != fill
             || self.start + self.cells() != col
@@ -939,6 +940,8 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                                 );
                             }
                         }
+                    } else if text == "─" {
+                        c.rect(x, y + lh / 2, width, 1, 0, fg);
                     } else if cells > 1 && matches!(text, "█" | "░" | "▒" | "▓") {
                         block_element(c, text.chars().next().unwrap(), x, y, width, lh, (fg, bg));
                     } else if (text.len() > 1 && text.is_ascii())
@@ -1987,6 +1990,48 @@ fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
     }
 }
 
+// 下線のない罫線に異なる下線色を付けると、見た目を変えずにセルごとに区切れる。
+#[cfg(test)]
+pub(crate) fn rule_fixture(separate: bool, history: bool) -> App {
+    let mut a = crate::app::tests::app();
+    a.resize(600, 240);
+    let t = &mut a.tab_mut().term;
+    t.resize(26, 5);
+    for (row, text) in [
+        "────────────────────",
+        "╭──────────────────╮",
+        "┌─────────┬────────┐",
+        "───\x1b[31m─────\x1b[44m─────\x1b[0m───────",
+        "────────────────────",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if row > 0 {
+            t.feed(b"\r\n");
+        }
+        let mut alternate = false;
+        for ch in text.chars() {
+            if separate && ch == '─' {
+                t.feed(if alternate {
+                    b"\x1b[58;5;1m"
+                } else {
+                    b"\x1b[58;5;2m"
+                });
+                alternate = !alternate;
+            }
+            t.feed(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
+    if history {
+        t.feed(&b"\r\n".repeat(5));
+        a.scroll(false, 5);
+        assert_eq!(a.tab().history.rows.len(), 5);
+    }
+    a.selection = Some(crate::app::Selection::Drag((4, 3), (4, 14)));
+    a
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2981,6 +3026,69 @@ mod tests {
             for row in left.chunks(w as usize) {
                 assert_eq!(row, &left[..w as usize]);
             }
+        }
+    }
+
+    #[test]
+    fn horizontal_rules_split_only_at_gaps_joins_colors_and_selection() {
+        for history in [false, true] {
+            let a = rule_fixture(false, history);
+            let cw = a.font.cell_width();
+            let lh = a.font.line_height();
+            for (row, widths) in [&[20][..], &[18], &[9, 8], &[3, 5, 5, 7], &[3, 11, 6]]
+                .into_iter()
+                .enumerate()
+            {
+                let mut c = Grid {
+                    cw,
+                    ..Default::default()
+                };
+                terminal_rows(&a, &mut c, row..row + 1);
+                let rules: Vec<_> = c
+                    .rects
+                    .iter()
+                    .filter(|r| r.1 == TOP + row as i32 * lh + lh / 2 && r.3 == 1 && r.2 >= 2 * cw)
+                    .map(|r| r.2 / cw)
+                    .collect();
+                assert_eq!(rules, widths, "row {row}, history {history}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_rules_use_one_rectangle_per_contiguous_span() {
+        let mut a = crate::app::tests::app();
+        let t = &mut a.tab_mut().term;
+        t.resize(410, 3);
+        t.feed(
+            format!(
+                "{}x\r\n╭{}╮\r\n{}\x1b[2C{}",
+                "─".repeat(400),
+                "─".repeat(200),
+                "─".repeat(128),
+                "─".repeat(140)
+            )
+            .as_bytes(),
+        );
+        let cw = a.font.cell_width();
+        for history in [false, true] {
+            if history {
+                a.tab_mut().term.feed(b"\r\n\r\n\r\n");
+                a.scroll(false, 3);
+            }
+            let mut c = Grid {
+                cw,
+                ..Default::default()
+            };
+            terminal_rows(&a, &mut c, 0..3);
+            let widths: Vec<_> = c
+                .rects
+                .iter()
+                .filter(|r| r.3 == 1)
+                .map(|r| r.2 / cw)
+                .collect();
+            assert_eq!(widths, [400, 200, 128, 140]);
+            assert!(c.glyphs.iter().any(|item| item.4 == "x"));
         }
     }
 
