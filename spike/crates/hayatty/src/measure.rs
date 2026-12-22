@@ -577,9 +577,14 @@ pub fn offscreen(app: &mut App) {
         app.resize(w, h);
         let cols = app.tab().term.cols();
         let rows = app.tab().term.rows();
+        let extra = ["bold", "background", "theme", "box", "line", "cyrillic"];
+        let styles = env::var_os("HAYATTY_MEASURE_STYLES").is_some();
         for scene in [
             "prompt", "ascii", "color", "gauge", "japanese", "grouped", "mixed", "markers", "emoji",
-        ] {
+        ]
+        .into_iter()
+        .chain(extra.into_iter().filter(|_| styles))
+        {
             if scene == "emoji" && env::var_os("HAYATTY_MEASURE_EMOJI").is_none() {
                 continue;
             }
@@ -587,6 +592,12 @@ pub fn offscreen(app: &mut App) {
             let width = cols * 4 / 5;
             let line = match scene {
                 "prompt" => "$ ".to_owned(),
+                "bold" => "\x1b[1mabcd\x1b[22mefgh".repeat(width / 8),
+                "background" => "\x1b[48;5;236;31mabcd\x1b[32mefgh".repeat(width / 8) + "\x1b[0m",
+                "theme" => format!("\x1b[48;5;236m{}\x1b[K\x1b[0m", "a".repeat(width)),
+                "box" => "│ item 0001   │ value 0002  ".repeat(width / 28),
+                "line" => "─".repeat(width),
+                "cyrillic" => "Привет, мир! ".repeat(width / 13),
                 "emoji" => format!("✅ {}", "a".repeat(width - 3)),
                 "color" => "\x1b[31mabcd\x1b[32mefgh\x1b[0m".repeat(width / 8),
                 "japanese" => "日本語".repeat(width / 6),
