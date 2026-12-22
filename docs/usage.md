@@ -155,6 +155,8 @@ On a Japanese JIS keyboard on macOS, press `¥` for a backslash (`\`) and `Optio
 
 When the receiving app has bracketed paste turned off, a pasted newline can run a command. Hayatty removes the trailing newline from a single line and asks for confirmation before pasting multiple lines. On Windows, Hayatty takes the same precautions when VT input is off or its status is unknown.
 
+On Windows you can use another tab while Hayatty checks the input mode. Keys typed in the original tab wait for the paste decision. If a different tab or input field is active when the check finishes, Hayatty cancels the paste.
+
 ## Use the mouse in terminal apps
 
 When you enable mouse support in Vim or tmux, **Mouse on** appears in the bottom right. Hayatty sends clicks, wheel events and drags as requested by the app. Hold `Shift` before dragging to select text in Hayatty or hold `Shift` and right-click a command to open its menu. Hayatty keeps pointer positions local while you browse scrollback or filter output.

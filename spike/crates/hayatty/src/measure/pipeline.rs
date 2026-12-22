@@ -553,6 +553,8 @@ fn headless(launch: Launch) -> Option<Value> {
                         fed(start);
                     }
                 }
+                #[cfg(windows)]
+                Output::ReviewPaste(_) => return None,
                 Output::End(status) => {
                     ended(&status, &term);
                     break;

@@ -101,6 +101,8 @@ impl Motion {
 
 pub enum Input {
     Write(PtyBytes),
+    #[cfg(windows)]
+    Paste(Box<[u8]>),
     Motion(Motion),
     Resize(u16, u16),
     #[cfg(windows)]
@@ -132,6 +134,8 @@ const OUTPUT_SLOTS: usize = 32;
 pub enum Output {
     Data(PtyBytes),
     End(String),
+    #[cfg(windows)]
+    ReviewPaste(paste_mode::Review),
 }
 impl Output {
     pub fn from_bytes(bytes: &[u8]) -> Self {
@@ -496,6 +500,11 @@ impl Shell {
         }
     }
 
+    #[cfg(windows)]
+    pub fn is_conpty(&self) -> bool {
+        self.ready.is_some()
+    }
+
     pub fn is_log(&self) -> bool {
         matches!(self.input, Destination::Log(_))
     }
@@ -605,7 +614,10 @@ impl Drop for Shell {
             ready.close();
         }
         #[cfg(windows)]
-        if self.ready.is_some() {
+        if let Some(ready) = &self.ready {
+            ready
+                .closed
+                .store(true, std::sync::atomic::Ordering::Release);
             let _ = self.send(Input::Close);
         }
     }
@@ -614,7 +626,7 @@ impl Drop for Shell {
 #[cfg(windows)]
 struct InputEvent {
     handle: hayatty_pty::OwnedHandle,
-    child_pid: std::sync::atomic::AtomicU32,
+    closed: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(windows)]
@@ -627,7 +639,7 @@ impl InputEvent {
             unsafe { hayatty_pty::OwnedHandle::from_raw(CreateEventW(null(), 0, 0, null())) };
         Ok(Arc::new(Self {
             handle: event.ok_or_else(io::Error::last_os_error)?,
-            child_pid: Default::default(),
+            closed: Default::default(),
         }))
     }
 
@@ -810,9 +822,6 @@ fn run_conpty(
     let timer = output_wake::Timer::new(sink.wake.clone());
     let reader = output_wake::Reader::new(sink.clone(), timer.clone());
     let session = Session::start_with_sink(&options, Some(Box::new(reader)))?;
-    ready
-        .child_pid
-        .store(session.child().pid(), std::sync::atomic::Ordering::Relaxed);
     while ready.wait_for_input(session.child().handle(), timer.as_deref())? {
         if let Some(t) = &timer {
             t.begin_input();
@@ -822,6 +831,12 @@ fn run_conpty(
         while let Some(input) = deferred.take().or_else(|| commands.try_recv().ok()) {
             match input {
                 Input::Write(bytes) => write_conpty_input(&session, &bytes)?,
+                Input::Paste(bytes) => {
+                    ready.paste(&sink, &session, &bytes)?;
+                    if ready.closed.load(std::sync::atomic::Ordering::Acquire) {
+                        return Ok(());
+                    }
+                }
                 Input::Motion(motion) => {
                     if let Some(bytes) = motion.take() {
                         session.write(bytes.as_slice())?;
@@ -1191,6 +1206,7 @@ mod tests {
             match shell.recv_output(Duration::from_secs(10)).unwrap() {
                 Output::Data(bytes) => raw.extend_from_slice(bytes.as_slice()),
                 Output::End(status) => break status,
+                Output::ReviewPaste(_) => panic!("unexpected paste in batch"),
             }
         };
         drop(shell);

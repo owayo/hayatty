@@ -1454,16 +1454,25 @@ fn clipboard(hwnd: HWND, copy: bool, part: Option<Part>) {
         CloseClipboard();
         // 入力モードの確認中も、他のアプリがクリップボードを使えるようにする。
         let result = text.and_then(|text| with_app(|a| a.paste(&text)));
-        if let Some(PasteResult::Confirm(pending)) = result
-            && MessageBoxW(
-                hwnd,
-                wide(PendingPaste::WARNING.get()).as_ptr(),
-                w!("Hayatty"),
-                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
-            ) == IDYES
-        {
-            with_app(|a| pending.accept(a));
+        if let Some(PasteResult::Confirm(pending)) = result {
+            confirm_paste(hwnd, pending);
         }
+    }
+}
+
+fn confirm_paste(hwnd: HWND, pending: PendingPaste) {
+    // MessageBoxW はメッセージを処理するため、State の借用を解いてから呼び出す。
+    // SAFETY: hwnd は呼び出し元のウィンドウで、文字列はダイアログを閉じるまで有効。
+    if unsafe {
+        MessageBoxW(
+            hwnd,
+            wide(PendingPaste::WARNING.get()).as_ptr(),
+            w!("Hayatty"),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+        )
+    } == IDYES
+    {
+        with_app(|a| pending.accept(a));
     }
 }
 
@@ -2625,6 +2634,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         PostMessageW(hwnd, DATA, 0, 0);
                     }
                     _ => {}
+                }
+                if let Some(Some(pending)) = with_app(App::take_paste_confirmation) {
+                    confirm_paste(hwnd, pending);
                 }
                 return 0;
             }
