@@ -56,6 +56,8 @@ Windows でソースから導入するときや、導入テスト、配布物の
 
 初回は `make setup` を実行します。`make ci` で整形の確認、Clippy、テストを実行できます。シェルで mise を有効にしていない場合は、コマンドの先頭に `mise exec --` を付けてください。
 
+PR と main への push では、Ubuntu の `make ci-linux` が Apple silicon の空き状況に関係なく走ります。デスクトップ本体を含むワークスペース全体の書式を確認し、`hayatty` を除く端末コアや検証ツールで Clippy とテストを実行します。本体のビルド、OS 固有のテスト、インストールの確認は Windows x64 と Apple silicon で行います。
+
 初回ビルドでは[絵文字の検索辞書](../spike/crates/hayatty/build/emoji.rs)をダウンロードし、SHA-256 を照合してから `$CARGO_HOME/hayatty/emoji` に保存します。保存先は `HAYATTY_EMOJI_CACHE` で変更できます。検索時の通信はありません。
 
 | コマンド | 内容 |
@@ -79,7 +81,8 @@ Windows でソースから導入するときや、導入テスト、配布物の
 | `make fmt` | コードを整形してファイルを書き換える |
 | `make fmt-check` | ファイルを変更せずに整形を確認する |
 | `make check` | 整形を確認して Clippy を実行する |
-| `make ci` | CI と同じ検査とテストを実行する |
+| `make ci` | Windows または macOS で本体を含む検査とテストを実行する |
+| `make ci-linux` | 全体の書式と Linux で動く共通コードを検査する |
 | `make help` | コマンドの一覧を表示する |
 
 `make release` は手元にアプリと検証ツールを作ります。`make installer` は Windows でユーザーごとのセットアップ EXE（NSIS）と ZIP、Mac で arm64 の PKG と Hayatty.app を含む tar.gz を作ります。

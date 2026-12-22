@@ -130,6 +130,11 @@ check: fmt-check lint ## Run fmt-check and lint (no changes)
 
 ci: check test ## Run the same checks as CI (no changes)
 
+.PHONY: ci-linux
+ci-linux: fmt-check ## Check all formatting and lint and test portable crates on Linux
+	$(RUN) cargo clippy $(CARGO_FLAGS) --workspace --exclude hayatty --all-targets --manifest-path $(MANIFEST) -- -D warnings
+	$(RUN) cargo test $(CARGO_FLAGS) --workspace --exclude hayatty --manifest-path $(MANIFEST)
+
 help: ## Show this help
 	@echo Hayatty development tasks
 ifeq ($(OS),Windows_NT)

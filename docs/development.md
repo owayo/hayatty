@@ -56,6 +56,8 @@ The installer selects **Add "Open in Hayatty" to Explorer** by default. You can 
 
 Run `make setup` once, then `make ci` to check formatting, run Clippy and execute the tests. If mise is inactive in your shell, prefix each command with `mise exec --`.
 
+On pull requests and pushes to main, Ubuntu runs `make ci-linux` independently of Apple silicon runner availability. It checks formatting across the workspace, including the desktop app, then runs Clippy and tests on the terminal core and tools, excluding the `hayatty` app crate. Windows x64 and Apple silicon runners build the app, run platform-specific tests and verify installation.
+
 The first build fetches the [emoji dictionaries](../spike/crates/hayatty/build/emoji.rs), verifies their SHA-256 checksums and caches them in `$CARGO_HOME/hayatty/emoji`. Set `HAYATTY_EMOJI_CACHE` to use a different directory. Searches work offline.
 
 | Command | Purpose |
@@ -79,7 +81,8 @@ The first build fetches the [emoji dictionaries](../spike/crates/hayatty/build/e
 | `make fmt` | Format the code (rewrites files) |
 | `make fmt-check` | Check the formatting (no changes) |
 | `make check` | Run fmt-check and lint (no changes) |
-| `make ci` | Run the same checks as CI (no changes) |
+| `make ci` | Check and test the full workspace on Windows or macOS |
+| `make ci-linux` | Check all formatting and run Clippy and tests on portable crates |
 | `make help` | Show this help |
 
 `make release` builds the app and tools locally. `make installer` creates a per-user NSIS setup executable and ZIP on Windows, or an arm64 PKG and a tar.gz of Hayatty.app on Mac.
