@@ -14,10 +14,11 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAlert, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSBackingStoreType, NSBezierPath, NSColor, NSCompositingOperation, NSEvent,
-    NSEventModifierFlags as Mods, NSFont, NSFontAttributeName, NSFontCharacterSetAttribute,
-    NSFontDescriptor, NSFontManager, NSFontTraitMask, NSForegroundColorAttributeName,
-    NSGraphicsContext, NSImage, NSLayoutManager, NSMenu, NSMenuItem, NSPasteboard,
+    NSBackingStoreType, NSBezierPath, NSColor, NSCompositingOperation, NSDragOperation,
+    NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventModifierFlags as Mods, NSFont,
+    NSFontAttributeName, NSFontCharacterSetAttribute, NSFontDescriptor, NSFontManager,
+    NSFontTraitMask, NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSLayoutManager,
+    NSMenu, NSMenuItem, NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL,
     NSPasteboardTypeString, NSStringDrawing, NSTextInputClient, NSView, NSWindow, NSWindowDelegate,
     NSWindowStyleMask as Mask,
 };
@@ -27,7 +28,7 @@ use objc2_core_text::CTFont;
 use objc2_foundation::{
     MainThreadMarker, NSAppleEventDescriptor as Descriptor, NSArray, NSAttributedString,
     NSCharacterSet, NSData, NSDictionary, NSNotification, NSNumber, NSObject, NSObjectProtocol,
-    NSPoint, NSRange, NSRect, NSScriptCommand, NSSet, NSSize, NSString, ns_string,
+    NSPoint, NSRange, NSRect, NSScriptCommand, NSSet, NSSize, NSString, NSURL, ns_string,
 };
 use std::{
     cell::{OnceCell, RefCell},
@@ -1181,12 +1182,50 @@ fn probe_window(mut previous: Option<u64>) {
     });
 }
 
+fn dropped_paths(items: &NSArray<NSPasteboardItem>) -> Option<DroppedPaths> {
+    DroppedPaths::read(items.count(), |index| {
+        let item = items.objectAtIndex(index);
+        let raw = item.stringForType(unsafe { NSPasteboardTypeFileURL })?;
+        let url = NSURL::URLWithString(&raw)?;
+        if !url.isFileURL()
+            || url.host().is_some_and(|host| {
+                !host.is_empty() && !host.to_string().eq_ignore_ascii_case("localhost")
+            })
+        {
+            return None;
+        }
+        Some(url.path()?.to_string())
+    })
+}
+
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[ivars = RefCell<App>]
     struct View;
     unsafe impl NSObjectProtocol for View {}
+    unsafe impl NSDraggingDestination for View {
+        #[unsafe(method(draggingEntered:))]
+        fn drag_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            self.drag_operation(sender)
+        }
+        #[unsafe(method(draggingUpdated:))]
+        fn drag_updated(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            self.drag_operation(sender)
+        }
+        #[unsafe(method(performDragOperation:))]
+        fn drop_files(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            let pasted = self.drop_target(sender).is_some_and(|target| {
+                let Some(items) = sender.draggingPasteboard().pasteboardItems() else { return false };
+                let Some(paths) = dropped_paths(&items) else { return false };
+                self.ivars().try_borrow_mut().is_ok_and(|mut app| target.paste(&mut app, paths))
+            });
+            if pasted {
+                self.setNeedsDisplay(true);
+            }
+            pasted
+        }
+    }
     unsafe impl NSApplicationDelegate for View {
         #[cfg(feature = "measure-ui")]
         #[unsafe(method(applicationDidFinishLaunching:))]
@@ -1439,6 +1478,24 @@ define_class!(
     }
 );
 impl View {
+    fn drop_target(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<FileDropTarget> {
+        if !sender
+            .draggingSourceOperationMask()
+            .contains(NSDragOperation::Copy)
+        {
+            return None;
+        }
+        let point = self.convertPoint_fromView(sender.draggingLocation(), None);
+        let app = self.ivars().try_borrow().ok()?;
+        FileDropTarget::at(&app, point.x as i32, point.y as i32)
+    }
+    fn drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+        if self.drop_target(sender).is_some() {
+            NSDragOperation::Copy
+        } else {
+            NSDragOperation::None
+        }
+    }
     fn show_window(&self, sender: &NSApplication) {
         if let Some(window) = self.window() {
             if sender.isHidden() {
@@ -1944,6 +2001,7 @@ pub fn run(launch: Launch) -> ExitCode {
         window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);
         window.setContentMinSize(NSSize::new(580.0, 370.0));
         window.setContentView(Some(&view));
+        view.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
         window.setDelegate(Some(ProtocolObject::from_ref(&*view)));
         ns.setDelegate(Some(ProtocolObject::from_ref(&*view)));
         window.setAcceptsMouseMovedEvents(true);
@@ -2075,6 +2133,36 @@ pub fn draw_samples(app: &App) -> Vec<std::time::Duration> {
 mod tests {
     use super::*;
     use objc2_core_graphics::{CGBitmapContextCreate, CGBitmapContextGetData, CGColorSpace};
+
+    #[test]
+    fn finder_drop_decodes_local_urls_once_and_rejects_mixed_items() {
+        let item =
+            |url: &str| {
+                let item = NSPasteboardItem::new();
+                assert!(item.setString_forType(&NSString::from_str(url), unsafe {
+                    NSPasteboardTypeFileURL
+                }));
+                item
+            };
+        let image = item("file:///tmp/%E7%8C%AB%20%23%2520.png");
+        let folder = item("file://localhost/tmp/Work/");
+        assert_eq!(
+            dropped_paths(&NSArray::from_slice(&[&*image, &*folder])),
+            DroppedPaths::read(2, |i| Some(["/tmp/猫 #%20.png", "/tmp/Work"][i].into()))
+        );
+        for invalid in [
+            "https://example.com/test",
+            "file://remote/tmp/x",
+            "file:///tmp/a%0Ab",
+        ] {
+            assert!(dropped_paths(&NSArray::from_slice(&[&*image, &*item(invalid)])).is_none());
+        }
+        let text = NSPasteboardItem::new();
+        assert!(text.setString_forType(ns_string!("/tmp/example"), unsafe {
+            NSPasteboardTypeString
+        }));
+        assert!(dropped_paths(&NSArray::from_slice(&[&*text])).is_none());
+    }
 
     #[test]
     fn mac_key_codes_cover_functions_keypad_and_editing_but_leave_ime_keys_alone() {

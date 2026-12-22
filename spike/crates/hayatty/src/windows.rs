@@ -25,6 +25,7 @@ use windows_sys::{
             Controls::TASKDIALOG_BUTTON,
             HiDpi::*,
             Input::{Ime::*, KeyboardAndMouse::*},
+            Shell::{DragFinish, DragQueryFileW, DragQueryPoint, HDROP},
             WindowsAndMessaging::*,
         },
     },
@@ -1908,11 +1909,52 @@ fn resize_cursor(hit: u32) -> Option<windows_sys::core::PCWSTR> {
     })
 }
 
+// SAFETY: files is the live HDROP supplied with WM_DROPFILES.
+unsafe fn dropped_paths(files: HDROP) -> Option<DroppedPaths> {
+    let count = unsafe { DragQueryFileW(files, u32::MAX, null_mut(), 0) };
+    let mut buffer = Vec::new();
+    DroppedPaths::read(count as usize, |index| {
+        let index = index as u32;
+        let len = unsafe { DragQueryFileW(files, index, null_mut(), 0) };
+        if !(1..=32767).contains(&len) {
+            return None;
+        }
+        buffer.resize(len as usize + 1, 0);
+        if unsafe { DragQueryFileW(files, index, buffer.as_mut_ptr(), len + 1) } != len {
+            return None;
+        }
+        String::from_utf16(&buffer[..len as usize]).ok()
+    })
+}
+
 // SAFETY: called by Windows on the event-loop thread. Message-specific structures
 // are valid until this procedure returns.
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_DROPFILES => {
+                let files = w as HDROP;
+                if files.is_null() {
+                    return 0;
+                }
+                let mut point = POINT::default();
+                if DragQueryPoint(files, &mut point) != 0 {
+                    let dpi = scale(hwnd);
+                    let x = (point.x as f32 / dpi) as i32;
+                    let y = (point.y as f32 / dpi) as i32;
+                    let target =
+                        state(|s| FileDropTarget::at(&s.app, x, y).filter(|_| !s.composing))
+                            .flatten();
+                    if let Some(target) = target
+                        && let Some(paths) = dropped_paths(files)
+                        && state(|s| !s.composing && target.paste(&mut s.app, paths)) == Some(true)
+                    {
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+                DragFinish(files);
+                return 0;
+            }
             WM_COPYDATA => {
                 if l == 0 {
                     return 0;
@@ -2337,7 +2379,7 @@ pub fn run(launch: Launch) -> ExitCode {
         let dpi = GetDpiForSystem() as f32 / 96.0;
         let (width, height) = crate::session::window_size().unwrap_or((1120, 710));
         let hwnd = CreateWindowExW(
-            0,
+            WS_EX_ACCEPTFILES,
             class.lpszClassName,
             w!("Hayatty"),
             WS_OVERLAPPEDWINDOW,
@@ -2535,6 +2577,35 @@ pub fn fonts(target: FontTarget) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_drop_reads_all_utf16_paths_in_order() {
+        use windows_sys::Win32::UI::Shell::DROPFILES;
+        let names = ["C:\\Work\\猫 🐾.png", "C:\\Home\\file.txt"];
+        let units: Vec<u16> = format!("{}\0{}\0\0", names[0], names[1])
+            .encode_utf16()
+            .collect();
+        let offset = size_of::<DROPFILES>();
+        // Build the same double-NUL-terminated file list as Explorer.
+        unsafe {
+            let files = GlobalAlloc(GMEM_MOVEABLE, offset + size_of_val(units.as_slice()));
+            assert!(!files.is_null());
+            let data = GlobalLock(files);
+            assert!(!data.is_null());
+            data.cast::<DROPFILES>().write(DROPFILES {
+                pFiles: offset as u32,
+                fWide: 1,
+                ..Default::default()
+            });
+            data.byte_add(offset)
+                .cast::<u16>()
+                .copy_from_nonoverlapping(units.as_ptr(), units.len());
+            GlobalUnlock(files);
+            let result = dropped_paths(files);
+            DragFinish(files);
+            assert_eq!(result, DroppedPaths::read(2, |i| Some(names[i].into())));
+        }
+    }
 
     #[test]
     fn explorer_and_shell_share_a_window_only_within_the_same_profile() {
