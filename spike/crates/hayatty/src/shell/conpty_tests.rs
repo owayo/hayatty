@@ -62,6 +62,10 @@ fn receive(mode: u32) -> Vec<u8> {
 }
 
 fn send(test: &str, mode: u32, input: impl FnOnce(&mut App)) {
+    send_with_answers(test, mode, &[], input);
+}
+
+fn send_with_answers(test: &str, mode: u32, answers: &[bool], input: impl FnOnce(&mut App)) {
     let exe = std::env::current_exe().unwrap();
     let command = command_line(&[exe.to_str().unwrap(), "--exact", test, "--nocapture"]);
     let mut env = EnvPlan::product();
@@ -79,18 +83,45 @@ fn send(test: &str, mode: u32, input: impl FnOnce(&mut App)) {
     }
     let (tx, rx) = mpsc::channel();
     let mut a = app();
-    let mut shell = Shell::mock(tx, mpsc::channel().1);
+    let (output, events) = mpsc::sync_channel(OUTPUT_SLOTS);
+    let (wake, wakes) = mpsc::channel();
+    let sink = Sink {
+        output,
+        wake: Arc::new(move || {
+            let _ = wake.send(());
+        }),
+    };
+    let mut shell = Shell::mock(tx, events);
     let ready = InputEvent::new().unwrap();
-    ready
-        .child_pid
-        .store(session.child().pid(), std::sync::atomic::Ordering::Relaxed);
-    shell.ready = Some(ready);
+    shell.ready = Some(ready.clone());
     a.spaces[0].tabs[1].shell = Some(shell);
     input(&mut a);
-    for event in rx.try_iter() {
-        let Input::Write(bytes) = event else { panic!() };
-        write_conpty_input(&session, &bytes).unwrap();
+    let worker = std::thread::spawn(move || {
+        for event in rx.try_iter() {
+            match event {
+                Input::Write(bytes) => write_conpty_input(&session, &bytes).unwrap(),
+                Input::Paste(bytes) => ready.paste(&sink, &session, &bytes).unwrap(),
+                _ => panic!("unexpected input"),
+            }
+        }
+        session
+    });
+    let mut answers = answers.iter();
+    loop {
+        match wakes.recv_timeout(Duration::from_secs(15)) {
+            Ok(()) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("paste timed out"),
+        }
+        a.handle_wake();
+        if let Some(pending) = a.take_paste_confirmation()
+            && *answers.next().expect("unexpected confirmation")
+        {
+            pending.accept(&mut a);
+        }
     }
+    assert!(answers.next().is_none());
+    let session = worker.join().unwrap();
     session.write(b"x").unwrap();
     let result = session.finish(Duration::from_secs(30)).unwrap();
     for (_, bytes) in result.tail {
@@ -182,43 +213,115 @@ fn paste_checks_the_receiving_console() {
         let mode = mode.parse().unwrap();
         let bytes = receive(mode);
         if mode == 0 {
-            assert_eq!(bytes, b"CA\rB");
+            assert_eq!(bytes, b"CA\rBK");
         } else {
-            assert_eq!(bytes, b"\x1b[200~C\r\x1b[201~\x1b[200~A\rB\x1b[201~");
+            assert_eq!(bytes, b"\x1b[200~C\r\x1b[201~\x1b[200~A\rB\x1b[201~K");
         }
         return;
     }
     for mode in [0, ENABLE_VIRTUAL_TERMINAL_INPUT] {
-        send(
+        send_with_answers(
             "shell::conpty_tests::paste_checks_the_receiving_console",
             mode,
+            if mode == 0 { &[false, true] } else { &[] },
             |a| {
                 a.spaces[0].tabs[1].term.feed(b"\x1b[?2004h");
                 assert!(matches!(a.paste("C\r\n"), PasteResult::Done));
                 if mode == 0 {
-                    // 確認を取り消した操作は、子に何も送らない。
-                    assert!(matches!(a.paste("D\nE"), PasteResult::Confirm(_)));
-                    let PasteResult::Confirm(pending) = a.paste("A\r\nB") else {
-                        panic!()
-                    };
-                    pending.accept(a);
-                } else {
-                    // 起動直後などで PID が不明なら、確認を出す。確認中に VT 入力が
-                    // 有効だと分かった場合も、保護なしのデータを送らない。
-                    let ready = a.tab().shell.as_ref().unwrap().ready.clone().unwrap();
-                    let pid = ready
-                        .child_pid
-                        .swap(0, std::sync::atomic::Ordering::Relaxed);
-                    let PasteResult::Confirm(pending) = a.paste("F\nG") else {
-                        panic!()
-                    };
-                    ready
-                        .child_pid
-                        .store(pid, std::sync::atomic::Ordering::Relaxed);
-                    pending.accept(a);
-                    assert!(matches!(a.paste("A\r\nB"), PasteResult::Done));
+                    assert!(matches!(a.paste("D\nE"), PasteResult::Done));
                 }
+                assert!(matches!(a.paste("A\r\nB"), PasteResult::Done));
+                a.write("K");
             },
         );
+    }
+}
+
+#[test]
+fn a_pending_probe_does_not_block_another_tab_or_send_to_it() {
+    let mut a = app();
+    let (input, commands) = mpsc::channel();
+    let (output, events) = mpsc::sync_channel(OUTPUT_SLOTS);
+    let ready = InputEvent::new().unwrap();
+    let mut shell = Shell::mock(input, events);
+    shell.ready = Some(ready.clone());
+    a.spaces[0].tabs[1].shell = Some(shell);
+    a.spaces[0].tabs[1].term.feed(b"\x1b[?2004h");
+    let (keys, written) = mpsc::channel();
+    a.spaces[0].tabs[0].shell = Some(Shell::mock(keys, mpsc::channel().1));
+
+    let (started, probing) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let (wake, events) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let sink = Sink {
+            output,
+            wake: Arc::new(move || wake.send(()).unwrap()),
+        };
+        let Input::Paste(bytes) = commands.recv_timeout(Duration::from_secs(10)).unwrap() else {
+            panic!()
+        };
+        let result = ready.checked_paste(&sink, &bytes, || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            true
+        });
+        assert!(result.is_none());
+        let Input::Write(key) = commands.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(key.as_slice(), b"K");
+    });
+    assert!(matches!(a.paste("A\nB"), PasteResult::Done));
+    probing.recv_timeout(Duration::from_secs(10)).unwrap();
+    a.write("K");
+    a.select_tab(0);
+    const TEXT: &str = "\u{65e5}\u{672c}"; // 日本
+    a.write(TEXT);
+    let Input::Write(bytes) = written.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(bytes.as_slice(), TEXT.as_bytes());
+    resume.send(()).unwrap();
+    events.recv_timeout(Duration::from_secs(10)).unwrap();
+    a.sync_output();
+    assert!(a.take_paste_confirmation().is_none());
+    worker.join().unwrap();
+    assert!(written.try_recv().is_err());
+}
+
+#[test]
+fn a_mode_change_or_close_during_confirmation_cancels_the_paste() {
+    for close in [true, false] {
+        let (input, _rx) = mpsc::channel();
+        let (output, events) = mpsc::sync_channel(1);
+        let mut shell = Shell::mock(input, events);
+        let ready = InputEvent::new().unwrap();
+        shell.ready = Some(ready.clone());
+        let (done, finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let sink = Sink {
+                output,
+                wake: Arc::new(|| {}),
+            };
+            let mut enabled = false;
+            let result = ready.checked_paste(&sink, b"\x1b[200~A\rB\x1b[201~", || {
+                std::mem::replace(&mut enabled, true)
+            });
+            done.send(result.is_none()).unwrap();
+        });
+        let Output::ReviewPaste(review) = shell.recv_output(Duration::from_secs(10)).unwrap()
+        else {
+            panic!()
+        };
+        assert!(review.confirm);
+        if close {
+            drop(shell);
+        } else {
+            review.reply.send(()).unwrap();
+        }
+        assert!(finished.recv_timeout(Duration::from_secs(5)).unwrap());
+        drop(review);
+        worker.join().unwrap();
     }
 }

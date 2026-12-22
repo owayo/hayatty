@@ -86,6 +86,8 @@ impl OutputBudget {
 
 #[derive(Default)]
 struct TabUpdate {
+    #[cfg(windows)]
+    paste: Option<crate::shell::paste_mode::Review>,
     bell_changed: bool,
     history_changed: bool,
     prompt: bool,
@@ -197,15 +199,6 @@ impl Tab {
         launch
     }
 
-    fn can_bracket_paste(&self, _has_newline: bool) -> bool {
-        #[cfg(windows)]
-        if _has_newline {
-            return self.term.modes().bracketed_paste
-                && self.shell.as_ref().is_some_and(Shell::vt_input_enabled);
-        }
-        self.term.modes().bracketed_paste
-    }
-
     pub fn display_name(&self) -> Cow<'_, str> {
         match self.custom_name.as_deref() {
             Some(name) => name.into(),
@@ -302,6 +295,14 @@ impl Tab {
                         }
                     }
                     bytes.len()
+                }
+                #[cfg(windows)]
+                Output::ReviewPaste(review) => {
+                    // 背面に移っていたら返事を捨て、入力側の待ちを解除する。
+                    if active {
+                        update.paste = Some(review);
+                    }
+                    0
                 }
                 Output::End(status) => {
                     #[cfg(feature = "measure-ui")]
@@ -711,8 +712,13 @@ pub enum PasteResult {
 pub struct PendingPaste {
     workspace: usize,
     tab: usize,
-    bracketed_requested: bool,
-    bytes: Vec<u8>,
+    action: PasteAction,
+}
+
+enum PasteAction {
+    Write(Vec<u8>),
+    #[cfg(windows)]
+    Approve(std::sync::mpsc::Sender<()>),
 }
 
 impl PendingPaste {
@@ -721,15 +727,31 @@ impl PendingPaste {
         "Line breaks may act as Enter and run commands. Paste multiple lines?"
     );
 
-    pub fn accept(self, app: &mut App) {
-        // 確認中も Apple イベントや端末の出力が届く。別のタブや入力欄には送らない。
-        if app.workspace().id == self.workspace
+    fn still_targeted(&self, app: &App) -> bool {
+        let requested = match &self.action {
+            PasteAction::Write(_) => false,
+            #[cfg(windows)]
+            PasteAction::Approve(_) => true,
+        };
+        app.workspace().id == self.workspace
             && app.tab().id == self.tab
-            && app.tab().term.modes().bracketed_paste == self.bracketed_requested
+            && app.tab().term.modes().bracketed_paste == requested
             && app.terminal_input_active()
-            && !app.tab().can_bracket_paste(true)
-        {
-            app.write_terminal(PtyBytes::Owned(self.bytes));
+            && app.tab().shell.is_some()
+    }
+
+    pub fn accept(self, app: &mut App) -> bool {
+        // 確認中も Apple イベントや端末の出力が届く。別のタブや入力欄には送らない。
+        if !self.still_targeted(app) {
+            return false;
+        }
+        match self.action {
+            PasteAction::Write(bytes) => {
+                app.write_terminal(PtyBytes::Owned(bytes));
+                true
+            }
+            #[cfg(windows)]
+            PasteAction::Approve(reply) => reply.send(()).is_ok(),
         }
     }
 }
@@ -834,6 +856,8 @@ pub struct App {
     pub(crate) input_follow_up: bool,
     #[cfg(windows)]
     follow_until: Option<Instant>,
+    #[cfg(windows)]
+    paste_confirmation: Option<Box<PendingPaste>>,
     wheel_remainder: f64,
     wheel_sidebar: bool,
     pinned: Option<PinnedOutput>,
@@ -928,6 +952,8 @@ impl App {
             input_follow_up: false,
             #[cfg(windows)]
             follow_until: None,
+            #[cfg(windows)]
+            paste_confirmation: None,
             wheel_remainder: 0.0,
             wheel_sidebar: false,
             pinned: None,
@@ -1427,6 +1453,12 @@ impl App {
     pub fn handle_wake(&mut self) -> bool {
         self.drain_output(Some(Duration::from_millis(2)))
     }
+    #[cfg(windows)]
+    pub fn take_paste_confirmation(&mut self) -> Option<PendingPaste> {
+        let pending = *self.paste_confirmation.take()?;
+        pending.still_targeted(self).then_some(pending)
+    }
+
     pub fn take_clipboard_write(&mut self) -> Option<String> {
         self.tab_mut().term.take_clipboard_write()
     }
@@ -1520,6 +1552,19 @@ impl App {
         let mut history_changed = foreground.history_changed;
         if foreground.directory_changed && ws.active == 0 {
             self.directory_emojis.apply(&mut ws.emoji, &tab.dir);
+        }
+        #[cfg(windows)]
+        if let Some(review) = foreground.paste {
+            let pending = PendingPaste {
+                workspace: ws.id,
+                tab: tab.id,
+                action: PasteAction::Approve(review.reply),
+            };
+            if review.confirm {
+                self.paste_confirmation = Some(Box::new(pending));
+            } else if pending.accept(self) {
+                repaint |= self.terminal_sent();
+            }
         }
         let count = self.spaces.iter().map(|ws| ws.tabs.len()).sum::<usize>();
         let active = self.spaces[..self.current]
@@ -1661,10 +1706,13 @@ impl App {
         self.write_terminal(PtyBytes::copy(data.as_ref()))
     }
     fn write_terminal(&mut self, bytes: PtyBytes) -> bool {
+        self.tab().send(Input::Write(bytes));
+        self.terminal_sent()
+    }
+    fn terminal_sent(&mut self) -> bool {
         let tab = self.tab_mut();
         let block = tab.selected.take().is_some();
         let moved = tab.latest();
-        tab.send(Input::Write(bytes));
         if tab.shell.is_some() {
             self.input_wakes_left = OutputBudget::INPUT_WAKES;
             #[cfg(windows)]
@@ -1722,7 +1770,7 @@ impl App {
         if tab.shell.as_ref().is_some_and(Shell::is_log) {
             return PasteResult::Done;
         }
-        let bracketed = tab.can_bracket_paste(text.contains(['\r', '\n']));
+        let bracketed = tab.term.modes().bracketed_paste;
         let mut bytes = Vec::with_capacity(text.len() + if bracketed { 12 } else { 0 });
         if bracketed {
             bytes.extend_from_slice(b"\x1b[200~");
@@ -1749,8 +1797,7 @@ impl App {
                 return PasteResult::Confirm(PendingPaste {
                     workspace: self.workspace().id,
                     tab: self.tab().id,
-                    bracketed_requested: self.tab().term.modes().bracketed_paste,
-                    bytes,
+                    action: PasteAction::Write(bytes),
                 });
             }
             bytes.pop();
@@ -1760,6 +1807,12 @@ impl App {
         }
         if bracketed {
             bytes.extend_from_slice(b"\x1b[201~");
+            #[cfg(windows)]
+            if bytes.contains(&b'\r') && tab.shell.as_ref().is_some_and(Shell::is_conpty) {
+                // 確認を取り消したら選択と履歴位置も保つ。送信直前にだけ最新行へ戻す。
+                tab.send(Input::Paste(bytes.into_boxed_slice()));
+                return PasteResult::Done;
+            }
         }
         self.write_terminal(PtyBytes::Owned(bytes));
         PasteResult::Done

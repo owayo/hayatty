@@ -24,6 +24,8 @@ fn collect(shell: &Shell) -> (Vec<u8>, String) {
         match shell.recv_output(TIMEOUT).unwrap() {
             Output::Data(bytes) => data.extend_from_slice(bytes.as_slice()),
             Output::End(status) => return (data, status),
+            #[cfg(windows)]
+            Output::ReviewPaste(_) => panic!("unexpected paste in read-only log"),
         }
     }
 }
