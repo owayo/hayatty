@@ -963,3 +963,41 @@ fn output_menu_previews_only_the_visible_command_and_waits_for_each_approval() {
     assert_eq!(reply["revision"], 2);
     assert_eq!(reply["untrusted_output"], "second result\n");
 }
+
+#[test]
+fn live_resize_syncs_only_when_an_approved_mcp_request_reaches_the_tab() {
+    use crate::{
+        app::tests::app,
+        shell::{Input, Shell},
+    };
+    let mut a = app();
+    a.resize(1000, 600);
+    let (input, keys) = std::sync::mpsc::channel();
+    let target = &mut a.spaces[0].tabs[0];
+    target.shell = Some(Shell::mock(input, std::sync::mpsc::channel().1));
+    target.term.feed(b"sample");
+    let share = Share::prepare(1, 1, None, Permission::Write, Arc::new(|| {})).unwrap();
+    let id = share.target.clone();
+    let mut client = Bridge::default();
+    client.access(&id, false).unwrap();
+    share.transition(Phase::Connected);
+    target.share = Some(share);
+    a.begin_live_resize();
+    a.resize(850, 500);
+    a.sync_output();
+    assert!(keys.try_recv().is_err());
+    let reply = with_ui(&mut a, || client.access(&id, true)).unwrap();
+    assert_eq!(reply["untrusted_output"], "sample");
+    assert!(matches!(keys.try_recv(), Ok(Input::Resize(w,h)) if (w as usize,h as usize)==a.size()));
+    a.resize(1100, 600);
+    let command = Command {
+        target_id: id,
+        command: "echo test".into(),
+        enter: false,
+    };
+    with_ui(&mut a, || client.send_command(&command)).unwrap();
+    assert!(matches!(keys.try_recv(), Ok(Input::Resize(w,h)) if (w as usize,h as usize)==a.size()));
+    assert!(matches!(keys.try_recv(), Ok(Input::Write(bytes)) if bytes.as_slice()==b"echo test"));
+    a.end_live_resize();
+    assert!(keys.try_recv().is_err());
+}

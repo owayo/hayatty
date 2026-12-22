@@ -1,0 +1,234 @@
+use super::{App, GridMetrics, Input, Tab};
+
+// 大きさはウィンドウから、未反映かどうかは端末の列数と行数から分かる。
+// 背面タブごとに途中のサイズやタイマーを持たない。
+pub(super) struct Layout {
+    size: (usize, usize),
+    filter_rows: usize,
+    metrics: GridMetrics,
+}
+
+impl Layout {
+    // 端末と PTY を同じ順序で更新する。折り返しで履歴が増え得るときだけ true。
+    pub(super) fn apply(&self, tab: &mut Tab, visible: bool) -> bool {
+        if tab.deferred {
+            self.metrics.apply(&mut tab.term);
+            return false;
+        }
+        let (cols, rows) = self.size;
+        let width_changed = cols != tab.term.cols();
+        let changed = width_changed || rows != tab.term.rows();
+        if changed {
+            tab.term.resize(cols, rows);
+            tab.send(Input::Resize(cols as u16, rows as u16));
+            tab.refresh_history(visible);
+        }
+        self.metrics.apply(&mut tab.term);
+        if let Some(filter) = &mut tab.filter {
+            if width_changed {
+                filter.reflow(cols, self.filter_rows);
+            } else {
+                filter.fit(self.filter_rows);
+            }
+        }
+        changed
+    }
+}
+
+impl App {
+    pub(super) fn layout(&self) -> Layout {
+        Layout {
+            size: self.size(),
+            filter_rows: self.filter_rows(),
+            metrics: self.grid_metrics(),
+        }
+    }
+
+    pub fn begin_live_resize(&mut self) {
+        self.live_resize = true;
+    }
+
+    pub fn end_live_resize(&mut self) {
+        if self.live_resize {
+            self.live_resize = false;
+            self.resize(self.width, self.height);
+        }
+    }
+
+    pub(crate) fn sync_tab_size(&mut self, workspace: usize, index: usize) {
+        if self.live_resize
+            && self
+                .layout()
+                .apply(&mut self.spaces[workspace].tabs[index], false)
+        {
+            self.enforce_scrollback();
+        }
+    }
+
+    pub fn resize(&mut self, w: i32, h: i32) {
+        if w < 1 || h < 1 {
+            return;
+        }
+        self.width = w;
+        self.height = h;
+        self.links = Default::default();
+        self.grid_button.set(None);
+        self.notices.button.set(None);
+        let layout = self.layout();
+        let (cols, rows) = layout.size;
+        if (cols, rows) != (self.tab().term.cols(), self.tab().term.rows()) {
+            self.stop_mouse();
+            self.selection = None;
+            self.selecting = false;
+            self.pinned = None;
+            self.presentation.clear();
+            self.tab_mut().term.cancel_sync_output();
+        }
+        if self.live_resize {
+            let visible = !self.presentation.hidden;
+            layout.apply(self.tab_mut(), visible);
+        } else {
+            let foreground = (self.current, self.workspace().active);
+            for (i, workspace) in self.spaces.iter_mut().enumerate() {
+                for (j, tab) in workspace.tabs.iter_mut().enumerate() {
+                    layout.apply(tab, (i, j) == foreground && !self.presentation.hidden);
+                }
+            }
+        }
+        self.enforce_scrollback();
+        // Resizing only changes which tabs fit. It must not re-select the
+        // current tab, cancel composition or start a Git refresh on every pixel.
+        self.reveal_workspace();
+        self.reveal_tab();
+        self.search_tick(true);
+        self.refresh_pinned();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::{GRID_VERTICAL_INSETS, PAD, tests::app},
+        blocks::Filter,
+        shell::{Output, PtyBytes, Shell},
+    };
+    use std::sync::mpsc::{self, Receiver, Sender};
+
+    fn grid(a: &mut App, cols: i32, rows: i32) {
+        a.resize(
+            a.left() + 2 * PAD + cols * a.font.cell_width(),
+            GRID_VERTICAL_INSETS + rows * a.font.line_height(),
+        );
+    }
+
+    fn connect(tab: &mut Tab) -> (Receiver<Input>, Sender<Output>) {
+        let (input, keys) = mpsc::channel();
+        let (tx, output) = mpsc::channel();
+        tab.shell = Some(Shell::mock(input, output));
+        (keys, tx)
+    }
+
+    #[test]
+    fn live_resize_skips_intermediate_sizes_and_round_trips() {
+        let mut a = app();
+        grid(&mut a, 80, 24);
+        let (active, _) = connect(a.tab_mut());
+        let (other, _) = connect(&mut a.spaces[1].tabs[0]);
+        a.begin_live_resize();
+        for n in 1..=40 {
+            grid(&mut a, 80 + n, 30);
+            assert!(matches!(active.try_recv(), Ok(Input::Resize(w, 30)) if w == 80 + n as u16));
+            assert_eq!(a.spaces[1].tabs[0].term.cols(), 80);
+        }
+        assert!(other.try_recv().is_err());
+        a.end_live_resize();
+        assert!(active.try_recv().is_err());
+        assert!(matches!(other.try_recv(), Ok(Input::Resize(120, 30))));
+        for tab in a.spaces.iter().flat_map(|ws| &ws.tabs) {
+            assert_eq!((tab.term.cols(), tab.term.rows()), (120, 30));
+        }
+        a.begin_live_resize();
+        grid(&mut a, 64, 10);
+        grid(&mut a, 120, 30);
+        a.end_live_resize();
+        assert!(other.try_recv().is_err());
+        a.toggle();
+        assert!(matches!(other.try_recv(), Ok(Input::Resize(_, 30))));
+    }
+
+    #[test]
+    fn live_resize_keeps_replies_motion_and_input_in_order() {
+        let mut a = app();
+        grid(&mut a, 80, 24);
+        let (keys, output) = connect(&mut a.spaces[0].tabs[0]);
+        a.begin_live_resize();
+        grid(&mut a, 100, 30);
+        output.send(Output::from_bytes(b"abc\x1b[18t")).unwrap();
+        a.sync_output();
+        let target = &a.spaces[0].tabs[0];
+        assert!(matches!(keys.try_recv(), Ok(Input::Write(b)) if b.as_slice()==b"\x1b[8;24;80t"));
+        target
+            .shell
+            .as_ref()
+            .unwrap()
+            .send_motion(PtyBytes::copy(b"old"))
+            .unwrap();
+        a.select_tab(0);
+        assert_eq!(a.tab().term.cols(), 100);
+        a.tab()
+            .shell
+            .as_ref()
+            .unwrap()
+            .send_motion(PtyBytes::copy(b"new"))
+            .unwrap();
+        a.write("x");
+        output.send(Output::from_bytes(b"\x1b[18t")).unwrap();
+        a.sync_output();
+        assert!(
+            matches!(keys.try_recv(),Ok(Input::Motion(m)) if m.take().unwrap().as_slice()==b"old")
+        );
+        assert!(matches!(keys.try_recv(), Ok(Input::Resize(100, 30))));
+        assert!(
+            matches!(keys.try_recv(),Ok(Input::Motion(m)) if m.take().unwrap().as_slice()==b"new")
+        );
+        assert!(matches!(keys.try_recv(), Ok(Input::Write(b)) if b.as_slice()==b"x"));
+        assert!(matches!(keys.try_recv(), Ok(Input::Write(b)) if b.as_slice()==b"\x1b[8;30;100t"));
+        a.end_live_resize();
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn live_resize_reflows_filter_on_selection_and_leaves_unstarted_tabs_alone() {
+        let mut a = app();
+        grid(&mut a, 40, 10);
+        let tab = &mut a.spaces[0].tabs[0];
+        let (_, output) = connect(tab);
+        tab.term.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x070123456789abcdef\r\n\x1b]133;D;0\x07");
+        let command = tab.term.commands()[0].clone();
+        tab.filter = Some(Box::new(Filter::new(&mut tab.term, &command, false, 40)));
+        let deferred = &mut a.spaces[1].tabs[0];
+        deferred.deferred = true;
+        a.begin_live_resize();
+        grid(&mut a, 10, 8);
+        output.send(Output::End("done".into())).unwrap();
+        a.sync_output();
+        assert_eq!(a.spaces[0].tabs[0].term.cols(), 40);
+        a.select_tab(0);
+        assert!(a.tab().shell.is_none());
+        assert_eq!(a.tab().term.cols(), 10);
+        assert_eq!(
+            a.tab()
+                .filter
+                .as_ref()
+                .unwrap()
+                .visible_rows(2)
+                .collect::<Vec<_>>(),
+            ["0123456789", "abcdef"]
+        );
+        a.end_live_resize();
+        let deferred = &a.spaces[1].tabs[0];
+        assert!(deferred.deferred && deferred.shell.is_none());
+        assert_eq!(deferred.term.cols(), 40);
+    }
+}
