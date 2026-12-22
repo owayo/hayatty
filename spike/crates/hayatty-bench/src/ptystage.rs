@@ -1133,7 +1133,7 @@ pub fn prepare_input(work: &Path, root: &Path, name: &str, bytes: usize) -> Resu
             let source = root
                 .join("..")
                 .join("docs")
-                .join("design")
+                .join("adr")
                 .join("07-japanese.md");
             let text = std::fs::read(&source).map_err(|e| format!("{}: {e}", source.display()))?;
             let mut data = Vec::with_capacity(text.len() + text.len() / 40);

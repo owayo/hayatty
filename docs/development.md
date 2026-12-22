@@ -226,7 +226,7 @@ In this mode, `offscreen` measures ASCII in one to six colors. Each row contains
 
 The `mixed` scene combines timestamps, log levels, IDs, results and counts. The `grouped` scene puts the same ASCII characters first and the same Japanese characters last. Both fill 96 cells per row at 120 columns, so you can compare the cost of switching between character widths.
 
-See [performance goals](design/11-performance.md) for `budgets`. Paint handlers finish before presentation. The input budget is a difference from a minimal application, so `echo_ms` alone cannot establish a pass. Wake counts also use different definitions across platforms.
+See [performance goals](adr/11-performance.md) for `budgets`. Paint handlers finish before presentation. The input budget is a difference from a minimal application, so `echo_ms` alone cannot establish a pass. Wake counts also use different definitions across platforms.
 
 ### Inspect the recorder on Windows
 
@@ -283,11 +283,11 @@ The recorder uses `alacritty_terminal` by default to answer terminal queries. Th
 - Support Japanese IMEs, font fallback, JIS keyboards and Windows code pages without manual setup.
 - Add pane splitting and notifications to the workspace controls.
 
-See the [design decisions](design/12-decisions.md) and [roadmap](design/13-roadmap.md) in Japanese.
+See the [design decisions](adr/12-decisions.md) and [roadmap](adr/13-roadmap.md) in Japanese.
 
 ## Further reading
 
-- [Design index](design/README.md) — requirements, architecture and open questions.
+- [Design index](adr/README.md) — requirements, architecture and open questions.
 - [Prototype guide](../spike/README.md) — workspace layout, recording format and commands.
 - [Core results](../spike/RESULTS.md) — parsing, memory use and resizing.
 - [Windows results](../spike/RESULTS-pty.md) — ConPTY behavior and comparisons using recorded output.
