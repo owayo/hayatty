@@ -104,6 +104,19 @@ mod tests {
     }
 
     #[test]
+    fn reset_preserves_both_the_link_and_selective_erase_protection() {
+        let mut t = Terminal::new(20, 2, Default::default());
+        t.feed(b"\x1b]8;;https://example.com\x07\x1b[1\"q\x1b[53mA\x1b[0mB\x1b[mC");
+        t.feed(b"\x1b[0\"qD\x1b]8;;\x07\x1b[?2K");
+        assert_eq!(t.row_text(0), "ABC");
+        for col in 0..3 {
+            let style = t.style_of(t.row_cells(0)[col]);
+            assert_eq!(t.hyperlink(style.link), Some("https://example.com"));
+            assert_eq!(style.attrs & crate::style::attr::OVERLINE != 0, col == 0);
+        }
+    }
+
+    #[test]
     fn malformed_and_oversized_openers_cannot_extend_a_previous_link() {
         let mut t = Terminal::new(80, 4, Default::default());
         for end in [
