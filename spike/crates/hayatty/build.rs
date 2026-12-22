@@ -22,7 +22,6 @@ fn main() {
             .file("src/emoji.cpp")
             .compile("hayatty_emoji");
         println!("cargo:rustc-link-lib=dwrite");
-        println!("cargo:rustc-link-lib=d2d1");
         println!("cargo:rerun-if-changed=app.rc");
         println!("cargo:rerun-if-changed=app.manifest");
         println!("cargo:rerun-if-changed=../../../assets/icons/app.ico");

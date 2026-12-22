@@ -202,6 +202,8 @@ fn log_line(colors: u8, width: usize) -> String {
 }
 
 pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
+    let emoji = env::var_os("HAYATTY_MEASURE_EMOJI").is_some();
+    let mut next_line = false;
     send(Output::from_bytes(PROMPT));
     for command in input {
         let Input::Write(bytes) = command else {
@@ -209,6 +211,10 @@ pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
         };
         match bytes.as_slice() {
             b"x" => {
+                if emoji && next_line {
+                    send(Output::from_bytes("\r\n✅ done\r\n".as_bytes()));
+                }
+                next_line = !next_line;
                 send(Output::from_bytes(b"x"));
             }
             [scene @ b'0'..=b'6'] => {
@@ -443,12 +449,16 @@ pub fn offscreen(app: &mut App) {
         let cols = app.tab().term.cols();
         let rows = app.tab().term.rows();
         for scene in [
-            "prompt", "ascii", "color", "gauge", "japanese", "grouped", "mixed", "markers",
+            "prompt", "ascii", "color", "gauge", "japanese", "grouped", "mixed", "markers", "emoji",
         ] {
+            if scene == "emoji" && env::var_os("HAYATTY_MEASURE_EMOJI").is_none() {
+                continue;
+            }
             let mut term = hayatty_vt::Terminal::new(cols, rows, Default::default());
             let width = cols * 4 / 5;
             let line = match scene {
                 "prompt" => "$ ".to_owned(),
+                "emoji" => format!("✅ {}", "a".repeat(width - 3)),
                 "color" => "\x1b[31mabcd\x1b[32mefgh\x1b[0m".repeat(width / 8),
                 "japanese" => "日本語".repeat(width / 6),
                 "mixed" | "grouped" => {
