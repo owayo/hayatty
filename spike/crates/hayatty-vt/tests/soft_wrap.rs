@@ -727,3 +727,82 @@ fn random_operations_keep_the_pads_consistent_and_do_not_depend_on_the_split() {
         }
     }
 }
+
+#[test]
+fn reverse_wrap_moves_bs_and_cub_to_the_previous_soft_wrapped_row() {
+    for movement in ["\x08", "\x1b[D"] {
+        let mut t = term(8, 4);
+        let input = format!("abcdefghX\r\x1b[?45h{movement}Y");
+        for byte in input.bytes() {
+            t.feed(&[byte]);
+        }
+        assert_eq!(t.row_text(0), "abcdefgY");
+        assert_eq!(t.row_text(1), "X");
+        assert!(t.pending_wrap());
+
+        // 右端で折り返しを保留中なら、最初の 1 桁は保留の解除に使う。
+        t.feed(movement.as_bytes());
+        assert_eq!(t.cursor(), (0, 7));
+        assert!(!t.pending_wrap());
+        t.feed(movement.as_bytes());
+        assert_eq!(t.cursor(), (0, 6));
+        t.feed(b"\x1b[8GY\x1b[3D");
+        assert_eq!(t.cursor(), (0, 5));
+    }
+}
+
+#[test]
+fn reverse_wrap_depends_on_both_modes_and_reset_clears_it() {
+    let mut t = term(8, 4);
+    t.feed(b"abcdefghX\r\x08\x1b[?45$p");
+    assert_eq!(t.cursor(), (1, 0));
+    assert_eq!(t.take_replies(), b"\x1b[?45;2$y");
+    t.feed(b"\x1b[?45h\x1b[?7l\x1b[D\x1b[?45$p");
+    assert_eq!(t.cursor(), (1, 0));
+    assert_eq!(t.take_replies(), b"\x1b[?45;1$y");
+    t.feed(b"\x1b[?7h\x1b[?45l\x08\x1b[?45$p");
+    assert_eq!(t.cursor(), (1, 0));
+    assert_eq!(t.take_replies(), b"\x1b[?45;2$y");
+    t.feed(b"\x1b[?45h\x1b[?1049h\x1b[?1049l\x08");
+    assert_eq!(t.cursor(), (0, 7));
+    t.feed(b"\x1bc\x1b[?45$pabcdefgh\x08");
+    assert_eq!(t.take_replies(), b"\x1b[?45;2$y");
+    assert_eq!(t.cursor(), (0, 6));
+}
+
+#[test]
+fn reverse_wrap_stops_at_hard_breaks_and_the_top_margin() {
+    let mut t = term(8, 5);
+    t.feed(b"\x1b[?45hhard\r\n12345678abcdefghX\x1b[10D");
+    assert_eq!(t.cursor(), (1, 7));
+    t.feed(b"\x1b[65535D");
+    assert_eq!(t.cursor(), (1, 0));
+    t.feed(b"\x1b[3;5r\x1b[4;1H\x1b[65535D");
+    assert_eq!(t.cursor(), (2, 0));
+    t.feed(b"\x08");
+    assert_eq!(t.cursor(), (2, 0));
+
+    // 右端の消去や行の挿入で折り返しの印が消えたら、上へ戻らない。
+    for edit in ["\x1b[1;8H\x1b[K", "\x1b[2;1H\x1b[L"] {
+        let mut t = wrapped();
+        t.feed(edit.as_bytes());
+        t.feed(b"\x1b[?45h\x1b[2;1H\x08");
+        assert_eq!(t.cursor(), (1, 0));
+    }
+}
+
+#[test]
+fn reverse_wrap_counts_cells_and_respects_the_scrolled_row_order() {
+    for (line, expected) in [("abcdef日", "abcdef Y"), ("abcdefg日", "abcdefgY")] {
+        let mut t = term(8, 2);
+        t.feed(b"\x1b[?45hfirst\r\n");
+        t.feed(line.as_bytes());
+        t.feed(b"X\r\x08");
+        assert_eq!(t.cursor(), (0, 7));
+        t.feed(b"Y");
+        assert_eq!(t.row_text(0), expected);
+        check_pads(&t);
+        t.feed(b"\x1b[65535D");
+        assert_eq!(t.cursor(), (0, 0));
+    }
+}

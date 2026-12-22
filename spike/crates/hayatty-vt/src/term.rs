@@ -216,9 +216,11 @@ pub(crate) struct ScreenState(u8);
 
 impl ScreenState {
     const ALT_ACTIVE: u8 = 1;
+    const REVERSE_WRAP: u8 = 1 << 5;
 
     fn mode_bit(mode: u16) -> Option<u8> {
         match mode {
+            45 => Some(Self::REVERSE_WRAP),
             47 => Some(1 << 1),
             1047 => Some(1 << 2),
             1048 => Some(1 << 3),
@@ -959,13 +961,6 @@ impl Terminal {
         self.pending_wrap = false;
     }
 
-    pub(crate) fn backspace(&mut self) {
-        if self.col > 0 {
-            self.col -= 1;
-            self.pending_wrap = false;
-        }
-    }
-
     /// 次のタブ位置（8 桁ごと）へ進む。セルは書かない。
     pub(crate) fn tab(&mut self) {
         self.col = ((self.col / 8 + 1) * 8).min(self.cols - 1);
@@ -1000,8 +995,27 @@ impl Terminal {
         self.cursor_to(self.row, self.col.saturating_add(n));
     }
 
-    pub(crate) fn cursor_left(&mut self, n: usize) {
-        self.cursor_to(self.row, self.col.saturating_sub(n));
+    /// BS と CUB はセル単位で左へ動く。逆折り返しは自動折り返しと併用したときだけ有効。
+    pub(crate) fn cursor_left(&mut self, mut n: usize) {
+        let pending = self.pending_wrap;
+        self.pending_wrap = false;
+        if self.screen.0 & ScreenState::REVERSE_WRAP == 0 || !self.autowrap {
+            self.col = self.col.saturating_sub(n);
+            return;
+        }
+        // 右端の次の位置から、まず右端へ戻る。
+        n = n.saturating_sub(usize::from(pending));
+        while n > self.col && self.row > self.region_top {
+            let prev = self.phys(self.row - 1);
+            if !self.meta[prev].is_wrapped() {
+                break;
+            }
+            n -= self.col + 1;
+            self.row -= 1;
+            self.cur_phys = prev;
+            self.col = self.cols - 1;
+        }
+        self.col = self.col.saturating_sub(n);
     }
 
     /// 次のタブ位置へ、`n` 回進む（CHT）。

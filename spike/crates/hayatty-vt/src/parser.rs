@@ -390,7 +390,7 @@ impl Terminal {
         match b {
             b'\n' | 0x0B | 0x0C => self.linefeed(),
             b'\r' => self.carriage_return(),
-            0x08 => self.backspace(),
+            0x08 => self.cursor_left(1),
             b'\t' => self.tab(),
             0x1B => self.parser.state = State::Escape,
             // SO、SI、BEL、NUL など。この試作では何もしない。件数だけを数える。
@@ -1526,6 +1526,8 @@ impl Terminal {
                 }
             }
             25 => self.modes.cursor_visible = on,
+            // 逆折り返しは上で記録した設定を BS と CUB の時に読む。
+            45 => {}
             // 代替画面。xterm と同じ動きにしてある。
             //
             // - 47 は、切り替えるだけ。どちらの画面も消さない
