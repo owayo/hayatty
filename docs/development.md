@@ -208,6 +208,8 @@ Each run writes a new `spike/target/hayatty-ui-<timestamp>-<pid>.json`. Set `CAR
 | `idle` | Process CPU time, wakes, paints and Git launches over 10 seconds after a 2-second settling period. Git is the only child the app launches in this scenario. Windows counts returns from `GetMessageW`. macOS counts process interrupt wakeups. |
 | `offscreen` | Prompt, ASCII, colored text, gauges, Japanese, grouped and mixed text, and command markers at 120 columns × 40 rows, 1120 × 710, 1920 × 1080 and 3840 × 2160. Each case reuses a 1× bitmap. After one warm-up, `draw_ms` gives the median and 99th percentile of 31 draws and `total_draw_ms` gives their sum. |
 
+On macOS, run `HAYATTY_MEASURE_LOG=1 make measure-ui` to measure typing below a fixed log. The trial uses Menlo 13, 120 columns × 40 rows and no sidebar. It fills 39 rows with blank, plain or three-color lines. After each screen is painted it waits 100 ms, then types 40 characters on the last row at the `rapid_typing` cadence. Results appear in `fixed_log`. With 40 samples, p99 is the maximum of each trial.
+
 The `mixed` scene combines timestamps, log levels, IDs, results and counts. The `grouped` scene puts the same ASCII characters first and the same Japanese characters last. Both fill 96 cells per row at 120 columns, so you can compare the cost of switching between character widths.
 
 See [performance goals](design/11-performance.md) for `budgets`. Paint handlers finish before presentation. The input budget is a difference from a minimal application, so `echo_ms` alone cannot establish a pass. Wake counts also use different definitions across platforms.

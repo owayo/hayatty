@@ -1,0 +1,89 @@
+//! 直前の描画と比較して端末の行だけで更新できる範囲を求める。
+use super::{App, TextPos};
+use std::ops::Range;
+
+#[derive(PartialEq)]
+struct View {
+    tab: (usize, usize),
+    size: (i32, i32),
+    dpi: f32,
+    alternate: bool,
+    running: bool,
+    mouse: Option<&'static str>,
+    command: Option<(TextPos, Option<TextPos>, Option<i32>)>,
+    pinned: bool,
+}
+
+impl View {
+    fn current(app: &App, dpi: f32) -> Option<Self> {
+        let tab = app.tab();
+        if app.settings
+            || app.rename.is_some()
+            || app.menu.is_some()
+            || app.mcp_panel.is_some()
+            || app.grid_picker.is_some()
+            || tab.share.is_some()
+            || tab.filter.is_some()
+            || !tab.history.rows.is_empty()
+            || app.selection.is_some()
+            || !app.marked.is_empty()
+            // 通常画面では保留中のプロンプトがステータスバーの操作にも影響する。
+            || (app.holding_frame() && !tab.term.alternate_screen())
+        {
+            return None;
+        }
+        Some(Self {
+            tab: (app.workspace().id, tab.id),
+            size: (app.width, app.height),
+            dpi,
+            alternate: tab.term.alternate_screen(),
+            running: tab.shell.is_some(),
+            mouse: app.mouse_status(),
+            command: tab
+                .term
+                .commands()
+                .back()
+                .map(|b| (b.prompt, b.end, b.status)),
+            pinned: app.pinned_name().is_some(),
+        })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct OutputDamage {
+    view: Option<View>,
+    cursor: usize,
+    scroll: Option<u64>,
+}
+
+impl OutputDamage {
+    pub(crate) fn rows(&self, app: &App, dpi: f32) -> Option<Range<usize>> {
+        if app.chrome_dirty || self.view.as_ref()? != &View::current(app, dpi)? {
+            return None;
+        }
+        let term = &app.tab().term;
+        let cursor = term.cursor().0;
+        let mut rows = self.cursor.min(cursor)..self.cursor.max(cursor) + 1;
+        // 保留中は受信中の端末と表示する画面が異なる。前回か今回が
+        // 保留画面なら、変更行とカーソルの位置だけでは更新範囲を絞れない。
+        if app.holding_frame() || self.scroll != Some(term.scroll_generation()) {
+            rows = 0..term.rows();
+        } else {
+            for row in 0..term.rows() {
+                if term.row_meta(row).is_dirty() {
+                    rows.start = rows.start.min(row);
+                    rows.end = rows.end.max(row + 1);
+                }
+            }
+        }
+        Some(rows)
+    }
+
+    pub(crate) fn presented(&mut self, app: &mut App, dpi: f32) {
+        self.view = View::current(app, dpi);
+        self.cursor = app.tab().term.cursor().0;
+        self.scroll = (!app.holding_frame()).then(|| app.tab().term.scroll_generation());
+        app.chrome_dirty = false;
+        app.tab_mut().term.clear_dirty_rows();
+    }
+}

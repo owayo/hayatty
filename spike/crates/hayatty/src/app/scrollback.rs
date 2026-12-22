@@ -51,10 +51,7 @@ impl App {
         if repaint {
             self.pinned = None;
             self.refresh_pinned();
-            #[cfg(windows)]
-            {
-                self.chrome_dirty = true;
-            }
+            self.chrome_dirty = true;
         }
         repaint
     }

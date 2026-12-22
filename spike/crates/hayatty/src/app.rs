@@ -4,6 +4,7 @@ mod grid_size;
 mod keyboard;
 mod mcp_panel;
 mod mouse;
+mod repaint;
 mod scrollback;
 mod sync_output;
 pub use crate::{blocks::Part, preferences::confirm_close};
@@ -19,6 +20,7 @@ use hayatty_vt::{HistoryConfig, Terminal, TextPos, ViewPos, ViewRows, wrap::Wrap
 pub use keyboard::TerminalKey;
 pub use mcp_panel::McpButton;
 pub use mouse::{MouseButton, MouseModifiers};
+pub(crate) use repaint::OutputDamage;
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::{
@@ -721,7 +723,6 @@ pub struct App {
     background_cursor: usize,
     input_wakes_left: u8,
     presentation: Presentation,
-    #[cfg(windows)]
     pub(crate) chrome_dirty: bool,
     #[cfg(windows)]
     pub(crate) input_response: bool,
@@ -797,7 +798,6 @@ impl App {
             background_cursor: 0,
             input_wakes_left: 0,
             presentation: Presentation::default(),
-            #[cfg(windows)]
             chrome_dirty: true,
             #[cfg(windows)]
             input_response: false,
@@ -1250,7 +1250,6 @@ impl App {
     pub fn handle_wake(&mut self) -> bool {
         self.drain_output(Some(Duration::from_millis(2)))
     }
-    #[cfg(windows)]
     pub(crate) fn holding_frame(&self) -> bool {
         self.presentation.held()
     }
@@ -1351,10 +1350,7 @@ impl App {
                     break 'scan;
                 }
                 let background = t.update(None, limit, &mut budget);
-                #[cfg(windows)]
-                {
-                    self.chrome_dirty |= background.repaint;
-                }
+                self.chrome_dirty |= background.repaint;
                 repaint |= background.repaint;
                 history_changed |= background.history_changed;
                 more |= background.full_batch;
@@ -1364,10 +1360,7 @@ impl App {
             repaint |= self.enforce_scrollback();
         }
         let git_changed = self.refresh_git(foreground.prompt);
-        #[cfg(windows)]
-        {
-            self.chrome_dirty |= git_changed || foreground.prompt;
-        }
+        self.chrome_dirty |= git_changed || foreground.prompt;
         repaint |= git_changed;
         if self.presentation.held() && self.selection.is_some() {
             repaint |= self.release_frame();

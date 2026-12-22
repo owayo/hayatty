@@ -223,6 +223,7 @@ struct AsciiGlyphs {
     ids: [u16; 95],
     // Minimum cell width for a glyph to stay inside its own column.
     min_width: [i32; 95],
+    bounds: Option<NSRect>,
 }
 
 impl AsciiGlyphs {
@@ -232,14 +233,14 @@ impl AsciiGlyphs {
         map_glyphs(font, &mut chars, &mut glyphs);
         let mut bounds = [NSRect::default(); 95];
         // SAFETY: both buffers contain 95 entries for this exact font and size.
-        unsafe {
+        let union = unsafe {
             font.bounding_rects_for_glyphs(
                 objc2_core_text::CTFontOrientation::Horizontal,
                 NonNull::from(&mut glyphs).cast(),
                 bounds.as_mut_ptr(),
                 bounds.len() as _,
-            );
-        }
+            )
+        };
         let min_width = std::array::from_fn(|i| {
             let b = bounds[i];
             if glyphs[i] == 0 || b.origin.x < 0.0 {
@@ -250,6 +251,7 @@ impl AsciiGlyphs {
         });
         Self {
             ids: glyphs,
+            bounds: (!glyphs.contains(&0)).then_some(union),
             min_width,
         }
     }
@@ -959,12 +961,85 @@ fn wake() {
     DispatchQueue::main().exec_async(|| process_output(false));
 }
 
+// A partial echo is valid only between the synchronous invalidation and
+// displayIfNeeded. Ordinary output still goes through the full-frame throttle.
+struct EchoBand {
+    area: NSRect,
+    rows: std::ops::Range<usize>,
+}
+
+impl EchoBand {
+    fn eligible(app: &App) -> bool {
+        use hayatty_vt::row::row_flag;
+        let term = &app.tab().term;
+        // Fallback fonts and combining sequences can extend arbitrarily far.
+        !app.holding_frame()
+            && app.tab().selected.is_none()
+            && !app.font.symbols.maps_ascii()
+            && (0..term.rows())
+                .all(|r| term.row_meta(r).flags & (row_flag::NON_ASCII | row_flag::HAS_EXTRA) == 0)
+    }
+
+    fn new(app: &App, damage: &OutputDamage, scale: f32, fonts: &FontSet) -> Option<Self> {
+        let rows = damage.rows(app, scale)?;
+        let count = app.tab().term.rows();
+        if rows.len() >= count || !Self::eligible(app) {
+            return None;
+        }
+        // Include ink outside the cell on both the old and the new frame.
+        // The faces share a baseline. Round outwards for antialiasing.
+        let height = app.font.line_height();
+        let mut extra = 0;
+        for (i, font) in [Font::Mono, Font::Bold].into_iter().enumerate() {
+            let face: &CTFont = (*fonts.fonts[font as usize]).as_ref();
+            let b = fonts.ascii[i]
+                .get_or_init(|| AsciiGlyphs::for_font(face))
+                .bounds?;
+            if b.origin.x < -f64::from(PAD) {
+                return None;
+            }
+            let above = b.origin.y + b.size.height - fonts.baseline;
+            let below = fonts.baseline - b.origin.y - f64::from(height);
+            extra = extra.max(above.max(below).ceil() as i32 + 1);
+        }
+        if extra * 2 > height {
+            return None;
+        }
+        let y = TOP + rows.start as i32 * height - extra;
+        let bottom = (TOP + rows.end as i32 * height + extra).min(app.height - BOTTOM);
+        if y < BAR + 42 || bottom <= y {
+            return None;
+        }
+        // AppKit clips to area. Replay neighbours whose ink can enter it.
+        let margin = usize::from(extra > 0);
+        Some(Self {
+            area: rect(app.left(), y, app.width - app.left(), bottom - y),
+            rows: rows.start.saturating_sub(margin)..(rows.end + margin).min(count),
+        })
+    }
+
+    fn draw(&self, app: &App, canvas: &mut impl Canvas) {
+        let area = self.area;
+        canvas.rect(
+            app.left(),
+            area.origin.y as i32,
+            area.size.width as i32,
+            area.size.height as i32,
+            0,
+            app.colors().base,
+        );
+        paint::terminal_rows(app, canvas, self.rows.clone());
+    }
+}
+
 thread_local! {
+    static DAMAGE: RefCell<OutputDamage> = RefCell::default();
+    static ECHO_BAND: std::cell::Cell<Option<EchoBand>> = const { std::cell::Cell::new(None) };
     static DISPLAY_INTERVAL: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     static FRAMES: RefCell<crate::output_frames::OutputFrames> = RefCell::default();
 }
 
-fn request_output_frame(view: &View, timer: bool, immediate: bool) {
+fn request_output_frame(view: &View, timer: bool, immediate: bool, band: Option<EchoBand>) {
     let invalidate = FRAMES.with_borrow_mut(|frames| {
         frames.request(Instant::now(), timer, immediate, |delay| {
             DispatchTime::try_from(delay).is_ok_and(|when| {
@@ -972,7 +1047,7 @@ fn request_output_frame(view: &View, timer: bool, immediate: bool) {
                     .after(when, || {
                         VIEW.with_borrow(|slot| {
                             if let Some(view) = slot {
-                                request_output_frame(view, true, false);
+                                request_output_frame(view, true, false, None);
                             }
                         });
                     })
@@ -981,7 +1056,13 @@ fn request_output_frame(view: &View, timer: bool, immediate: bool) {
         })
     });
     if invalidate {
-        view.setNeedsDisplay(true);
+        if let Some(band) = band {
+            let area = band.area;
+            ECHO_BAND.set(Some(band));
+            view.setNeedsDisplayInRect(area);
+        } else {
+            view.setNeedsDisplay(true);
+        }
     }
 }
 
@@ -1008,6 +1089,7 @@ fn process_output(timer: bool) {
             return;
         };
         let echo = app.awaiting_echo();
+        let partial = echo && !timer && !app.holding_frame();
         let repaint = app.output_event(timer, |delay| {
             DispatchTime::try_from(delay).is_ok_and(|when| {
                 DispatchQueue::main()
@@ -1015,18 +1097,29 @@ fn process_output(timer: bool) {
                     .is_ok()
             })
         });
-        drop(app);
         if repaint {
-            request_output_frame(view, false, timer || echo);
-            // Complete a visible input echo in this main-queue turn, including
-            // when AppKit has already coalesced an output invalidation.
-            if echo
-                && view.window().is_some_and(|w| {
-                    w.occlusionState()
-                        .contains(objc2_app_kit::NSWindowOcclusionState::Visible)
+            let visible = echo.then(|| view.window()).flatten().filter(|w| {
+                w.occlusionState()
+                    .contains(objc2_app_kit::NSWindowOcclusionState::Visible)
+            });
+            let band = visible.as_ref().filter(|_| partial).and_then(|w| {
+                DAMAGE.with_borrow(|damage| {
+                    EchoBand::new(
+                        &app,
+                        damage,
+                        w.backingScaleFactor() as f32,
+                        &FontSet::current(&app.font),
+                    )
                 })
-            {
+            });
+            drop(app);
+            request_output_frame(view, false, timer || echo, band);
+            // Complete a visible echo even if AppKit already owes us a frame.
+            if visible.is_some() {
                 view.displayIfNeeded();
+                if ECHO_BAND.take().is_some() {
+                    view.setNeedsDisplay(true);
+                }
             }
         }
     });
@@ -1108,14 +1201,31 @@ define_class!(
             let full = dirty.origin.x <= bounds.origin.x && dirty.origin.y <= bounds.origin.y
                 && dirty.origin.x + dirty.size.width >= bounds.origin.x + bounds.size.width
                 && dirty.origin.y + dirty.size.height >= bounds.origin.y + bounds.size.height;
-            FRAMES.with_borrow_mut(|frames|frames.painting(begin,interval,full));
             let size=bounds.size;
             let mut app=self.ivars().borrow_mut();
             let (w,h)=(size.width as i32,size.height as i32);
-            if (w,h)!=(app.width,app.height){app.resize(w,h);}
-            paint::draw(&app,&mut AppKitSurface::new(&app.font));
+            let resized = (w,h)!=(app.width,app.height);
+            if resized {app.resize(w,h);}
+            let band = ECHO_BAND.take().filter(|b| !resized && dirty == b.area);
+            let complete = full || band.is_some();
+            FRAMES.with_borrow_mut(|frames|frames.painting(begin,interval,complete));
+            {
+                let mut canvas = AppKitSurface::new(&app.font);
+                if let Some(band) = band {
+                    band.draw(&app,&mut canvas);
+                } else {
+                    paint::draw(&app,&mut canvas);
+                }
+            }
+            DAMAGE.with_borrow_mut(|damage| {
+                if complete && EchoBand::eligible(&app) && let Some(window) = self.window() {
+                    damage.presented(&mut app,window.backingScaleFactor() as f32);
+                } else {
+                    *damage = OutputDamage::default();
+                }
+            });
             #[cfg(feature = "measure-ui")]
-            crate::measure::painted(begin);
+            crate::measure::painted(begin, &app);
         }
         #[unsafe(method(mouseDown:))]
         fn click(&self,event:&NSEvent){
@@ -1987,6 +2097,143 @@ mod tests {
         });
     }
 
+    fn test_fonts() -> Rc<FontSet> {
+        // FontManager is main-thread-only. Use explicit faces for this bitmap test.
+        let face = NSFont::fontWithName_size(ns_string!("Menlo"), 13.).unwrap();
+        let bold = NSFont::fontWithName_size(ns_string!("Menlo-Bold"), 13.).unwrap();
+        Rc::new(FontSet {
+            names: Default::default(),
+            sizes: [13; 2],
+            fonts: std::array::from_fn(|i| {
+                if i == Font::Bold as usize {
+                    bold.clone()
+                } else {
+                    face.clone()
+                }
+            }),
+            japanese: None,
+            terminal_offsets: [0.; 4],
+            baseline: 13.,
+            ascii: Default::default(),
+            measures: Default::default(),
+        })
+    }
+
+    fn bitmap(w: usize, h: usize, scale: usize, draw: impl FnOnce()) -> Vec<[u8; 3]> {
+        let space = CGColorSpace::new_device_rgb().unwrap();
+        // SAFETY: Core Graphics allocates the 32-bit surface with this row stride.
+        let cg =
+            unsafe { CGBitmapContextCreate(std::ptr::null_mut(), w, h, 8, w * 4, Some(&space), 5) }
+                .unwrap();
+        CGContext::translate_ctm(Some(&cg), 0., h as f64);
+        CGContext::scale_ctm(Some(&cg), scale as f64, -(scale as f64));
+        let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(&cg, true);
+        NSGraphicsContext::saveGraphicsState_class();
+        NSGraphicsContext::setCurrentContext(Some(&graphics));
+        draw();
+        CGContext::flush(Some(&cg));
+        let data = CGBitmapContextGetData(Some(&cg));
+        assert!(!data.is_null());
+        // SAFETY: the owned bitmap stays live while we copy its RGB pixels.
+        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), w * h * 4) };
+        let result: Vec<_> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[r, g, b, _]| [r, g, b])
+            .collect();
+        NSGraphicsContext::restoreGraphicsState_class();
+        result
+    }
+
+    #[test]
+    fn echo_replays_damage_and_cursor_over_the_previous_frame() {
+        autoreleasepool(|_| {
+            let mut a = crate::app::tests::app();
+            let _tx = crate::app::tests::connect_output(a.tab_mut());
+            let fonts = test_fonts();
+            let mut damage = OutputDamage::default();
+            for scale in [1, 2] {
+                let (w, h) = (a.width as usize * scale, a.height as usize * scale);
+                let pixels = |a: &App, band: Option<&EchoBand>| {
+                    bitmap(w, h, scale, || {
+                        let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                        if let Some(band) = band {
+                            band.draw(a, &mut c);
+                        } else {
+                            c.rect(0, 0, a.width, a.height, 0, a.colors().base);
+                            paint::terminal_rows(a, &mut c, 0..a.tab().term.rows());
+                        }
+                    })
+                };
+                a.tab_mut()
+                    .term
+                    .feed(b"\x1b[2J\x1b[3;1Hgjy_\x1b[4;1HOLD\x1b[5;1HABC\x1b[7;1H");
+                let mut screen = pixels(&a, None);
+                for bytes in [
+                    "\x1b[4;1H\x1b[1;4;9;44mQgj\x1b[0m\x1b[6;1H",
+                    "\x1b[5;1H",
+                    "\x1b[20;1Hlast",
+                    "\x1b[20;1H\x1b[K",
+                ] {
+                    damage.presented(&mut a, scale as f32);
+                    a.tab_mut().term.feed(bytes.as_bytes());
+                    let band = EchoBand::new(&a, &damage, scale as f32, &fonts).unwrap();
+                    let strip = pixels(&a, Some(&band));
+                    let r = band.area;
+                    let x = r.origin.x as usize * scale;
+                    let y = r.origin.y as usize * scale;
+                    for row in y..y + r.size.height as usize * scale {
+                        let range = row * w + x..(row + 1) * w;
+                        screen[range.clone()].copy_from_slice(&strip[range]);
+                    }
+                    assert!(screen == pixels(&a, None), "scale {scale}, {bytes:?}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn echo_requires_a_stable_view_and_known_ink_bounds() {
+        use crate::shell::Output;
+        let mut a = crate::app::tests::app();
+        let tx = crate::app::tests::connect_output(a.tab_mut());
+        let fonts = test_fonts();
+        let mut damage = OutputDamage::default();
+        damage.presented(&mut a, 1.);
+        let band = |a: &App| EchoBand::new(a, &damage, 1., &fonts);
+        assert!(band(&a).is_some());
+        assert!(EchoBand::new(&a, &damage, 2., &fonts).is_none());
+        a.width += 1;
+        assert!(band(&a).is_none());
+        a.width -= 1;
+        a.spaces[0].active = 0;
+        assert!(band(&a).is_none());
+        a.spaces[0].active = 1;
+        a.marked.push('あ');
+        assert!(band(&a).is_none());
+        a.marked.clear();
+        a.selection = Some(((0, 0), (0, 1)));
+        assert!(band(&a).is_none());
+        a.selection = None;
+        a.chrome_dirty = true;
+        assert!(band(&a).is_none());
+        a.chrome_dirty = false;
+        assert!(band(&a).is_some());
+        tx.send(Output::from_bytes(b"\x1b[?2026hpartial")).unwrap();
+        a.handle_wake();
+        assert!(a.holding_frame() && band(&a).is_none());
+        damage.presented(&mut a, 1.);
+        tx.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
+        a.handle_wake();
+        assert!(EchoBand::new(&a, &damage, 1., &fonts).is_none());
+        damage.presented(&mut a, 1.);
+        a.tab_mut().term.feed(b"\x1b[20;1H\r\n\x1b[H");
+        assert!(EchoBand::new(&a, &damage, 1., &fonts).is_none());
+        a.tab_mut().term.feed("e\u{301}語".as_bytes());
+        assert!(!EchoBand::eligible(&a));
+    }
+
     #[test]
     fn grouped_ascii_preserves_ink_order_across_overlays_and_overlapping_positions() {
         autoreleasepool(|_| {
@@ -1994,93 +2241,53 @@ mod tests {
             const H: usize = 64;
             let settings = crate::preferences::Fonts::defaults();
             let cw = settings.cell_width();
-            // FontManager is main-thread-only. Use explicit faces for this bitmap test.
-            let face = NSFont::fontWithName_size(ns_string!("Menlo"), 13.).unwrap();
-            let bold = NSFont::fontWithName_size(ns_string!("Menlo-Bold"), 13.).unwrap();
-            let set = Rc::new(FontSet {
-                names: Default::default(),
-                sizes: [13; 2],
-                fonts: std::array::from_fn(|i| {
-                    if i == Font::Bold as usize {
-                        bold.clone()
-                    } else {
-                        face.clone()
-                    }
-                }),
-                japanese: None,
-                terminal_offsets: [0.; 4],
-                baseline: 13.,
-                ascii: Default::default(),
-                measures: Default::default(),
-            });
+            let set = test_fonts();
             let pixels = |immediate: bool| {
-                let space = CGColorSpace::new_device_rgb().unwrap();
-                // SAFETY: Core Graphics allocates the 32-bit surface with this row stride.
-                let cg = unsafe {
-                    CGBitmapContextCreate(std::ptr::null_mut(), W, H, 8, W * 4, Some(&space), 5)
-                }
-                .unwrap();
-                CGContext::translate_ctm(Some(&cg), 0., H as f64);
-                CGContext::scale_ctm(Some(&cg), 1., -1.);
-                let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(&cg, true);
-                NSGraphicsContext::saveGraphicsState_class();
-                NSGraphicsContext::setCurrentContext(Some(&graphics));
-                let mut surface = AppKitSurface::with_fonts(&settings, set.clone());
-                surface.rect(0, 0, W as i32, H as i32, 0, 0x101820);
-                let run = |s: &mut AppKitSurface<'_>, col, y, face, ink, text: &[u8]| {
-                    assert!(s.ascii_run(2 + col * cw, y, face, ink, text));
-                    if immediate {
-                        s.flush_ascii();
+                bitmap(W, H, 1, || {
+                    let mut surface = AppKitSurface::with_fonts(&settings, set.clone());
+                    surface.rect(0, 0, W as i32, H as i32, 0, 0x101820);
+                    let run = |s: &mut AppKitSurface<'_>, col, y, face, ink, text: &[u8]| {
+                        assert!(s.ascii_run(2 + col * cw, y, face, ink, text));
+                        if immediate {
+                            s.flush_ascii();
+                        }
+                    };
+                    let red = 0xc03020;
+                    let green = 0x40e070;
+                    for (col, ink) in [(0, red), (4, green), (8, red)] {
+                        run(&mut surface, col, 1, Font::Mono, ink, b"abcd");
                     }
-                };
-                let red = 0xc03020;
-                let green = 0x40e070;
-                for (col, ink) in [(0, red), (4, green), (8, red)] {
-                    run(&mut surface, col, 1, Font::Mono, ink, b"abcd");
-                }
-                if !immediate {
-                    assert_eq!(surface.inks.each_ref().map(|b| b.len), [8, 4]);
-                }
-                run(&mut surface, 12, 1, Font::Mono, 0xf0b020, b"ij");
-                surface.rect(2, 3, 12 * cw, 3, 0, 0x8040b0);
-                run(&mut surface, 1, 1, Font::Bold, green, b"AB");
-                run(&mut surface, 0, 1, Font::Bold, red, b"FG");
-                run(&mut surface, 0, 24, Font::Mono, red, b"12");
-                surface.text(2 + cw, 24, Font::Mono, green, "界");
-                run(&mut surface, 4, 24, Font::Mono, red, b"34");
-                assert!(surface.wide_run(2 + 6 * cw, 24, Font::Mono, green, "東京"));
-                run(&mut surface, 10, 24, Font::Mono, red, b"5");
-                if !immediate {
-                    assert_eq!(surface.inks[0].len, 3);
-                }
-                // Compare a hit at a different position and ink to an uncached draw.
-                if immediate {
-                    surface.wide = Default::default();
-                }
-                assert!(surface.wide_run(2 + 4 * cw, 24, Font::Mono, red, "東京"));
-                assert!(surface.row.is_none());
-                if !immediate {
-                    assert_eq!(surface.next_wide, 1);
-                }
-                assert!(surface.wide_run(2 + 12 * cw, 24, Font::Bold, green, "東京"));
-                assert!(surface.wide_run(2 + 16 * cw, 24, Font::Mono, green, "日本"));
-                if !immediate {
-                    assert_eq!(surface.next_wide, 3);
-                }
-                drop(surface);
-                CGContext::flush(Some(&cg));
-                let data = CGBitmapContextGetData(Some(&cg));
-                assert!(!data.is_null());
-                // SAFETY: the owned bitmap stays live while we copy its RGB pixels.
-                let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), W * H * 4) };
-                let result: Vec<_> = bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&[r, g, b, _]| [r, g, b])
-                    .collect();
-                NSGraphicsContext::restoreGraphicsState_class();
-                result
+                    if !immediate {
+                        assert_eq!(surface.inks.each_ref().map(|b| b.len), [8, 4]);
+                    }
+                    run(&mut surface, 12, 1, Font::Mono, 0xf0b020, b"ij");
+                    surface.rect(2, 3, 12 * cw, 3, 0, 0x8040b0);
+                    run(&mut surface, 1, 1, Font::Bold, green, b"AB");
+                    run(&mut surface, 0, 1, Font::Bold, red, b"FG");
+                    run(&mut surface, 0, 24, Font::Mono, red, b"12");
+                    surface.text(2 + cw, 24, Font::Mono, green, "界");
+                    run(&mut surface, 4, 24, Font::Mono, red, b"34");
+                    assert!(surface.wide_run(2 + 6 * cw, 24, Font::Mono, green, "東京"));
+                    run(&mut surface, 10, 24, Font::Mono, red, b"5");
+                    if !immediate {
+                        assert_eq!(surface.inks[0].len, 3);
+                    }
+                    // Compare a hit at a different position and ink to an uncached draw.
+                    if immediate {
+                        surface.wide = Default::default();
+                    }
+                    assert!(surface.wide_run(2 + 4 * cw, 24, Font::Mono, red, "東京"));
+                    assert!(surface.row.is_none());
+                    if !immediate {
+                        assert_eq!(surface.next_wide, 1);
+                    }
+                    assert!(surface.wide_run(2 + 12 * cw, 24, Font::Bold, green, "東京"));
+                    assert!(surface.wide_run(2 + 16 * cw, 24, Font::Mono, green, "日本"));
+                    if !immediate {
+                        assert_eq!(surface.next_wide, 3);
+                    }
+                    drop(surface);
+                })
             };
             assert!(pixels(true) == pixels(false));
         });
