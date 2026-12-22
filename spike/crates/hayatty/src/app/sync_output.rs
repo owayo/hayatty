@@ -1,7 +1,7 @@
 //! 同期出力中は、画面を読み出す側だけを止める。
 //! 端末への問い合わせ、キーのモード変更、履歴への書き込みはそのまま進める。
 use super::{App, Tab};
-use hayatty_vt::{Cell, CommandBlock, Style, TextPos, row::RowExtra};
+use hayatty_vt::{Cell, CommandBlock, Palette, Style, TextPos, row::RowExtra};
 use std::time::{Duration, Instant};
 
 pub(super) const HOLD: Duration = Duration::from_millis(150);
@@ -36,6 +36,7 @@ struct Frame {
     cells: Vec<Cell>,
     rows: Vec<Row>,
     styles: Vec<Style>,
+    palette: Palette,
 }
 
 impl Frame {
@@ -84,6 +85,7 @@ impl Frame {
             cells,
             rows,
             styles: styles.to_vec(),
+            palette: t.palette().clone(),
         }))
     }
 }
@@ -204,6 +206,17 @@ impl App {
                 t.row_extra(row),
             )
         }
+    }
+
+    pub(crate) fn display_palette(&self) -> &Palette {
+        match &self.presentation.frame {
+            Some(frame) => &frame.palette,
+            None => self.tab().term.palette(),
+        }
+    }
+
+    pub(crate) fn terminal_background(&self) -> u32 {
+        self.display_palette().background(self.colors().base)
     }
 
     pub(crate) fn display_styles(&self) -> &[Style] {

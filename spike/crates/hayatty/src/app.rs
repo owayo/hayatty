@@ -157,6 +157,22 @@ fn folder_name(dir: &std::path::Path) -> String {
         .into_owned()
 }
 
+/// 端末生成時とテーマの確定時に、色を解除したときの戻り先を更新する。
+fn configure_colors(term: &mut Terminal, theme: Theme) {
+    let rgb = |color: u32| {
+        let [_, r, g, b] = color.to_be_bytes();
+        (r, g, b)
+    };
+    term.set_ansi_colors(&crate::paint::ANSI);
+    term.set_reply_config(hayatty_vt::ReplyConfig {
+        foreground: rgb(theme.fg),
+        background: rgb(theme.base),
+        cursor: rgb(theme.accent),
+        dark: !theme.light,
+        ..*term.reply_config()
+    });
+}
+
 impl Tab {
     pub(crate) fn shell_launch(&self) -> Launch {
         let mut launch = Launch::shell();
@@ -979,6 +995,7 @@ impl App {
             rows,
             HistoryConfig::with_budget(self.scrollback.per_terminal),
         );
+        configure_colors(&mut term, self.appearance.selected);
         if log {
             // A pipe has no terminal driver to translate bare LF to CRLF.
             term.feed(b"\x1b[20h");
@@ -1024,6 +1041,7 @@ impl App {
             rows,
             HistoryConfig::with_budget(self.scrollback.per_terminal),
         );
+        configure_colors(&mut tab.term, self.appearance.selected);
         crate::compression::enable(&mut tab.term, &self.wake);
         tab.shell = Some(Shell::open(
             launch,
@@ -2238,6 +2256,12 @@ impl App {
             .as_ref()
             .map_or(&self.appearance.selected, |editor| &editor.preview)
     }
+    fn refresh_terminal_colors(&mut self) {
+        for tab in self.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
+            configure_colors(&mut tab.term, self.appearance.selected);
+        }
+    }
+
     fn apply_theme(&mut self, theme: Theme) {
         let next = Appearance {
             selected: theme,
@@ -2250,6 +2274,7 @@ impl App {
         match crate::preferences::save_theme(next) {
             Ok(()) => {
                 self.appearance = next;
+                self.refresh_terminal_colors();
                 self.editor = None;
                 self.message = None;
             }
@@ -2662,8 +2687,36 @@ pub(crate) mod tests {
             },
         ];
         app.next_id = 3;
+        app.refresh_terminal_colors();
         app
     }
+    #[test]
+    fn temporary_colors_stay_in_one_tab_and_reset_to_the_new_theme() {
+        let mut a = app();
+        a.tab_mut()
+            .term
+            .feed(b"\x1b]4;1;#010203\x07\x1b]11;#040506\x07");
+        a.appearance.selected = Theme::custom([0x123456, 0x999999, 0x888888]);
+        a.refresh_terminal_colors();
+        let query = b"\x1b]4;1;?\x07\x1b]11;?\x07";
+        let baseline = b"\x1b]4;1;rgb:ffff/7373/7f7f\x07\x1b]11;rgb:1212/3434/5656\x07";
+        for ws in &mut a.spaces {
+            for tab in &mut ws.tabs {
+                tab.term.feed(query);
+                if ws.id == 1 && tab.id == 2 {
+                    assert_eq!(
+                        tab.term.take_replies(),
+                        b"\x1b]4;1;rgb:0101/0202/0303\x07\x1b]11;rgb:0404/0505/0606\x07"
+                    );
+                    tab.term.feed(b"\x1b]104\x07\x1b]111\x07");
+                    tab.term.feed(query);
+                }
+                assert_eq!(tab.term.take_replies(), baseline);
+            }
+        }
+        assert_eq!(a.appearance.selected.base, 0x123456);
+    }
+
     #[test]
     fn new_tab_inherits_the_selected_tabs_last_reported_directory() {
         let mut a = app();

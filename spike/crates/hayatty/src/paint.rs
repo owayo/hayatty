@@ -96,7 +96,7 @@ pub trait Canvas {
         _y: i32,
         _cells: &[hayatty_vt::Cell],
         _styles: &[Style],
-        _fg: u32,
+        _ink: RowInk<'_>,
     ) -> bool {
         false
     }
@@ -113,28 +113,17 @@ pub trait Canvas {
     }
 }
 
-const ANSI: [u32; 16] = [
+pub(crate) const ANSI: [u32; 16] = [
     0x262d38, 0xff737f, 0x80d9a4, 0xf3ce79, 0x79a9ff, 0xd7a3ff, 0x69dadd, 0xd1d9e2, 0x748092,
     0xff96a0, 0xa4ebaf, 0xffde94, 0x99c5ff, 0xe5b6ff, 0x99f3ec, 0xffffff,
 ];
 
-pub(crate) fn color(c: Color, default: u32) -> u32 {
-    if c == Color::DEFAULT {
-        return default;
-    }
-    if c.0 >> 24 == 2 {
-        return c.0 & 0xffffff;
-    }
-    let i = c.0 & 255;
-    if i < 16 {
-        return ANSI[i as usize];
-    }
-    if i >= 232 {
-        return (8 + (i - 232) * 10) * 0x010101;
-    }
-    let n = i - 16;
-    let component = |v: u32| if v == 0 { 0 } else { 55 + 40 * v };
-    component(n / 36) << 16 | component(n / 6 % 6) << 8 | component(n % 6)
+/// Windows の行単位描画も、表示中の画面と同じパレットを使う。
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) struct RowInk<'a> {
+    pub fg: u32,
+    pub palette: &'a hayatty_vt::Palette,
 }
 
 fn truncate_cells(s: &str, n: usize) -> std::borrow::Cow<'_, str> {
@@ -665,11 +654,25 @@ impl CellRun {
 }
 
 fn terminal(app: &App, c: &mut impl Canvas) {
+    let bg = app.terminal_background();
+    if bg != app.colors().base {
+        c.rect(
+            app.left(),
+            TOP,
+            app.width - app.left(),
+            app.height - TOP - BOTTOM,
+            0,
+            bg,
+        );
+    }
     terminal_rows(app, c, 0..app.tab().term.rows());
 }
 
 pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Range<usize>) {
-    let ui = app.colors();
+    let palette = app.display_palette();
+    let mut ui = *app.colors();
+    ui.fg = palette.foreground(ui.fg);
+    ui.base = palette.background(ui.base);
     let (w, left) = (app.width, app.left());
     let tab = app.tab();
     let styles = app.display_styles();
@@ -731,7 +734,13 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
             && selection.is_none()
             && row_bg == ui.base
             && highlight.is_none()
-            && c.grouped_row(x0, y, &cells[..used.min(cells.len())], styles, ui.fg)
+            && c.grouped_row(
+                x0,
+                y,
+                &cells[..used.min(cells.len())],
+                styles,
+                RowInk { fg: ui.fg, palette },
+            )
         {
             continue;
         }
@@ -740,7 +749,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
         let mut draw = |col: usize, cells: usize, s: Style, text: &str, wide: bool| {
             let x = x0 + col as i32 * cw;
             let width = cells as i32 * cw;
-            let (mut fg, mut bg) = (color(s.fg, ui.fg), color(s.bg, ui.base));
+            let (mut fg, mut bg) = (palette.resolve(s.fg, ui.fg), palette.resolve(s.bg, ui.base));
             if s.attrs & attr::REVERSE != 0 {
                 std::mem::swap(&mut fg, &mut bg);
             }
@@ -787,7 +796,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                 }
             }
             if s.attrs & attr::UNDERLINE != 0 {
-                c.rect(x, y + lh - 3, width, 1, 0, color(s.ul, fg));
+                c.rect(x, y + lh - 3, width, 1, 0, palette.resolve(s.ul, fg));
             }
             if s.attrs & attr::STRIKE != 0 {
                 c.rect(x, y + lh / 2, width, 1, 0, fg);
@@ -876,7 +885,14 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
             app.cursor()
         };
         if app.focused {
-            c.rect(x, y + 1, 2, app.font.line_height() - 2, 0, ui.accent);
+            c.rect(
+                x,
+                y + 1,
+                2,
+                app.font.line_height() - 2,
+                0,
+                palette.cursor(ui.accent),
+            );
         } else {
             c.rect(
                 x,
@@ -884,7 +900,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                 app.font.cell_width(),
                 2,
                 0,
-                ui.muted,
+                palette.cursor(ui.muted),
             );
         }
     }
@@ -896,7 +912,10 @@ fn draw_preedit(app: &App, c: &mut impl Canvas, mut row: usize, mut col: usize) 
     let (cw, lh) = (app.font.cell_width(), app.font.line_height());
     let (cols, rows) = (app.tab().term.cols(), app.tab().term.rows());
     let left = app.left() + PAD;
-    let ui = app.colors();
+    let palette = app.display_palette();
+    let mut ui = *app.colors();
+    ui.fg = palette.foreground(ui.fg);
+    ui.base = palette.background(ui.base);
     let mut text = app.marked.as_str();
     let mut caret = app.cursor();
     while row < rows && !text.is_empty() {
@@ -1936,10 +1955,70 @@ mod tests {
     }
 
     #[test]
+    fn temporary_colors_apply_to_existing_cells_and_scrollback() {
+        let mut a = crate::app::tests::app();
+        let t = &mut a.tab_mut().term;
+        t.resize(48, 3);
+        t.feed(b"\x1b[31;48;5;42;4;58;5;7mA\x1b[mB");
+        t.feed(b"\x1b]4;1;#123456;42;#010203;7;#aabbcc\x07\x1b]10;#fedcba;#102030\x07");
+        let check = |a: &App| {
+            let mut grid = Grid::default();
+            terminal(a, &mut grid);
+            assert!(grid.glyphs.iter().any(|g| g.4 == "A" && g.3 == 0x123456));
+            assert!(grid.glyphs.iter().any(|g| g.4 == "B" && g.3 == 0xfedcba));
+            assert!(grid.rects.iter().any(|r| r.4 == 0x010203));
+            assert!(grid.rects.iter().any(|r| r.4 == 0xaabbcc && r.3 == 1));
+            assert!(grid.rects.iter().any(|r| r.4 == 0x102030));
+        };
+        check(&a);
+        a.tab_mut().term.feed(b"\r\n1\r\n2\r\n3");
+        a.scroll(false, 1);
+        check(&a);
+        a.tab_mut()
+            .term
+            .feed(b"\x1b]104\x07\x1b]110\x07\x1b]111\x07");
+        let mut grid = Grid::default();
+        terminal(&a, &mut grid);
+        assert!(grid.glyphs.iter().any(|g| g.4 == "A" && g.3 == ANSI[1]));
+        assert!(
+            grid.glyphs
+                .iter()
+                .any(|g| g.4 == "B" && g.3 == a.colors().fg)
+        );
+    }
+
+    #[test]
+    fn temporary_colors_wait_for_the_end_of_a_synchronized_frame() {
+        let mut a = crate::app::tests::app();
+        let tx = crate::app::tests::connect_output(a.tab_mut());
+        a.focused = true;
+        a.tab_mut().term.feed(b"\x1b]12;#ffeeaa\x07\x1b[31mA");
+        let draw = |a: &App| {
+            let mut grid = Grid::default();
+            terminal(a, &mut grid);
+            (grid.glyphs, grid.rects)
+        };
+        let before = draw(&a);
+        assert!(before.1.iter().any(|r| r.4 == 0xffeeaa));
+        tx.send(crate::shell::Output::from_bytes(
+            b"\x1b[?2026h\x1b]4;1;#010203\x07\x1b]12;#030201\x07",
+        ))
+        .unwrap();
+        a.output_event(false, |_| true);
+        assert_eq!(draw(&a), before);
+        tx.send(crate::shell::Output::from_bytes(b"\x1b[?2026l"))
+            .unwrap();
+        a.output_event(false, |_| true);
+        let after = draw(&a);
+        assert!(after.0.iter().any(|g| g.4 == "A" && g.3 == 0x010203));
+        assert!(after.1.iter().any(|r| r.4 == 0x030201));
+    }
+
+    #[test]
     fn overline_follows_text_color_and_survives_scrollback() {
         let mut a = crate::app::tests::app();
         let t = &mut a.tab_mut().term;
-        *t = hayatty_vt::Terminal::new(48, 3, Default::default());
+        t.resize(48, 3);
         let input = "\x1b[31;4;9;53mA \x1b[55mB\x1b[0;53;7;44m界\x1b[8mX\x1b[0mY";
         for byte in input.bytes() {
             t.feed(&[byte]);

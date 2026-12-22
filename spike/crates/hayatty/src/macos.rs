@@ -1056,7 +1056,7 @@ impl EchoBand {
             area.size.width as i32,
             area.size.height as i32,
             0,
-            app.colors().base,
+            app.terminal_background(),
         );
         paint::terminal_rows(app, canvas, self.rows.clone());
     }

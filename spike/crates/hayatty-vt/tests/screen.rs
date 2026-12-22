@@ -488,3 +488,23 @@ fn widths_of_the_samples_used_in_the_pseudoconsole_probe() {
         assert_eq!(t.cursor(), (0, width), "{text:?}");
     }
 }
+
+#[test]
+fn palette_storage_is_bounded_and_does_not_affect_default_style() {
+    let mut t = term(20, 4);
+    let initial = t.screen_allocated_bytes();
+    t.feed(b"\x1b]11;#abcdef\x07");
+    let one = t.screen_allocated_bytes();
+    assert_eq!(one - initial, 259 * size_of::<Color>());
+    for i in 0..=255 {
+        t.feed(format!("\x1b]4;{i};#123456\x07").as_bytes());
+        assert_eq!(t.palette().indexed(i), 0x123456);
+    }
+    t.feed(b"\x1b]10;#ff0000;#00ff00;#0000ff\x07");
+    assert_eq!(t.screen_allocated_bytes(), one);
+    t.feed(b"\x1b]104\x07\x1b]110\x07\x1b]111\x07\x1b]112\x07");
+    assert_eq!(t.screen_allocated_bytes(), initial);
+    t.feed(b"\x1b[41m\x1b[mX\x1b[K");
+    assert_eq!(t.row_cells(0)[0].style(), 0);
+    assert_eq!(t.row_cells(0)[1], hayatty_vt::Cell::EMPTY);
+}
