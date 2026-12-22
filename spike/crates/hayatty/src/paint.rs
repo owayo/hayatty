@@ -1460,6 +1460,9 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 Setting::MatchFolder => Some("シングルウィンドウモードでのみ有効です。"),
                 Setting::Restore => Some("名前とフォルダを復元し、コマンドは実行しません。"),
                 Setting::Confirm => Some("タブをまとめて閉じるときも確認します。"),
+                Setting::ClipboardWrite => {
+                    Some("SSH 接続先も OSC 52 で書き込めます。読み出しは拒否します。")
+                }
                 #[cfg(windows)]
                 Setting::FolderMenu => Some("フォルダ本体と空白部分の右クリックに表示します。"),
                 #[cfg(all(windows, feature = "store"))]

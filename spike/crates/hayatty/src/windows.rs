@@ -2331,7 +2331,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             DATA | WM_TIMER if msg == DATA || w == SYNC_TIMER => {
                 let timer = msg == WM_TIMER;
-                if state(|s| {
+                let copy = state(|s| {
                     if timer {
                         KillTimer(hwnd, SYNC_TIMER);
                     }
@@ -2348,12 +2348,17 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         };
                         s.request_output(hwnd, request);
                     }
-                })
-                .is_none()
-                    && !timer
-                {
-                    // ネストしたウィンドウ処理で、予約済みの通知を失わない。
-                    PostMessageW(hwnd, DATA, 0, 0);
+                    s.app.take_clipboard_write()
+                });
+                match copy {
+                    Some(Some(text)) => {
+                        put_text(hwnd, &text);
+                    }
+                    None if !timer => {
+                        // ネストしたウィンドウ処理で、予約済みの通知を失わない。
+                        PostMessageW(hwnd, DATA, 0, 0);
+                    }
+                    _ => {}
                 }
                 return 0;
             }

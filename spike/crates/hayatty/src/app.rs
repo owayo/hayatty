@@ -296,6 +296,7 @@ impl Tab {
                         screen.clear();
                     }
                     self.term.cancel_sync_output();
+                    self.term.cancel_clipboard_transfer();
                     self.share = None;
                     self.status = Some(status);
                     self.shell = None;
@@ -713,6 +714,7 @@ pub struct App {
     pub show_git: bool,
     pub case_sensitive: bool,
     copy_prompt: bool,
+    clipboard_write: bool,
     copy_on_select: bool,
     selecting: bool,
     mouse: mouse::MouseState,
@@ -800,6 +802,7 @@ impl App {
             show_git: read_from(&config, Setting::Git),
             case_sensitive: read_from(&config, Setting::Case),
             copy_prompt: read_from(&config, Setting::CopyPrompt),
+            clipboard_write: read_from(&config, Setting::ClipboardWrite),
             copy_on_select: read_from(&config, Setting::CopyOnSelect),
             selecting: false,
             mouse: mouse::MouseState::default(),
@@ -1128,6 +1131,9 @@ impl App {
         self.presentation.clear();
         if !self.spaces.is_empty() {
             self.tab_mut().term.cancel_sync_output();
+            if hidden {
+                self.tab_mut().term.set_clipboard_writes(false);
+            }
             if visible {
                 self.tab_mut().refresh_filter();
                 self.refresh_pinned();
@@ -1147,10 +1153,11 @@ impl App {
         if let Some((workspace, tab)) = self.focus_target
             && let Some(previous) = self
                 .spaces
-                .iter()
+                .iter_mut()
                 .find(|w| w.id == workspace)
-                .and_then(|w| w.tabs.iter().find(|t| t.id == tab))
+                .and_then(|w| w.tabs.iter_mut().find(|t| t.id == tab))
         {
+            previous.term.set_clipboard_writes(false);
             mouse.finish(previous);
             if previous.term.modes().focus_events {
                 previous.send(Input::Write(PtyBytes::copy(b"\x1b[O")));
@@ -1311,6 +1318,9 @@ impl App {
     pub fn handle_wake(&mut self) -> bool {
         self.drain_output(Some(Duration::from_millis(2)))
     }
+    pub fn take_clipboard_write(&mut self) -> Option<String> {
+        self.tab_mut().term.take_clipboard_write()
+    }
     pub(crate) fn holding_frame(&self) -> bool {
         self.presentation.held()
     }
@@ -1354,6 +1364,12 @@ impl App {
         let ws = &mut self.spaces[self.current];
         let tab = &mut ws.tabs[ws.active];
         let previous = tab.term.mouse_mode();
+        tab.term.set_clipboard_writes(
+            self.clipboard_write
+                && self.focused
+                && !self.presentation.hidden
+                && tab.shell.as_ref().is_some_and(|shell| !shell.is_log()),
+        );
         let foreground = tab.update(
             Some(&mut self.presentation),
             OutputBudget::EVENTS,
@@ -1425,6 +1441,7 @@ impl App {
                     more = true;
                     break 'scan;
                 }
+                t.term.set_clipboard_writes(false);
                 let background = t.update(None, limit, &mut budget);
                 if background.directory_changed
                     && let Some(emoji) = emoji
@@ -2340,7 +2357,11 @@ impl App {
         }
     }
     pub fn preference_height(&self) -> i32 {
-        if self.page == Page::Controls { 43 } else { 45 }
+        if matches!(self.page, Page::Controls | Page::General) {
+            43
+        } else {
+            45
+        }
     }
     #[cfg(all(windows, feature = "store"))]
     fn store_integration(&mut self, change: Option<(u32, bool)>) {
@@ -2406,6 +2427,12 @@ impl App {
             Setting::Case => self.case_sensitive = on,
             Setting::CopyPrompt => self.copy_prompt = on,
             Setting::CopyOnSelect => self.copy_on_select = on,
+            Setting::ClipboardWrite => {
+                self.clipboard_write = on;
+                if !on {
+                    self.tab_mut().term.set_clipboard_writes(false);
+                }
+            }
             Setting::Mouse => self.mouse_enabled = on,
             Setting::MouseMotion => self.mouse_motion_enabled = on,
             _ => {}
@@ -2718,6 +2745,40 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(a.appearance.selected.base, 0x123456);
+    }
+
+    #[test]
+    fn clipboard_writes_only_leave_the_focused_visible_terminal_once() {
+        let mut a = app();
+        a.clipboard_write = true;
+        a.set_focused(true);
+        let tx = connect_output(a.tab_mut());
+        let other = connect_output(&mut a.spaces[1].tabs[0]);
+        let send = |tx: &std::sync::mpsc::Sender<Output>| {
+            tx.send(Output::from_bytes(b"\x1b]52;c;SGVsbG8=\x07"))
+                .unwrap();
+        };
+        send(&other);
+        a.handle_wake();
+        assert!(a.take_clipboard_write().is_none());
+        send(&tx);
+        a.handle_wake();
+        assert_eq!(a.take_clipboard_write().as_deref(), Some("Hello"));
+        assert!(a.take_clipboard_write().is_none());
+        a.set_focused(false);
+        send(&tx);
+        a.handle_wake();
+        assert!(a.take_clipboard_write().is_none());
+        a.set_focused(true);
+        a.change_visibility(false);
+        send(&tx);
+        a.handle_wake();
+        assert!(a.take_clipboard_write().is_none());
+        a.change_visibility(true);
+        a.clipboard_write = false;
+        send(&tx);
+        a.handle_wake();
+        assert!(a.take_clipboard_write().is_none());
     }
 
     #[test]
