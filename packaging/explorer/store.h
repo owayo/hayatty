@@ -70,6 +70,35 @@ inline HRESULT write(HANDLE h, const Bytes& data) {
     return count == data.size() ? S_OK : HRESULT_FROM_WIN32(ERROR_DISK_FULL);
 }
 
+// One byte in LocalState. 0 follows Windows, 1 is Japanese, 2 is English.
+// The extension never opens the user's TOML or starts the terminal.
+inline DWORD displayLanguage(const std::wstring& state) {
+    File file(nullptr, CloseHandle);
+    Bytes data;
+    return read(state + L"display-language", false, file, data, false) == S_OK &&
+        data.size() == 1 && data.front() <= 2 ? data.front() : 0;
+}
+
+inline HRESULT saveLanguage(const std::wstring& state, DWORD choice) {
+    if (choice > 2) return E_INVALIDARG;
+    if (displayLanguage(state) == choice) return S_FALSE;
+    const auto path = state + L"display-language";
+    const auto temp = path + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    HANDLE h = CreateFileW(temp.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
+    File file(h, CloseHandle);
+    const auto hr = write(h, Bytes{static_cast<BYTE>(choice)});
+    if (FAILED(hr)) {
+        erase(h);
+        return hr;
+    }
+    file.reset();
+    if (MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return S_OK;
+    const auto failure = HRESULT_FROM_WIN32(GetLastError());
+    DeleteFileW(temp.c_str());
+    return failure;
+}
+
 inline HRESULT menu(const std::wstring& state, DWORD action) {
     const auto path = state + L"explorer-menu.enabled";
     const Bytes marker{'H','a','y','a','t','t','y'};

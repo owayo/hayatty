@@ -9,6 +9,7 @@
 #include <wrl/module.h>
 #include <memory>
 #include <string>
+#include "language.h"
 
 using namespace Microsoft::WRL;
 #ifdef HAYATTY_STORE
@@ -41,13 +42,18 @@ static HRESULT launch(const std::wstring&, const std::wstring& args) {
 // Query (0) returns S_OK/S_FALSE. Enable (1) and disable (2) are followed by
 // a fresh query in settings, including when the write fails.
 extern "C" __declspec(dllexport) HRESULT WINAPI HayattyIntegration(DWORD kind, DWORD action) try {
-    if (kind > 1 || action > 2) return E_INVALIDARG;
+    if (kind > 2 || action > 2) return E_INVALIDARG;
     std::wstring app, state;
     HRESULT hr = store::package(app, state);
     if (FAILED(hr)) return hr;
-    if (action == 1 && !CreateDirectoryW(state.c_str(), nullptr)) {
+    if ((action == 1 || kind == 2) && !CreateDirectoryW(state.c_str(), nullptr)) {
         const DWORD error = GetLastError();
         if (error != ERROR_ALREADY_EXISTS) return HRESULT_FROM_WIN32(error);
+    }
+    if (kind == 2) {
+        hr = store::saveLanguage(state, action);
+        if (hr == S_OK) SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+        return hr;
     }
     if (kind == 1) {
         hr = store::menu(state, action);
@@ -163,13 +169,24 @@ public:
     IFACEMETHODIMP GetSite(REFIID iid, void** out) override {
         return site ? site->QueryInterface(iid, out) : E_FAIL;
     }
-    IFACEMETHODIMP GetTitle(IShellItemArray*, PWSTR* title) override {
+    IFACEMETHODIMP GetTitle(IShellItemArray*, PWSTR* title) override try {
 #ifdef HAYATTY_STORE
-        return SHStrDupW(L"Hayatty で開く (Microsoft Store)", title);
+        std::wstring app, state;
+        const DWORD choice = SUCCEEDED(store::package(app, state)) ? store::displayLanguage(state) : 0;
+        const bool ja = choice == 1 || (choice == 0 && language::automatic());
+        return SHStrDupW(ja ? L"Hayatty で開く (Microsoft Store)"
+                             : L"Open with Hayatty (Microsoft Store)", title);
 #else
-        return SHStrDupW(L"Hayatty で開く", title);
+        // Use the same title as the classic menu. Do not display arbitrary registry text.
+        wchar_t value[64]{};
+        DWORD size = sizeof(value);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell\\Hayatty.OpenHere",
+                nullptr, RRF_RT_REG_SZ, nullptr, value, &size) == ERROR_SUCCESS &&
+            (!wcscmp(value, L"Hayatty で開く") || !wcscmp(value, L"Open with Hayatty")))
+            return SHStrDupW(value, title);
+        return SHStrDupW(language::automatic() ? L"Hayatty で開く" : L"Open with Hayatty", title);
 #endif
-    }
+    } catch (...) { return E_OUTOFMEMORY; }
     IFACEMETHODIMP GetIcon(IShellItemArray*, PWSTR* icon) override try {
         auto exe = executable();
         return exe.empty() ? E_FAIL : SHStrDupW((exe + L",0").c_str(), icon);

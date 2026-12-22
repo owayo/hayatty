@@ -176,7 +176,13 @@ pub fn draw(
     let (fg, muted, accent, panel, surface) = (0xe8edf6, 0xa9b7cc, 0x63e6cb, 0x1b212a, 0x2b3543);
     c.rect(x - 1, y - 1, 504, HEIGHT + 2, 12, 0x556478);
     c.rect(x, y, 502, HEIGHT, 11, panel);
-    c.text(x + 22, y + 17, Font::Strong, fg, "カスタムテーマ");
+    c.text(
+        x + 22,
+        y + 17,
+        Font::Strong,
+        fg,
+        tr!("カスタムテーマ", "Custom theme"),
+    );
     let valid = parse_rgb(&editor.code).is_some();
     c.text(x + 295, y + 19, Font::Small, muted, "HEX");
     c.rect(
@@ -208,7 +214,14 @@ pub fn draw(
             accent,
         );
     }
-    for (i, label) in ["背景色", "文字色", "アクセント"].iter().enumerate() {
+    for (i, label) in [
+        tr!("背景色", "Background"),
+        tr!("文字色", "Text"),
+        tr!("アクセント", "Accent"),
+    ]
+    .iter()
+    .enumerate()
+    {
         let left = x + SWATCH_X + i as i32 * 154;
         let current = editor.field == i;
         let color = if current {
@@ -269,9 +282,9 @@ pub fn draw(
         c.text(x + 450, top + 1, Font::UiMono, fg, &format!("{value:>3}"));
     }
     for (left, width, control, label) in [
-        (22, 88, Control::Reset, "リセット"),
-        (269, 111, Control::Cancel, "キャンセル"),
-        (390, 90, Control::Apply, "適用"),
+        (22, 88, Control::Reset, tr!("リセット", "Reset")),
+        (269, 111, Control::Cancel, tr!("キャンセル", "Cancel")),
+        (390, 90, Control::Apply, tr!("適用", "Apply")),
     ] {
         let primary = control == Control::Apply && valid;
         let fill = if primary {
@@ -291,7 +304,9 @@ pub fn draw(
             label,
         );
     }
-    if let Some(message) = error.or((!valid).then_some("6桁の16進数で入力")) {
+    if let Some(message) =
+        error.or((!valid).then_some(tr!("6桁の16進数で入力", "Enter 6 hex digits")))
+    {
         c.text(x + 118, y + 312, Font::Small, 0xff929c, message);
     }
 }

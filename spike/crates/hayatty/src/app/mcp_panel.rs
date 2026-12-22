@@ -20,7 +20,10 @@ const PREVIEW: usize = 3;
 const INSPECT_ROWS: usize = 6;
 const MAX_SELECTION_BYTES: usize = 32 * 1024;
 const MAX_SELECTION_LINES: usize = 200;
-const SELECTION_TOO_LARGE: &str = "200 行、32 KiB 以内の範囲を選び直してください";
+const SELECTION_TOO_LARGE: crate::language::Label = label!(
+    "200 行、32 KiB 以内の範囲を選び直してください",
+    "Select up to 200 lines and 32 KiB"
+);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum McpButton {
@@ -140,20 +143,26 @@ fn config(button: McpButton, exe: &Path) -> Option<String> {
 
 fn validate(text: &str) -> Result<(), &'static str> {
     if text.trim().is_empty() {
-        return Err("端末で共有したい部分をドラッグしてから開いてください");
+        return Err(tr!(
+            "端末で共有したい部分をドラッグしてから開いてください",
+            "Select text in the terminal and reopen"
+        ));
     }
     validate_output(text)
 }
 
 fn validate_output(text: &str) -> Result<(), &'static str> {
     if text.len() > MAX_SELECTION_BYTES || text.lines().count() > MAX_SELECTION_LINES {
-        return Err(SELECTION_TOO_LARGE);
+        return Err(SELECTION_TOO_LARGE.get());
     }
     if text.chars().any(|c| {
         (c.is_control() && c != '\n')
             || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
     }) {
-        return Err("制御文字を含む範囲は共有できません");
+        return Err(tr!(
+            "制御文字を含む範囲は共有できません",
+            "Cannot share control characters"
+        ));
     }
     Ok(())
 }
@@ -273,9 +282,15 @@ impl App {
             permission: Permission::default(),
             live: false,
             title: if self.font.size > 14 || ws >= 100 || tab >= 100 {
-                format!("MCP    WS {ws}  /  タブ {tab}")
+                tr_format!(
+                    "MCP    WS {ws}  /  タブ {tab}",
+                    "MCP    WS {ws}  /  Tab {tab}"
+                )
             } else {
-                format!("MCP    ワークスペース {ws}  /  タブ {tab}")
+                tr_format!(
+                    "MCP    ワークスペース {ws}  /  タブ {tab}",
+                    "MCP    Workspace {ws}  /  Tab {tab}"
+                )
             },
             frame: RefCell::default(),
             focus: Cell::new(None),
@@ -298,17 +313,26 @@ impl App {
                 && self.tab().share.as_ref().is_some_and(|s| !s.live()))
         {
             if self.tab().status.is_some() {
-                panel.note = "終了したタブは共有できません";
+                panel.note = tr!("終了したタブは共有できません", "Cannot share an exited tab");
             } else if selection.is_none() && !visible_output && !self.filtering() {
                 panel.live = true;
             } else if self.filtering() || self.tab().term.alternate_screen() {
-                panel.note = "通常の端末画面で共有する範囲を選んでください";
+                panel.note = tr!(
+                    "通常の端末画面で共有する範囲を選んでください",
+                    "Select text on the primary terminal screen"
+                );
             } else if self.presentation.held() {
-                panel.note = "描画の更新が終わってから開き直してください";
+                panel.note = tr!(
+                    "描画の更新が終わってから開き直してください",
+                    "Wait for the screen to refresh and reopen"
+                );
             } else if let Some((start, end)) = selection {
                 let tab = self.tab_mut();
                 if start.line < tab.term.history().first_id() {
-                    panel.note = "履歴から消えた行があります。選び直してください";
+                    panel.note = tr!(
+                        "履歴から消えた行があります。選び直してください",
+                        "Some lines expired. Select again."
+                    );
                     self.mcp_panel = Some(Box::new(panel));
                     return;
                 }
@@ -318,7 +342,7 @@ impl App {
                     MAX_SELECTION_BYTES,
                     MAX_SELECTION_LINES,
                 ) else {
-                    panel.note = SELECTION_TOO_LARGE;
+                    panel.note = SELECTION_TOO_LARGE.get();
                     self.mcp_panel = Some(Box::new(panel));
                     return;
                 };
@@ -331,9 +355,15 @@ impl App {
                     panel.selection = Some(text);
                 }
             } else if visible_output {
-                panel.note = "画面内に共有できる出力がありません";
+                panel.note = tr!(
+                    "画面内に共有できる出力がありません",
+                    "No visible output to share"
+                );
             } else {
-                panel.note = "端末で共有したい部分をドラッグしてから開いてください";
+                panel.note = tr!(
+                    "端末で共有したい部分をドラッグしてから開いてください",
+                    "Select text in the terminal and reopen"
+                );
             }
         }
         self.mcp_panel = Some(Box::new(panel));
@@ -393,9 +423,18 @@ impl App {
         if self.settings && self.page == Page::Mcp {
             self.message = Some(
                 match (ok, button) {
-                    (false, _) => "コピーできませんでした。もう一度お試しください",
-                    (_, McpButton::Codex) => "Codex 用の設定をコピーしました（config.toml）",
-                    _ => "Claude Code 用の設定をコピーしました（.mcp.json）",
+                    (false, _) => tr!(
+                        "コピーできませんでした。もう一度お試しください",
+                        "Copy failed. Try again."
+                    ),
+                    (_, McpButton::Codex) => tr!(
+                        "Codex 用の設定をコピーしました（config.toml）",
+                        "Copied Codex settings (config.toml)"
+                    ),
+                    _ => tr!(
+                        "Claude Code 用の設定をコピーしました（.mcp.json）",
+                        "Copied Claude Code settings (.mcp.json)"
+                    ),
                 }
                 .to_owned(),
             );
@@ -405,13 +444,22 @@ impl App {
         if let Some(panel) = &mut self.mcp_panel {
             panel.note_phase = phase;
             panel.note = match (ok, button) {
-                (false, _) => "コピーできませんでした。もう一度お試しください",
+                (false, _) => tr!(
+                    "コピーできませんでした。もう一度お試しください",
+                    "Copy failed. Try again."
+                ),
                 (_, McpButton::Invite) => "",
                 (_, McpButton::CopyCommand) => {
                     panel.end_review();
-                    "改行なしでコピー。貼り付け前に接続先を確認してください"
+                    tr!(
+                        "改行なしでコピー。貼り付け前に接続先を確認してください",
+                        "Copied without newline. Check host before pasting."
+                    )
                 }
-                (_, McpButton::Address) => "宛先をコピーしました。AI の会話に貼り付けてください",
+                (_, McpButton::Address) => tr!(
+                    "宛先をコピーしました。AI の会話に貼り付けてください",
+                    "Address copied. Paste it into AI chat."
+                ),
                 _ => "",
             };
         }
@@ -461,7 +509,7 @@ impl App {
                     panel.preview = preview_rows(&text);
                     panel.offset = 0;
                 } else {
-                    panel.note = "共有は終了しました";
+                    panel.note = tr!("共有は終了しました", "Sharing ended");
                 }
             }
             Back => {
@@ -469,7 +517,7 @@ impl App {
             }
             Replace | Keep => {
                 if button == Keep {
-                    panel.note = "共有内容は変更していません";
+                    panel.note = tr!("共有内容は変更していません", "Shared content unchanged");
                 } else if panel.can_replace(self)
                     && let Some((_, revision)) = &panel.replacement
                     && let Some(text) = panel.selection.take()
@@ -477,9 +525,15 @@ impl App {
                     && share.replace_selection(*revision, text)
                 {
                     self.selection = None;
-                    panel.note = "共有を更新しました。期限は変わりません";
+                    panel.note = tr!(
+                        "共有を更新しました。期限は変わりません",
+                        "Share updated. Expiry unchanged."
+                    );
                 } else {
-                    panel.note = "更新できませんでした。接続を確認してください";
+                    panel.note = tr!(
+                        "更新できませんでした。接続を確認してください",
+                        "Update failed. Check connection."
+                    );
                 }
                 panel.clear_selection();
             }
@@ -491,12 +545,18 @@ impl App {
                 if panel.review.is_some() {
                     action = Action::CopyMcp(Invite);
                 } else {
-                    panel.note = "依頼を作成できませんでした。接続状態を確認してください";
+                    panel.note = tr!(
+                        "依頼を作成できませんでした。接続状態を確認してください",
+                        "Request failed. Check connection."
+                    );
                 }
             }
             Dismiss => {
                 panel.end_review();
-                panel.note = "コマンド案の受け取りを終了しました";
+                panel.note = tr!(
+                    "コマンド案の受け取りを終了しました",
+                    "Stopped receiving commands"
+                );
             }
             Start if self.tab().share.is_none() && self.tab().status.is_none() => {
                 if self
@@ -507,7 +567,10 @@ impl App {
                     .count()
                     >= LIMIT
                 {
-                    panel.note = "同時に共有できるのは 8 タブまでです";
+                    panel.note = tr!(
+                        "同時に共有できるのは 8 タブまでです",
+                        "Share up to 8 tabs at a time"
+                    );
                 } else if panel.live || panel.selection.is_some() {
                     match Share::prepare(
                         self.workspace().id,
@@ -521,11 +584,16 @@ impl App {
                             self.selection = None;
                             panel.clear_selection();
                         }
-                        Err(_) => panel.note = "共有を開始できませんでした。開き直してください",
+                        Err(_) => {
+                            panel.note = tr!(
+                                "共有を開始できませんでした。開き直してください",
+                                "Could not start sharing. Reopen the panel."
+                            )
+                        }
                     }
                 }
             }
-            Start => panel.note = "このタブでは共有できません",
+            Start => panel.note = tr!("このタブでは共有できません", "Cannot share this tab"),
             Approve | Pause | Resume => {
                 panel.end_review();
                 if let Some(share) = &self.tab().share {
@@ -540,7 +608,7 @@ impl App {
                 panel.end_review();
                 panel.clear_selection();
                 self.tab_mut().share = None;
-                panel.note = "このタブの共有を停止しました";
+                panel.note = tr!("このタブの共有を停止しました", "Stopped sharing this tab");
             }
             StopAll => {
                 panel.end_review();
@@ -550,7 +618,7 @@ impl App {
                 for t in self.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
                     t.share = None;
                 }
-                panel.note = "すべての共有を停止しました";
+                panel.note = tr!("すべての共有を停止しました", "Stopped all sharing");
             }
         }
         panel.note_phase = self.tab().share.as_ref().map(|s| s.phase());
@@ -687,11 +755,11 @@ mod tests {
     #[test]
     fn output_menu_never_starts_sharing_if_the_visible_part_fails_validation() {
         for (rows, body, note) in [
-            (204, "example\r\n".repeat(201), SELECTION_TOO_LARGE),
+            (204, "example\r\n".repeat(201), SELECTION_TOO_LARGE.get()),
             (
                 204,
                 format!("{}\r\n", "あ".repeat(11_000)),
-                SELECTION_TOO_LARGE,
+                SELECTION_TOO_LARGE.get(),
             ),
             (4, "visible\u{202e}text\r\n".into(), "制御文字"),
         ] {

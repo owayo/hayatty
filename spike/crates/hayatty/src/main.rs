@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+#[macro_use]
+mod language;
 mod app;
 #[cfg(windows)]
 mod associations;
@@ -45,7 +47,7 @@ fn version() -> &'static str {
 }
 
 fn version_label() -> String {
-    format!("バージョン {}", version())
+    tr_format!("バージョン {}", "Version {}", version())
 }
 
 fn japanese() -> bool {
@@ -150,6 +152,7 @@ fn main() -> ExitCode {
         },
         #[cfg(all(windows, not(feature = "store")))]
         [flag, choice] if flag == "--folder-menu" && (choice == "on" || choice == "off") => {
+            preferences::init_language();
             return if associations::set_folder_menu(choice == "on").is_ok() {
                 ExitCode::SUCCESS
             } else {
@@ -183,16 +186,31 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         [flag] if flag == "--help" || flag == "-h" => {
+            preferences::init_language();
             println!(
-                "hayatty [--check | --help | --version | --license]\n引数なしでターミナルを開きます。--check で端末コアを検証します。"
+                "{}",
+                tr!(
+                    "hayatty [--check | --help | --version | --license]\n引数なしでターミナルを開きます。--check で端末コアを検証します。",
+                    "hayatty [--check | --help | --version | --license]\nOpen a terminal without arguments. Use --check to verify the terminal core."
+                )
             );
             #[cfg(windows)]
             println!("hayatty --batch <file.bat | file.cmd>");
             println!("hayatty --directory <folder>");
             println!(
-                "hayatty --log <program> [args...]  非対話コマンドの標準出力と標準エラーを UTF-8 で表示します。Ctrl+C で中止します。"
+                "{}",
+                tr!(
+                    "hayatty --log <program> [args...]  非対話コマンドの標準出力と標準エラーを UTF-8 で表示します。Ctrl+C で中止します。",
+                    "hayatty --log <program> [args...]  Show stdout and stderr of a non-interactive command in UTF-8. Press Ctrl+C to stop."
+                )
             );
-            println!("hayatty --mcp  タブを共有する MCP 中継を標準入出力で起動します。");
+            println!(
+                "{}",
+                tr!(
+                    "hayatty --mcp  タブを共有する MCP 中継を標準入出力で起動します。",
+                    "hayatty --mcp  Start the MCP relay on standard input and output for tab sharing."
+                )
+            );
             return ExitCode::SUCCESS;
         }
         [flag] if flag == "--version" || flag == "-V" => {
@@ -200,7 +218,8 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         _ => {
-            eprintln!("使い方: hayatty --help");
+            preferences::init_language();
+            eprintln!("{}", tr!("使い方: hayatty --help", "Usage: hayatty --help"));
             return ExitCode::from(2);
         }
     }

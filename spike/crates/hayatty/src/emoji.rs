@@ -220,7 +220,10 @@ impl Picker {
                 y + 16,
                 Font::Body,
                 ui.muted,
-                "絵文字を検索（いいね・ねこ・rocket）",
+                tr!(
+                    "絵文字を検索（いいね・ねこ・rocket）",
+                    "Search emoji (like, cat, rocket)"
+                ),
             );
         } else {
             c.text(x + 33, y + 16, Font::Body, ui.fg, &search);
@@ -240,7 +243,7 @@ impl Picker {
                 y + 59,
                 Font::Body,
                 ui.muted,
-                &format!("検索結果  {} 件", self.values.len()),
+                &tr_format!("検索結果  {} 件", "Results  {}", self.values.len()),
             );
             if self.values.is_empty() {
                 c.text(
@@ -248,7 +251,7 @@ impl Picker {
                     y + 177,
                     Font::Body,
                     ui.muted,
-                    "一致する絵文字がありません",
+                    tr!("一致する絵文字がありません", "No matching emoji"),
                 );
             }
         } else {
@@ -310,9 +313,9 @@ impl Picker {
             );
         }
         for (dx, item, label) in [
-            (20, Item::Back, "戻る"),
-            (322, Item::Prev, "前へ"),
-            (408, Item::Next, "次へ"),
+            (20, Item::Back, tr!("戻る", "Back")),
+            (322, Item::Prev, tr!("前へ", "Prev")),
+            (408, Item::Next, tr!("次へ", "Next")),
         ] {
             let enabled = self.hit(w, h, x + dx, y + 319).is_some();
             let bg = if hover == Some(item) {

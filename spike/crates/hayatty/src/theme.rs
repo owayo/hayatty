@@ -2,7 +2,7 @@
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
     pub id: &'static str,
-    pub label: &'static str,
+    pub label: crate::language::Label,
     pub light: bool,
     pub base: u32,
     pub side: u32,
@@ -47,7 +47,7 @@ impl Theme {
         let tint = |amount| mix(base, fg, amount);
         Self {
             id: "custom",
-            label: "カスタム",
+            label: label!("カスタム", "Custom"),
             base,
             fg,
             accent,
@@ -91,7 +91,7 @@ pub(crate) fn mix_ratio(a: u32, b: u32, amount: u32, scale: u32) -> u32 {
 
 const DARK: Theme = Theme {
     id: "dark",
-    label: "ダーク",
+    label: label!("ダーク", "Dark"),
     light: false,
     base: 0x101319,
     side: 0x171c24,
@@ -117,7 +117,7 @@ pub static THEMES: [Theme; 4] = [
     DARK,
     Theme {
         id: "blue",
-        label: "ブルー",
+        label: label!("ブルー", "Blue"),
         base: 0x0c1729,
         side: 0x12213a,
         bar: 0x101d33,
@@ -137,7 +137,7 @@ pub static THEMES: [Theme; 4] = [
     },
     Theme {
         id: "plum",
-        label: "プラム",
+        label: label!("プラム", "Plum"),
         base: 0x1b1524,
         side: 0x261e32,
         bar: 0x211a2b,
@@ -157,7 +157,7 @@ pub static THEMES: [Theme; 4] = [
     },
     Theme {
         id: "light",
-        label: "ライト",
+        label: label!("ライト", "Light"),
         light: true,
         base: 0xffffff,
         side: 0xf2f5f9,

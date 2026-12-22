@@ -2,6 +2,7 @@
 #include <shlobj.h>
 #include <wrl.h>
 #include <cstdio>
+#include "language.h"
 using Microsoft::WRL::ComPtr;
 #ifdef HAYATTY_STORE
 #include <shlwapi.h>
@@ -19,6 +20,11 @@ static bool checkStore() {
     const auto state = temp.wstring() + L"\\";
     const auto path = state + L"Hayatty (Microsoft Store).lnk";
     const auto other = state + L"Hayatty.lnk";
+    for (DWORD choice : {1u, 2u, 0u}) {
+        if (store::saveLanguage(state, choice) != S_OK || store::displayLanguage(state) != choice ||
+            store::saveLanguage(state, choice) != S_FALSE) return false;
+    }
+    if (store::saveLanguage(state, 3) != E_INVALIDARG) return false;
     auto desktop = [&](DWORD action) { return store::desktop(state, path, temp.wstring(), action); };
     if (desktop(0) != S_FALSE || store::menu(state, 0) != S_FALSE ||
         desktop(1) != S_OK || desktop(0) != S_OK || store::menu(state, 0) != S_FALSE) return false;
@@ -49,13 +55,17 @@ static bool checkStore() {
 // Test the extension directly on CI and via the registered COM server on Windows 11.
 int wmain(int argc, wchar_t** argv) {
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+    if (!language::japanese(L"fr\0JA-jp\0en\0") || language::japanese(L"en-US\0ja\0") ||
+        language::japanese(L"javanese\0fr\0") || language::japanese(L"")) return 10;
     CLSID id;
 #ifdef HAYATTY_STORE
     CLSIDFromString(L"{BA38361A-5C5C-40BA-B8DA-9850502A9979}", &id);
-    const auto expected = L"Hayatty で開く (Microsoft Store)";
+    const auto ja = L"Hayatty で開く (Microsoft Store)";
+    const auto en = L"Open with Hayatty (Microsoft Store)";
 #else
     CLSIDFromString(L"{C47963D6-58D5-4ACF-A249-D2ED0A084018}", &id);
-    const auto expected = L"Hayatty で開く";
+    const auto ja = L"Hayatty で開く";
+    const auto en = L"Open with Hayatty";
 #endif
     ComPtr<IExplorerCommand> command;
     HRESULT hr;
@@ -81,7 +91,11 @@ int wmain(int argc, wchar_t** argv) {
         return 4;
     }
     PWSTR title = nullptr;
-    if (FAILED(command->GetTitle(nullptr, &title)) || !title || wcscmp(title, expected)) return 5;
+    if (FAILED(command->GetTitle(nullptr, &title)) || !title ||
+        (wcscmp(title, ja) && wcscmp(title, en))) return 5;
+#ifdef HAYATTY_STORE
+    if (argc == 2 && wcscmp(title, language::automatic() ? ja : en)) return 11;
+#endif
     CoTaskMemFree(title);
     PWSTR icon = nullptr;
     if (FAILED(command->GetIcon(nullptr, &icon)) || !icon || !wcsstr(icon, L"hayatty.exe,0")) return 6;

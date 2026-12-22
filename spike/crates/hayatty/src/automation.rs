@@ -27,9 +27,17 @@ fn launch(path: Option<String>) -> Result<Launch, &'static str> {
         return Ok(Launch::shell());
     };
     if !std::path::Path::new(&path).is_absolute() {
-        return Err("作業フォルダは絶対パスで指定してください。");
+        return Err(tr!(
+            "作業フォルダは絶対パスで指定してください。",
+            "Specify an absolute working directory."
+        ));
     }
-    Launch::directory(path.into()).map_err(|_| "作業フォルダを開けません。")
+    Launch::directory(path.into()).map_err(|_| {
+        tr!(
+            "作業フォルダを開けません。",
+            "Cannot open the working directory."
+        )
+    })
 }
 
 pub fn execute(app: &mut App, event: &[u8; 4], args: Arguments) -> Result<Reply, &'static str> {
@@ -40,7 +48,7 @@ pub fn execute(app: &mut App, event: &[u8; 4], args: Arguments) -> Result<Reply,
             .spaces
             .iter()
             .position(|w| w.id == id)
-            .ok_or("ワークスペースがありません。")?,
+            .ok_or(tr!("ワークスペースがありません。", "Workspace not found."))?,
     };
     let space = &app.spaces[ws];
     let tab = match args.tab {
@@ -49,7 +57,7 @@ pub fn execute(app: &mut App, event: &[u8; 4], args: Arguments) -> Result<Reply,
             .tabs
             .iter()
             .position(|t| t.id == id)
-            .ok_or("タブがありません。")?,
+            .ok_or(tr!("タブがありません。", "Tab not found."))?,
     };
     match event {
         b"LstW" => Ok(Reply::Ids(app.spaces.iter().map(|w| w.id).collect())),
@@ -74,27 +82,38 @@ pub fn execute(app: &mut App, event: &[u8; 4], args: Arguments) -> Result<Reply,
             Ok(Reply::Selected(app.tab().id))
         }
         b"SelW" => {
-            args.workspace
-                .ok_or("ワークスペースの ID を指定してください。")?;
+            args.workspace.ok_or(tr!(
+                "ワークスペースの ID を指定してください。",
+                "Specify a workspace ID."
+            ))?;
             app.select(ws);
             Ok(Reply::Selected(app.workspace().id))
         }
         b"SelT" => {
-            args.tab.ok_or("タブの ID を指定してください。")?;
+            args.tab
+                .ok_or(tr!("タブの ID を指定してください。", "Specify a tab ID."))?;
             // 指定したワークスペースの直前のタブにはフォーカスを移さない。
             app.spaces[ws].active = tab;
             app.select(ws);
             Ok(Reply::Selected(app.tab().id))
         }
         b"Exec" => {
-            let command = args.script.ok_or("コマンドを指定してください。")?;
+            let command = args
+                .script
+                .ok_or(tr!("コマンドを指定してください。", "Specify a command."))?;
             if command.is_empty() || command.contains(['\0', '\x1b']) {
-                return Err("空のコマンドや制御シーケンスは送信できません。");
+                return Err(tr!(
+                    "空のコマンドや制御シーケンスは送信できません。",
+                    "Cannot send empty commands or control sequences."
+                ));
             }
             app.start_restored_shell(ws, tab);
             let space = &app.spaces[ws];
             let target = &space.tabs[tab];
-            let shell = target.shell.as_ref().ok_or("シェルは終了しています。")?;
+            let shell = target
+                .shell
+                .as_ref()
+                .ok_or(tr!("シェルは終了しています。", "The shell has exited."))?;
             let mut text = command.replace("\r\n", "\r").replace('\n', "\r");
             if !text.ends_with('\r') {
                 text.push('\r');
@@ -107,7 +126,7 @@ pub fn execute(app: &mut App, event: &[u8; 4], args: Arguments) -> Result<Reply,
             }
             shell
                 .send(Input::Write(PtyBytes::Owned(text.into_bytes())))
-                .map_err(|_| "コマンドを送信できません。")?;
+                .map_err(|_| tr!("コマンドを送信できません。", "Could not send the command."))?;
             Ok(Reply::Id(target.id))
         }
         b"Read" => {
@@ -120,7 +139,10 @@ pub fn execute(app: &mut App, event: &[u8; 4], args: Arguments) -> Result<Reply,
                 .unwrap_or_default();
             Ok(Reply::Text(text))
         }
-        _ => Err("未対応の Apple イベントです。"),
+        _ => Err(tr!(
+            "未対応の Apple イベントです。",
+            "Unsupported Apple event."
+        )),
     }
 }
 

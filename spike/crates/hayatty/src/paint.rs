@@ -155,7 +155,13 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
     if app.sidebar {
         c.rect(0, 0, left, h, 0, ui.side);
         c.rect(left - 1, 0, 1, h, 0, ui.line);
-        c.text(18, BAR + 14, Font::Body, ui.muted, "ワークスペース");
+        c.text(
+            18,
+            BAR + 14,
+            Font::Body,
+            ui.muted,
+            tr!("ワークスペース", "Workspaces"),
+        );
         for (i, space) in app
             .spaces
             .iter()
@@ -230,7 +236,13 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
         }
         c.rect(19, h - 29, 14, 2, 1, ui.accent);
         c.rect(25, h - 35, 2, 14, 1, ui.accent);
-        c.text(44, h - 38, Font::Body, ui.fg, "新規ワークスペース");
+        c.text(
+            44,
+            h - 38,
+            Font::Body,
+            ui.fg,
+            tr!("新規ワークスペース", "New workspace"),
+        );
         if cfg!(target_os = "macos") {
             c.text(left - 42, h - 36, Font::Small, ui.muted, "⌘N");
         }
@@ -1020,6 +1032,14 @@ fn fit_label<'a>(c: &impl Canvas, text: &'a str, budget: i32) -> std::borrow::Co
     short(low).into()
 }
 
+fn font_label(name: &str) -> &str {
+    if cfg!(target_os = "macos") && name == crate::preferences::DEFAULT_FONT {
+        tr!("システム標準", "System default")
+    } else {
+        name
+    }
+}
+
 fn status_bar(app: &App, c: &mut impl Canvas) {
     let ui = app.colors();
     let tab = app.tab();
@@ -1112,16 +1132,16 @@ fn status_bar(app: &App, c: &mut impl Canvas) {
     if actions {
         let label = if app.mouse_status().is_some() {
             Some(if tab.mouse_paused {
-                "右のボタンで再開"
+                tr!("右のボタンで再開", "Resume at right")
             } else {
-                "Shift を押しながらドラッグで選択"
+                tr!("Shift を押しながらドラッグで選択", "Shift-drag to select")
             })
         } else if app.filtering() || app.block().is_none() {
             None
         } else if tab.selected.is_some() {
-            Some("選択したコマンド")
+            Some(tr!("選択したコマンド", "Selected command"))
         } else {
-            Some("直近のコマンド")
+            Some(tr!("直近のコマンド", "Last command"))
         };
         if let Some(label) = label
             && right - x >= c.text_width(Font::Status, label)
@@ -1129,7 +1149,21 @@ fn status_bar(app: &App, c: &mut impl Canvas) {
             c.text(x, text_top, Font::Status, ui.muted, label);
         }
     } else {
-        let status = tab.status.as_deref().unwrap_or(&tab.title);
+        // These are application status codes. Shell titles and output stay verbatim.
+        let exit;
+        let status = match tab.status.as_deref() {
+            None => &tab.title,
+            Some("Exited") => tr!("終了", "Exited"),
+            Some("Cancelled") => tr!("中止", "Cancelled"),
+            Some(reason) => {
+                if let Some(code) = reason.strip_prefix("Exit ") {
+                    exit = tr_format!("終了 {code}", "Exit {code}");
+                    &exit
+                } else {
+                    reason
+                }
+            }
+        };
         let label = fit_label(c, status, right - x - 15);
         c.rect(
             x,
@@ -1175,11 +1209,17 @@ pub(crate) fn titlebar(app: &App, c: &mut impl Canvas) {
     if app.hover == Target::Settings || app.settings {
         c.rect(x + 40, 5, 78, 30, 6, ui.line);
     }
-    for (y, d) in [(14, 4), (20, 11), (26, 6)] {
-        c.rect(x + 49, y, 16, 1, 0, ui.muted);
-        c.rect(x + 49 + d, y - 2, 4, 5, 2, ui.fg);
+    let settings = tr!("設定", "Settings");
+    if c.text_width(Font::Body, settings) <= 42 {
+        for (y, d) in [(14, 4), (20, 11), (26, 6)] {
+            c.rect(x + 49, y, 16, 1, 0, ui.muted);
+            c.rect(x + 49 + d, y - 2, 4, 5, 2, ui.fg);
+        }
+        c.title_text(x + 73, Font::Body, app.font.size, ui.fg, settings);
+    } else {
+        let offset = (78 - c.text_width(Font::Small, settings)) / 2;
+        c.title_text(x + 40 + offset, Font::Small, app.font.size, ui.fg, settings);
     }
-    c.title_text(x + 73, Font::Body, app.font.size, ui.fg, "設定");
     let mut pinned_end = PINNED_X;
     if let Some(name) = app.pinned_name() {
         let mut left = right;
@@ -1293,13 +1333,14 @@ fn overlays(app: &App, c: &mut impl Canvas) {
         c.rect(x - 1, y - 1, 504, h + 2, 13, ui.border);
         let panel = ui.panel;
         c.rect(x, y, 502, h, 12, panel);
-        c.text(x + 22, y + 16, Font::Strong, ui.fg, "設定");
+        c.text(x + 22, y + 16, Font::Strong, ui.fg, tr!("設定", "Settings"));
         let version = crate::version_label();
         let version_x = x + 438 - c.text_width(Font::Body, &version);
         c.text(version_x, y + 16, Font::Body, ui.muted, &version);
         c.text(x + 464, y + 14, Font::Strong, ui.muted, "×");
         c.rect(x + 21, y + 49, 460, 40, 7, ui.side);
         for (index, (page, label)) in PAGES.iter().enumerate() {
+            let label = label.get();
             let px = x + 21 + PAGE_WIDTH * index as i32;
             let width = if index + 1 == PAGES.len() {
                 x + 481 - px
@@ -1331,7 +1372,13 @@ fn overlays(app: &App, c: &mut impl Canvas) {
         }
         let text_y = (36 - app.font.size - 4) / 2;
         if app.page == Page::Mcp {
-            c.text(x + 22, y + 108, Font::Strong, ui.fg, "MCP サーバーの設定");
+            c.text(
+                x + 22,
+                y + 108,
+                Font::Strong,
+                ui.fg,
+                tr!("MCP サーバーの設定", "MCP server setup"),
+            );
             for (button, dy, label) in MCP_CONFIG {
                 let hover = app.hover == Target::McpButton(button);
                 c.text(x + 22, y + dy + text_y, Font::Body, ui.fg, label);
@@ -1343,7 +1390,7 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                     6,
                     if hover { ui.hover } else { ui.side },
                 );
-                let copy = "設定をコピー";
+                let copy = tr!("設定をコピー", "Copy settings");
                 c.text(
                     x + 410 - c.text_width(Font::Body, copy) / 2,
                     y + dy + text_y,
@@ -1357,14 +1404,20 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 y + 255,
                 Font::Small,
                 ui.fg,
-                "タブを右クリックし「MCP接続…」を選びます。",
+                tr!(
+                    "タブを右クリックし「MCP接続…」を選びます。",
+                    "Right-click a tab and select “MCP connection…”."
+                ),
             );
             c.text(
                 x + 22,
                 y + 280,
                 Font::Small,
                 ui.muted,
-                "AI による読み取りと端末への入力は接続ごとに許可します。",
+                tr!(
+                    "AI による読み取りと端末への入力は接続ごとに許可します。",
+                    "Allow AI to read or type per connection."
+                ),
             );
         }
         if app.page == Page::Fonts && app.font.menu.is_none() {
@@ -1386,7 +1439,7 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                     top + text_y,
                     Font::Body,
                     ui.fg,
-                    names.fit_name(c, name, width - 47),
+                    names.fit_name(c, font_label(name), width - 47),
                 );
                 c.text(
                     x + 100 + width - 26,
@@ -1398,7 +1451,13 @@ fn overlays(app: &App, c: &mut impl Canvas) {
             }
             let top = y + TERMINAL_FONT_Y;
             c.rect(x + 22, top - 8, 454, 1, 0, ui.border);
-            c.text(x + 22, top + text_y, Font::Body, ui.fg, "端末のフォント");
+            c.text(
+                x + 22,
+                top + text_y,
+                Font::Body,
+                ui.fg,
+                tr!("端末のフォント", "Terminal font"),
+            );
             let hover = app.hover == Target::ResetTerminalFonts;
             c.rect(
                 x + 222,
@@ -1408,7 +1467,7 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 6,
                 if hover { ui.active } else { ui.line },
             );
-            let reset = "既定に戻す";
+            let reset = tr!("既定に戻す", "Reset");
             let offset = (128 - c.text_width(Font::Body, reset)) / 2;
             c.text(x + 222 + offset, top + text_y, Font::Body, ui.accent, reset);
             for (dy, size) in [
@@ -1426,12 +1485,18 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 c.text(x + 396 + offset, top + text_y, Font::Body, ui.accent, &text);
             }
             c.rect(x + 22, y + 279, 454, 38, 6, ui.base);
-            let preview = "日本語 ABC 0123  1時間38分後";
+            let preview = tr!("日本語 ABC 0123  1時間38分後", "日本語 ABC 0123  in 1h 38m");
             let top = y + 279 + (38 - app.font.line_height()) / 2;
             terminal_line(app, c, x + 34, top, (ui.fg, ui.base), preview);
         }
         if app.page == Page::Appearance {
-            c.text(x + 22, y + THEME_Y + text_y, Font::Body, ui.fg, "テーマ");
+            c.text(
+                x + 22,
+                y + THEME_Y + text_y,
+                Font::Body,
+                ui.fg,
+                tr!("テーマ", "Theme"),
+            );
             for (i, theme) in THEMES.iter().enumerate() {
                 let left = x + 100 + THEME_STEP * i as i32;
                 let top = y + THEME_Y;
@@ -1443,8 +1508,14 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                     ui.border
                 };
                 c.theme_button(left, top, THEME_BUTTON, frame, theme.side);
-                let offset = (THEME_BUTTON - c.text_width(Font::Body, theme.label)) / 2;
-                c.text(left + offset, top + 5, Font::Body, theme.fg, theme.label);
+                let offset = (THEME_BUTTON - c.text_width(Font::Body, theme.label.get())) / 2;
+                c.text(
+                    left + offset,
+                    top + 5,
+                    Font::Body,
+                    theme.fg,
+                    theme.label.get(),
+                );
                 c.rect(left + 14, top + 29, THEME_BUTTON - 28, 2, 0, theme.accent);
             }
             let frame = if ui.id == "custom" {
@@ -1455,14 +1526,46 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 ui.border
             };
             c.theme_button(x + 396, y + THEME_Y, 84, frame, ui.side);
-            let offset = (84 - c.text_width(Font::Body, "カスタム")) / 2;
+            let offset = (84 - c.text_width(Font::Body, tr!("カスタム", "Custom"))) / 2;
             c.text(
                 x + 396 + offset,
                 y + THEME_Y + 8,
                 Font::Body,
                 ui.fg,
-                "カスタム",
+                tr!("カスタム", "Custom"),
             );
+        }
+        if app.page == Page::General {
+            use crate::language::{BUTTONS, HEIGHT, TOP};
+            let top = y + TOP;
+            c.text(
+                x + 22,
+                top + text_y - 2,
+                Font::Body,
+                ui.fg,
+                tr!("表示言語", "Display language"),
+            );
+            for (left, width, choice, label) in BUTTONS {
+                let selected = app.language == choice;
+                let hover = app.hover == Target::Language(choice);
+                let fill = if selected {
+                    ui.active
+                } else if hover {
+                    ui.hover
+                } else {
+                    ui.line
+                };
+                c.rect(x + left, top, width, HEIGHT, 6, fill);
+                let text = label.get();
+                let offset = (width - c.text_width(Font::Body, text)) / 2;
+                c.text(
+                    x + left + offset,
+                    top + text_y - 2,
+                    Font::Body,
+                    if selected { ui.accent } else { ui.fg },
+                    text,
+                );
+            }
         }
         let row = app.preference_height();
         for (index, (i, label)) in app.page_settings().enumerate() {
@@ -1475,30 +1578,71 @@ fn overlays(app: &App, c: &mut impl Canvas) {
 
             let on = app.options[i];
             let hint = match SETTINGS[i].0 {
-                Setting::SingleWindow => Some("次の起動時は、既存のウィンドウに追加します。"),
-                Setting::MatchFolder => Some("シングルウィンドウモードでのみ有効です。"),
-                Setting::Restore => Some("名前とフォルダを復元し、コマンドは実行しません。"),
-                Setting::Confirm => Some("タブをまとめて閉じるときも確認します。"),
-                Setting::ClipboardWrite => {
-                    Some("SSH 接続先も OSC 52 で書き込めます。読み出しは拒否します。")
-                }
+                Setting::SingleWindow => Some(tr!(
+                    "次の起動時は、既存のウィンドウに追加します。",
+                    "Open new sessions in the existing window."
+                )),
+                Setting::MatchFolder => Some(tr!(
+                    "シングルウィンドウモードでのみ有効です。",
+                    "Requires single window mode."
+                )),
+                Setting::Restore => Some(tr!(
+                    "名前とフォルダを復元し、コマンドは実行しません。",
+                    "Restore names and folders. No commands run."
+                )),
+                Setting::Confirm => Some(tr!(
+                    "タブをまとめて閉じるときも確認します。",
+                    "Also ask before closing multiple tabs."
+                )),
+                Setting::ClipboardWrite => Some(tr!(
+                    "SSH 接続先も OSC 52 で書き込めます。読み出しは拒否します。",
+                    "OSC 52 allows SSH writes. Reads are blocked."
+                )),
                 #[cfg(windows)]
-                Setting::FolderMenu => Some("フォルダ本体と空白部分の右クリックに表示します。"),
+                Setting::FolderMenu => Some(tr!(
+                    "フォルダ本体と空白部分の右クリックに表示します。",
+                    "Right-click a folder or its background."
+                )),
                 #[cfg(all(windows, feature = "store"))]
-                Setting::StoreDesktop => Some("「Hayatty (Microsoft Store)」から起動できます。"),
+                Setting::StoreDesktop => Some(tr!(
+                    "「Hayatty (Microsoft Store)」から起動できます。",
+                    "Launch “Hayatty (Microsoft Store)”."
+                )),
                 #[cfg(all(windows, feature = "store"))]
-                Setting::StoreMenu => Some("フォルダ本体や空白部分から Store 版を開きます。"),
+                Setting::StoreMenu => Some(tr!(
+                    "フォルダ本体や空白部分から Store 版を開きます。",
+                    "Open Store app from folders or backgrounds."
+                )),
                 #[cfg(windows)]
-                Setting::Batch => Some("ダブルクリックで実行し、終了後も出力を残します。"),
+                Setting::Batch => Some(tr!(
+                    "ダブルクリックで実行し、終了後も出力を残します。",
+                    "Double-click to run and keep the output."
+                )),
                 #[cfg(windows)]
-                Setting::BundledConpty => {
-                    Some("大量の出力をより速く処理できます。次のシェルから有効です。")
-                }
-                Setting::Case => Some("コマンド出力のフィルタに適用します。"),
-                Setting::CopyOnSelect => Some("端末でドラッグしてマウスを離すとコピーします。"),
-                Setting::CopyPrompt => Some("シェルに合わせて > や $ を付けます。"),
-                Setting::Mouse => Some("アプリが要求したときだけ送ります。Shift で選択できます。"),
-                Setting::MouseMotion => Some("ポインターの行と列は SSH 接続先にも届きます。"),
+                Setting::BundledConpty => Some(tr!(
+                    "大量の出力をより速く処理できます。次のシェルから有効です。",
+                    "Faster heavy output. Applies to new shells."
+                )),
+                Setting::Case => Some(tr!(
+                    "コマンド出力のフィルタに適用します。",
+                    "Applies to command output filters."
+                )),
+                Setting::CopyOnSelect => Some(tr!(
+                    "端末でドラッグしてマウスを離すとコピーします。",
+                    "Copy when you release the mouse button."
+                )),
+                Setting::CopyPrompt => Some(tr!(
+                    "シェルに合わせて > や $ を付けます。",
+                    "Include > or $ to match your shell."
+                )),
+                Setting::Mouse => Some(tr!(
+                    "アプリが要求したときだけ送ります。Shift で選択できます。",
+                    "On request only. Hold Shift to select."
+                )),
+                Setting::MouseMotion => Some(tr!(
+                    "ポインターの行と列は SSH 接続先にも届きます。",
+                    "SSH hosts also receive the row and column."
+                )),
                 _ => None,
             };
             c.text(
@@ -1528,13 +1672,19 @@ fn overlays(app: &App, c: &mut impl Canvas) {
             Font::Small,
             ui.muted,
             if app.font.menu.is_some() {
-                "↑ ↓ で選択　Enter で決定　Esc で戻る"
+                tr!(
+                    "↑ ↓ で選択　Enter で決定　Esc で戻る",
+                    "↑ ↓ Select   Enter Confirm   Esc Back"
+                )
             } else if app.page == Page::Mcp {
-                app.message.as_deref().unwrap_or("Esc で閉じる")
-            } else {
                 app.message
                     .as_deref()
-                    .unwrap_or("変更は自動で保存されます。Esc で閉じる")
+                    .unwrap_or(tr!("Esc で閉じる", "Esc Close"))
+            } else {
+                app.message.as_deref().unwrap_or(tr!(
+                    "変更は自動で保存されます。Esc で閉じる",
+                    "Saved automatically   Esc Close"
+                ))
             },
         );
         if let Some(menu) = &app.font.menu {
@@ -1562,7 +1712,7 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                     field + text_y - 1,
                     Font::Body,
                     ui.muted,
-                    "書体名で検索",
+                    tr!("書体名で検索", "Search fonts"),
                 );
             } else {
                 c.text(x + 110, field + text_y - 1, Font::Body, ui.fg, shown);
@@ -1575,7 +1725,7 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                     top + 10,
                     Font::Body,
                     ui.muted,
-                    "該当する書体がありません",
+                    tr!("該当する書体がありません", "No matching fonts"),
                 );
             }
             for (j, &index) in menu.results.iter().enumerate().skip(first).take(FONT_ROWS) {
@@ -1596,7 +1746,13 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                     );
                 }
                 if index == 0 {
-                    c.text(x + 425, row + 4, Font::Small, ui.muted, "既定");
+                    c.text(
+                        x + 404,
+                        row + 4,
+                        Font::Small,
+                        ui.muted,
+                        tr!("既定", "Default"),
+                    );
                 }
                 c.text(
                     x + 31,
@@ -1607,7 +1763,7 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                     } else {
                         ui.fg
                     },
-                    names.fit_name(c, family, if index == 0 { 382 } else { 430 }),
+                    names.fit_name(c, font_label(family), if index == 0 { 360 } else { 430 }),
                 );
             }
             if menu.results.len() > FONT_ROWS {
@@ -1647,13 +1803,19 @@ fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
     }
     let text = &f.query[start..];
     if text.is_empty() && app.marked.is_empty() {
-        c.text(x + 14, TOP + 33, Font::Body, ui.muted, "出力をフィルタ");
+        c.text(
+            x + 14,
+            TOP + 33,
+            Font::Body,
+            ui.muted,
+            tr!("出力をフィルタ", "Filter output"),
+        );
     }
     let text_y = TOP + 28 + (32 - app.font.line_height()) / 2;
     let cx = terminal_line(app, c, x + 9, text_y, (ui.fg, ui.hover), text);
     c.rect(cx, TOP + 34, 2, 20, 1, ui.accent);
     terminal_line(app, c, cx + 2, text_y, (ui.accent, ui.hover), &app.marked);
-    for (dx, label, on) in [(118, "Aa", f.case), (70, "除外", f.exclude)] {
+    for (dx, label, on) in [(118, "Aa", f.case), (70, tr!("除外", "Omit"), f.exclude)] {
         c.rect(
             w - dx,
             TOP + 28,
@@ -1675,7 +1837,12 @@ fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
         TOP + 69,
         Font::Small,
         ui.muted,
-        &format!("{} / {} 行    Esc で戻る", f.matched(), f.total),
+        &tr_format!(
+            "{} / {} 行    Esc で戻る",
+            "{} / {} lines    Esc Back",
+            f.matched(),
+            f.total
+        ),
     );
     for (i, line) in f.visible_rows(app.filter_rows()).enumerate() {
         terminal_line(
@@ -1855,6 +2022,65 @@ mod tests {
             assert_eq!(app.hit(TOGGLE_X, BAR / 2), Target::Toggle);
             app.toggle();
         }
+    }
+
+    #[test]
+    fn language_controls_and_english_settings_fit_at_max_zoom() {
+        use crate::language::{BUTTONS, Choice, HEIGHT, TOP};
+        let mut app = crate::app::tests::app();
+        app.open_settings();
+        app.font.size = 18;
+        app.resize(580, 370);
+        app.page = Page::General;
+        let (x, y) = app.settings_origin();
+        assert!(y >= 0);
+        for choice in [Choice::Japanese, Choice::English] {
+            choice.apply();
+            app.language = choice;
+            let mut grid = Grid::default();
+            overlays(&app, &mut grid);
+            let heading = if choice == Choice::Japanese {
+                "表示言語"
+            } else {
+                "Display language"
+            };
+            assert!(grid.glyphs.iter().any(|g| g.4 == heading));
+            for (left, width, option, label) in BUTTONS {
+                let label = label.get();
+                let text = grid.glyphs.iter().find(|g| g.4 == label).unwrap();
+                assert!(
+                    text.0 >= x + left
+                        && text.0 + grid.text_width(Font::Body, label) <= x + left + width
+                );
+                for dx in [left, left + width - 1] {
+                    for dy in [TOP, TOP + HEIGHT - 1] {
+                        assert_eq!(app.hit(x + dx, y + dy), Target::Language(option));
+                    }
+                }
+                assert_eq!(app.hit(x + left + width, y + TOP), Target::None);
+            }
+        }
+        for &(page, _) in PAGES {
+            app.page = page;
+            let mut grid = Grid::default();
+            overlays(&app, &mut grid);
+            for (row, (index, label)) in app.page_settings().enumerate() {
+                let top = y + app.options_y() + row as i32 * app.preference_height();
+                let mut found = false;
+                for (left, gy, _, _, text) in &grid.glyphs {
+                    if (top..top + app.preference_height()).contains(gy) && *left == x + 22 {
+                        assert!(
+                            *left + grid.text_width(Font::Body, text) < x + 440,
+                            "{text}"
+                        );
+                        assert_eq!(app.hit(*left, *gy), Target::Preference(index));
+                        found |= label == text;
+                    }
+                }
+                assert!(found, "{label}");
+            }
+        }
+        Choice::Japanese.apply();
     }
 
     #[test]

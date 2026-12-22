@@ -39,7 +39,9 @@ impl Picker {
             fields: [cols.to_string(), rows.to_string()],
             focus: 0,
             replace: true,
-            message: sizes.is_none().then_some("設定を確認してください"),
+            message: sizes
+                .is_none()
+                .then_some(tr!("設定を確認してください", "Check your settings")),
             sizes: sizes.unwrap_or_default(),
             selected: None,
             first: 0,
@@ -79,8 +81,8 @@ impl Picker {
     fn values(&self) -> Result<(i32, i32), &'static str> {
         match (self.fields[0].parse(), self.fields[1].parse()) {
             (Ok(cols @ 8..=1000), Ok(rows @ 2..=500)) => Ok((cols, rows)),
-            (Ok(8..=1000), _) => Err("行数は 2〜500 です"),
-            _ => Err("列数は 8〜1000 です"),
+            (Ok(8..=1000), _) => Err(tr!("行数は 2〜500 です", "Enter 2 to 500 rows")),
+            _ => Err(tr!("列数は 8〜1000 です", "Enter 8 to 1000 columns")),
         }
     }
 
@@ -91,21 +93,26 @@ impl Picker {
     ) -> Result<(), &'static str> {
         let mut sizes = self.sizes.clone();
         let selected = if control == Control::Remove {
-            sizes.remove(self.selected.ok_or("サイズを選んでください")?);
+            sizes.remove(
+                self.selected
+                    .ok_or(tr!("サイズを選んでください", "Select a size"))?,
+            );
             None
         } else {
             let size = self.values()?;
             if sizes.contains(&size) {
-                return Err("すでに登録されています");
+                return Err(tr!("すでに登録されています", "Size already saved"));
             }
             if control == Control::Add {
                 if sizes.len() >= preferences::SIZE_LIMIT {
-                    return Err("登録は 100 件までです");
+                    return Err(tr!("登録は 100 件までです", "Limit of 100 sizes"));
                 }
                 sizes.push(size);
                 Some(sizes.len() - 1)
             } else {
-                let index = self.selected.ok_or("サイズを選んでください")?;
+                let index = self
+                    .selected
+                    .ok_or(tr!("サイズを選んでください", "Select a size"))?;
                 sizes[index] = size;
                 Some(index)
             }
@@ -179,11 +186,29 @@ impl Picker {
         let ui = app.colors();
         c.rect(x - 1, y - 1, WIDTH + 2, HEIGHT + 2, 11, ui.border);
         c.rect(x, y, WIDTH, HEIGHT, 10, ui.panel);
-        c.text(x + 18, y + 10, Font::Strong, ui.fg, "ウィンドウサイズ");
-        c.text(x + 18, y + 54, Font::Small, ui.muted, "サイズ一覧");
+        c.text(
+            x + 18,
+            y + 10,
+            Font::Strong,
+            ui.fg,
+            tr!("ウィンドウサイズ", "Window size"),
+        );
+        c.text(
+            x + 18,
+            y + 54,
+            Font::Small,
+            ui.muted,
+            tr!("サイズ一覧", "Saved sizes"),
+        );
         c.rect(x + 192, y + 50, 1, 214, 0, ui.line);
-        c.text(x + 208, y + 54, Font::Small, ui.muted, "列数");
-        c.text(x + 332, y + 54, Font::Small, ui.muted, "行数");
+        c.text(
+            x + 208,
+            y + 54,
+            Font::Small,
+            ui.muted,
+            tr!("列数", "Columns"),
+        );
+        c.text(x + 332, y + 54, Font::Small, ui.muted, tr!("行数", "Rows"));
         c.text(
             x + 314,
             y + 79 + (29 - app.font.size) / 2,
@@ -192,7 +217,13 @@ impl Picker {
             "×",
         );
         if self.sizes.is_empty() {
-            c.text(x + 19, y + 96, Font::Small, ui.muted, "登録なし");
+            c.text(
+                x + 19,
+                y + 96,
+                Font::Small,
+                ui.muted,
+                tr!("登録なし", "No saved sizes"),
+            );
         }
         if let Some(message) = self.message {
             c.text(x + 208, y + 185, Font::Small, ui.warning, message);
@@ -251,11 +282,11 @@ impl Picker {
                 }
                 Prev => "‹",
                 Next => "›",
-                Add => "追加",
-                Update => "更新",
-                Remove => "削除",
-                Cancel => "キャンセル",
-                Apply => "適用",
+                Add => tr!("追加", "Add"),
+                Update => tr!("更新", "Update"),
+                Remove => tr!("削除", "Delete"),
+                Cancel => tr!("キャンセル", "Cancel"),
+                Apply => tr!("適用", "Apply"),
                 Panel => continue,
             };
             let font = if field || matches!(control, Preset(_)) {
@@ -307,8 +338,8 @@ impl App {
             }
             Add | Update | Remove => {
                 picker.message = Some(match picker.change(control, preferences::save_sizes) {
-                    Ok(()) if control == Remove => "一覧から削除しました",
-                    Ok(()) => "一覧に保存しました",
+                    Ok(()) if control == Remove => tr!("一覧から削除しました", "Size deleted"),
+                    Ok(()) => tr!("一覧に保存しました", "Size saved"),
                     Err(message) => message,
                 });
             }
@@ -351,10 +382,10 @@ impl App {
         let width = (self.left() + 2 * PAD + cols * self.font.cell_width()).max(minimum.0);
         let height = (GRID_VERTICAL_INSETS + rows * self.font.line_height()).max(minimum.1);
         if self.grid_for(width, height) != (cols as usize, rows as usize) {
-            return Err("最小サイズを下回ります");
+            return Err(tr!("最小サイズを下回ります", "Below minimum size"));
         }
         if width > maximum.0 || height > maximum.1 {
-            return Err("画面に収まりません");
+            return Err(tr!("画面に収まりません", "Too large for screen"));
         }
         Ok((width, height))
     }

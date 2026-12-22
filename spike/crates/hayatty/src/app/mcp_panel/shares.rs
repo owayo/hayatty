@@ -19,7 +19,12 @@ impl SharedTab {
                         workspace: ws.id,
                         tab: tab.id,
                         target: share.target.clone(),
-                        label: format!("ワークスペース {}   /   タブ {}", ws.id, tab.id),
+                        label: tr_format!(
+                            "ワークスペース {}   /   タブ {}",
+                            "Workspace {}   /   Tab {}",
+                            ws.id,
+                            tab.id
+                        ),
                     });
                 }
             }
@@ -43,11 +48,11 @@ impl SharedTab {
     pub(super) fn draw_row(&self, app: &App, c: &mut impl Canvas, x: i32, y: i32, phase: Phase) {
         let ui = app.colors();
         let (label, color) = match phase {
-            Phase::Waiting => ("接続待ち", ui.muted),
-            Phase::Verify => ("許可待ち", ui.warning),
-            Phase::Connected => ("接続中", ui.positive),
-            Phase::Paused => ("一時停止中", ui.warning),
-            Phase::Closed => ("共有終了", ui.muted),
+            Phase::Waiting => (tr!("接続待ち", "Listening"), ui.muted),
+            Phase::Verify => (tr!("許可待ち", "Pending"), ui.warning),
+            Phase::Connected => (tr!("接続中", "Connected"), ui.positive),
+            Phase::Paused => (tr!("一時停止中", "Paused"), ui.warning),
+            Phase::Closed => (tr!("共有終了", "Ended"), ui.muted),
         };
         let active = self.workspace == app.workspace().id && self.tab == app.tab().id;
         if active && phase != Phase::Closed {

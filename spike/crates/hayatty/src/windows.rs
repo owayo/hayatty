@@ -109,6 +109,7 @@ mod repaint;
 #[path = "windows/styled.rs"]
 mod styled;
 const DATA: u32 = WM_APP + 1;
+const LANGUAGE_TIMER: usize = SYNC_TIMER + 3;
 const SYNC_TIMER: usize = 0x48594652;
 const UNICODE_TEXT: u32 = 13;
 fn wide(s: &str) -> Vec<u16> {
@@ -1300,7 +1301,7 @@ fn clipboard(hwnd: HWND, copy: bool, part: Option<Part>) {
         if let Some(PasteResult::Confirm(pending)) = result
             && MessageBoxW(
                 hwnd,
-                wide(PendingPaste::WARNING).as_ptr(),
+                wide(PendingPaste::WARNING.get()).as_ptr(),
                 w!("Hayatty"),
                 MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
             ) == IDYES
@@ -1355,11 +1356,11 @@ fn approve_close(hwnd: HWND, message: &str) -> bool {
     let buttons = [
         TASKDIALOG_BUTTON {
             nButtonID: IDCANCEL,
-            pszButtonText: w!("キャンセル"),
+            pszButtonText: tr_wide!("キャンセル", "Cancel"),
         },
         TASKDIALOG_BUTTON {
             nButtonID: IDOK,
-            pszButtonText: w!("閉じる"),
+            pszButtonText: tr_wide!("閉じる", "Close"),
         },
     ];
     app_dialog(hwnd, question, detail, &buttons)
@@ -1407,7 +1408,7 @@ fn minimum_window(dpi: f32) -> POINT {
 }
 
 fn resize_grid(hwnd: HWND, cols: i32, rows: i32) -> Result<(), &'static str> {
-    const ERROR: &str = "サイズを変更できません";
+    let error = tr!("サイズを変更できません", "Cannot resize window");
     // SAFETY: this runs on the window thread, with no App borrow across window messages.
     unsafe {
         let mut monitor = MONITORINFO {
@@ -1423,7 +1424,7 @@ fn resize_grid(hwnd: HWND, cols: i32, rows: i32) -> Result<(), &'static str> {
             || GetWindowRect(hwnd, &mut frame) == 0
             || GetClientRect(hwnd, &mut client) == 0
         {
-            return Err(ERROR);
+            return Err(error);
         }
         let area = monitor.rcWork;
         let dpi = scale(hwnd);
@@ -1448,14 +1449,14 @@ fn resize_grid(hwnd: HWND, cols: i32, rows: i32) -> Result<(), &'static str> {
             logical(area.bottom - area.top - border_y),
         );
         let (width, height) =
-            with_app(|a| a.grid_window_size(cols, rows, minimum, maximum)).ok_or(ERROR)??;
+            with_app(|a| a.grid_window_size(cols, rows, minimum, maximum)).ok_or(error)??;
         // WM_SIZE truncates to logical units. Round up so a fractional DPI cannot lose a cell.
         let width = ((width as f32 * dpi).ceil() as i32 + border_x).max(min.x);
         let height = ((height as f32 * dpi).ceil() as i32 + border_y).max(min.y);
         if maximized {
             ShowWindow(hwnd, SW_RESTORE);
             if GetWindowRect(hwnd, &mut frame) == 0 {
-                return Err(ERROR);
+                return Err(error);
             }
         }
         let x = frame.left.min(area.right - width).max(area.left);
@@ -1470,7 +1471,7 @@ fn resize_grid(hwnd: HWND, cols: i32, rows: i32) -> Result<(), &'static str> {
             SWP_NOZORDER | SWP_NOACTIVATE,
         ) == 0
         {
-            return Err(ERROR);
+            return Err(error);
         }
     }
     Ok(())
@@ -1478,7 +1479,10 @@ fn resize_grid(hwnd: HWND, cols: i32, rows: i32) -> Result<(), &'static str> {
 
 fn open_link(hwnd: HWND, destination: Destination) {
     let Some(destination) = destination.checked() else {
-        error("実行ファイル、またはアクセスできないリンク先です。");
+        error(tr!(
+            "実行ファイル、またはアクセスできないリンク先です。",
+            "Executable or inaccessible link target."
+        ));
         return;
     };
     // SAFETY: both strings remain alive for the synchronous call. The target is
@@ -1487,7 +1491,11 @@ fn open_link(hwnd: HWND, destination: Destination) {
         if let Destination::File(path) = &destination
             && MessageBoxW(
                 hwnd,
-                wide(&format!("既定のアプリでファイルを開きますか？\n\n{path}")).as_ptr(),
+                wide(&tr_format!(
+                    "既定のアプリでファイルを開きますか？\n\n{path}",
+                    "Open this file with the default app?\n\n{path}"
+                ))
+                .as_ptr(),
                 w!("Hayatty"),
                 MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
             ) != IDYES
@@ -1504,7 +1512,10 @@ fn open_link(hwnd: HWND, destination: Destination) {
         ) as isize
             <= 32
         {
-            error("リンク先を開けませんでした。");
+            error(tr!(
+                "リンク先を開けませんでした。",
+                "Could not open the link."
+            ));
         }
     }
 }
@@ -1561,11 +1572,15 @@ fn act(hwnd: HWND, action: Action) {
             },
             Action::Associate(i, on) => {
                 let msg = if on {
-                    w!(
-                        "エクスプローラーで .bat と .cmd をダブルクリックしたとき、Hayatty で実行して結果を残します。現在のユーザーに適用しますか？"
+                    tr_wide!(
+                        "エクスプローラーで .bat と .cmd をダブルクリックしたとき、Hayatty で実行して結果を残します。現在のユーザーに適用しますか？",
+                        "Run .bat and .cmd files in Hayatty on double-click in Explorer and keep their output for the current user?"
                     )
                 } else {
-                    w!("Hayatty の関連付けを解除しますか？")
+                    tr_wide!(
+                        "Hayatty の関連付けを解除しますか？",
+                        "Remove Hayatty file associations?"
+                    )
                 };
                 if MessageBoxW(
                     hwnd,
@@ -2088,7 +2103,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             WM_CLOSE => {
                 if approve_close(
                     hwnd,
-                    "このウィンドウを閉じますか？\nすべてのワークスペースを閉じ、実行中のプロセスを終了します。",
+                    tr!(
+                        "このウィンドウを閉じますか？\nすべてのワークスペースを閉じ、実行中のプロセスを終了します。",
+                        "Close this window?\nThis closes all workspaces and ends running processes."
+                    ),
                 ) {
                     DestroyWindow(hwnd);
                 }
@@ -2363,6 +2381,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     return 0;
                 }
             }
+            WM_TIMER if w == LANGUAGE_TIMER => {
+                KillTimer(hwnd, LANGUAGE_TIMER);
+                if let Some(choice) = with_app(|app| app.language) {
+                    let _ = sync_language(choice);
+                }
+                return 0;
+            }
             WM_TIMER if w == repaint::RELEASE => {
                 state(|s| s.repaint.release(hwnd, &mut s.resources));
                 return 0;
@@ -2478,6 +2503,16 @@ fn window_class(settings: &std::path::Path) -> String {
     format!("Hayatty.Window.{:x}", hash.finish())
 }
 
+#[cfg(feature = "store")]
+pub fn sync_language(choice: crate::language::Choice) -> Result<(), String> {
+    crate::store::Integration::open()?.sync_language(choice)
+}
+
+#[cfg(not(feature = "store"))]
+pub fn sync_language(_: crate::language::Choice) -> Result<(), String> {
+    associations::refresh_titles().map_err(|err| err.to_string())
+}
+
 pub fn run(launch: Launch) -> ExitCode {
     // Read first so migration can create the settings directory before lookup.
     let single =
@@ -2574,6 +2609,8 @@ pub fn run(launch: Launch) -> ExitCode {
             })
         });
         ShowWindow(hwnd, SW_SHOW);
+        // Pick up manual config edits after the first paint, off the startup path.
+        SetTimer(hwnd, LANGUAGE_TIMER, 500, None);
         drop(lock);
         #[cfg(feature = "measure-ui")]
         crate::measure::drive(move |key| {

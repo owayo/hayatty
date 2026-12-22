@@ -93,11 +93,11 @@ impl App {
             return None;
         }
         Some(if tab.mouse_paused {
-            "マウス停止中"
+            tr!("マウス停止中", "Mouse off")
         } else if mode == MouseTracking::Any && self.mouse_motion_enabled {
-            "移動も送信中"
+            tr!("移動も送信中", "All motion")
         } else {
-            "マウス送信中"
+            tr!("マウス送信中", "Mouse on")
         })
     }
 
