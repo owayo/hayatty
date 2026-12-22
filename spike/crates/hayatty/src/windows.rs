@@ -2045,6 +2045,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     let begin = Instant::now();
                     s.frames.painting(hwnd);
                     s.repaint.paint(hwnd, &mut s.app, &mut s.resources);
+                    s.frames.painted(Instant::now());
                     #[cfg(feature = "measure-ui")]
                     crate::measure::painted(begin, &s.app);
                 })
@@ -2253,6 +2254,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     }) {
                         let request = if !timer && s.app.input_response {
                             frames::Request::Input
+                        } else if !timer && s.app.input_follow_up {
+                            frames::Request::FollowUp
                         } else {
                             frames::Request::Output
                         };
@@ -2294,13 +2297,29 @@ fn char_input<'a>(pending: &mut Option<u16>, next: u16, buf: &'a mut [u8; 8]) ->
     &buf[..used]
 }
 
-fn next_message(msg: &mut MSG) -> bool {
+fn next_message(hwnd: HWND, msg: &mut MSG) -> bool {
     // 通知を再投稿し続けると GetMessageW はキー入力や描画まで進めない。
     // 出力を処理した直後だけ、次の DATA より先にシステムのメッセージを 1 件受ける。
     // SAFETY: msg はこのスレッドの MSG。フィルタ指定時にも WM_QUIT は返り得る。
     unsafe {
         if msg.message == DATA && PeekMessageW(msg, null_mut(), 0, WM_USER - 1, PM_REMOVE) != 0 {
             return msg.message != WM_QUIT;
+        }
+        // Only a short, pending input response needs a precision wait. Drop
+        // the State borrow before dispatching any synchronous window messages.
+        while let Some(handle) = state(|s| s.frames.wait_handle()).flatten() {
+            let result =
+                MsgWaitForMultipleObjectsEx(1, &handle, u32::MAX, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            #[cfg(feature = "measure-ui")]
+            MESSAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if result == WAIT_OBJECT_0 {
+                state(|s| s.request_output(hwnd, frames::Request::Timer));
+            } else if result == WAIT_FAILED {
+                break; // WM_TIMER is still queued by the window timer.
+            }
+            if PeekMessageW(msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                return msg.message != WM_QUIT;
+            }
         }
         let received = GetMessageW(msg, null_mut(), 0, 0) > 0;
         #[cfg(feature = "measure-ui")]
@@ -2428,7 +2447,7 @@ pub fn run(launch: Launch) -> ExitCode {
             }
         });
         let mut msg = MSG::default();
-        while next_message(&mut msg) {
+        while next_message(hwnd, &mut msg) {
             let mut repaint = true;
             if msg.hwnd == hwnd
                 && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
@@ -2672,11 +2691,11 @@ mod tests {
                 }
             }
             for expected in [DATA, WM_CHAR, DATA] {
-                assert!(next_message(&mut msg));
+                assert!(next_message(null_mut(), &mut msg));
                 assert_eq!(msg.message, expected);
             }
             unsafe { PostQuitMessage(0) };
-            assert!(!next_message(&mut msg));
+            assert!(!next_message(null_mut(), &mut msg));
         })
         .join()
         .unwrap();
