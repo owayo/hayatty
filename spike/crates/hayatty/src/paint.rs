@@ -4,7 +4,10 @@ use crate::{
     preferences::{FONT_ROWS, PAGES, Page, SETTINGS, Setting},
     theme::{SwitchColors, THEMES},
 };
-use hayatty_vt::{Color, Style, WidthKind, style::attr};
+use hayatty_vt::{
+    Color, Style, WidthKind,
+    style::{Underline, attr},
+};
 
 #[derive(Clone, Copy)]
 pub enum Font {
@@ -60,6 +63,71 @@ pub const THUMB_SIZE: i32 = 14;
 // 両 OS とも、字形とセルの開始位置を保持するスタック領域に上限を設ける。
 pub const MAX_RUN: usize = 128;
 
+// 模様を行頭から繰り返し、今回の描画範囲で切る。選択や全角文字で
+// 文字列が分割されても、隣の区間と同じ位相でつながる。
+pub(crate) fn underline_segments(
+    kind: Underline,
+    origin: i32,
+    [left, top, width, height]: [i32; 4],
+    mut emit: impl FnMut(i32, i32, i32, i32),
+) {
+    let unit = (height / 16).max(1);
+    let y = top + height - 3 * unit;
+    let (period, segments): (_, &[(i32, i32, i32)]) = match kind {
+        Underline::None => return,
+        Underline::Double if height >= 5 => {
+            emit(left, y - unit, width, unit);
+            emit(left, y + unit, width, unit);
+            return;
+        }
+        Underline::Curly if height >= 5 => (6, &[(0, 0, 1), (1, -1, 2), (3, 0, 1), (4, 1, 2)]),
+        Underline::Dotted => (3, &[(0, 0, 1)]),
+        Underline::Dashed => (7, &[(0, 0, 4)]),
+        _ => {
+            emit(left, y.max(top), width, unit);
+            return;
+        }
+    };
+    let period = period * unit;
+    let right = left + width;
+    let mut start = left - (left - origin).rem_euclid(period);
+    while start < right {
+        for &(offset, dy, len) in segments {
+            let x = start + offset * unit;
+            let end = (x + len * unit).min(right);
+            let x = x.max(left);
+            if x < end {
+                emit(x, y + dy * unit, end - x, unit);
+            }
+        }
+        start += period;
+    }
+}
+
+// OS に渡す形に変換しながらまとめる。長い行でも作業領域は一定。
+pub(crate) const RULE_BATCH: usize = 128;
+pub(crate) fn underline_batches<T: Default + Copy>(
+    kind: Underline,
+    origin: i32,
+    bounds: [i32; 4],
+    mut convert: impl FnMut(i32, i32, i32, i32) -> T,
+    mut fill: impl FnMut(&[T]),
+) {
+    let mut batch = [T::default(); RULE_BATCH];
+    let mut count = 0;
+    underline_segments(kind, origin, bounds, |x, y, w, h| {
+        batch[count] = convert(x, y, w, h);
+        count += 1;
+        if count == batch.len() {
+            fill(&batch);
+            count = 0;
+        }
+    });
+    if count > 0 {
+        fill(&batch[..count]);
+    }
+}
+
 pub trait Canvas {
     // 個別描画よりも前後の文字と同じ経路で処理した方が速い場合に有効にする。
     const SINGLE_GLYPH_RUNS: bool = false;
@@ -109,6 +177,11 @@ pub trait Canvas {
     }
     fn text_width(&self, font: Font, text: &str) -> i32;
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32);
+    fn underline_pattern(&mut self, kind: Underline, origin: i32, bounds: [i32; 4], ink: u32) {
+        underline_segments(kind, origin, bounds, |x, y, w, h| {
+            self.rect(x, y, w, h, 0, ink)
+        });
+    }
     fn command_mark(&mut self, [x, y, w, h]: [i32; 4], ink: u32, _background: u32) {
         self.rect(x, y, w, h, 1, ink);
     }
@@ -865,7 +938,11 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                     }
                 }
                 if s.attrs & attr::UNDERLINE != 0 {
-                    c.rect(x, y + lh - 3, width, 1, 0, palette.resolve(s.ul, fg));
+                    let ink = palette.resolve(s.ul, fg);
+                    match s.underline() {
+                        Underline::Single => c.rect(x, y + lh - 3, width, 1, 0, ink),
+                        kind => c.underline_pattern(kind, x0, [x, y, width, lh], ink),
+                    }
                 }
                 if s.attrs & attr::STRIKE != 0 {
                     c.rect(x, y + lh / 2, width, 1, 0, fg);
@@ -2353,6 +2430,93 @@ mod tests {
         let after = draw(&a);
         assert!(after.0.iter().any(|g| g.4 == "A" && g.3 == 0x010203));
         assert!(after.1.iter().any(|r| r.4 == 0x030201));
+    }
+
+    #[test]
+    fn underline_patterns_keep_phase_and_ink_through_selection_sync_and_history() {
+        let mut a = crate::app::tests::app();
+        let tab = a.tab_mut();
+        let tx = crate::app::tests::connect_output(tab);
+        tab.term.resize(48, 3);
+        tab.term.feed("\x1b[4:3;58;5;1mA界abc\x1b[24mZ".as_bytes());
+        let cw = a.font.cell_width();
+        let h = a.font.line_height();
+        let x0 = a.left() + PAD;
+        let check = |app: &App, stage: &str| {
+            let mut c = Grid {
+                cw,
+                ..Default::default()
+            };
+            terminal_rows(app, &mut c, 0..1);
+            let mut actual = vec![];
+            for (x, y, w, height, color) in c.rects {
+                if color == ANSI[1] {
+                    for dx in 0..w {
+                        actual.push((x + dx, y, height));
+                    }
+                }
+            }
+            let unit = (h / 16).max(1);
+            let expected: Vec<_> = (0..6 * cw)
+                .map(|i| {
+                    let dy = [0, -1, -1, 0, 1, 1][(i / unit % 6) as usize];
+                    (x0 + i, TOP + h + (dy - 3) * unit, unit)
+                })
+                .collect();
+            assert_eq!(actual, expected, "{stage}");
+        };
+        check(&a, "live");
+        a.selection = Some(crate::app::Selection::Drag((0, 1), (0, 4)));
+        check(&a, "selection");
+        a.selection = None;
+        tx.send(crate::shell::Output::from_bytes(
+            b"\x1b[?2026h\r\n1\r\n2\r\n3",
+        ))
+        .unwrap();
+        a.output_event(false, |_| true);
+        check(&a, "synchronized");
+        tx.send(crate::shell::Output::from_bytes(b"\x1b[?2026l"))
+            .unwrap();
+        a.output_event(false, |_| true);
+        a.scroll(false, 1);
+        check(&a, "history");
+    }
+
+    #[test]
+    fn underline_commands_are_bounded_and_distinct() {
+        use Underline::*;
+        for (kind, count, first) in [
+            (None, 0, 0),
+            (Single, 1, 96),
+            (Double, 2, 96),
+            (Curly, 64, 1),
+            (Dotted, 32, 1),
+            (Dashed, 14, 4),
+        ] {
+            let mut segments = Vec::new();
+            underline_segments(kind, 0, [0, 0, 96, 16], |x, y, w, h| {
+                segments.push((x, y, w, h))
+            });
+            assert_eq!(segments.len(), count);
+            assert_eq!(segments.first().map_or(0, |s| s.2), first);
+            if kind == Double {
+                assert_eq!(segments, [(0, 12, 96, 1), (0, 14, 96, 1)]);
+            }
+        }
+        for (width, commands) in [(12, 1), (96, 1), (1200, 7)] {
+            let mut calls = 0;
+            underline_batches(
+                Curly,
+                0,
+                [0, 0, width, 16],
+                |x, y, w, h| (x, y, w, h),
+                |batch| {
+                    assert!(!batch.is_empty() && batch.len() <= RULE_BATCH);
+                    calls += 1;
+                },
+            );
+            assert_eq!(calls, commands);
+        }
     }
 
     #[test]

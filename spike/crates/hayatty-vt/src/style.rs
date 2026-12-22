@@ -35,8 +35,21 @@ pub mod attr {
     pub const HIDDEN: u16 = 1 << 5;
     pub const STRIKE: u16 = 1 << 6;
     pub const OVERLINE: u16 = 1 << 7;
+    pub(super) const UNDERLINE_KIND: u16 = 0b111 << 8;
     /// DECSCA の消去保護。SGR で変更する表示属性とは独立している。
     pub(crate) const PROTECTED: u16 = 1 << 15;
+}
+
+/// SGR 4 の副引数と同じ番号を使う。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum Underline {
+    None = 0,
+    Single = 1,
+    Double = 2,
+    Curly = 3,
+    Dotted = 4,
+    Dashed = 5,
 }
 
 /// 1 件のスタイル（16 バイト）。
@@ -53,6 +66,29 @@ pub struct Style {
 }
 
 impl Style {
+    // 従来の単線とリンクの強調は UNDERLINE ビットだけで表す。
+    pub fn underline(&self) -> Underline {
+        if self.attrs & attr::UNDERLINE == 0 {
+            return Underline::None;
+        }
+        match (self.attrs & attr::UNDERLINE_KIND) >> 8 {
+            2 => Underline::Double,
+            3 => Underline::Curly,
+            4 => Underline::Dotted,
+            5 => Underline::Dashed,
+            _ => Underline::Single,
+        }
+    }
+
+    pub(crate) fn set_underline(&mut self, kind: Underline) {
+        self.attrs &= !(attr::UNDERLINE | attr::UNDERLINE_KIND);
+        self.attrs |= match kind {
+            Underline::None => 0,
+            Underline::Single => attr::UNDERLINE,
+            _ => attr::UNDERLINE | ((kind as u16) << 8),
+        };
+    }
+
     /// SGR 0 は文字の消去保護と OSC 8 のリンクを維持する。
     pub(crate) fn reset_sgr(self) -> Self {
         Self {

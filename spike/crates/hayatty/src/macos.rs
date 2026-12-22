@@ -633,10 +633,82 @@ impl WideEntry {
     }
 }
 
+// 長い波線を繰り返し描くとき、細かな矩形の塗りをフレーム内で共有する。
+// 色は塗るときに決める。画像は 1 種類だけ保持し、描画完了時に解放する。
+struct UnderlineMask {
+    kind: hayatty_vt::style::Underline,
+    unit: i32,
+    image: CFRetained<objc2_core_graphics::CGImage>,
+}
+
+impl UnderlineMask {
+    // 波線・点線・破線の周期 6、3、7 の公倍数。
+    const PERIOD: i32 = 42;
+    const WIDTH: i32 = Self::PERIOD * 24;
+
+    fn new(kind: hayatty_vt::style::Underline, unit: i32) -> Option<Self> {
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace,
+        };
+        let width = Self::WIDTH * unit;
+        let height = 3 * unit;
+        let space = CGColorSpace::new_device_gray()?;
+        // SAFETY: 1 ピクセル 1 バイトのグレー画像。記憶領域は Core Graphics が確保する。
+        let bitmap = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                width as usize,
+                height as usize,
+                8,
+                width as usize,
+                Some(&space),
+                0,
+            )
+        }?;
+        let cg = Some(&*bitmap);
+        CGContext::set_gray_fill_color(cg, 0., 1.);
+        CGContext::fill_rect(cg, rect(0, 0, width, height));
+        CGContext::set_gray_fill_color(cg, 1., 1.);
+        paint::underline_batches(
+            kind,
+            0,
+            [0, 0, width, 16 * unit],
+            |x, y, w, h| rect(x, 15 * unit - y - h, w, h),
+            |rects| {
+                // SAFETY: スライスの長さと矩形の個数が一致する。
+                unsafe { CGContext::fill_rects(cg, rects.as_ptr(), rects.len()) };
+            },
+        );
+        Some(Self {
+            kind,
+            unit,
+            image: CGBitmapContextCreateImage(cg)?,
+        })
+    }
+
+    fn draw(&self, pass: &mut GlyphPass, origin: i32, [left, top, width, height]: [i32; 4]) {
+        use objc2_core_graphics::CGInterpolationQuality;
+        let cg = Some(pass.begin());
+        let y = -top - height + self.unit;
+        let h = 3 * self.unit;
+        let mut x = left - (left - origin).rem_euclid(Self::PERIOD * self.unit);
+        let tile = Self::WIDTH * self.unit;
+        while x < left + width {
+            CGContext::save_g_state(cg);
+            CGContext::set_interpolation_quality(cg, CGInterpolationQuality::None);
+            CGContext::clip_to_mask(cg, rect(x, y, tile, h), Some(&self.image));
+            CGContext::fill_rect(cg, rect(left, y, width, h));
+            CGContext::restore_g_state(cg);
+            x += tile;
+        }
+    }
+}
+
 struct AppKitSurface<'a> {
     settings: &'a crate::preferences::Fonts,
     set: Rc<FontSet>,
     pass: Option<GlyphPass>,
+    underline: Option<UnderlineMask>,
     colors: FrameColors,
     inks: [InkGlyphs; INKS],
     #[cfg(test)]
@@ -661,6 +733,7 @@ impl<'a> AppKitSurface<'a> {
             settings,
             set,
             pass: GlyphPass::current(),
+            underline: None,
             colors: FrameColors::default(),
             inks: Default::default(),
             #[cfg(test)]
@@ -914,6 +987,50 @@ impl Canvas for AppKitSurface<'_> {
         unsafe { NSString::from_str(text).sizeWithAttributes(Some(attrs)) }
             .width
             .ceil() as i32
+    }
+    fn underline_pattern(
+        &mut self,
+        kind: hayatty_vt::style::Underline,
+        origin: i32,
+        bounds: [i32; 4],
+        ink: u32,
+    ) {
+        self.flush_ascii();
+        let Some(pass) = &mut self.pass else {
+            paint::underline_segments(kind, origin, bounds, |x, y, w, h| {
+                self.rect(x, y, w, h, 0, ink)
+            });
+            return;
+        };
+        self.colors.get(ink).setFill();
+        let unit = (bounds[3] / 16).max(1);
+        if bounds[2] >= 64 * unit && bounds[3] >= 5 && kind != hayatty_vt::style::Underline::Double
+        {
+            if self
+                .underline
+                .as_ref()
+                .is_none_or(|m| (m.kind, m.unit) != (kind, unit))
+            {
+                self.underline = UnderlineMask::new(kind, unit);
+            }
+            if let Some(mask) = &self.underline {
+                mask.draw(pass, origin, bounds);
+                return;
+            }
+        }
+        paint::underline_batches(
+            kind,
+            origin,
+            bounds,
+            |x, y, w, h| {
+                let top = if pass.matrix.is_some() { -y - h } else { y };
+                rect(x, top, w, h)
+            },
+            |rects| {
+                // SAFETY: スライス内の矩形は呼び出し中有効で、個数はその長さに等しい。
+                unsafe { CGContext::fill_rects(Some(&pass.context), rects.as_ptr(), rects.len()) };
+            },
+        );
     }
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, col: u32) {
         self.flush_ascii();
@@ -2657,6 +2774,41 @@ mod tests {
         assert!(EchoBand::new(&a, &damage, 1., &fonts).is_none());
         a.tab_mut().term.feed("e\u{301}語".as_bytes());
         assert!(!EchoBand::eligible(&a));
+    }
+
+    #[test]
+    fn batched_underlines_match_individual_rectangles() {
+        use hayatty_vt::style::Underline::*;
+        autoreleasepool(|_| {
+            let app = crate::app::tests::app();
+            let fonts = test_fonts();
+            for scale in [1, 2] {
+                let draw = |batched: bool| {
+                    bitmap(1360 * scale, 80 * scale, scale, || {
+                        let mut c = AppKitSurface::with_fonts(&app.font, fonts.clone());
+                        c.rect(0, 0, 1360, 80, 0, 0xffffff);
+                        for (row, kind) in [Double, Curly, Dotted, Dashed].into_iter().enumerate() {
+                            let y = row as i32 * 20;
+                            assert!(c.ascii_run(0, y, Font::Mono, 0x111111, b"ab"));
+                            if batched {
+                                c.underline_pattern(kind, 0, [0, y, 37, 20], 0xcc2233);
+                                c.underline_pattern(kind, 0, [37, y, 1323, 20], 0xcc2233);
+                            } else {
+                                paint::underline_segments(
+                                    kind,
+                                    0,
+                                    [0, y, 1360, 20],
+                                    |x, y, w, h| c.rect(x, y, w, h, 0, 0xcc2233),
+                                );
+                            }
+                        }
+                    })
+                };
+                let expected = draw(false);
+                assert!(expected.iter().any(|&p| p[0] > p[1]));
+                assert!(expected == draw(true), "scale {scale}");
+            }
+        });
     }
 
     #[test]

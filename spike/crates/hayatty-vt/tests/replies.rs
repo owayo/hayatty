@@ -564,7 +564,7 @@ fn bells_are_latched_until_acknowledged_and_osc_terminators_never_ring() {
 #[test]
 fn sequences_that_are_not_executed_are_counted() {
     let mut t = term();
-    t.feed(b"\x1b[1;5;31;53mx\x1b[5m\x1b[38;5m\x1b[4:3m\x1b[0m");
+    t.feed(b"\x1b[1;5;31;53mx\x1b[5m\x1b[38;5m\x1b[4:9m\x1b[0m");
     t.feed(b"\x1b[?25;9999h\x1b[?1000;1006h\x1b[?1005;1016h\x1b[?9999l\x1b[4h");
     t.feed(b"\x1b[1;10s\x1b]9999;x\x07\x1b]0;title\x07\x1b(0\x1b(B\x1b[2 q\x07\x07\x0e");
     t.feed(b"\x1b_Gf=24;AAAA\x1b\\\x1bPq#0\x1b\\\x1b^pm\x1b\\\x1b[1;2");
@@ -857,4 +857,50 @@ fn malformed_colours_do_not_change_or_clear_the_palette() {
     );
     t.feed(b"\x1b]104\x1b\\");
     assert_eq!(t.screen_allocated_bytes(), before);
+}
+
+#[test]
+fn underline_variants_round_trip_in_reports_and_history_styles() {
+    use hayatty_vt::style::Underline::*;
+    let mut t = term();
+    t.feed(b"\x1b[58;5;42m");
+    for (i, (sgr, kind, reply)) in [
+        ("4:2", Double, ";4:2"),
+        ("4:3", Curly, ";4:3"),
+        ("4:4", Dotted, ";4:4"),
+        ("4:5", Dashed, ";4:5"),
+        ("24", None, ""),
+        ("21", Double, ";4:2"),
+        ("4", Single, ";4"),
+        ("4:0", None, ""),
+        ("4:1", Single, ";4"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for b in format!("\x1b[{sgr}mx").bytes() {
+            t.feed(&[b]);
+        }
+        let style = t.style_of(t.row_cells(0)[i]);
+        assert_eq!(style.underline(), kind);
+        assert_eq!(style.ul, hayatty_vt::Color::indexed(42));
+        let mut encoded = Vec::new();
+        style.encode(&mut encoded);
+        assert_eq!(
+            hayatty_vt::Style::decode(&encoded.try_into().unwrap()),
+            style
+        );
+        assert_eq!(
+            ask(&mut t, "\x1bP$qm\x1b\\"),
+            format!("\x1bP1$r0{reply};58:5:42m\x1b\\")
+        );
+    }
+    assert_eq!(t.unhandled().count(SeqKey::sgr(4), Outcome::Partly), 0);
+    t.feed(b"\x1b[4:3;59m");
+    assert_eq!(t.current_style().ul, hayatty_vt::Color::DEFAULT);
+    assert_eq!(t.current_style().underline(), Curly);
+    t.feed(b"\x1b[0m");
+    assert!(t.current_style().is_default());
+    assert_eq!(size_of::<hayatty_vt::Cell>(), 8);
+    assert_eq!(size_of::<hayatty_vt::Style>(), 16);
 }
