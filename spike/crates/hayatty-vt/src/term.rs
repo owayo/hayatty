@@ -103,6 +103,7 @@ fn dec_special_graphic(b: u8) -> char {
 pub(crate) struct SavedCursor {
     row: usize,
     col: usize,
+    origin: bool,
     pending_wrap: bool,
     style: Style,
     charsets: Charsets,
@@ -193,6 +194,8 @@ pub enum CursorShape {
 /// 入力と描画の側が見るモード。コアは、状態を持つだけである。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Modes {
+    /// 行指定と位置報告の原点をスクロール領域の上端にする（DECOM）。
+    pub origin: bool,
     pub cursor_shape: CursorShape,
     /// カーソルを表示する（DECTCEM、`?25`）。
     pub cursor_visible: bool,
@@ -217,6 +220,7 @@ pub struct Modes {
 impl Default for Modes {
     fn default() -> Self {
         Modes {
+            origin: false,
             cursor_shape: CursorShape::default(),
             cursor_visible: true,
             app_cursor_keys: false,
@@ -1174,6 +1178,16 @@ impl Terminal {
         self.col = ((self.col / 8 + 1) * 8).min(self.cols - 1);
     }
 
+    /// CUP・HVP・VPA の行番号だけを物理位置に直す。相対移動や復元には加算しない。
+    pub(crate) fn cursor_address(&mut self, row: usize, col: usize) {
+        let row = if self.modes.origin {
+            (self.region_top + row).min(self.region_bot)
+        } else {
+            row
+        };
+        self.cursor_to(row, col);
+    }
+
     pub(crate) fn cursor_to(&mut self, row: usize, col: usize) {
         self.row = row.min(self.rows - 1);
         self.col = col.min(self.cols - 1);
@@ -1249,6 +1263,7 @@ impl Terminal {
         let saved = SavedCursor {
             row: self.row,
             col: self.col,
+            origin: self.modes.origin,
             pending_wrap: self.pending_wrap,
             style: self.cur_style,
             charsets: self.charsets,
@@ -1271,7 +1286,14 @@ impl Terminal {
         } else {
             self.saved
         };
-        self.cursor_to(s.row, s.col);
+        self.modes.origin = s.origin;
+        // 保存位置は物理座標。保存後に領域が狭くなっていれば、現在の上下端に収める。
+        let row = if s.origin {
+            s.row.clamp(self.region_top, self.region_bot)
+        } else {
+            s.row
+        };
+        self.cursor_to(row, s.col);
         self.charsets = s.charsets;
         self.pending_wrap = s.pending_wrap && self.autowrap && self.col + 1 == self.cols;
         // DECRC restores graphic rendition, not the OSC 8 scope.
@@ -1341,7 +1363,7 @@ impl Terminal {
         }
         self.region_top = top - 1;
         self.region_bot = bottom - 1;
-        self.cursor_to(0, 0);
+        self.cursor_address(0, 0);
         true
     }
 

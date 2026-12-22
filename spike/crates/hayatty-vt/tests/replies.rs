@@ -53,6 +53,73 @@ fn color_scheme_reports_only_subscribed_transitions_in_reply_order() {
 }
 
 #[test]
+fn origin_mode_addresses_and_reports_rows_inside_the_scroll_region() {
+    let input = b"header\x1b[3;6r\x1b[?6h\x1b[1;1HX\x1b[6n\x1b[?6n\x1b[?6$p";
+    for split in 0..=input.len() {
+        let mut t = Terminal::new(80, 10, HistoryConfig::disabled());
+        assert_eq!(ask(&mut t, "\x1b[?6$p"), "\x1b[?6;2$y");
+        t.feed(&input[..split]);
+        t.feed(&input[split..]);
+        assert_eq!(t.row_text(0), "header");
+        assert_eq!(t.row_text(2), "X");
+        assert_eq!(t.cursor(), (2, 1));
+        assert_eq!(t.take_replies(), b"\x1b[1;2R\x1b[?1;2;1R\x1b[?6;1$y");
+        assert_eq!(
+            ask(&mut t, "\x1b[?6l\x1b[6n\x1b[?6$p"),
+            "\x1b[1;1R\x1b[?6;2$y"
+        );
+        assert_eq!(t.cursor(), (0, 0));
+    }
+}
+
+#[test]
+fn changing_margins_and_moving_with_origin_mode_never_offsets_a_physical_row_twice() {
+    let mut t = term();
+    t.feed(b"\x1b[3;6r\x1b[?6h");
+    assert_eq!(t.cursor(), (2, 0));
+    t.feed(b"\x1b[99;99f");
+    assert_eq!(t.cursor(), (5, 79));
+    t.feed(b"\x1b[2d\x1b[4G\x1b[C");
+    assert_eq!(t.cursor(), (3, 4));
+    t.feed(b"\x1b[99A");
+    assert_eq!(t.cursor(), (2, 4));
+    t.feed(b"\x1b[99B");
+    assert_eq!(t.cursor(), (5, 4));
+    t.feed(b"\x1b[?6h");
+    assert_eq!(t.cursor(), (2, 0));
+    t.feed(b"\x1b[7;12r");
+    assert_eq!(t.cursor(), (6, 0));
+    t.feed(b"\x1b[8;2HX\x1b[8;7r");
+    assert_eq!(t.cursor(), (11, 2));
+    assert_eq!(ask(&mut t, "\x1b[?6n"), "\x1b[?6;3;1R");
+    t.feed(b"\x1b[r");
+    assert_eq!(t.cursor(), (0, 0));
+    assert!(t.modes().origin);
+}
+
+#[test]
+fn saved_origin_uses_physical_rows_clipped_to_the_current_region() {
+    let mut t = term();
+    t.feed(b"\x1b[3;6r\x1b[?6h\x1b[2;3H\x1b7\x1b[?6l\x1b8");
+    assert_eq!(t.cursor(), (3, 2));
+    assert_eq!(ask(&mut t, "\x1b[6n"), "\x1b[2;3R");
+    t.feed(b"\x1b[8;12r\x1b8");
+    assert_eq!(t.cursor(), (7, 2));
+    t.feed(b"\x1b[?1049h\x1b[?6l\x1b[?1049l");
+    assert_eq!(t.cursor(), (7, 2));
+    assert!(t.modes().origin);
+    t.feed(b"\x1b[1;3r\x1b8");
+    assert_eq!(t.cursor(), (2, 2));
+    t.resize(50, 10);
+    assert_eq!(t.scroll_region(), (0, 9));
+    assert!(t.modes().origin);
+    t.feed(b"\x1b[4;7r\x1bc\x1b8");
+    assert_eq!(t.cursor(), (0, 0));
+    assert_eq!(t.scroll_region(), (0, 9));
+    assert!(!t.modes().origin);
+}
+
+#[test]
 fn status_and_cursor_reports() {
     let mut t = term();
     assert_eq!(ask(&mut t, "\x1b[5n"), "\x1b[0n");
