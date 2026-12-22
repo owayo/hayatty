@@ -1581,7 +1581,7 @@ define_class!(
                 }
                 return;
             }
-            let action=self.ivars().borrow_mut().click_count(x,y,event.clickCount() as usize);
+            let action=self.ivars().borrow_mut().local_click(x,y,event.clickCount() as usize,mouse_modifiers(event));
             self.act(action);
         }
         #[unsafe(method(rightMouseDown:))]

@@ -818,6 +818,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
     let link = app.hovered_link();
     let x0 = left + PAD;
     let selection = app.range().or_else(|| app.search_range());
+    let rectangle = app.rectangle_columns().is_some();
     let (cw, lh) = (app.font.cell_width(), app.font.line_height());
     let mut run = CellRun {
         bytes: [0; 3 * MAX_RUN],
@@ -885,8 +886,15 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
         {
             continue;
         }
-        let selected =
-            |col| selection.is_some_and(|(start, end)| (row, col) >= start && (row, col) < end);
+        let selected = |col: usize, width: usize| {
+            selection.is_some_and(|(start, end)| {
+                if rectangle {
+                    (start.0..=end.0).contains(&row) && col < end.1 && col + width > start.1
+                } else {
+                    (row, col) >= start && (row, col) < end
+                }
+            })
+        };
         // Italic ink can cross into a neighbouring cell. Finish the row's
         // backgrounds before painting that suffix, without buffering its text.
         // Rows without italics still take one pass.
@@ -903,7 +911,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                 if s.attrs & attr::REVERSE != 0 {
                     std::mem::swap(&mut fg, &mut bg);
                 }
-                if selected(col) {
+                if selected(col, cells) {
                     bg = ui.selection;
                 }
                 if bg != ui.base {
@@ -975,7 +983,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                         Color::DEFAULT
                     };
                 }
-                run.push(col, cells, style, text, selected(col), &mut draw);
+                run.push(col, cells, style, text, selected(col, cells), &mut draw);
             };
             let Some((cells, used, extra)) = live else {
                 let mut col = 0;
@@ -994,13 +1002,16 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                 run.flush(&mut draw);
                 return deferred;
             };
-            let end = if selection.is_some() {
+            let end = if selection.is_some() && !rectangle {
                 cells.len()
             } else {
                 used.min(cells.len())
             };
             for (col, cell) in cells[..end].iter().copied().enumerate() {
-                if (cell.0 == 0 && !selected(col)) || cell.kind() == WidthKind::WideRight {
+                if (cell.0 == 0 && !selected(col, 1))
+                    || cell.kind() == WidthKind::WideRight
+                    || (rectangle && cell.kind() == WidthKind::WrapPad)
+                {
                     continue;
                 }
                 let width = if cell.kind() == WidthKind::WideLeft {
@@ -2028,6 +2039,33 @@ mod tests {
         let capacity = names.candidate.capacity();
         assert_eq!(names.fit_prefix("abc", |s| s != "abc" && s != "a…"), "…");
         assert_eq!(names.candidate.capacity(), capacity);
+    }
+
+    #[test]
+    fn rectangle_highlights_both_halves_of_a_selected_wide_glyph() {
+        let mut a = crate::app::tests::app();
+        a.tab_mut().term.feed("a漢x\r\nb34y".as_bytes());
+        let x = a.left() + PAD;
+        let w = a.font.cell_width();
+        let h = a.font.line_height();
+        let mods = crate::app::MouseModifiers {
+            alt: true,
+            ..Default::default()
+        };
+        a.local_click(x + 2 * w, TOP, 1, mods);
+        a.drag(x + 3 * w, TOP + h);
+        let mut grid = Grid::default();
+        terminal_rows(&a, &mut grid, 0..2);
+        let color = a.colors().selection;
+        let rects: Vec<_> = grid.rects.into_iter().filter(|r| r.4 == color).collect();
+        assert_eq!(
+            rects,
+            [
+                (x + w, TOP, 2 * w, h, color),
+                (x + 2 * w, TOP + h, w, h, color)
+            ]
+        );
+        assert_eq!(a.copy(), "漢\n4");
     }
 
     #[derive(Default)]

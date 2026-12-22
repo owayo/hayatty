@@ -2206,7 +2206,11 @@ impl App {
     pub fn click(&mut self, x: i32, y: i32) -> Action {
         self.click_count(x, y, 1)
     }
+    #[cfg(test)]
     pub fn click_count(&mut self, x: i32, y: i32, clicks: usize) -> Action {
+        self.local_click(x, y, clicks, MouseModifiers::default())
+    }
+    pub fn local_click(&mut self, x: i32, y: i32, clicks: usize, mods: MouseModifiers) -> Action {
         self.selecting = false;
         if self.rename.is_some() {
             self.rename_click(x, y);
@@ -2333,10 +2337,12 @@ impl App {
                 let block = self.block_at(p.0).map(|b| b.prompt);
                 self.release_frame();
                 self.tab_mut().selected = block;
-                self.selection = Some(
+                self.selection = Some(if mods.alt {
+                    self.begin_rectangle(p, x, y)
+                } else {
                     self.selection_at(x, y, clicks)
-                        .unwrap_or_else(|| self.begin_drag(p, x, y)),
-                );
+                        .unwrap_or_else(|| self.begin_drag(p, x, y))
+                });
                 self.selecting = true;
             }
             Target::About => return Action::About,
@@ -2391,6 +2397,16 @@ impl App {
                 .map_or_else(String::new, |(a, b)| self.tab_mut().term.extract_text(a, b));
         }
         self.tab_mut().restore_history();
+        if let Some(cols) = self.rectangle_columns() {
+            let Some((top, bottom)) = self.text_range() else {
+                return String::new();
+            };
+            return self
+                .tab_mut()
+                .term
+                .extract_rectangle_bounded(top, bottom, cols, usize::MAX, usize::MAX)
+                .unwrap_or_default();
+        }
         let Some((a, b)) = self.text_range() else {
             return self.copy_part(Part::Both);
         };

@@ -18,6 +18,8 @@ use crate::style::{Color, Style, StyleTable, attr};
 use crate::width::char_width;
 use crate::wrap;
 
+mod rectangle;
+
 /// 画面の大きさの範囲。
 pub const MIN_COLS: usize = 2;
 pub const MAX_COLS: usize = 4096;

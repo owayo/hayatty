@@ -183,6 +183,8 @@ Hayatty remembers the emoji you save for the first tab’s working directory. Op
 
 Drag to select text and release to copy it. On the primary screen, drag past the top or bottom of the terminal to scroll and extend the selection beyond the visible rows. In PowerShell and zsh, right-click a result to copy the command, its output or both.
 
+To copy just a column of a table, hold `Alt` on Windows or `Option` on Mac while dragging.
+
 When an app such as Vim captures the mouse, hold `Shift` and drag to copy text. Click **Mouse on** in the bottom right to pause mouse reporting for that tab.
 
 Hover over a link in the terminal to see a hand pointer and the destination in the status bar. Hold `⌘` on macOS or `Ctrl` on Windows and click to open it in the default app. Hayatty recognizes labeled links from AI agents (OSC 8), web URLs and paths such as `./README.md`. Hayatty asks for confirmation before opening a local file.
