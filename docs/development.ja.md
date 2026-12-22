@@ -253,6 +253,8 @@ mise exec -- cargo run --locked --manifest-path spike/Cargo.toml -p hayatty-rec 
 
 Windows 11 x64 と Windows SDK を使います。`make store-check` はテスト用の識別情報で MSIX を作り、展開して ConPTY と端末コアを検査した後、テスト用パッケージを削除します。アプリのインストールや証明書の登録は行いません。
 
+展開した Explorer 拡張の起動と初期状態を検査し、一時フォルダでショートカットの作成・解除、差し替えや編集後の保護を確認します。署名済みの版では、通常版と併用して両方のスイッチを個別に切り替えます。日本語と空白を含むフォルダ本体と空白部分から Store 版が開くことを、再起動後と更新後にも確認してください。
+
 申請時は Partner Center で予約した Hayatty の「製品 ID」にある 3 項目を環境変数に設定し、リリース対象のコミットで `make store` を実行します。
 
 | 環境変数 | Partner Center |

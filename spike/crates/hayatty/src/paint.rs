@@ -1422,6 +1422,10 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 Setting::Confirm => Some("タブをまとめて閉じるときも確認します。"),
                 #[cfg(windows)]
                 Setting::FolderMenu => Some("フォルダ本体と空白部分の右クリックに表示します。"),
+                #[cfg(all(windows, feature = "store"))]
+                Setting::StoreDesktop => Some("「Hayatty (Microsoft Store)」から起動できます。"),
+                #[cfg(all(windows, feature = "store"))]
+                Setting::StoreMenu => Some("フォルダ本体や空白部分から Store 版を開きます。"),
                 #[cfg(windows)]
                 Setting::Batch => Some("ダブルクリックで実行し、終了後も出力を残します。"),
                 #[cfg(windows)]

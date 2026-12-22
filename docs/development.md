@@ -246,6 +246,8 @@ Run [the AppleScript check](../scripts/check-applescript.applescript) with `osas
 
 Use Windows 11 x64 and the Windows SDK. Run `make store-check` to pack and unpack a temporary test MSIX, verify ConPTY and the terminal core, then discard the package. This step does not install the app or register a certificate.
 
+The check activates the unpacked Explorer extension and verifies its initial state. It creates and removes a shortcut in a temporary folder and checks that edited and replacement files survive. With a signed package installed alongside the standalone edition, toggle both controls independently. Check that right-clicking a folder or its background opens the Store edition in a path containing spaces and Japanese characters. Repeat after restarting and after updating.
+
 For submission, set three environment variables from the reserved Hayatty product identity in Partner Center and run `make store` at the release commit.
 
 | Environment variable | Partner Center |

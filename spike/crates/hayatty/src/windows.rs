@@ -2355,6 +2355,9 @@ fn window_class(settings: &std::path::Path) -> String {
     // path and a different legacy APPDATA. Scope both lookup and startup to
     // the profile that actually supplies single-window and the saved layout.
     let mut hash = DefaultHasher::new();
+    // Store activation must never hand a folder to the standalone executable.
+    #[cfg(feature = "store")]
+    "Microsoft Store".hash(&mut hash);
     match settings.canonicalize() {
         Ok(path) => path.hash(&mut hash),
         Err(_) => settings.hash(&mut hash),
