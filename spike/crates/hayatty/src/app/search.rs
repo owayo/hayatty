@@ -5,7 +5,7 @@ mod matcher;
 mod tests;
 mod toolbar;
 
-use super::{App, KeyModifiers, Point, Tab, Target, Terminal, TerminalKey, TextPos, ViewPos};
+use super::{App, KeyModifiers, Point, Tab, Target, Terminal, TerminalKey, TextPos};
 use matcher::Matcher;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -217,14 +217,8 @@ impl Tab {
         }
         // Use the same cell anchor as a reflow, even when the match
         // starts on a later wrapped row of the line.
-        self.history_cell = pos.cell;
-        self.scroll_from(
-            ViewPos {
-                line: pos.line,
-                row: 0,
-            },
-            0,
-        );
+        self.history_anchor = Some(pos);
+        self.scroll(0);
     }
 }
 

@@ -160,7 +160,8 @@ pub struct Tab {
     pub unread: bool,
     pub history: ViewRows,
     // リサイズのたびに折り返しの先頭へ丸めると、元の幅に戻しても読んでいた位置に戻れない。
-    history_cell: u32,
+    // 背面で表示行を破棄した場合も、読み直す論理行とセルだけは残す。
+    history_anchor: Option<TextPos>,
 }
 
 fn folder_name(dir: &std::path::Path) -> String {
@@ -337,16 +338,15 @@ impl Tab {
         }
         update.full_batch = (received == limit || budget.exhausted()) && self.shell.is_some();
         if (received > 0 || installed)
-            && let Some(top) = self.history.rows.first()
+            && let Some(top) = self.history_anchor
+            && (self.term.alternate_screen()
+                || self.term.history().line_count() == 0
+                || top.line < self.term.history().first_id()
+                || (!self.history.rows.is_empty()
+                    && self.history.rows.len() < self.term.rows()
+                    && pushed != self.term.history().stats().pushed_rows))
         {
-            if self.term.alternate_screen() || self.term.history().line_count() == 0 {
-                self.latest();
-            } else if top.line < self.term.history().first_id()
-                || (self.history.rows.len() < self.term.rows()
-                    && pushed != self.term.history().stats().pushed_rows)
-            {
-                self.scroll(0);
-            }
+            self.refresh_history(display.as_ref().is_some_and(|screen| !screen.hidden));
         }
         if let Some(mut share) = self.share.take() {
             update.repaint |= share.changed();
@@ -391,33 +391,75 @@ impl Tab {
     }
 
     fn latest(&mut self) -> bool {
-        if self.history.rows.is_empty() {
+        if self.history_anchor.take().is_none() {
             return false;
         }
         self.history = ViewRows::new();
-        self.history_cell = 0;
         self.term.history_mut().drop_cache();
         true
     }
 
-    fn scroll(&mut self, delta: i32) {
-        if self.term.alternate_screen() || (delta <= 0 && self.history.rows.is_empty()) {
+    fn refresh_history(&mut self, visible: bool) {
+        let Some(anchor) = &mut self.history_anchor else {
+            return;
+        };
+        if self.term.alternate_screen() || self.term.history().line_count() == 0 {
+            self.latest();
             return;
         }
-        let start = self.history.rows.first().map_or_else(
-            || self.term.history().end_pos(),
-            |r| ViewPos {
-                line: r.line,
-                row: r.row,
-            },
-        );
-        self.scroll_from(start, delta);
+        let first = self.term.history().first_id();
+        if anchor.line < first {
+            *anchor = TextPos {
+                line: first,
+                cell: 0,
+            };
+        }
+        if visible {
+            self.scroll(0);
+        } else if !self.history.rows.is_empty() {
+            self.history = ViewRows::new();
+            self.term.history_mut().drop_cache();
+        }
     }
 
-    fn scroll_from(&mut self, mut start: ViewPos, delta: i32) {
+    fn restore_history(&mut self) {
+        if self.history_anchor.is_some() && self.history.rows.is_empty() {
+            self.refresh_history(true);
+        }
+    }
+
+    fn scroll(&mut self, delta: i32) {
+        if self.term.alternate_screen() || (delta <= 0 && self.history_anchor.is_none()) {
+            return;
+        }
         let width = self.term.cols() as u16;
         let rows = self.term.rows();
         let hist = self.term.history_mut();
+        let (mut start, cell) = match self.history_anchor {
+            None => (hist.end_pos(), 0),
+            Some(anchor) => (
+                ViewPos {
+                    line: anchor.line,
+                    row: self.history.rows.first().map_or(0, |r| r.row),
+                },
+                anchor.cell,
+            ),
+        };
+        if delta == 0 || self.history.rows.is_empty() {
+            // 幅の変更後も元の先頭セルを含む行から読み始める。
+            start.row = if cell == 0 {
+                0
+            } else {
+                hist.with_line(start.line, |l| {
+                    Wrap::new(l.text, l.is_ascii(), width)
+                        .with_clusters(l.clusters)
+                        .take_while(|seg| seg.cell_start <= cell)
+                        .count()
+                        .saturating_sub(1) as u32
+                })
+                .unwrap_or(0)
+            };
+        }
         // 末尾からの距離を数え直さず、今読んでいる行から移動する。
         if delta > 0 {
             // 折り返し行は右端の詰め物を含めて表示時の幅になる。幅が同じで、
@@ -457,19 +499,6 @@ impl Tab {
                     start.row = 0;
                 }
             }
-        } else if self.history_cell == 0 {
-            start.row = 0;
-        } else {
-            // 幅の変更後も元の先頭セルを含む行から読み始める。
-            start.row = hist
-                .with_line(start.line, |l| {
-                    Wrap::new(l.text, l.is_ascii(), width)
-                        .with_clusters(l.clusters)
-                        .take_while(|seg| seg.cell_start <= self.history_cell)
-                        .count()
-                        .saturating_sub(1) as u32
-                })
-                .unwrap_or(0);
         }
         if start >= hist.end_pos() {
             self.latest();
@@ -478,11 +507,14 @@ impl Tab {
         self.history.clear();
         hist.rows_forward(start, width, rows, &mut self.history);
         // 操作で移動したときと、履歴から元の行が消えたときにだけ基準を更新する。
-        match self.history.rows.first() {
-            Some(r) if delta != 0 || r.line != start.line => self.history_cell = r.cell_start,
-            None => self.history_cell = 0,
-            _ => {}
-        }
+        self.history_anchor = self.history.rows.first().map(|row| TextPos {
+            line: row.line,
+            cell: if delta == 0 && row.line == start.line {
+                cell
+            } else {
+                row.cell_start
+            },
+        });
     }
 
     fn output_fills_page(&mut self, start: TextPos, end: TextPos) -> bool {
@@ -1071,7 +1103,7 @@ impl App {
             status: None,
             unread: false,
             history: ViewRows::new(),
-            history_cell: 0,
+            history_anchor: None,
         });
         ws.active = ws.tabs.len() - 1;
     }
@@ -1141,6 +1173,7 @@ impl App {
         self.chrome_dirty |= ws.tabs[i].term.has_bell();
         ws.tabs[i].term.clear_bell();
         if !self.presentation.hidden {
+            ws.tabs[i].restore_history();
             ws.tabs[i].refresh_filter();
         }
         self.sync_focus();
@@ -1185,6 +1218,7 @@ impl App {
                 self.tab_mut().term.set_clipboard_writes(false);
             }
             if visible {
+                self.tab_mut().restore_history();
                 self.tab_mut().refresh_filter();
                 self.search_tick(true);
                 self.refresh_pinned();
@@ -1337,21 +1371,24 @@ impl App {
             self.presentation.clear();
             self.tab_mut().term.cancel_sync_output();
         }
-        for tab in self.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
-            if tab.deferred {
-                continue;
-            }
-            let width_changed = cols != tab.term.cols();
-            if (cols, rows) != (tab.term.cols(), tab.term.rows()) {
-                tab.term.resize(cols, rows);
-                tab.send(Input::Resize(cols as u16, rows as u16));
-                tab.scroll(0);
-            }
-            if let Some(f) = &mut tab.filter {
-                if width_changed {
-                    f.reflow(cols, visible);
-                } else {
-                    f.fit(visible);
+        let foreground = (self.current, self.workspace().active);
+        for (i, ws) in self.spaces.iter_mut().enumerate() {
+            for (j, tab) in ws.tabs.iter_mut().enumerate() {
+                if tab.deferred {
+                    continue;
+                }
+                let width_changed = cols != tab.term.cols();
+                if (cols, rows) != (tab.term.cols(), tab.term.rows()) {
+                    tab.term.resize(cols, rows);
+                    tab.send(Input::Resize(cols as u16, rows as u16));
+                    tab.refresh_history((i, j) == foreground && !self.presentation.hidden);
+                }
+                if let Some(f) = &mut tab.filter {
+                    if width_changed {
+                        f.reflow(cols, visible);
+                    } else {
+                        f.fit(visible);
+                    }
                 }
             }
         }
@@ -2353,6 +2390,7 @@ impl App {
                 .search_hit()
                 .map_or_else(String::new, |(a, b)| self.tab_mut().term.extract_text(a, b));
         }
+        self.tab_mut().restore_history();
         let Some((a, b)) = self.text_range() else {
             return self.copy_part(Part::Both);
         };
@@ -2845,7 +2883,7 @@ pub(crate) mod tests {
             status: None,
             unread: false,
             history: ViewRows::new(),
-            history_cell: 0,
+            history_anchor: None,
         };
         app.spaces = vec![
             Workspace {

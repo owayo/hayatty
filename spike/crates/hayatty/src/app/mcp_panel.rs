@@ -207,6 +207,7 @@ impl Tab {
                 if held || self.filter.is_some() {
                     return None;
                 }
+                self.restore_history();
                 let start = self.pos((0, 0));
                 let end = self.pos((self.term.rows() - 1, self.term.cols()));
                 let mut text = self.term.extract_text_bounded(
@@ -717,6 +718,27 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn background_screen_read_restores_a_pending_page() {
+        let mut a = crate::app::tests::app();
+        let tab = a.tab_mut();
+        tab.term = hayatty_vt::Terminal::new(12, 3, Default::default());
+        tab.term.feed(b"one\r\ntwo\r\nthree\r\nfour");
+        let tx = crate::app::tests::connect_output(tab);
+        a.scroll(false, 1);
+        a.select_tab(0);
+        tx.send(crate::shell::Output::from_bytes(b"\r\nfive"))
+            .unwrap();
+        a.sync_output();
+        let tab = &mut a.spaces[0].tabs[1];
+        assert!(tab.history.rows.is_empty());
+        let Some(Outcome::Screen(screen)) = tab.mcp_operation(Operation::Screen, false) else {
+            panic!("screen unavailable")
+        };
+        assert_eq!(screen, "one\ntwo\nthree");
+        assert_eq!(tab.history.rows.len(), 2);
+    }
+
     #[test]
     fn a_wide_character_below_the_viewport_stays_out_of_copy_and_preview() {
         let mut a = crate::app::tests::app();
