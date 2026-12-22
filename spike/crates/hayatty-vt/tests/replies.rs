@@ -589,6 +589,41 @@ fn bells_are_latched_until_acknowledged_and_osc_terminators_never_ring() {
 }
 
 #[test]
+fn cursor_style_is_independent_of_visibility_and_text() {
+    use hayatty_vt::CursorShape::{Bar, Block, Underline};
+    let mut t = term();
+    t.feed("語\r\x1b[?25l".as_bytes());
+    for (n, shape) in [
+        ("1", Block),
+        ("2", Block),
+        ("3", Underline),
+        ("4", Underline),
+        ("5", Bar),
+        ("6", Bar),
+        ("2", Block),
+        ("7", Block),
+        ("3;5", Block),
+        ("3:2", Block),
+        ("0", Bar),
+        ("4", Underline),
+        ("", Bar),
+    ] {
+        for b in format!("\x1b[{n} q").bytes() {
+            t.feed(&[b]);
+        }
+        assert_eq!(t.modes().cursor_shape, shape, "{n}");
+        assert!(!t.modes().cursor_visible);
+        assert_eq!(t.row_text(0), "語");
+        assert_eq!(t.cursor(), (0, 0));
+    }
+    t.feed(b"\x1b[2 q\x1b[?25h");
+    assert_eq!(t.modes().cursor_shape, Block);
+    t.feed(b"\x1bc");
+    assert_eq!(t.modes().cursor_shape, Bar);
+    assert!(t.modes().cursor_visible);
+}
+
+#[test]
 fn sequences_that_are_not_executed_are_counted() {
     let mut t = term();
     t.feed(b"\x1b[1;5;31;53mx\x1b[5m\x1b[38;5m\x1b[4:9m\x1b[0m");
@@ -636,7 +671,7 @@ fn sequences_that_are_not_executed_are_counted() {
     assert_eq!(c(SeqKey::osc(133), Outcome::Dropped), 1);
     assert_eq!(c(SeqKey::esc([b'(', 0], b'0'), Outcome::Unsupported), 1);
     assert_eq!(c(SeqKey::esc([b'(', 0], b'B'), Outcome::Ignored), 1);
-    assert_eq!(c(csi(0, [b' ', 0], b'q'), Outcome::Ignored), 1);
+    assert_eq!(c(csi(0, [b' ', 0], b'q'), Outcome::Ignored), 0);
     assert_eq!(c(SeqKey::c0(0x07), Outcome::Ignored), 0);
     assert_eq!(c(SeqKey::c0(0x0E), Outcome::Unsupported), 1);
     assert_eq!(

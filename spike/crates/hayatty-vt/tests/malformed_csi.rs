@@ -143,7 +143,7 @@ fn colon_subparameters_are_accepted_only_by_sgr() {
     assert_eq!(
         t.unhandled()
             .count(SeqKey::csi(0, [b' ', 0], b'q'), Outcome::Ignored),
-        1
+        0
     );
 
     // 応答の要る問い合わせも、答えない。

@@ -1738,8 +1738,21 @@ impl Terminal {
                 let state = self.ansi_mode_state(mode);
                 self.reply_fmt(format_args!("\x1b[{mode};{state}$y"))
             }
-            // カーソルの形（DECSCUSR）。描画の側の話である。
-            (0, [b' ', 0], b'q') => Outcome::Ignored,
+            // DECSCUSR。省略と 0 は Hayatty の既定の形に戻す。
+            (0, [b' ', 0], b'q') => {
+                use crate::CursorShape;
+                if self.parser.nparams > 1 {
+                    return Outcome::Malformed;
+                }
+                self.modes.cursor_shape = match mode {
+                    0 => CursorShape::default(),
+                    1 | 2 => CursorShape::Block,
+                    3 | 4 => CursorShape::Underline,
+                    5 | 6 => CursorShape::Bar,
+                    _ => return Outcome::Unsupported,
+                };
+                Outcome::Executed
+            }
             _ => Outcome::Unsupported,
         }
     }
