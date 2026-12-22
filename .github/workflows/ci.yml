@@ -76,6 +76,13 @@ jobs:
         if: runner.os == 'Windows'
         working-directory: spike
         run: cargo test --locked --workspace
+      - name: Check Store controls and validate MSIX packaging
+        if: runner.os == 'Windows'
+        working-directory: spike
+        shell: bash
+        run: |
+          cargo clippy --locked -p hayatty --all-targets --features store -- -D warnings
+          cargo test --locked -p hayatty --features store
       - name: Build the desktop app and verification tools
         working-directory: spike
         run: cargo build --release --locked --workspace --target ${{ matrix.target }}

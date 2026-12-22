@@ -241,6 +241,20 @@ mise exec -- cargo run --locked --manifest-path spike/Cargo.toml -p hayatty-rec 
 
 リポジトリのルートで `osascript scripts/check-applescript.applescript` を実行すると、[確認用スクリプト](../scripts/check-applescript.applescript) が Hayatty を前面に出し、`activate` の前後でワークスペースの ID 一覧が一致することを確かめます。続けてワークスペースとタブを作り、再度前面に出した後の選択状態、切り替え、作業フォルダ、コマンド出力を確認します。確認用のワークスペースは画面に残ります。
 
+### Microsoft Store 用の MSIX
+
+Windows 11 x64 と Windows SDK を使います。`make store-check` はテスト用の識別情報で MSIX を作り、展開して ConPTY と端末コアを検査した後、テスト用パッケージを削除します。アプリのインストールや証明書の登録は行いません。
+
+申請時は Partner Center で予約した Hayatty の「製品 ID」にある 3 項目を環境変数に設定し、リリース対象のコミットで `make store` を実行します。
+
+| 環境変数 | Partner Center |
+|---|---|
+| `STORE_IDENTITY_NAME` | Package/Identity/Name |
+| `STORE_PUBLISHER` | Package/Identity/Publisher（`CN=` を含む） |
+| `STORE_PUBLISHER_DISPLAY_NAME` | Package/Properties/PublisherDisplayName |
+
+`dist/store/` に出力した署名前の MSIX は Partner Center への提出用です。Release の本番実行で同名の GitHub Actions 変数を設定しておくと、提出用ファイルが `store-msix` 成果物に入ります。変数がすべて未設定の場合と `dry_run` では検査だけを行います。GitHub Releases には従来のインストーラーとポータブル版を掲載します。
+
 ## アプリアイコン
 
 原本は [assets/icons/](../assets/icons/) の `app_128.png` と `app_512.png` です。差し替えたら `make icons` を実行します。[README 用の画像](images/app.png)、[app.ico](../assets/icons/app.ico)、[app.icns](../assets/icons/app.icns) をまとめて書き出せます。

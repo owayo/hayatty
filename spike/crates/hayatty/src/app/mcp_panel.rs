@@ -102,6 +102,25 @@ fn preview_rows(text: &str) -> Vec<Range<usize>> {
     rows
 }
 
+// Store updates replace the versioned installation directory. Prefer the per-package
+// execution alias so a saved MCP configuration still starts the same publisher's app.
+#[cfg(all(windows, feature = "store"))]
+fn store_alias() -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFamilyName;
+    let mut family = [0u16; 128];
+    let mut len = family.len() as u32;
+    // SAFETY: len is measured in UTF-16 code units and includes space for the NUL.
+    if unsafe { GetCurrentPackageFamilyName(&mut len, family.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let name = String::from_utf16(&family[..len as usize - 1]).ok()?;
+    let path = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+        .join(r"Microsoft\WindowsApps")
+        .join(name)
+        .join("hayatty.exe");
+    path.is_absolute().then_some(path).filter(|p| p.exists())
+}
+
 fn config(button: McpButton, exe: &Path) -> Option<String> {
     let command = exe.to_str()?;
     match button {
@@ -325,6 +344,10 @@ impl App {
 
     pub fn mcp_copy(&self, button: McpButton) -> Option<String> {
         if self.settings && self.page == Page::Mcp {
+            #[cfg(all(windows, feature = "store"))]
+            if let Some(alias) = store_alias() {
+                return config(button, &alias);
+            }
             return config(button, &std::env::current_exe().ok()?);
         }
         let panel = self.mcp_panel.as_ref()?;

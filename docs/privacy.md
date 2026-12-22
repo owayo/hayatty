@@ -1,0 +1,39 @@
+# Hayatty プライバシーポリシー
+
+2026 年 12 月 22 日更新 · [English](#hayatty-privacy-policy)
+
+Hayatty の開発者は、アプリから端末の入出力、利用統計、個人情報を収集しません。アプリの利用にアカウントは不要です。
+
+## この端末で扱う情報
+
+- Hayatty は入力をシェルや実行中のプログラムに渡し、出力とスクロール履歴をメモリに保持します。端末の出力をワークスペースの復元用ファイルには保存しません。シェルやコマンドが独自に履歴を保存する場合があります。
+- Git の状態を表示するために、作業フォルダのリポジトリ、ブランチ、リモートのホスト名、変更行数を調べます。コピーや貼り付けには OS のクリップボードを使います。選択時の自動コピーは設定でオフにできます。
+- 設定とウィンドウサイズは `~/.config/hayatty` に保存します。`XDG_CONFIG_HOME` が絶対パスの場合はその下の `hayatty` を使います。復元を有効にすると、ワークスペースやタブの名前、作業フォルダなども保存します。復元をオフにすると保存したレイアウトを削除します。設定も消すにはアプリを終了してこのフォルダを削除してください。
+
+## 他のプログラムと共有する情報
+
+MCP 連携は任意です。接続を受け付けると、同じ端末上の MCP クライアントが接続先の情報を取得できます。許可したクライアントは共有した画面や選択範囲を読み取れます。追加で許可すると、コマンドの入力や実行もできます。許可は接続ごとに 15 分間有効で、タブの MCP アイコンから一時停止や切断ができます。
+
+シェルで実行したコマンドや、連携先の AI クライアントが外部サービスに情報を送る場合があります。保存期間や削除方法は各サービスの規約をご確認ください。パスワードや秘密鍵を含む画面は共有しないでください。
+
+お問い合わせは [GitHub Issues](https://github.com/owayo/hayatty/issues) で受け付けます。投稿は公開されます。個人情報や端末のログは添付しないでください。
+
+# Hayatty privacy policy
+
+Updated December 22, 2026
+
+The developer does not collect terminal input, output, usage analytics or personal information through Hayatty. You can use the app without an account.
+
+## Local data
+
+Hayatty passes input to the shell or running program and keeps terminal output and scrollback in memory. Restoring a workspace does not restore its output. Shells and commands may keep their own history. Hayatty reads local Git information to show the repository, branch, remote host and line counts. Copy and paste use the system clipboard. You can turn off automatic copying on selection.
+
+Settings and window size are stored in `~/.config/hayatty`, or in `hayatty` under an absolute `XDG_CONFIG_HOME`. Optional session restore saves workspace and tab names, working directories and layout. Disabling restore removes the saved layout. To remove settings, quit Hayatty and delete this folder.
+
+## Sharing with other programs
+
+MCP is optional. When you invite a connection, local MCP clients can discover the pending connection. An approved client can read the shared screen or selection. You can separately allow command input and execution. Access lasts 15 minutes per connection. Use the MCP icon on the tab to pause or disconnect.
+
+Commands you run and AI clients you connect may send data to external services. Review those services' policies for retention and deletion. Avoid sharing passwords or private keys.
+
+Contact the developer through [GitHub Issues](https://github.com/owayo/hayatty/issues). Reports are public. Please leave out personal data and terminal logs.

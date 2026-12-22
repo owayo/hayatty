@@ -234,6 +234,20 @@ This prints the command list without starting a recording. Recordings may contai
 
 Run [the AppleScript check](../scripts/check-applescript.applescript) with `osascript scripts/check-applescript.applescript` from the repository root. It brings Hayatty to the front and compares the workspace IDs before and after `activate`. It then creates a workspace and a tab, activates Hayatty again, and checks the selection, navigation, working directory and command output. It leaves the test workspace open.
 
+### Microsoft Store MSIX
+
+Use Windows 11 x64 and the Windows SDK. Run `make store-check` to pack and unpack a temporary test MSIX, verify ConPTY and the terminal core, then discard the package. This step does not install the app or register a certificate.
+
+For submission, set three environment variables from the reserved Hayatty product identity in Partner Center and run `make store` at the release commit.
+
+| Environment variable | Partner Center |
+|---|---|
+| `STORE_IDENTITY_NAME` | Package/Identity/Name |
+| `STORE_PUBLISHER` | Package/Identity/Publisher (including `CN=`) |
+| `STORE_PUBLISHER_DISPLAY_NAME` | Package/Properties/PublisherDisplayName |
+
+The unsigned MSIX under `dist/store/` is for Partner Center. Configure the same GitHub Actions variables to save the submission file in the `store-msix` artifact on a production Release run. Dry runs and runs with all three variables absent only validate packaging. GitHub Releases continues to host the standalone installers and portable archives.
+
 ## App icons
 
 The two source PNGs live in [assets/icons/](../assets/icons/). After replacing `app_128.png` and `app_512.png`, run `make icons` to regenerate [the README image](images/app.png), [app.ico](../assets/icons/app.ico) and [app.icns](../assets/icons/app.icns).

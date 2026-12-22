@@ -43,9 +43,10 @@ pub const SETTINGS: &[(Setting, &str)] = &[
         Setting::MouseMotion,
         "マウスを動かすだけでアプリに位置を送る",
     ),
-    #[cfg(windows)]
+    // The NSIS installer owns the Explorer verbs and restores them on uninstall.
+    #[cfg(all(windows, not(feature = "store")))]
     (Setting::Batch, ".bat と .cmd を Hayatty で開く"),
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "store")))]
     (Setting::FolderMenu, "右クリックに「Hayatty で開く」を追加"),
     #[cfg(windows)]
     (Setting::BundledConpty, "同梱版の ConPTY を使う（試験中）"),
@@ -717,6 +718,22 @@ theme = "blue"
         assert!(read_from(&doc, Setting::BundledConpty));
         doc["bundled-conpty"] = value(false);
         assert!(!read_from(&doc, Setting::BundledConpty));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_the_unpacked_build_offers_registry_integration() {
+        for key in [Setting::Batch, Setting::FolderMenu] {
+            assert_eq!(
+                SETTINGS.iter().any(|(item, _)| *item == key),
+                !cfg!(feature = "store")
+            );
+        }
+        assert!(
+            SETTINGS
+                .iter()
+                .any(|(key, _)| *key == Setting::BundledConpty)
+        );
     }
 
     #[cfg(target_os = "macos")]
