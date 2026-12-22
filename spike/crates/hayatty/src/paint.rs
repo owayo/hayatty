@@ -338,7 +338,7 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
                 } else {
                     ui.muted
                 },
-                &truncate_cells(preview.unwrap_or(&space.tab().folder), 20),
+                &truncate_cells(preview.unwrap_or_else(|| space.tab().display_folder()), 20),
             );
             if hover || active {
                 c.text(

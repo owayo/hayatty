@@ -26,20 +26,24 @@ fn decode_cwd(info: &str) -> Option<String> {
         path.to_owned()
     } else {
         let encoded = info.strip_prefix("cwd-uri=")?;
-        let mut bytes = encoded.bytes();
-        let mut decoded = Vec::with_capacity(encoded.len());
-        while let Some(byte) = bytes.next() {
-            decoded.push(if byte == b'%' {
-                let high = char::from(bytes.next()?).to_digit(16)?;
-                let low = char::from(bytes.next()?).to_digit(16)?;
-                (high * 16 + low) as u8
-            } else {
-                byte
-            });
-        }
-        String::from_utf8(decoded).ok()?
+        percent_decode(encoded)?
     };
     (!path.chars().any(char::is_control)).then_some(path)
+}
+
+pub(crate) fn percent_decode(encoded: &str) -> Option<String> {
+    let mut bytes = encoded.bytes();
+    let mut decoded = Vec::with_capacity(encoded.len());
+    while let Some(byte) = bytes.next() {
+        decoded.push(if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)?;
+            let low = char::from(bytes.next()?).to_digit(16)?;
+            (high * 16 + low) as u8
+        } else {
+            byte
+        });
+    }
+    String::from_utf8(decoded).ok()
 }
 
 impl Terminal {
@@ -86,6 +90,7 @@ impl Terminal {
         match mark {
             "A" => {
                 if let Some(path) = decode_cwd(info) {
+                    self.pext.directory_changed |= self.pext.directory.take().is_some();
                     c.cwd = path;
                 }
                 c.generation = c.generation.wrapping_add(1);

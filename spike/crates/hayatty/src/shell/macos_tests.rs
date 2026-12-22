@@ -60,6 +60,7 @@ fn start(script: &str) -> (Shell, Vec<i32>) {
         match shell.recv_output(LIMIT).unwrap() {
             Output::Data(data) => line.extend_from_slice(data.as_slice()),
             Output::End(reason) => panic!("No process IDs: {reason}"),
+            Output::Directory(_) => panic!("unexpected inherited directory"),
         }
     }
     remove_file(command).unwrap();

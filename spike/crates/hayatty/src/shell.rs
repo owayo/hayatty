@@ -43,6 +43,8 @@ pub fn wait_for_shutdown() {
         .unwrap();
 }
 
+#[cfg(target_os = "macos")]
+mod directory;
 mod log;
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests;
@@ -133,6 +135,8 @@ const OUTPUT_SLOTS: usize = 32;
 
 pub enum Output {
     Data(PtyBytes),
+    #[cfg(target_os = "macos")]
+    Directory(PathBuf),
     End(String),
     #[cfg(windows)]
     ReviewPaste(paste_mode::Review),
@@ -243,6 +247,8 @@ pub struct Launch {
     pub name: String,
     pub explicit: bool,
     pub dir: PathBuf,
+    #[cfg(target_os = "macos")]
+    pub(crate) reported_dir: Option<PathBuf>,
     command: PathBuf,
     log_args: Option<Vec<OsString>>,
     #[cfg(windows)]
@@ -284,6 +290,8 @@ impl Launch {
             name: format!("Log · {}", name.to_string_lossy()),
             explicit: true,
             dir: std::env::current_dir()?,
+            #[cfg(target_os = "macos")]
+            reported_dir: None,
             command,
             log_args: Some(args),
             #[cfg(windows)]
@@ -352,6 +360,8 @@ impl Launch {
             command,
             log_args: None,
             dir,
+            #[cfg(target_os = "macos")]
+            reported_dir: None,
             #[cfg(windows)]
             batch: None,
         }
@@ -947,13 +957,21 @@ fn run_pty(
         None
     };
     set_terminal_environment(&mut cmd);
+    let inherited = launch.reported_dir.as_deref().and_then(directory::open);
+    let used_report = inherited.is_some();
     cmd.current_dir(&launch.dir)
         .stdin(slave.try_clone()?)
         .stdout(slave.try_clone()?)
         .stderr(slave);
-    // SAFETY: fd 0 is the slave after the standard stream setup. No allocation in the child.
+    // SAFETY: fd 0 is the slave. The closure owns the checked directory until exec.
+    // All operations after fork are async-signal-safe.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
+            if let Some(dir) = &inherited
+                && libc::fchdir(dir.as_raw_fd()) == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
             if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY.into(), 0) == -1 {
                 return Err(io::Error::last_os_error());
             }
@@ -962,6 +980,9 @@ fn run_pty(
     }
     let child = cmd.spawn()?;
     drop(cmd);
+    if used_report && let Some(path) = launch.reported_dir {
+        sink.send(Output::Directory(path));
+    }
     ready.serve(master, child, commands, &sink)?;
     #[cfg(feature = "measure-ui")]
     crate::measure::pipeline::reader_finished();
