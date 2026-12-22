@@ -94,6 +94,8 @@ pub const ABOUT_Y: i32 = (BAR - ABOUT_SIZE) / 2;
 pub const CONTROLS: i32 = if cfg!(windows) { 138 } else { 0 };
 pub const TOP: i32 = BAR + 54;
 pub const BOTTOM: i32 = 31;
+const BOTTOM_PADDING: i32 = 24;
+const GRID_VERTICAL_INSETS: i32 = TOP + BOTTOM + BOTTOM_PADDING;
 pub const LIST: i32 = BAR + 50;
 pub const ITEM: i32 = 58;
 pub const UI_FONT_Y: i32 = 99;
@@ -818,8 +820,11 @@ impl App {
     fn grid_for(&self, width: i32, height: i32) -> (usize, usize) {
         (
             ((width - self.left() - 2 * PAD) / self.font.cell_width()).clamp(8, 1000) as usize,
-            ((height - TOP - BOTTOM) / self.font.line_height()).clamp(2, 500) as usize,
+            ((height - GRID_VERTICAL_INSETS) / self.font.line_height()).clamp(2, 500) as usize,
         )
+    }
+    fn grid_bottom(&self) -> i32 {
+        TOP + self.tab().term.rows() as i32 * self.font.line_height()
     }
     pub fn workspace(&self) -> &Workspace {
         &self.spaces[self.current]
@@ -1880,6 +1885,9 @@ impl App {
                     }
                     return Target::None;
                 }
+                if y >= self.grid_bottom() {
+                    return Target::None;
+                }
                 if right < PAD
                     && y >= TOP
                     && let row = self.point(x, y).0
@@ -2316,7 +2324,8 @@ impl App {
             self.show_tab_menu(x, y, i);
             return;
         }
-        if self.tab().filter.is_some() || x < self.left() || y < TOP {
+        if self.tab().filter.is_some() || x < self.left() || !(TOP..self.grid_bottom()).contains(&y)
+        {
             return;
         }
         let row = self.point(x, y).0;
@@ -2455,7 +2464,7 @@ impl App {
         }
     }
     pub fn filter_rows(&self) -> usize {
-        ((self.height - BOTTOM - TOP - 91) / self.font.line_height()).max(1) as usize
+        ((self.height - GRID_VERTICAL_INSETS - 91) / self.font.line_height()).max(1) as usize
     }
     fn filter_change(&mut self, target: Target) {
         let cols = self.size().0;
@@ -3374,7 +3383,7 @@ pub(crate) mod tests {
         a.resize(1000, 600);
         let original = a.size();
         assert_eq!(a.font.line_height(), 16);
-        assert_eq!(original.1, ((600 - TOP - BOTTOM) / 16) as usize);
+        assert_eq!(original.1, ((600 - GRID_VERTICAL_INSETS) / 16) as usize);
         a.font.size = 18;
         assert_eq!(original, a.size());
         a.font.terminal_size = 20;

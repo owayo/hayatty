@@ -412,6 +412,26 @@ mod tests {
     }
 
     #[test]
+    fn bottom_padding_is_outside_the_last_row() {
+        use crate::app::Target;
+
+        let (mut a, _keys, _) = mouse_app(b"\x1b[?1000;1006h");
+        a.resize(1000, 600);
+        let x = a.left() + PAD;
+        let rows = a.tab().term.rows() as i32;
+        let bottom = TOP + rows * a.font.line_height();
+        assert!(a.height - BOTTOM - bottom >= 24);
+        assert_eq!(a.hit(x, bottom - 1), Target::Screen);
+        assert_eq!(a.mouse_cell(x, bottom - 1), Some((1, rows as u16)));
+        for y in [bottom, a.height - BOTTOM - 1] {
+            assert_eq!(a.hit(x, y), Target::None);
+            assert_eq!(a.mouse_cell(x, y), None);
+            a.click(x, y);
+            assert!(!a.selecting);
+        }
+    }
+
+    #[test]
     fn local_selection_chrome_modals_and_history_are_never_forwarded() {
         let (mut a, keys, _) = mouse_app(b"\x1b[?1003;1006h");
         a.mouse_motion_enabled = true;
