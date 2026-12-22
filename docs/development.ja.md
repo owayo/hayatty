@@ -223,7 +223,7 @@ make measure-ui
 
 macOS では `HAYATTY_MEASURE_LOG=1 make measure-ui` で固定ログを残した入力と色数別の全面描画を測れます。Menlo 13、サイドバーなし、120 列 × 40 行で、上の 39 行を空行、単色、2〜6 色に変えます。各画面の描画から 100 ms 待って最下行に 40 文字を入力し、`rapid_typing` と同じ間隔で測った結果を `fixed_log` に保存します。40 回の p99 はその試行の最大値です。
 
-環境変数 `HAYATTY_MEASURE_STYLES` を `1` に設定すると、`make measure-ui` の `offscreen` に太字、背景色付きの色分け、行末までの背景色、縦罫線の表、横罫線、キリル文字の 6 場面が加わります。同じ大きさの `ascii` と `draw_ms.p50` を比較してください。計測後は変数を削除してください。
+環境変数 `HAYATTY_MEASURE_STYLES` を `1` に設定すると、`make measure-ui` の `offscreen` に太字、背景色付きの色分け、行末までの背景色、縦罫線の表、横罫線、キリル文字、上線の 7 場面が加わります。同じ大きさの `ascii` と `draw_ms.p50` を比較してください。計測後は変数を削除してください。
 
 環境変数 `HAYATTY_MEASURE_ROWS` を `1` に設定して `make measure-ui` を実行すると、入力行だけを更新する場合（`single`）と最下行も更新する場合（`pair`）を各 40 打鍵で比較できます。続いて ASCII と日本語を 16 ms 間隔で 200 行ずつ流します。`grid` で実際の列数と行数を確認してください。`events.paint_ms` は描画処理の合計で、描画前のスクロール処理は含みません。`cpu_percent` はスクロール処理も含むプロセス全体の CPU 使用率です。ほかの計測の前に変数を削除してください。
 

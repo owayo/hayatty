@@ -577,7 +577,15 @@ pub fn offscreen(app: &mut App) {
         app.resize(w, h);
         let cols = app.tab().term.cols();
         let rows = app.tab().term.rows();
-        let extra = ["bold", "background", "theme", "box", "line", "cyrillic"];
+        let extra = [
+            "bold",
+            "background",
+            "theme",
+            "box",
+            "line",
+            "cyrillic",
+            "overline",
+        ];
         let styles = env::var_os("HAYATTY_MEASURE_STYLES").is_some();
         for scene in [
             "prompt", "ascii", "color", "gauge", "japanese", "grouped", "mixed", "markers", "emoji",
@@ -593,6 +601,7 @@ pub fn offscreen(app: &mut App) {
             let line = match scene {
                 "prompt" => "$ ".to_owned(),
                 "bold" => "\x1b[1mabcd\x1b[22mefgh".repeat(width / 8),
+                "overline" => format!("\x1b[53m{}\x1b[55m", "a".repeat(width)),
                 "background" => "\x1b[48;5;236;31mabcd\x1b[32mefgh".repeat(width / 8) + "\x1b[0m",
                 "theme" => format!("\x1b[48;5;236m{}\x1b[K\x1b[0m", "a".repeat(width)),
                 "box" => "│ item 0001   │ value 0002  ".repeat(width / 28),

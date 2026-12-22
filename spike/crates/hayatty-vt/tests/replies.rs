@@ -405,7 +405,7 @@ fn sequences_that_are_not_executed_are_counted() {
 
     // SGR。扱えない指定が混ざったシーケンスは「一部」、扱えない指定だけなら「対応していない」。
     assert_eq!(c(SeqKey::sgr(5), Outcome::Unsupported), 2);
-    assert_eq!(c(SeqKey::sgr(53), Outcome::Unsupported), 1);
+    assert_eq!(c(SeqKey::sgr(53), Outcome::Unsupported), 0);
     assert_eq!(c(SeqKey::sgr(38), Outcome::Malformed), 1);
     assert_eq!(c(SeqKey::sgr(4), Outcome::Partly), 1);
     assert_eq!(c(csi(0, [0; 2], b'm'), Outcome::Partly), 2);
@@ -504,9 +504,9 @@ fn the_audit_records_every_sequence_with_its_outcome() {
         vec![
             // SGR は、指定ごとの記録の後に、シーケンスの記録が来る。
             expect("SGR 1", Outcome::Executed),
-            expect("SGR 53", Outcome::Unsupported),
+            expect("SGR 53", Outcome::Executed),
             expect("SGR 31", Outcome::Executed),
-            expect("CSI m", Outcome::Partly),
+            expect("CSI m", Outcome::Executed),
             expect("モード ?25 h", Outcome::Executed),
             expect("モード ?9999 h", Outcome::Unsupported),
             expect("CSI ? h", Outcome::Partly),

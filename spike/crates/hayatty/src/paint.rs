@@ -789,6 +789,9 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
             if s.attrs & attr::STRIKE != 0 {
                 c.rect(x, y + lh / 2, width, 1, 0, fg);
             }
+            if s.attrs & attr::OVERLINE != 0 {
+                c.rect(x, y, width, 1, 0, fg);
+            }
         };
         let mut paint_cell = |col, cells, style, text: &str| {
             run.push(col, cells, style, text, selected(col), &mut draw);
@@ -1905,6 +1908,77 @@ mod tests {
         assert_eq!(draw(&a).glyphs, after.glyphs);
         send(&mut a, b"\x1b[?2026l");
         assert_eq!(draw(&a).glyphs, before.glyphs);
+    }
+
+    #[test]
+    fn overline_follows_text_color_and_survives_scrollback() {
+        let mut a = crate::app::tests::app();
+        let t = &mut a.tab_mut().term;
+        *t = hayatty_vt::Terminal::new(48, 3, Default::default());
+        let input = "\x1b[31;4;9;53mA \x1b[55mB\x1b[0;53;7;44m界\x1b[8mX\x1b[0mY";
+        for byte in input.bytes() {
+            t.feed(&[byte]);
+        }
+        let cw = a.font.cell_width();
+        let lh = a.font.line_height();
+        let x = a.left() + PAD;
+        let check = |a: &App| {
+            let mut c = Grid {
+                cw,
+                ..Default::default()
+            };
+            terminal_rows(a, &mut c, 0..1);
+            let lines: Vec<_> = c.rects.iter().copied().filter(|r| r.3 == 1).collect();
+            assert!(lines.contains(&(x, TOP, 2 * cw, 1, ANSI[1])));
+            assert!(lines.contains(&(x + 3 * cw, TOP, 2 * cw, 1, ANSI[4])));
+            assert_eq!(lines.iter().filter(|r| r.1 == TOP).count(), 2);
+            for y in [TOP + lh - 3, TOP + lh / 2] {
+                assert!(lines.contains(&(x, y, 2 * cw, 1, ANSI[1])));
+                assert!(lines.contains(&(x + 2 * cw, y, cw, 1, ANSI[1])));
+            }
+        };
+        check(&a);
+        a.tab_mut().term.feed(b"\r\n1\r\n2\r\n3");
+        a.scroll(false, 1);
+        check(&a);
+    }
+
+    #[test]
+    fn overline_draws_one_rule_per_run_only_on_requested_rows() {
+        let mut a = crate::app::tests::app();
+        let t = &mut a.tab_mut().term;
+        *t = hayatty_vt::Terminal::new(120, 3, Default::default());
+        let text = [b'x'; 120];
+        t.feed(&text);
+        t.feed(b"\r\n\x1b[53m");
+        t.feed(&text);
+        t.feed(b"\x1b[m\r\n");
+        t.feed(&text);
+        assert_eq!(t.style_count(), 2);
+        let cw = a.font.cell_width();
+        for row in 0..3 {
+            let mut c = Grid {
+                cw,
+                ..Default::default()
+            };
+            terminal_rows(&a, &mut c, row..row + 1);
+            assert_eq!(c.calls, 1);
+            let rules: Vec<_> = c.rects.into_iter().filter(|r| r.3 == 1).collect();
+            if row == 1 {
+                assert_eq!(
+                    rules,
+                    [(
+                        a.left() + PAD,
+                        TOP + a.font.line_height(),
+                        120 * cw,
+                        1,
+                        a.colors().fg
+                    )]
+                );
+            } else {
+                assert!(rules.is_empty());
+            }
+        }
     }
 
     #[test]
