@@ -9,6 +9,7 @@ mod mouse;
 mod notifications;
 mod path_drop;
 mod repaint;
+mod resize;
 mod scrollback;
 mod search;
 mod selection;
@@ -298,6 +299,7 @@ impl Tab {
         mut display: Option<&mut Presentation>,
         limit: usize,
         budget: &mut OutputBudget,
+        pending: Option<&resize::Layout>,
     ) -> TabUpdate {
         let active = display.is_some();
         let had_bell = self.term.has_bell();
@@ -436,7 +438,12 @@ impl Tab {
                 update.repaint = true;
             } else {
                 let held = display.as_ref().is_some_and(|screen| screen.held());
-                share.service(|operation| self.mcp_operation(operation, held));
+                share.service(|operation| {
+                    if let Some(layout) = pending {
+                        update.history_changed |= layout.apply(self, false);
+                    }
+                    self.mcp_operation(operation, held)
+                });
                 self.share = Some(share);
             }
         }
@@ -877,6 +884,7 @@ struct PinnedOutput {
 }
 
 pub struct App {
+    live_resize: bool,
     scrollback: preferences::Scrollback,
     search: Option<Box<HistorySearch>>,
     pub grid_picker: Option<Box<grid_size::Picker>>,
@@ -976,6 +984,7 @@ impl App {
             }
         });
         Self {
+            live_resize: false,
             transient: false,
             directory_emojis: Default::default(),
             scrollback: preferences::scrollback(&config),
@@ -1293,8 +1302,9 @@ impl App {
         }
         self.close_search();
         self.start_restored_shell(self.current, i);
+        self.spaces[self.current].active = i;
+        self.sync_tab_size(self.current, i);
         let ws = &mut self.spaces[self.current];
-        ws.active = i;
         self.input_wakes_left = 0;
         #[cfg(windows)]
         {
@@ -1496,57 +1506,6 @@ impl App {
         self.select(self.current.min(self.spaces.len() - 1));
         false
     }
-    pub fn resize(&mut self, w: i32, h: i32) {
-        if w < 1 || h < 1 {
-            return;
-        }
-        self.width = w;
-        self.height = h;
-        self.links = Default::default();
-        self.grid_button.set(None);
-        self.notices.button.set(None);
-        let (cols, rows) = self.size();
-        let visible = self.filter_rows();
-        if (cols, rows) != (self.tab().term.cols(), self.tab().term.rows()) {
-            self.stop_mouse();
-            self.selection = None;
-            self.selecting = false;
-            self.pinned = None;
-            self.presentation.clear();
-            self.tab_mut().term.cancel_sync_output();
-        }
-        let metrics = self.grid_metrics();
-        let foreground = (self.current, self.workspace().active);
-        for (i, ws) in self.spaces.iter_mut().enumerate() {
-            for (j, tab) in ws.tabs.iter_mut().enumerate() {
-                if tab.deferred {
-                    metrics.apply(&mut tab.term);
-                    continue;
-                }
-                let width_changed = cols != tab.term.cols();
-                if (cols, rows) != (tab.term.cols(), tab.term.rows()) {
-                    tab.term.resize(cols, rows);
-                    tab.send(Input::Resize(cols as u16, rows as u16));
-                    tab.refresh_history((i, j) == foreground && !self.presentation.hidden);
-                }
-                metrics.apply(&mut tab.term);
-                if let Some(f) = &mut tab.filter {
-                    if width_changed {
-                        f.reflow(cols, visible);
-                    } else {
-                        f.fit(visible);
-                    }
-                }
-            }
-        }
-        self.enforce_scrollback();
-        // Resizing only changes which tabs fit. It must not re-select the
-        // current tab, cancel composition or start a Git refresh on every pixel.
-        self.reveal_workspace();
-        self.reveal_tab();
-        self.search_tick(true);
-        self.refresh_pinned();
-    }
     pub fn toggle(&mut self) {
         self.sidebar = !self.sidebar;
         self.resize(self.width, self.height);
@@ -1620,6 +1579,7 @@ impl App {
             Some(&mut self.presentation),
             OutputBudget::EVENTS,
             &mut OutputBudget::new(slice),
+            None,
         );
         #[cfg(windows)]
         {
@@ -1690,6 +1650,7 @@ impl App {
         let ws = self.workspace();
         let base = active - ws.active;
         let visible_tabs = base + ws.first..base + (ws.first + self.capacity()).min(ws.tabs.len());
+        let pending = self.live_resize.then(|| self.layout());
         let mut budget = self.background_budget(slice, foreground.received);
         'scan: for range in [start..count, 0..start] {
             for (index, (space, t, emoji)) in self
@@ -1709,7 +1670,7 @@ impl App {
                     break 'scan;
                 }
                 t.term.set_clipboard_writes(false);
-                let background = t.update(None, limit, &mut budget);
+                let background = t.update(None, limit, &mut budget, pending.as_ref());
                 if background.directory_changed
                     && let Some(emoji) = emoji
                 {

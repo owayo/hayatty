@@ -1500,6 +1500,22 @@ define_class!(
         }
     }
     unsafe impl NSWindowDelegate for View {
+        #[unsafe(method(windowWillStartLiveResize:))]
+        fn will_resize(&self, _note: &NSNotification) {
+            self.ivars().borrow_mut().begin_live_resize();
+        }
+        #[unsafe(method(windowDidEndLiveResize:))]
+        fn did_resize(&self, _note: &NSNotification) {
+            // 最後の drawRect: より先に終了通知が届いても、最後の寸法だけを背面に渡す。
+            let size = self.bounds().size;
+            let (w, h) = (size.width as i32, size.height as i32);
+            let mut app = self.ivars().borrow_mut();
+            if (w, h) != (app.width, app.height) {
+                app.resize(w, h);
+            }
+            app.end_live_resize();
+            self.setNeedsDisplay(true);
+        }
         #[unsafe(method(windowDidChangeScreen:))]
         fn screen_changed(&self, _note: &NSNotification) {
             DISPLAY_INTERVAL.set(None);

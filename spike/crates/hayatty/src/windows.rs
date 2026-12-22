@@ -2369,8 +2369,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
+            WM_SIZING => {
+                // WM_ENTERSIZEMOVE は移動だけでも届く。辺を動かしたときに限る。
+                with_app(App::begin_live_resize);
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
             WM_DISPLAYCHANGE | WM_EXITSIZEMOVE | WM_MOVE => {
-                state(|s| s.frames.display_changed(hwnd, msg == WM_DISPLAYCHANGE));
+                state(|s| {
+                    if msg == WM_EXITSIZEMOVE {
+                        s.app.end_live_resize();
+                    }
+                    s.frames.display_changed(hwnd, msg == WM_DISPLAYCHANGE);
+                });
                 return DefWindowProcW(hwnd, msg, w, l);
             }
             WM_SIZE => {

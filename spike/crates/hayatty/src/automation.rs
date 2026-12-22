@@ -108,6 +108,7 @@ pub fn execute(app: &mut App, event: &[u8; 4], args: Arguments) -> Result<Reply,
                 ));
             }
             app.start_restored_shell(ws, tab);
+            app.sync_tab_size(ws, tab);
             let space = &app.spaces[ws];
             let target = &space.tabs[tab];
             let shell = target
@@ -130,6 +131,7 @@ pub fn execute(app: &mut App, event: &[u8; 4], args: Arguments) -> Result<Reply,
             Ok(Reply::Id(target.id))
         }
         b"Read" => {
+            app.sync_tab_size(ws, tab);
             let term = &mut app.spaces[ws].tabs[tab].term;
             let text = term
                 .commands()
