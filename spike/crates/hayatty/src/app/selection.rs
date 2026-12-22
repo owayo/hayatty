@@ -4,7 +4,13 @@ use hayatty_vt::clusters::Clusters;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Selection {
+    // Alternate screen drags stay on the current grid.
     Drag(Point, Point),
+    Anchored {
+        anchor: TextPos,
+        end: TextPos,
+        pointer: (i32, i32),
+    },
     // Only the highlight is clipped to the viewport. Copy and MCP use the
     // original endpoints even when a single word fills more than one screen.
     Span {
@@ -17,6 +23,10 @@ impl App {
     pub fn range(&self) -> Option<(Point, Point)> {
         Some(match self.selection? {
             Selection::Drag(a, b) => (a.min(b), a.max(b)),
+            Selection::Anchored { anchor, end, .. } => (
+                self.tab().visible_point(anchor.min(end)),
+                self.tab().visible_point(anchor.max(end)),
+            ),
             Selection::Span { visible, .. } => visible,
         })
     }
@@ -24,11 +34,122 @@ impl App {
     pub(super) fn text_range(&self) -> Option<(TextPos, TextPos)> {
         match self.selection? {
             Selection::Span { text, .. } => Some(text),
+            Selection::Anchored { anchor, end, .. } => {
+                (anchor != end).then_some((anchor.min(end), anchor.max(end)))
+            }
             Selection::Drag(a, b) if a != b => {
                 Some((self.tab().pos(a.min(b)), self.tab().pos(a.max(b))))
             }
             Selection::Drag(..) => None,
         }
+    }
+
+    pub(super) fn begin_drag(&self, point: Point, x: i32, y: i32) -> Selection {
+        if self.tab().term.alternate_screen() {
+            return Selection::Drag(point, point);
+        }
+        let anchor = self.tab().pos(point);
+        Selection::Anchored {
+            anchor,
+            end: anchor,
+            pointer: (x, y),
+        }
+    }
+
+    pub(super) fn drag_pointer(&self) -> Option<(i32, i32)> {
+        match self.selection {
+            Some(Selection::Anchored { pointer, .. }) if self.selecting => Some(pointer),
+            _ => None,
+        }
+    }
+
+    pub(super) fn clear_expired_drag(&mut self) -> bool {
+        let Some(Selection::Anchored { anchor, end, .. }) = self.selection else {
+            return false;
+        };
+        let term = &self.tab().term;
+        if term.alternate_screen() || anchor.line.min(end.line) < term.history().first_id() {
+            // Do not silently copy a different range after history eviction.
+            self.selection = None;
+            self.selecting = false;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn move_drag(&mut self, x: i32, y: i32) -> bool {
+        if !self.selecting {
+            return false;
+        }
+        if self.clear_expired_drag() {
+            return true;
+        }
+        match self.selection {
+            Some(Selection::Anchored { anchor, end, .. }) => {
+                let next = self.tab().pos(self.point(x, y));
+                // Remember moves outside the grid even if the last visible
+                // endpoint did not change. The next tick uses this position.
+                self.selection = Some(Selection::Anchored {
+                    anchor,
+                    end: next,
+                    pointer: (x, y),
+                });
+                next != end
+            }
+            Some(Selection::Drag(start, end)) => {
+                let next = self.point(x, y);
+                self.selection = Some(Selection::Drag(start, next));
+                next != end
+            }
+            _ => false,
+        }
+    }
+
+    /// Only the current local drag can schedule another tick. The pointer
+    /// distance controls the step, never the cost of a single viewport fill.
+    fn selection_scroll_lines(&self) -> i32 {
+        let Some((_, y)) = self.drag_pointer() else {
+            return 0;
+        };
+        if !self.focused || self.presentation.hidden || !self.terminal_input_active() {
+            return 0;
+        }
+        let tab = self.tab();
+        if tab.term.alternate_screen() {
+            return 0;
+        }
+        let top = tab.history.rows.first();
+        let height = self.font.line_height();
+        if y < super::TOP {
+            let history = tab.term.history();
+            if history.line_count() != 0
+                && top.is_none_or(|row| row.line > history.first_id() || row.row > 0)
+            {
+                return 1 + ((super::TOP - 1).saturating_sub(y) / height).min(3);
+            }
+        } else if y >= self.grid_bottom() && top.is_some() {
+            return -1 - ((y - self.grid_bottom()) / height).min(3);
+        }
+        0
+    }
+
+    pub(crate) const SELECTION_SCROLL_MS: u32 = 34;
+
+    pub(crate) fn wants_selection_scroll(&self) -> bool {
+        self.selection_scroll_lines() != 0
+    }
+
+    pub(crate) fn selection_scroll_tick(&mut self) -> bool {
+        if self.clear_expired_drag() {
+            return false;
+        }
+        let lines = self.selection_scroll_lines();
+        if lines == 0 {
+            return false;
+        }
+        let before = self.tab().pos((0, 0));
+        self.scroll(false, lines);
+        before != self.tab().pos((0, 0))
     }
 
     pub(super) fn selection_at(&mut self, x: i32, y: i32, clicks: usize) -> Option<Selection> {
@@ -225,6 +346,114 @@ mod tests {
         let copy = a.finish_selection();
         assert!(!a.finish_selection());
         copy
+    }
+
+    fn drag_app() -> App {
+        let mut a = app();
+        a.copy_on_select = true;
+        a.width = a.left() + 2 * PAD + 8 * a.font.cell_width();
+        a.height = crate::app::GRID_VERTICAL_INSETS + 5 * a.font.line_height();
+        a.tab_mut().term = Terminal::new(8, 5, Default::default());
+        let output = (0..20).map(|i| format!("{i:02}")).collect::<Vec<_>>();
+        a.tab_mut().term.feed(output.join("\r\n").as_bytes());
+        a
+    }
+
+    #[test]
+    fn a_stationary_drag_scrolls_both_ways_only_to_the_edge() {
+        let mut a = drag_app();
+        let x = a.left() + PAD;
+        let right = x + 2 * a.font.cell_width();
+        let bottom = a.grid_bottom();
+        let all = (0..20)
+            .map(|i| format!("{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for up in [true, false] {
+            if up {
+                a.click(right, bottom - 1);
+                a.drag(x, TOP - 1);
+            } else {
+                a.click(x, TOP);
+                a.drag(right, bottom);
+            }
+            for _ in 0..15 {
+                assert!(a.wants_selection_scroll());
+                assert!(a.selection_scroll_tick());
+                assert!(a.tab().history.rows.len() <= 5);
+            }
+            assert!(!a.wants_selection_scroll());
+            assert!(!a.selection_scroll_tick());
+            assert!(a.finish_selection());
+            assert_eq!(a.copy(), all);
+            assert!(!a.finish_selection());
+        }
+    }
+
+    #[test]
+    fn wheel_keeps_the_logical_anchor_across_wide_wraps() {
+        let mut a = drag_app();
+        let x = a.left() + PAD;
+        let bottom = a.grid_bottom();
+        let lines = "1234567漢字\r\n二\r\n三\r\n四\r\n五";
+        a.tab_mut().term = Terminal::new(8, 5, Default::default());
+        a.tab_mut().term.feed(lines.as_bytes());
+        a.click(x + 2 * a.font.cell_width(), bottom - 1);
+        a.drag(x, TOP);
+        assert!(a.wheel(false, 1.0));
+        assert!(!a.wants_selection_scroll());
+        assert_eq!(a.range(), Some(((0, 0), (4, 8))));
+        assert!(a.finish_selection());
+        assert_eq!(a.copy(), lines.replace('\r', ""));
+        assert!(!a.selection_scroll_tick());
+        a.scroll(false, -1);
+        assert!(a.range().is_none());
+    }
+
+    #[test]
+    fn stop_scrolling_on_reentry_release_focus_change_and_history_loss() {
+        let mut a = drag_app();
+        let x = a.left() + PAD;
+        a.click(x, a.grid_bottom() - 1);
+        a.drag(x, TOP - 400);
+        assert!(a.selection_scroll_tick());
+        assert_eq!(a.tab().history.rows.len(), 4);
+        a.drag(x, TOP);
+        assert!(!a.selection_scroll_tick());
+        a.drag(x, TOP - 1);
+        assert!(a.finish_selection());
+        assert!(!a.selection_scroll_tick());
+        a.click(x, TOP);
+        a.drag(x, TOP - 1);
+        a.set_focused(false);
+        assert!(!a.selection_scroll_tick());
+        assert!(!a.finish_selection());
+        a.set_focused(true);
+        a.click(x, TOP);
+        a.drag(x, TOP - 1);
+        a.select_tab(0);
+        assert!(!a.selection_scroll_tick());
+        assert!(!a.finish_selection());
+        a.select_tab(1);
+        a.click(x, TOP);
+        a.drag(x, TOP - 1);
+        a.tab_mut().term.history_mut().clear();
+        assert!(!a.selection_scroll_tick());
+        assert!(!a.finish_selection());
+        assert!(a.range().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_loss_stops_the_drag_without_copying() {
+        let mut a = drag_app();
+        let x = a.left() + PAD;
+        a.click(x, a.grid_bottom() - 1);
+        a.drag(x, TOP - 1);
+        assert!(a.wants_selection_scroll());
+        a.cancel_drag();
+        assert!(!a.selection_scroll_tick());
+        assert!(!a.finish_selection());
     }
 
     #[test]
