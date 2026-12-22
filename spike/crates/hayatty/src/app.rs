@@ -81,6 +81,7 @@ impl OutputBudget {
 
 #[derive(Default)]
 struct TabUpdate {
+    bell_changed: bool,
     history_changed: bool,
     prompt: bool,
     directory_changed: bool,
@@ -229,6 +230,7 @@ impl Tab {
         budget: &mut OutputBudget,
     ) -> TabUpdate {
         let active = display.is_some();
+        let had_bell = self.term.has_bell();
         let previous_first = self.term.history().first_id();
         let installed = self.term.history_mut().install_ready();
         let evicted = installed && self.term.history().first_id() != previous_first;
@@ -259,10 +261,14 @@ impl Tab {
                         crate::measure::pipeline::consumed(bytes.len());
                         Instant::now()
                     });
-                    if let Some(screen) = &mut display {
+                    if self.term.is_bell_run(bytes) {
+                        // 画面と未読印は変えず、バッチの最後にベルの変化だけを反映する。
+                        self.feed_output(bytes);
+                    } else if let Some(screen) = &mut display {
                         update.repaint |= screen.feed(self, bytes);
                     } else {
                         update.repaint |= !self.unread;
+                        self.unread = true;
                         self.feed_output(bytes);
                     }
                     #[cfg(feature = "measure-ui")]
@@ -280,9 +286,6 @@ impl Tab {
                             self.dir = path.into();
                             self.folder = folder_name(path);
                         }
-                    }
-                    if !active {
-                        self.unread = true;
                     }
                     bytes.len()
                 }
@@ -308,6 +311,7 @@ impl Tab {
             }
         }
         update.received = received != 0;
+        update.bell_changed = had_bell != self.term.has_bell();
         update.history_changed = installed || pushed != self.term.history().stats().pushed_rows;
         if update.received && (update.prompt || self.shell.is_none()) {
             self.term.history_mut().trim();
@@ -1087,6 +1091,8 @@ impl App {
         self.grid_picker = None;
         self.mcp_panel = None;
         ws.tabs[i].unread = false;
+        self.chrome_dirty |= ws.tabs[i].term.has_bell();
+        ws.tabs[i].term.clear_bell();
         if !self.presentation.hidden {
             ws.tabs[i].refresh_filter();
         }
@@ -1387,7 +1393,8 @@ impl App {
             }
             self.mouse = mouse::MouseState::default();
         }
-        let mut repaint = expired || foreground.repaint;
+        self.chrome_dirty |= foreground.bell_changed;
+        let mut repaint = expired || foreground.repaint || foreground.bell_changed;
         let mut more = foreground.full_batch;
         let mut history_changed = foreground.history_changed;
         if foreground.directory_changed && ws.active == 0 {
@@ -1431,8 +1438,9 @@ impl App {
                 {
                     self.directory_emojis.apply(emoji, &t.dir);
                 }
-                self.chrome_dirty |= background.repaint;
-                repaint |= background.repaint;
+                let changed = background.repaint || background.bell_changed;
+                self.chrome_dirty |= changed;
+                repaint |= changed;
                 history_changed |= background.history_changed;
                 more |= background.full_batch;
             }
@@ -3305,6 +3313,58 @@ pub(crate) mod tests {
         let (input, _) = std::sync::mpsc::channel();
         tab.shell = Some(Shell::mock(input, output));
         tx
+    }
+
+    #[test]
+    fn bells_repaint_once_per_tab_without_focus_changes_or_unread_output() {
+        let mut a = app();
+        let fg = connect_output(a.tab_mut());
+        let bg = connect_output(&mut a.spaces[0].tabs[0]);
+        let other = connect_output(&mut a.spaces[1].tabs[0]);
+        for tx in [&fg, &bg, &other] {
+            for i in 0..64 {
+                a.chrome_dirty = false;
+                tx.send(Output::from_bytes(b"\x07\x07")).unwrap();
+                assert_eq!(a.drain_output(Some(Duration::MAX)), i == 0);
+                assert_eq!(a.chrome_dirty, i == 0);
+            }
+            assert_eq!((a.current, a.workspace().active), (0, 1));
+        }
+        for tab in a.spaces.iter().flat_map(|ws| &ws.tabs) {
+            assert!(tab.term.has_bell());
+            assert!(!tab.unread);
+        }
+        a.select_tab(1);
+        assert!(!a.tab().term.has_bell());
+        assert!(a.spaces[0].tabs[0].term.has_bell());
+        bg.send(Output::from_bytes(b"next")).unwrap();
+        assert!(a.drain_output(Some(Duration::MAX)));
+        assert!(a.spaces[0].tabs[0].unread);
+        a.select(1);
+        assert!(!a.tab().term.has_bell());
+        a.select(0);
+        assert!(a.workspace().tabs[0].term.has_bell());
+        a.select_tab(0);
+        assert!(!a.tab().term.has_bell());
+        assert!(!a.tab().unread);
+    }
+
+    #[test]
+    fn split_osc_and_bells_mixed_with_output_only_mark_the_sender() {
+        let mut a = app();
+        let bg = connect_output(&mut a.spaces[0].tabs[0]);
+        for &byte in b"\x1b]0;Title\x07" {
+            bg.send(Output::from_bytes(&[byte])).unwrap();
+            a.drain_output(None);
+            assert!(!a.workspace().tabs[0].term.has_bell());
+        }
+        bg.send(Output::from_bytes(b"A\x07B")).unwrap();
+        assert!(a.drain_output(None));
+        let tab = &a.workspace().tabs[0];
+        assert!(tab.unread && tab.term.has_bell());
+        assert_eq!(tab.term.row_text(0), "AB");
+        assert!(!a.tab().term.has_bell());
+        assert!(!a.spaces[1].tabs[0].term.has_bell());
     }
 
     #[test]

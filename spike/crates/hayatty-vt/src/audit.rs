@@ -301,7 +301,7 @@ pub(crate) fn c0_outcome(code: u8) -> Outcome {
     match code {
         // SO と SI は、文字集合を切り替える。この試作は、文字集合を持たない。
         0x0E | 0x0F => Outcome::Unsupported,
-        // BEL、NUL など。画面には影響しない。
+        // NUL など。画面には影響しない。
         _ => Outcome::Ignored,
     }
 }

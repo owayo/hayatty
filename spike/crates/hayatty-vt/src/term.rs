@@ -217,6 +217,7 @@ pub(crate) struct ScreenState(u8);
 impl ScreenState {
     const ALT_ACTIVE: u8 = 1;
     const REVERSE_WRAP: u8 = 1 << 5;
+    const BELL: u8 = 1 << 6;
 
     fn mode_bit(mode: u16) -> Option<u8> {
         match mode {
@@ -443,6 +444,20 @@ impl Terminal {
     /// 代替画面を表示しているか。
     pub fn alternate_screen(&self) -> bool {
         self.screen.0 & ScreenState::ALT_ACTIVE != 0
+    }
+
+    /// 最後に確認した後に BEL を受け取ったか。主画面と代替画面で共有する。
+    pub fn has_bell(&self) -> bool {
+        self.screen.0 & ScreenState::BELL != 0
+    }
+
+    pub(crate) fn ring_bell(&mut self) {
+        self.screen.0 |= ScreenState::BELL;
+    }
+
+    /// タブを選択したときに、それまでの BEL をまとめて確認済みにする。
+    pub fn clear_bell(&mut self) {
+        self.screen.0 &= !ScreenState::BELL;
     }
 
     /// スクロール領域（表示上の行、両端を含む）。
