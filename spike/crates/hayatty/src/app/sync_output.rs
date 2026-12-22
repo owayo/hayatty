@@ -2,6 +2,7 @@
 //! 端末への問い合わせ、キーのモード変更、履歴への書き込みはそのまま進める。
 use super::{App, Tab};
 use hayatty_vt::{Cell, CommandBlock, Palette, Style, TextPos, row::RowExtra};
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 pub(super) const HOLD: Duration = Duration::from_millis(150);
@@ -63,7 +64,7 @@ impl Frame {
         }
         let mut cells = Vec::with_capacity(count);
         let mut rows = Vec::with_capacity(t.rows());
-        for (row, guide) in tab.live_guides().enumerate() {
+        for (row, guide) in tab.live_guides(0..t.rows()).enumerate() {
             // 選択を始めたら保留を解除するため、行末の未使用セルは描かない。
             let start = cells.len();
             cells.extend_from_slice(&t.row_cells(row)[..used_cells(row)]);
@@ -162,29 +163,36 @@ impl Presentation {
 }
 
 impl Tab {
-    fn live_guides(&self) -> impl Iterator<Item = Option<Guide>> {
+    fn live_guides(&self, rows: Range<usize>) -> impl Iterator<Item = Option<Guide>> {
         let hidden = self.term.commands().is_empty() || self.term.alternate_screen();
-        (0..self.term.rows()).scan(
-            (self.term.row_starts(), 0),
-            move |(starts, expired), row| {
-                if hidden {
-                    return Some(None);
-                }
-                let start = if row < self.history.rows.len() {
-                    self.pos((row, 0))
-                } else {
-                    starts.next()?
-                };
-                Some(self.block_on_row(row, start, expired).map(Guide::from))
-            },
-        )
+        // 折り返しの位置だけを対象行まで進める。履歴の行には既に開始位置がある。
+        let history = self.history.rows.len();
+        let mut starts = self
+            .term
+            .row_starts()
+            .skip(rows.start.saturating_sub(history));
+        rows.scan(0, move |expired, row| {
+            if hidden {
+                return Some(None);
+            }
+            let start = if row < history {
+                self.pos((row, 0))
+            } else {
+                starts.next()?
+            };
+            Some(self.block_on_row(row, start, expired).map(Guide::from))
+        })
     }
 }
 
 impl App {
     pub(crate) fn visible_blocks(&self) -> impl Iterator<Item = Option<Guide>> {
-        let mut live = self.tab().live_guides();
-        (0..self.tab().term.rows()).map(move |row| match &self.presentation.frame {
+        self.blocks_in(0..self.tab().term.rows())
+    }
+
+    pub(crate) fn blocks_in(&self, rows: Range<usize>) -> impl Iterator<Item = Option<Guide>> {
+        let mut live = self.tab().live_guides(rows.clone());
+        rows.map(move |row| match &self.presentation.frame {
             Some(frame) => frame.rows[row].guide,
             None => live.next().flatten(),
         })

@@ -2360,6 +2360,30 @@ mod tests {
     }
 
     #[test]
+    fn command_guides_match_full_paint() {
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            crate::app::tests::check_command_views(|a| {
+                let pixels = |partial| {
+                    bitmap(a.width as usize, a.height as usize, 1, || {
+                        let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                        c.rect(0, 0, a.width, a.height, 0, a.colors().base);
+                        let rows = 0..a.tab().term.rows();
+                        if partial {
+                            for row in rows {
+                                paint::terminal_rows(a, &mut c, row..row + 1);
+                            }
+                        } else {
+                            paint::terminal_rows(a, &mut c, rows);
+                        }
+                    })
+                };
+                assert!(pixels(true) == pixels(false));
+            });
+        });
+    }
+
+    #[test]
     fn echo_replays_damage_and_cursor_over_the_previous_frame() {
         autoreleasepool(|_| {
             let mut a = crate::app::tests::app();

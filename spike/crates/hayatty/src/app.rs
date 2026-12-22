@@ -520,6 +520,8 @@ impl Tab {
         start: TextPos,
         expired: &mut usize,
     ) -> Option<&CommandBlock> {
+        #[cfg(test)]
+        tests::BLOCK_LOOKUPS.set(tests::BLOCK_LOOKUPS.get() + 1);
         let blocks = self.term.commands();
         let cells = self
             .history
@@ -2649,6 +2651,10 @@ impl App {
 pub(crate) mod tests {
     use super::*;
 
+    thread_local! {
+        pub(crate) static BLOCK_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     pub(crate) fn app() -> App {
         app_with_wake(Arc::new(|| {}))
     }
@@ -2821,6 +2827,34 @@ pub(crate) mod tests {
         assert_eq!(a.tab().dir, Launch::shell().dir);
     }
 
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn check_command_views(mut check: impl FnMut(&App)) {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        let t = &mut a.tab_mut().term;
+        *t = Terminal::new(12, 9, Default::default());
+        for _ in 0..2 {
+            t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07long output wraps\r\n\x1b]133;D;1\x07\r\n");
+        }
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07go\r\n\x1b]133;C\x07ok\r\nmore");
+        let selected = t.commands().back().unwrap().prompt;
+        check(&a);
+        a.tab_mut().selected = Some(selected);
+        a.hover = Target::More(7);
+        check(&a);
+        a.scroll(false, 2);
+        assert!(!a.tab().history.rows.is_empty());
+        check(&a);
+        a.scroll(false, -2);
+        tx.send(Output::from_bytes(
+            b"\x1b[?2026h\x1b]133;D;1\x07\r\nnew\r\n",
+        ))
+        .unwrap();
+        a.output_event(false, |_| true);
+        assert!(a.holding_frame());
+        check(&a);
+    }
+
     #[test]
     fn painted_blocks_match_hit_testing_across_wrapped_history_and_prompt_gaps() {
         let mut a = app();
@@ -2834,10 +2868,10 @@ pub(crate) mod tests {
                     .collect::<Vec<_>>(),
                 expected
             );
-            assert_eq!(
-                a.visible_blocks().nth(4).unwrap().map(|b| b.prompt),
-                expected[4]
-            );
+            for start in 0..=rows {
+                let guides = a.blocks_in(start..rows).map(|b| b.map(|b| b.prompt));
+                assert!(guides.eq(expected[start..].iter().copied()), "row {start}");
+            }
         };
         for _ in 0..12 {
             a.tab_mut().term.feed("\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x0712345678901日本語\r\n\x1b]133;D;0\x07\r\n\r\n".as_bytes());
