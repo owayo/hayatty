@@ -299,7 +299,8 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
                 }
             }
             let label = space.display_name();
-            let bell = space.tabs.iter().any(|t| t.term.has_bell());
+            let preview = app.notices.preview(space.id);
+            let bell = preview.is_some() || space.tabs.iter().any(|t| t.term.has_bell());
             let name = names.fit_name(c, &label, left - if bell { 106 } else { 90 });
             c.text(48, y + 5, Font::Body, ui.fg, name);
             if bell {
@@ -309,8 +310,12 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
                 48,
                 y + 28,
                 Font::Small,
-                ui.muted,
-                &truncate_cells(&space.tab().folder, 20),
+                if preview.is_some() {
+                    ui.warning
+                } else {
+                    ui.muted
+                },
+                &truncate_cells(preview.unwrap_or(&space.tab().folder), 20),
             );
             if hover || active {
                 c.text(
@@ -425,7 +430,7 @@ fn draw_tabs(app: &App, c: &mut impl Canvas, names: &mut NameBuffer) {
             );
         }
         let label = t.display_name();
-        let bell = t.term.has_bell();
+        let bell = t.term.has_bell() || app.notices.unread((ws.id, t.id));
         let name = names.fit_name(c, &label, width - if bell { 90 } else { 74 });
         if bell {
             draw_bell(c, x + width - 48, BAR + 13, ui.warning);
@@ -1194,6 +1199,7 @@ fn status_bar(app: &App, c: &mut impl Canvas) {
     c.rect(left, y, app.width - left, BOTTOM, 0, ui.bar);
     c.rect(left, y, app.width - left, 1, 0, ui.line);
 
+    app.notices.button.set(None);
     if let Some(link) = app.hovered_link() {
         app.grid_button.set(None);
         let label = fit_label(c, link.destination.preview(), right - x);
@@ -1216,7 +1222,14 @@ fn status_bar(app: &App, c: &mut impl Canvas) {
     let (cols, rows) = app.size();
     let size = format!("{cols} × {rows}");
     let width = c.text_width(Font::Status, &size);
-    let reserve = if repo.is_some() { 180 } else { 24 };
+    let notice = app.notices.latest();
+    let reserve = if notice.is_some() {
+        268
+    } else if repo.is_some() {
+        180
+    } else {
+        24
+    };
     if right - x >= reserve + width {
         right -= width;
         app.grid_button.set(Some((right - 7, right + width + 6)));
@@ -1232,7 +1245,7 @@ fn status_bar(app: &App, c: &mut impl Canvas) {
             &size,
         );
         right -= 24;
-        if !actions {
+        if !actions && notice.is_none() {
             let width = c.text_width(Font::Status, "UTF-8");
             if right - x >= width + if repo.is_some() { 282 } else { 96 } {
                 right -= width;
@@ -1240,6 +1253,26 @@ fn status_bar(app: &App, c: &mut impl Canvas) {
                 right -= 24;
             }
         }
+    }
+    if let Some(n) = notice
+        && let Some(w) = app.spaces.iter().find(|w| w.id == n.source.0)
+        && let Some(t) = w.tabs.iter().find(|t| t.id == n.source.1)
+    {
+        let label = tr_format!(
+            "通知  {} / {}  {}",
+            "Notification  {} / {}  {}",
+            truncate_cells(&w.display_name(), 20),
+            truncate_cells(&t.display_name(), 20),
+            n.text,
+        );
+        let label = fit_label(c, &label, right - x);
+        let width = c.text_width(Font::Status, &label);
+        app.notices.button.set(Some((n.source, x, x + width)));
+        if app.hover == Target::Notification {
+            c.rect(x - 5, y + 3, width + 10, BOTTOM - 6, 5, ui.hover);
+        }
+        c.text(x, text_top, Font::Status, ui.warning, &label);
+        return;
     }
     if let Some(repo) = repo
         && right - x >= 62
@@ -2173,6 +2206,34 @@ mod tests {
         draw(&app, &mut grid);
         assert!(!grid.rects.contains(&tab_bell));
         assert!(!grid.rects.contains(&workspace_bell));
+    }
+
+    #[test]
+    fn status_notification_shows_the_sender_and_opens_its_tab() {
+        let mut a = crate::app::tests::app();
+        let tx = crate::app::tests::connect_output(&mut a.spaces[1].tabs[0]);
+        tx.send(crate::shell::Output::from_bytes(b"\x1b]9;Done\x07"))
+            .unwrap();
+        a.output_event(false, |_| true);
+        let mut grid = Grid::default();
+        draw(&a, &mut grid);
+        assert!(
+            grid.glyphs
+                .iter()
+                .any(|g| g.4.contains("test") && g.4.contains("Done"))
+        );
+        let x = a.left() + PAD + 1;
+        let y = a.height - BOTTOM / 2;
+        assert_eq!(a.hit(x, y), Target::Notification);
+        // A notification that arrives before the next draw must not retarget this click.
+        let newer = crate::app::tests::connect_output(&mut a.spaces[0].tabs[0]);
+        newer
+            .send(crate::shell::Output::from_bytes(b"\x1b]9;Newer\x07"))
+            .unwrap();
+        a.sync_output();
+        a.click(x, y);
+        assert_eq!((a.workspace().id, a.tab().id), (2, 1));
+        assert_eq!(a.notices.latest().unwrap().source, (1, 1));
     }
 
     #[test]

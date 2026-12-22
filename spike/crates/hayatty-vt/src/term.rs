@@ -1263,6 +1263,7 @@ impl Terminal {
     /// 履歴も消すのは、xterm、alacritty_terminal、libghostty-vt に合わせたものである。
     pub(crate) fn full_reset(&mut self) {
         self.commands = Default::default();
+        self.pext.notification = None;
         self.palette.reset();
         self.leave_alt_screen();
         self.off = None;

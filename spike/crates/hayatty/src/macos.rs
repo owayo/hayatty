@@ -1348,6 +1348,7 @@ fn process_output(timer: bool) {
             })
         });
         let copy = app.take_clipboard_write();
+        let attention = app.take_attention();
         if repaint {
             let visible = echo.then(|| view.window()).flatten().filter(|w| {
                 w.occlusionState()
@@ -1377,6 +1378,15 @@ fn process_output(timer: bool) {
         }
         if let Some(text) = copy {
             View::put_text(&text);
+        }
+        if attention {
+            // NSInformationalRequest は Dock で一度だけ注意を促し、本文を公開しない。
+            let ns = NSApplication::sharedApplication(view.mtm());
+            if !ns.isActive() {
+                ns.requestUserAttention(
+                    objc2_app_kit::NSRequestUserAttentionType::InformationalRequest,
+                );
+            }
         }
     });
 }
@@ -2090,6 +2100,7 @@ impl View {
             match key.as_str() {
                 "m" if shift && !option && !ctrl => a.open_mcp(),
                 "o" if shift && !option && !ctrl => a.open_output_menu(),
+                "u" if shift && !option && !ctrl => a.open_latest_notification(),
                 "n" if shift => {
                     let dir = a.tab().dir.clone();
                     if crate::preferences::read(crate::preferences::Setting::SingleWindow) {

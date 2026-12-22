@@ -222,6 +222,7 @@ Press `Ctrl+C` or close the tab to cancel. The tab keeps the final output and sh
 | Close workspace | `Ctrl` + `Shift` + `Alt` + `W` | `⇧` + `⌘` + `W` |
 | New or close tab | `Ctrl` + `Shift` + `T` / `Ctrl` + `Shift` + `W` | `⌘` + `T` / `⌘` + `W` |
 | Select tab | `Ctrl` + `1`…`9` | `⌃` + `1`…`9` |
+| Open the latest notification | `Ctrl` + `Shift` + `U` | `⇧` + `⌘` + `U` |
 | Next or previous tab | `Ctrl` + `Tab` / `Ctrl` + `Shift` + `Tab` | `⌃` + `Tab` / `⌃` + `⇧` + `Tab` |
 | Toggle sidebar | `Ctrl` + `Shift` + `B` | `⌘` + `B` |
 | Settings | `Ctrl` + `Shift` + `,` | `⌘` + `,` |

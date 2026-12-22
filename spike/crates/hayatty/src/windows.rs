@@ -1982,6 +1982,7 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
             VK_T if ctrl && shift => a.add(),
             VK_M if ctrl && shift && !alt => a.open_mcp(),
             VK_O if ctrl && shift && !alt => a.open_output_menu(),
+            VK_U if ctrl && shift && !alt => a.open_latest_notification(),
             VK_N if ctrl && shift => a.new_space(Launch::shell()),
             VK_OEM_COMMA if ctrl && shift => return Some(Action::Settings),
             VK_OEM_4 | VK_OEM_6 if ctrl && alt => a.cycle_space(k == VK_OEM_4),
@@ -2603,10 +2604,20 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         };
                         s.request_output(hwnd, request);
                     }
-                    s.app.take_clipboard_write()
+                    (s.app.take_clipboard_write(), s.app.take_attention())
                 });
+                if matches!(&copy, Some((_, true))) {
+                    // 1 回だけタスクバーを点滅させる。端末の出力は OS に渡さない。
+                    FlashWindowEx(&FLASHWINFO {
+                        cbSize: size_of::<FLASHWINFO>() as u32,
+                        hwnd,
+                        dwFlags: FLASHW_TRAY,
+                        uCount: 1,
+                        dwTimeout: 0,
+                    });
+                }
                 match copy {
-                    Some(Some(text)) => {
+                    Some((Some(text), _)) => {
                         put_text(hwnd, &text);
                     }
                     None if !timer => {

@@ -6,6 +6,7 @@ mod keyboard;
 mod links;
 mod mcp_panel;
 mod mouse;
+mod notifications;
 mod path_drop;
 mod repaint;
 mod scrollback;
@@ -607,6 +608,7 @@ impl Tab {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Target {
     Search(SearchAction),
+    Notification,
     GridSize,
     Grid(grid_size::Control),
     Mcp(usize),
@@ -755,10 +757,13 @@ impl Workspace {
     }
 
     // Only the first tab can supply the workspace emoji, even when it is in the background.
-    fn output_tabs(&mut self) -> impl Iterator<Item = (&mut Tab, Option<&mut String>)> {
+    fn output_tabs(&mut self) -> impl Iterator<Item = (usize, &mut Tab, Option<&mut String>)> {
+        let id = self.id;
         let mut tabs = self.tabs.iter_mut();
-        let first = tabs.next().map(|tab| (tab, Some(&mut self.emoji)));
-        first.into_iter().chain(tabs.map(|tab| (tab, None)))
+        let first = tabs.next().map(|tab| (id, tab, Some(&mut self.emoji)));
+        first
+            .into_iter()
+            .chain(tabs.map(move |tab| (id, tab, None)))
     }
 }
 
@@ -775,6 +780,7 @@ pub struct App {
     pub grid_picker: Option<Box<grid_size::Picker>>,
     // The status font is measured by the native canvas. Only the drawn label is clickable.
     pub grid_button: std::cell::Cell<Option<(i32, i32)>>,
+    pub(crate) notices: notifications::Inbox,
     pub mcp_panel: Option<Box<mcp_panel::Panel>>,
     pub transient: bool,
     pub changes: Tracker,
@@ -871,6 +877,7 @@ impl App {
             search: None,
             grid_picker: None,
             grid_button: std::cell::Cell::new(None),
+            notices: Default::default(),
             mcp_panel: None,
             changes: Tracker::new(wake.clone()),
             show_git: read_from(&config, Setting::Git),
@@ -1172,6 +1179,9 @@ impl App {
         ws.tabs[i].unread = false;
         self.chrome_dirty |= ws.tabs[i].term.has_bell();
         ws.tabs[i].term.clear_bell();
+        if self.focused && !self.presentation.hidden {
+            self.chrome_dirty |= self.notices.acknowledge((ws.id, ws.tabs[i].id));
+        }
         if !self.presentation.hidden {
             ws.tabs[i].restore_history();
             ws.tabs[i].refresh_filter();
@@ -1196,6 +1206,7 @@ impl App {
             self.selecting = false;
         }
         self.changes.set_window_focus(focused);
+        self.read_visible_notification();
         self.sync_focus();
     }
 
@@ -1211,6 +1222,7 @@ impl App {
             self.input_wakes_left = 0;
         }
         self.changes.set_window_visible(visible);
+        self.read_visible_notification();
         self.presentation.clear();
         if !self.spaces.is_empty() {
             self.tab_mut().term.cancel_sync_output();
@@ -1277,6 +1289,7 @@ impl App {
         if ws.tabs.len() == 1 {
             return self.close_workspace(self.current);
         }
+        self.chrome_dirty |= self.notices.retain(|n| n.source != (ws.id, ws.tabs[i].id));
         ws.tabs.remove(i);
         if ws.active > i {
             ws.active -= 1;
@@ -1339,6 +1352,7 @@ impl App {
                 0
             }
         };
+        self.chrome_dirty |= self.notices.retain_live(&self.spaces);
         self.select_tab(next);
         false
     }
@@ -1347,6 +1361,7 @@ impl App {
             return true;
         }
         self.spaces.remove(i);
+        self.chrome_dirty |= self.notices.retain_live(&self.spaces);
         if self.current > i {
             self.current -= 1;
         }
@@ -1361,6 +1376,7 @@ impl App {
         self.height = h;
         self.links = Default::default();
         self.grid_button.set(None);
+        self.notices.button.set(None);
         let (cols, rows) = self.size();
         let visible = self.filter_rows();
         if (cols, rows) != (self.tab().term.cols(), self.tab().term.rows()) {
@@ -1496,8 +1512,10 @@ impl App {
             }
             self.mouse = mouse::MouseState::default();
         }
-        self.chrome_dirty |= foreground.bell_changed;
-        let mut repaint = expired || foreground.repaint || foreground.bell_changed;
+        let away = !self.focused || self.presentation.hidden;
+        let notice = foreground.received && self.notices.collect(ws.id, tab, !away, away);
+        self.chrome_dirty |= foreground.bell_changed || notice;
+        let mut repaint = expired || foreground.repaint || foreground.bell_changed || notice;
         let mut more = foreground.full_batch;
         let mut history_changed = foreground.history_changed;
         if foreground.directory_changed && ws.active == 0 {
@@ -1519,7 +1537,7 @@ impl App {
         let start = self.background_cursor % count;
         let mut budget = self.background_budget(slice, foreground.received);
         'scan: for range in [start..count, 0..start] {
-            for (index, (t, emoji)) in self
+            for (index, (space, t, emoji)) in self
                 .spaces
                 .iter_mut()
                 .flat_map(Workspace::output_tabs)
@@ -1542,7 +1560,8 @@ impl App {
                 {
                     self.directory_emojis.apply(emoji, &t.dir);
                 }
-                let changed = background.repaint || background.bell_changed;
+                let notice = background.received && self.notices.collect(space, t, false, away);
+                let changed = background.repaint || background.bell_changed || notice;
                 self.chrome_dirty |= changed;
                 repaint |= changed;
                 history_changed |= background.history_changed;
@@ -2121,6 +2140,14 @@ impl App {
                 let right = self.width - x;
                 if y >= self.height - BOTTOM {
                     if self
+                        .notices
+                        .button
+                        .get()
+                        .is_some_and(|(_, start, end)| (start..end).contains(&x))
+                    {
+                        return Target::Notification;
+                    }
+                    if self
                         .grid_button
                         .get()
                         .is_some_and(|(start, end)| (start..end).contains(&x))
@@ -2232,6 +2259,11 @@ impl App {
         }
         match target {
             Target::Search(action) => self.search_action(action),
+            Target::Notification => {
+                if let Some((source, ..)) = self.notices.button.get() {
+                    self.open_notification(source);
+                }
+            }
             Target::GridSize => self.open_grid_picker(),
             Target::Grid(control) => return self.grid_click(control),
             #[cfg(windows)]
