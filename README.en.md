@@ -179,6 +179,8 @@ Open **System Settings** → [**Privacy & Security**](https://support.apple.com/
 
 Choose **新規ワークスペース** in the sidebar, then use **＋** to add a shell. New tabs open in the selected tab’s working directory. Double-click a workspace or tab name to rename it. You can also give a workspace an emoji. Try searching for `うれしなき`, `いいね` or `deploy`.
 
+Hayatty remembers the emoji you save for the first tab’s working directory. Open a new workspace in that directory to see the emoji again, even after restarting Hayatty. If the workspace has no emoji, changing to that directory in the first tab also applies it. Choose **なし** and save to forget the emoji for that directory.
+
 Drag to select text and release to copy it. In PowerShell and zsh, right-click a result to copy the command, its output or both.
 
 When an app such as Vim captures the mouse, hold `Shift` and drag to copy text. Click **マウス送信中** in the bottom right to pause mouse reporting for that tab.

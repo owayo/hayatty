@@ -1,5 +1,6 @@
 use crate::shell::{Input, Launch, Output, PtyBytes, Shell, Wake};
 mod context_menu;
+mod directory_emojis;
 mod grid_size;
 mod keyboard;
 mod mcp_panel;
@@ -78,6 +79,7 @@ impl OutputBudget {
 struct TabUpdate {
     history_changed: bool,
     prompt: bool,
+    directory_changed: bool,
     repaint: bool,
     full_batch: bool,
     received: bool,
@@ -254,6 +256,7 @@ impl Tab {
                         let path = std::path::Path::new(cwd);
                         if path.is_absolute() && path != self.dir {
                             update.repaint = true;
+                            update.directory_changed = true;
                             self.dir = path.into();
                             self.folder = folder_name(path);
                         }
@@ -670,6 +673,13 @@ impl Workspace {
     pub fn tab(&self) -> &Tab {
         &self.tabs[self.active]
     }
+
+    // Only the first tab can supply the workspace emoji, even when it is in the background.
+    fn output_tabs(&mut self) -> impl Iterator<Item = (&mut Tab, Option<&mut String>)> {
+        let mut tabs = self.tabs.iter_mut();
+        let first = tabs.next().map(|tab| (tab, Some(&mut self.emoji)));
+        first.into_iter().chain(tabs.map(|tab| (tab, None)))
+    }
 }
 
 struct PinnedOutput {
@@ -710,6 +720,7 @@ pub struct App {
     pub width: i32,
     pub height: i32,
     pub spaces: Vec<Workspace>,
+    pub(crate) directory_emojis: directory_emojis::DirectoryEmojis,
     pub current: usize,
     pub first: usize,
     pub sidebar: bool,
@@ -736,6 +747,10 @@ impl App {
     pub fn new(width: i32, height: i32, wake: Wake, launch: Launch) -> Self {
         let mut app = Self::empty(width, height, wake);
         app.transient = launch.transient();
+        if !app.transient && !cfg!(test) {
+            app.directory_emojis =
+                directory_emojis::DirectoryEmojis::new(preferences::settings_dir().ok());
+        }
         if !cfg!(test) && crate::session::restore(&mut app, !launch.explicit) {
             if launch.explicit {
                 app.reopen(launch);
@@ -758,6 +773,7 @@ impl App {
         });
         Self {
             transient: false,
+            directory_emojis: Default::default(),
             scrollback: preferences::scrollback(&config),
             grid_picker: None,
             grid_button: std::cell::Cell::new(None),
@@ -877,6 +893,9 @@ impl App {
     }
     pub fn new_space(&mut self, launch: Launch) {
         self.append_space();
+        self.directory_emojis.reload();
+        self.directory_emojis
+            .apply(&mut self.spaces[self.current].emoji, &launch.dir);
         self.open(launch);
     }
     pub(crate) fn append_space(&mut self) {
@@ -1322,6 +1341,9 @@ impl App {
         let mut repaint = expired || foreground.repaint;
         let mut more = foreground.full_batch;
         let mut history_changed = foreground.history_changed;
+        if foreground.directory_changed && ws.active == 0 {
+            self.directory_emojis.apply(&mut ws.emoji, &tab.dir);
+        }
         let count = self.spaces.iter().map(|ws| ws.tabs.len()).sum::<usize>();
         let active = self.spaces[..self.current]
             .iter()
@@ -1338,10 +1360,10 @@ impl App {
         let start = self.background_cursor % count;
         let mut budget = self.background_budget(slice, foreground.received);
         'scan: for range in [start..count, 0..start] {
-            for (index, t) in self
+            for (index, (t, emoji)) in self
                 .spaces
                 .iter_mut()
-                .flat_map(|ws| &mut ws.tabs)
+                .flat_map(Workspace::output_tabs)
                 .enumerate()
                 .take(range.end)
                 .skip(range.start)
@@ -1355,6 +1377,11 @@ impl App {
                     break 'scan;
                 }
                 let background = t.update(None, limit, &mut budget);
+                if background.directory_changed
+                    && let Some(emoji) = emoji
+                {
+                    self.directory_emojis.apply(emoji, &t.dir);
+                }
                 self.chrome_dirty |= background.repaint;
                 repaint |= background.repaint;
                 history_changed |= background.history_changed;

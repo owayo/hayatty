@@ -11,6 +11,8 @@ pub struct Editor {
     tab: Option<usize>,
     name: String,
     emoji: String,
+    emoji_edited: bool,
+    save_failed: bool,
     icon_field: bool,
     pub selected: bool,
     pub picker: Option<Box<Picker>>,
@@ -48,6 +50,7 @@ impl Editor {
         };
         if let Some(glyph) = choice {
             self.emoji = glyph.to_string();
+            self.emoji_edited = true;
             self.picker = None;
             self.selected = true;
         }
@@ -88,6 +91,7 @@ impl Editor {
                 field.truncate(pos);
             }
         }
+        self.emoji_edited |= self.icon_field;
         self.selected = false;
     }
     fn height(&self) -> i32 {
@@ -187,7 +191,17 @@ impl Editor {
             );
             c.text(x + 379, y + 137, Font::Body, ui.accent, "なし");
         }
-        c.text(x + 20, bottom - 45, Font::Small, ui.muted, "Enter で保存");
+        if self.save_failed {
+            c.text(
+                x + 20,
+                bottom - 45,
+                Font::Small,
+                ui.negative,
+                "絵文字を保存できません",
+            );
+        } else {
+            c.text(x + 20, bottom - 45, Font::Small, ui.muted, "Enter で保存");
+        }
         c.rect(x + 204, bottom - 54, 116, 36, 6, ui.line);
         c.text(x + 214, bottom - 47, Font::Body, ui.fg, "キャンセル");
         c.rect(x + 330, bottom - 54, 94, 36, 6, ui.accent);
@@ -218,6 +232,8 @@ impl App {
             tab,
             name: name.into_owned(),
             emoji: space.emoji.clone(),
+            emoji_edited: false,
+            save_failed: false,
             icon_field: false,
             selected: true,
             picker: None,
@@ -228,7 +244,7 @@ impl App {
     }
     pub fn finish_rename(&mut self, save: bool) {
         self.marked.clear();
-        let Some(edit) = self.rename.take() else {
+        let Some(mut edit) = self.rename.take() else {
             return;
         };
         if !save {
@@ -244,8 +260,20 @@ impl App {
                 tab.custom_name = custom;
             }
         } else {
+            if edit.emoji_edited {
+                let emoji = edit.emoji.trim();
+                if self
+                    .directory_emojis
+                    .remember(&ws.tabs[0].dir, emoji)
+                    .is_err()
+                {
+                    edit.save_failed = true;
+                    self.rename = Some(edit);
+                    return;
+                }
+                ws.emoji = emoji.to_owned();
+            }
             ws.custom_name = custom;
-            ws.emoji = edit.emoji.trim().to_owned();
         }
     }
     pub fn rename_click(&mut self, x: i32, y: i32) {
@@ -273,6 +301,7 @@ impl App {
             edit.selected = true;
             if x >= 368 {
                 edit.emoji.clear();
+                edit.emoji_edited = true;
             } else if (70..218).contains(&x) {
                 edit.picker = Some(Box::new(Picker::new(&edit.emoji)));
                 self.hover = Target::None;
@@ -292,6 +321,8 @@ mod tests {
             tab: None,
             name: "old".into(),
             emoji: String::new(),
+            emoji_edited: false,
+            save_failed: false,
             icon_field: false,
             selected: true,
             picker: None,

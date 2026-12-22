@@ -56,6 +56,7 @@ impl Layout {
             return false;
         }
         let shell = Launch::shell();
+        app.directory_emojis.reload();
         for (i, space) in self.spaces.into_iter().enumerate() {
             app.append_space();
             for (j, tab) in space.tabs.into_iter().enumerate() {
@@ -69,6 +70,7 @@ impl Layout {
             let ws = &mut app.spaces[i];
             ws.custom_name = space.name;
             ws.emoji = space.emoji;
+            app.directory_emojis.apply(&mut ws.emoji, &ws.tabs[0].dir);
             ws.active = space.active;
         }
         app.current = self.current;
