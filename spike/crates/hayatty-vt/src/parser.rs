@@ -1568,6 +1568,8 @@ impl Terminal {
                 39 => st.fg = Color::DEFAULT,
                 40..=47 => st.bg = Color::indexed((p - 40) as u8),
                 49 => st.bg = Color::DEFAULT,
+                53 => st.attrs |= attr::OVERLINE,
+                55 => st.attrs &= !attr::OVERLINE,
                 59 => st.ul = Color::DEFAULT,
                 90..=97 => st.fg = Color::indexed((p - 90 + 8) as u8),
                 100..=107 => st.bg = Color::indexed((p - 100 + 8) as u8),
@@ -1588,7 +1590,7 @@ impl Terminal {
                         None => outcome = Outcome::Malformed,
                     }
                 }
-                // 点滅、上線、フォントの切り替えなど。
+                // 点滅、フォントの切り替えなど。
                 _ => outcome = Outcome::Unsupported,
             }
             if outcome == Outcome::Executed {
