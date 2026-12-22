@@ -1731,7 +1731,10 @@ impl Terminal {
                 }
             }
             3 => {
-                self.hist.clear();
+                // 代替画面には履歴がない。保持中の主画面の履歴には触れない。
+                if !self.alternate_screen() {
+                    self.hist.clear();
+                }
                 return;
             }
             _ => return,

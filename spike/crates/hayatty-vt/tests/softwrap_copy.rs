@@ -136,6 +136,45 @@ fn long_command() -> String {
 }
 
 #[test]
+fn alternate_ed3_preserves_wraps_and_in_flight_history_compression() {
+    for mode in [47, 1047, 1049] {
+        for chunk in [1, usize::MAX] {
+            let mut t = Terminal::new(
+                8,
+                4,
+                HistoryConfig {
+                    block_bytes: 512,
+                    keep_raw: 0,
+                    max_pending: usize::MAX,
+                    ..Default::default()
+                },
+            );
+            t.feed("履歴\r\n".repeat(200).as_bytes());
+            let text = "長い日本語の行を折り返しながら残す".repeat(3);
+            t.feed(text.as_bytes());
+            let job = t.history_mut().next_compress_job().unwrap();
+            let positions: Vec<_> = t.row_starts().collect();
+            assert!(positions[0].cell > 0);
+            let before = t.history().stats().unpacked;
+            let bytes = t.history().total_bytes();
+            for part in format!("\x1b[?{mode}h\x1b[3J\x1b[?{mode}l")
+                .as_bytes()
+                .chunks(chunk)
+            {
+                t.feed(part);
+            }
+            assert_eq!(t.history().stats().unpacked, before);
+            assert_eq!(t.history().total_bytes(), bytes);
+            assert_eq!(t.row_starts().collect::<Vec<_>>(), positions);
+            t.history_mut().install_compressed(job.run());
+            assert_eq!(t.history().memory().packed_blocks, 1);
+            assert_eq!(whole_line(&mut t, 0), "履歴");
+            assert_eq!(whole_line(&mut t, 200), text);
+        }
+    }
+}
+
+#[test]
 fn dec_special_graphics_copy_across_wraps_and_history_with_japanese_text() {
     let mut t = Terminal::new(4, 3, HistoryConfig::default());
     t.feed("\x1b(0lqqqk日\x1b(B本語".as_bytes());
