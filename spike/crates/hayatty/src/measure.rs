@@ -57,10 +57,16 @@ pub fn run(target: &Path) -> ExitCode {
 fn launch(root: &Path, report: &Path) -> io::Result<()> {
     let config = root.join("hayatty");
     fs::create_dir(&config)?;
-    fs::write(
-        config.join("config.toml"),
+    let mut settings = String::from(
         "single-window = false\nconfirm-workspace-close = false\nshow-git-diff = true\n",
-    )?;
+    );
+    if fixed_log() {
+        fs::write(config.join("window-size.json"), "[996,765]")?;
+        settings.push_str(
+            "show-sidebar = false\nterminal-font-size = 13\nterminal-font-latin = \"Menlo\"\n",
+        );
+    }
+    fs::write(config.join("config.toml"), settings)?;
     let mut git = Command::new("git");
     let mut child = Command::new(env::current_exe()?);
     for cmd in [&mut git, &mut child] {
@@ -174,6 +180,10 @@ pub fn trial() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn fixed_log() -> bool {
+    env::var_os("HAYATTY_MEASURE_LOG").is_some()
+}
+
 pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
     send(Output::from_bytes(PROMPT));
     for command in input {
@@ -183,6 +193,15 @@ pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
         match bytes.as_slice() {
             b"x" => {
                 send(Output::from_bytes(b"x"));
+            }
+            [scene @ (b'0' | b'1' | b'3')] => {
+                let line = match scene {
+                    b'0' => String::new(),
+                    b'1' => "abcd".repeat(24),
+                    _ => "\x1b[31mabcd\x1b[32mabcd\x1b[33mabcd".repeat(8) + "\x1b[0m",
+                };
+                let screen = format!("\x1b[0m\x1b[2J\x1b[H{}$ ", (line + "\r\n").repeat(39));
+                send(Output::from_bytes(screen.as_bytes()));
             }
             b"!" => {
                 for _ in 0..BURST {
@@ -221,11 +240,11 @@ pub fn received(bytes: &[u8]) {
         let mut s = samples();
         s.prompt_received |= bytes == PROMPT;
         s.echoed |= bytes == b"x";
-        s.end_received |= bytes == END;
+        s.end_received |= bytes == END || bytes.ends_with(b"\r\n$ ");
     }
 }
 
-pub fn painted(begin: Instant) {
+pub fn painted(begin: Instant, app: &App) {
     if !active() {
         return;
     }
@@ -238,6 +257,16 @@ pub fn painted(begin: Instant) {
     // The PTY pipeline starts its writer only after the first frame.
     if s.prompt_received || pipeline::active() {
         s.first_ns.get_or_insert_with(now_ns);
+    }
+    // Only the fixed-log trial sends keys after its setup marker.
+    if s.echoed
+        && s.end_received
+        && (!app.focused
+            || (app.tab().term.cols(), app.tab().term.rows()) != (120, 40)
+            || app.display_cursor().0.0 != 39)
+    {
+        // Reject the trial instead of timing a different scene.
+        s.pending = None;
     }
     if s.echoed
         && let Some(key) = s.pending.take()
@@ -302,6 +331,22 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     if initial.git == 0 {
         return None;
     }
+    if fixed_log() {
+        let mut runs = Vec::new();
+        for &scene in b"013" {
+            {
+                let mut s = samples();
+                s.end_received = false;
+                s.end_painted = false;
+            }
+            post(Some(scene));
+            wait(|s| s.end_painted)?;
+            thread::sleep(Duration::from_millis(100));
+            let typing = typing_trial(post, |i| 8 + (i * 13 % 7) as u64)?;
+            runs.push(json!({"colors": scene - b'0', "typing": typing}));
+        }
+        return Some(json!({"schema": 1, "fixed_log": runs}));
+    }
     let typing = typing_trial(post, |i| 35 + (i * 13 % 31) as u64)?;
     // On a 60 Hz display, these echoes can arrive within the previous frame interval.
     let rapid_typing = typing_trial(post, |i| 8 + (i * 13 % 7) as u64)?;
@@ -346,7 +391,7 @@ fn distribution(mut durations: Vec<Duration>) -> Value {
 }
 
 pub fn offscreen(app: &mut App) {
-    if !active() || pipeline::active() || samples().report.is_none() {
+    if !active() || pipeline::active() || fixed_log() || samples().report.is_none() {
         return;
     }
     let mut cases = Vec::new();

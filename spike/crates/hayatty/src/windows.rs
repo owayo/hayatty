@@ -2023,7 +2023,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     s.frames.painting(hwnd);
                     s.repaint.paint(hwnd, &mut s.app, &mut s.resources);
                     #[cfg(feature = "measure-ui")]
-                    crate::measure::painted(begin);
+                    crate::measure::painted(begin, &s.app);
                 })
                 .is_some()
                 {
