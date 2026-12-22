@@ -358,8 +358,9 @@ impl Terminal {
             let b = input[0];
             if b < 0x20 {
                 input = &input[1..];
-                // 行末の CR と LF は、ここで直接処理する。出力のほとんどの行が通る。
+                // 行末の CR・LF と、表の列を区切る HT はここで直接処理する。
                 match b {
+                    b'\t' => self.tab_forward(1),
                     b'\r' => {
                         self.carriage_return();
                         if input.first() == Some(&b'\n') {
@@ -467,14 +468,14 @@ impl Terminal {
 
     /// C0 制御文字を実行する。
     ///
-    /// 行末の CR と LF は、`feed` が自分で処理する。ここへ来るのは、そのほかの制御文字である。
+    /// 通常状態の CR、LF、HT は入力ループが直接処理する。制御列の途中ではここを通る。
     #[inline(never)]
     fn execute(&mut self, b: u8) {
         match b {
             b'\n' | 0x0B | 0x0C => self.linefeed(),
             b'\r' => self.carriage_return(),
             0x08 => self.cursor_left(1),
-            b'\t' => self.tab(),
+            b'\t' => self.tab_forward(1),
             0x1B => self.parser.state = State::Escape,
             0x07 => {
                 self.ring_bell();
@@ -1475,7 +1476,11 @@ impl Terminal {
             b'Z' => self.reply_primary_attributes(),
             // ST（ESC \\）が単独で来た。
             b'\\' => Outcome::Ignored,
-            // タブ位置の設定（HTS）、1 文字だけの文字集合の切り替え（SS2、SS3）など。
+            b'H' => {
+                self.set_tab_stop(true);
+                Outcome::Executed
+            }
+            // 1 文字だけの文字集合の切り替え（SS2、SS3）など。
             _ => Outcome::Unsupported,
         };
         self.note(outcome, || SeqKey::esc([0; 2], b));
@@ -1598,6 +1603,12 @@ impl Terminal {
             b'b' => self.repeat_previous(arg(0, 1)),
             b'I' => self.tab_forward(arg(0, 1)),
             b'Z' => self.tab_backward(arg(0, 1)),
+            b'g' if n > 1 => return Outcome::Malformed,
+            b'g' => match mode {
+                0 => self.set_tab_stop(false),
+                3 => self.clear_tab_stops(),
+                _ => return Outcome::Unsupported,
+            },
             b'S' => self.scroll_up(arg(0, 1)),
             b'T' => self.scroll_down(arg(0, 1)),
             b'r' => {
@@ -1641,7 +1652,7 @@ impl Terminal {
             }
             // キーボードのランプ。
             b'q' => return Outcome::Ignored,
-            // タブ位置の設定と解除、左右のマージンなど。
+            // 左右のマージンなど。
             _ => return Outcome::Unsupported,
         }
         Outcome::Executed
@@ -1654,6 +1665,10 @@ impl Terminal {
         let mode = if n > 0 { params[0] } else { 0 };
         match final_byte {
             b'h' | b'l' => self.set_modes(b'?', &params[..n], final_byte == b'h'),
+            b'W' if n == 1 && mode == 5 => {
+                self.reset_tab_stops();
+                Outcome::Executed
+            }
             b'J' | b'K' if n <= 1 && mode <= 2 => {
                 self.selective_erase(mode, final_byte == b'J');
                 Outcome::Executed

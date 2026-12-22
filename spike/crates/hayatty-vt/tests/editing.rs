@@ -319,6 +319,64 @@ fn an_invalid_scroll_region_changes_nothing() {
 }
 
 #[test]
+fn horizontal_tabs_use_the_declared_columns_in_every_chunking() {
+    let input = b"\x1b[3g\x1b[5G\x1bH\r\tX\x1b[6n";
+    for split in 0..=input.len() {
+        let mut t = term(80, 2);
+        t.feed(&input[..split]);
+        t.feed(&input[split..]);
+        assert_eq!(t.row_text(0), "    X");
+        assert_eq!(t.take_replies(), b"\x1b[1;6R");
+        t.feed(b"\x1b[Z");
+        assert_eq!(t.cursor(), (0, 4));
+        t.feed(b"\x1b[g\r\x1b[I");
+        assert_eq!(t.cursor(), (0, 79));
+        t.feed(b"\x1b[Z");
+        assert_eq!(t.cursor(), (0, 0));
+        assert_eq!(t.unhandled().iter().count(), 0);
+    }
+}
+
+#[test]
+fn tab_stops_retain_explicit_positions_across_resize_and_word_boundaries() {
+    let mut t = term(130, 2);
+    t.feed(b"\x1b[3g\x1b[64G\x1bH\x1b[65G\x1bH\x1b[129G\x1bH\r\x1b[2I");
+    assert_eq!(t.cursor(), (0, 64));
+    t.feed(b"\t");
+    assert_eq!(t.cursor(), (0, 128));
+    t.feed(b"\x1b[2Z");
+    assert_eq!(t.cursor(), (0, 63));
+    t.feed(b"\x1b[0g\r");
+    t.resize(40, 2);
+    t.feed(b"\t");
+    assert_eq!(t.cursor(), (0, 39));
+    t.resize(180, 2);
+    t.feed(b"\r\t");
+    assert_eq!(t.cursor(), (0, 64));
+    t.feed(b"\x1b[999I");
+    assert_eq!(t.cursor(), (0, 179));
+    t.feed(b"\x1b[999Z");
+    assert_eq!(t.cursor(), (0, 0));
+    t.feed(b"\x1b[?5W\t");
+    assert_eq!(t.cursor(), (0, 8));
+    t.feed(b"\x1b[g\r\t");
+    assert_eq!(t.cursor(), (0, 16));
+    t.feed(b"\x1bc\t");
+    assert_eq!(t.cursor(), (0, 8));
+}
+
+#[test]
+fn tab_commands_keep_cells_and_ignore_unknown_clear_requests() {
+    let mut t = term(10, 2);
+    t.feed(b"\x1b[3g\x1b[5G\x1bH\x1b[1g\x1b[3;0g\r1234567890\t");
+    assert!(t.pending_wrap());
+    t.feed(b"\x1b[Z");
+    assert!(!t.pending_wrap());
+    assert_eq!(t.cursor(), (0, 4));
+    assert_eq!(t.row_text(0), "1234567890");
+}
+
+#[test]
 fn tab_stops_can_be_walked_in_both_directions() {
     let mut t = term(40, 2);
     t.feed(b"\x1b[2I");
