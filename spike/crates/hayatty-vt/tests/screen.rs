@@ -460,7 +460,7 @@ fn random_bytes_never_panic() {
 #[test]
 fn widths_of_the_samples_used_in_the_pseudoconsole_probe() {
     // 疑似コンソールの調査（RESULTS-pty.md）で使った文字を書いて、カーソルが進む桁数を見る。
-    // このコアは、文字を 1 つずつ幅の表で引く。書記素クラスタはまとめない。値は、同梱版の
+    // 書記素モードを解除して、文字を 1 つずつ幅の表で引く。値は、同梱版の
     // 疑似コンソールに幅の指定 0x10 を付けたときの値と同じである。
     let samples: [(&str, usize); 18] = [
         ("a", 1),
@@ -484,6 +484,7 @@ fn widths_of_the_samples_used_in_the_pseudoconsole_probe() {
     ];
     for (text, width) in samples {
         let mut t = term(40, 3);
+        t.feed(b"\x1b[?2027l");
         t.feed(text.as_bytes());
         assert_eq!(t.cursor(), (0, width), "{text:?}");
     }

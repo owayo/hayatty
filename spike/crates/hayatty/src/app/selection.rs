@@ -1,6 +1,6 @@
 //! Resolve multi-clicks only when they reach the local terminal selection path.
 use super::{App, Point, Tab, TextPos};
-use hayatty_vt::width::{char_width, str_width};
+use hayatty_vt::clusters::Clusters;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Selection {
@@ -81,13 +81,9 @@ impl Tab {
     }
 
     fn segment(&mut self, line: u64, cell: u32, whole: bool) -> Option<Segment> {
-        if line < self.term.first_screen_line_id() {
-            self.term
-                .history_mut()
-                .with_line(line, |l| segment(l.text, cell, whole))?
-        } else {
-            segment(&self.term.logical_line_text(line)?, cell, whole)
-        }
+        self.term.with_logical_line(line, |text, _, clusters| {
+            segment(text, clusters, cell, whole)
+        })?
     }
 
     // History splits exceptionally long wrapped lines into bounded records.
@@ -173,20 +169,21 @@ struct Segment {
 }
 
 // u32::MAX asks for the final run of the previous history record.
-fn segment(text: &str, cell: u32, whole: bool) -> Option<Segment> {
+fn segment(text: &str, clusters: Clusters<'_>, cell: u32, whole: bool) -> Option<Segment> {
     if whole {
         return Some(Segment {
             kind: Kind::Line,
             start: 0,
-            end: str_width(text) as u32,
+            end: clusters.cells(text).map(|(_, w)| u32::from(w)).sum(),
             at_end: true,
         });
     }
     let mut start = 0;
     let mut end = 0;
     let mut current = None;
-    for ch in text.chars() {
-        let width = u32::from(char_width(ch));
+    for (unit, width) in clusters.cells(text) {
+        let width = u32::from(width);
+        let ch = unit.chars().next().unwrap();
         if width == 0 {
             continue;
         }

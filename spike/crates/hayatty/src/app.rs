@@ -444,6 +444,7 @@ impl Tab {
             start.row = hist
                 .with_line(start.line, |l| {
                     Wrap::new(l.text, l.is_ascii(), width)
+                        .with_clusters(l.clusters)
                         .take_while(|seg| seg.cell_start <= self.history_cell)
                         .count()
                         .saturating_sub(1) as u32
@@ -478,23 +479,15 @@ impl Tab {
             }
             let from = if line == start.line { start.cell } else { 0 };
             let to = if line == end.line { end.cell } else { u32::MAX };
-            let height = |text: &str, ascii| {
+            let n = self.term.with_logical_line(line, |text, ascii, clusters| {
                 Wrap::new(text, ascii, cols)
+                    .with_clusters(clusters)
                     .filter(|r| {
                         r.cell_start < to && (from == 0 || r.cell_start + u32::from(r.cells) > from)
                     })
                     .take(rows - count)
                     .count()
-            };
-            let n = if line < self.term.first_screen_line_id() {
-                self.term
-                    .history_mut()
-                    .with_line(line, |l| height(l.text, l.is_ascii()))
-            } else {
-                self.term
-                    .logical_line_text(line)
-                    .map(|text| height(&text, text.is_ascii()))
-            };
+            });
             count += n.unwrap_or(1);
             if count >= rows {
                 return true;

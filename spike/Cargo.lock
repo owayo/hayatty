@@ -681,6 +681,7 @@ version = "26.12.107"
 dependencies = [
  "base64 0.23.1",
  "lz4_flex",
+ "unicode-segmentation",
  "unicode-width",
 ]
 

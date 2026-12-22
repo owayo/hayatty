@@ -9,6 +9,7 @@
 use crate::audit::{AuditRecord, Unhandled};
 use crate::bulk;
 use crate::cell::{Cell, WidthKind};
+use crate::clusters::{Cluster, Clusters};
 use crate::history::{History, HistoryConfig, OpenLine};
 use crate::palette::Palette;
 use crate::parser::{Parser, ParserExt};
@@ -167,6 +168,8 @@ pub struct Modes {
     pub focus_events: bool,
     /// 同期出力の途中である（`?2026`）。描画の側は、解除されるまで表示を更新しない。
     pub sync_output: bool,
+    /// 拡張書記素クラスタをまとめて表示する（DECSET 2027）。
+    pub graphemes: bool,
     /// 端末の配色が明暗を切り替えたときに報告する（DECSET 2031）。
     pub color_scheme_updates: bool,
 }
@@ -180,6 +183,7 @@ impl Default for Modes {
             bracketed_paste: false,
             focus_events: false,
             sync_output: false,
+            graphemes: true,
             color_scheme_updates: false,
         }
     }
@@ -623,7 +627,7 @@ impl Terminal {
     /// 表示上の行の文字列。行末の何も書かれていないセルは含めない。
     pub fn row_text(&self, row: usize) -> String {
         let mut out = String::new();
-        self.append_row_text(self.phys(row), &mut out);
+        self.append_row_text(self.phys(row), &mut out, None);
         out
     }
 
@@ -783,6 +787,9 @@ impl Terminal {
     /// ASCII 以外の 1 文字を書く。
     pub(crate) fn print_char(&mut self, c: char) {
         let w = usize::from(char_width(c));
+        if self.modes.graphemes && (w > 0 || c == '\u{fe0f}') && self.extend_grapheme(c) {
+            return;
+        }
         if w == 0 {
             // C1 制御文字は捨てる。それ以外の幅 0 の文字は、直前のセルに結び付ける。
             if (c as u32) >= 0xA0 {
@@ -795,6 +802,10 @@ impl Terminal {
         if self.style_dirty {
             self.sync_style();
         }
+        self.write_cell(c, w);
+    }
+
+    fn write_cell(&mut self, c: char, w: usize) {
         if self.pending_wrap {
             self.wrap_to_next_row();
         }
@@ -861,8 +872,7 @@ impl Terminal {
         }
     }
 
-    /// 幅 0 の文字（結合文字、異体字セレクタ、ZWJ など）を、直前に書いたセルへ結び付ける。
-    fn attach_zero_width(&mut self, c: char) {
+    pub(crate) fn preceding_cell(&self) -> Option<(usize, Cell)> {
         let cols = self.cols;
         let phys = self.cur_phys;
         let base = phys * cols;
@@ -870,7 +880,7 @@ impl Terminal {
             self.col
         } else if self.col == 0 {
             // 行頭には、結び付ける相手がいない。
-            return;
+            return None;
         } else {
             self.col - 1
         };
@@ -879,8 +889,83 @@ impl Terminal {
         }
         let cell = self.cells[base + col];
         if cell.is_unwritten() || cell.kind() == WidthKind::WrapPad {
-            return;
+            return None;
         }
+        Some((col, cell))
+    }
+
+    // A double-width scalar can still be part of the preceding emoji. Check
+    // before consuming pending_wrap, including when the bytes arrived separately.
+    fn extend_grapheme(&mut self, c: char) -> bool {
+        use unicode_segmentation::GraphemeCursor;
+        use unicode_width::UnicodeWidthStr;
+        let Some((col, cell)) = self.preceding_cell() else {
+            return false;
+        };
+        let mut base = [0u8; 4];
+        let text = if cell.is_cluster() {
+            let Some(extra) = &self.extras[self.cur_phys] else {
+                return false;
+            };
+            let cluster = extra.cluster(cell.codepoint());
+            // Another pictograph starts a new cell unless a joiner precedes it.
+            if matches!(c,'\u{1f300}'..='\u{1f3fa}'|'\u{1f400}'..='\u{1faff}')
+                && !cluster.ends_with('\u{200d}')
+            {
+                return false;
+            }
+            cluster
+        } else {
+            // Two positive-width scalars usually start separate graphemes.
+            if !matches!(c,'\u{1f1e6}'..='\u{1f1ff}'|'\u{1f3fb}'..='\u{1f3ff}'|'\u{fe0f}')
+                && !crate::width::may_join(c)
+            {
+                return false;
+            }
+            char::from_u32(cell.codepoint())
+                .unwrap_or(char::REPLACEMENT_CHARACTER)
+                .encode_utf8(&mut base)
+        };
+        if text.is_empty() || text.len() > RowExtra::MAX_CLUSTER_BYTES {
+            return false;
+        }
+        let mut bytes = [0u8; RowExtra::MAX_CLUSTER_BYTES + 4];
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        let len = text.len() + c.encode_utf8(&mut bytes[text.len()..]).len();
+        let joined = std::str::from_utf8(&bytes[..len]).unwrap();
+        if GraphemeCursor::new(text.len(), len, true).is_boundary(joined, 0) != Ok(false) {
+            return false;
+        }
+        if len > RowExtra::MAX_CLUSTER_BYTES {
+            return true;
+        }
+        if cell.kind() != WidthKind::WideLeft && joined.width() >= 2 {
+            // VS16 and regional indicators can promote a narrow cell. Rewrite
+            // using the normal wide-character path so the last column wraps too.
+            let first = joined.chars().next().unwrap();
+            self.pending_wrap = false;
+            self.col = col;
+            let tmpl = self.tmpl;
+            self.tmpl = cell.0 & Cell::STYLE_MASK;
+            self.write_cell(first, 2);
+            self.tmpl = tmpl;
+            for ch in joined.chars().skip(1) {
+                self.attach_zero_width(ch);
+            }
+        } else {
+            self.attach_zero_width(c);
+        }
+        true
+    }
+
+    /// 幅 0 の文字や結合した絵文字を直前のセルに記録する。
+    fn attach_zero_width(&mut self, c: char) {
+        let Some((col, cell)) = self.preceding_cell() else {
+            return;
+        };
+        let cols = self.cols;
+        let phys = self.cur_phys;
+        let base = phys * cols;
         let extra = self.extras[phys].get_or_insert_with(Default::default);
         if cell.is_cluster() {
             if let Some(s) = extra.clusters.get_mut(cell.codepoint() as usize)
@@ -889,7 +974,7 @@ impl Terminal {
                 s.push(c);
             }
         } else {
-            let mut s = String::with_capacity(8);
+            let mut s = String::with_capacity(if c == '\u{200d}' { 12 } else { 8 });
             s.push(char::from_u32(cell.codepoint()).unwrap_or(char::REPLACEMENT_CHARACTER));
             s.push(c);
             let index = extra.clusters.len() as u32;
@@ -1852,7 +1937,12 @@ impl Terminal {
     // ----- 文字列の取り出し -----
 
     /// 物理的な行の文字列を `out` に足す。取り出す範囲は `row_take_len` に従う。
-    fn append_row_text(&self, phys: usize, out: &mut String) {
+    fn append_row_text(
+        &self,
+        phys: usize,
+        out: &mut String,
+        mut clusters: Option<&mut Vec<Cluster>>,
+    ) {
         let cols = self.cols;
         let row = &self.cells[phys * cols..(phys + 1) * cols];
         let n = row_take_len(row, &self.meta[phys]);
@@ -1865,6 +1955,11 @@ impl Terminal {
                 let s = self.extras[phys]
                     .as_ref()
                     .map_or("", |e| e.cluster(c.codepoint()));
+                if let Some(list) = clusters.as_mut()
+                    && !s.is_empty()
+                {
+                    list.push(Cluster::new(out.len(), s, c));
+                }
                 out.push_str(if s.is_empty() { " " } else { s });
             } else if c.codepoint() == 0 {
                 // 間にある、何も書かれていないセルは空白として取り出す。
@@ -1954,6 +2049,30 @@ impl Terminal {
     /// 代替画面を表示しているときは、履歴の行と、代替画面の行を、別々の行として返す。履歴の
     /// 開いた行は、履歴へ移ったぶんだけを返す（続きは、表示していない主画面にある）。
     pub fn logical_line_text(&mut self, id: u64) -> Option<String> {
+        self.line_text_and_clusters(id, None)
+    }
+
+    /// Read the original cell widths even if DECSET 2027 has changed since printing.
+    pub fn with_logical_line<R>(
+        &mut self,
+        id: u64,
+        f: impl FnOnce(&str, bool, Clusters<'_>) -> R,
+    ) -> Option<R> {
+        if id < self.first_screen_line_id() {
+            return self
+                .hist
+                .with_line(id, |l| f(l.text, l.is_ascii(), l.clusters));
+        }
+        let mut entries = Vec::new();
+        let text = self.line_text_and_clusters(id, Some(&mut entries))?;
+        Some(f(&text, text.is_ascii(), Clusters::new(&entries)))
+    }
+
+    fn line_text_and_clusters(
+        &mut self,
+        id: u64,
+        mut clusters: Option<&mut Vec<Cluster>>,
+    ) -> Option<String> {
         let first_screen = self.first_screen_line_id();
         if id < first_screen {
             return self.hist.line_text(id);
@@ -1961,7 +2080,12 @@ impl Terminal {
         let mut out = String::new();
         if !self.alternate_screen() && id == first_screen && self.hist.open_line_id().is_some() {
             // 履歴に移ったぶんの後ろに、画面に残っているぶんをつなげる。
-            out = self.hist.line_text(id)?;
+            self.hist.with_line(id, |l| {
+                out.push_str(l.text);
+                if let Some(ref mut list) = clusters {
+                    l.clusters.append_to(list, 0);
+                }
+            })?;
         }
         let mut cur = first_screen;
         let mut found = false;
@@ -1969,7 +2093,7 @@ impl Terminal {
             let p = self.phys(r);
             if cur == id {
                 found = true;
-                self.append_row_text(p, &mut out);
+                self.append_row_text(p, &mut out, clusters.as_deref_mut());
             }
             if !self.meta[p].is_wrapped() {
                 if cur == id {
@@ -2044,16 +2168,17 @@ impl Terminal {
     ) -> Option<()> {
         let first = start.line.max(self.hist.first_id());
         let screen = self.first_screen_line_id();
-        let mut append = |id: u64, text: &str, ascii: bool, continued: bool| {
-            let from = if id == start.line { start.cell } else { 0 };
-            let to = if id == end.line { end.cell } else { u32::MAX };
-            let piece = if from == 0 && to == u32::MAX {
-                text
-            } else {
-                wrap::slice_by_cells(text, ascii, from, to)
+        let mut append =
+            |id: u64, text: &str, ascii: bool, continued: bool, clusters: Clusters<'_>| {
+                let from = if id == start.line { start.cell } else { 0 };
+                let to = if id == end.line { end.cell } else { u32::MAX };
+                let piece = if from == 0 && to == u32::MAX {
+                    text
+                } else {
+                    wrap::slice_with_clusters(text, ascii, from, to, clusters)
+                };
+                visit(id > first && !continued, piece)
             };
-            visit(id > first && !continued, piece)
-        };
         self.hist
             .try_for_each_line(first..screen.min(end.line.saturating_add(1)), |line| {
                 append(
@@ -2061,6 +2186,7 @@ impl Terminal {
                     line.text,
                     line.is_ascii(),
                     line.continues_previous(),
+                    line.clusters,
                 )
             })?;
         if end.line < screen || end.line < first {
@@ -2068,8 +2194,12 @@ impl Terminal {
         }
         let mut id = screen;
         let mut line = String::new();
+        let mut clusters = Vec::new();
         if first <= screen && !self.alternate_screen() && self.hist.open_line_id().is_some() {
-            self.hist.with_line(screen, |l| line.push_str(l.text));
+            self.hist.with_line(screen, |l| {
+                line.push_str(l.text);
+                l.clusters.append_to(&mut clusters, 0);
+            });
         }
         let mut continued = id > first && self.line_continues_previous(id);
         for row in 0..self.rows {
@@ -2080,10 +2210,17 @@ impl Terminal {
                 let partial = (id == start.line && start.cell != 0)
                     || (id == end.line && end.cell != u32::MAX);
                 if id != end.line || end.cell != 0 {
-                    self.append_row_text(p, &mut line);
+                    self.append_row_text(p, &mut line, partial.then_some(&mut clusters));
                 }
                 if !wraps || !partial {
-                    append(id, &line, line.is_ascii(), continued)?;
+                    append(
+                        id,
+                        &line,
+                        line.is_ascii(),
+                        continued,
+                        Clusters::new(&clusters),
+                    )?;
+                    clusters.clear();
                     line.clear();
                     continued = wraps;
                 }
@@ -2317,12 +2454,8 @@ impl<'a> Reflow<'a> {
         let mut spans = open.spans.into_iter();
         let mut left = 0u32;
         let mut style = 0;
-        let mut input = open
-            .text
-            .char_indices()
-            .map(|(i, c)| (i, c, char_width(c)))
-            .peekable();
-        while let Some((start, ch, width)) = input.next() {
+        for (unit, width) in Clusters::new(&open.clusters).cells(&open.text) {
+            let ch = unit.chars().next().unwrap();
             if width == 0 {
                 continue;
             }
@@ -2337,13 +2470,7 @@ impl<'a> Reflow<'a> {
             if width == 2 {
                 cell.0 |= Cell::WIDE_LEFT;
             }
-            let text = if matches!(input.peek(), Some((_, _, 0))) {
-                while input.next_if(|&(_, _, w)| w == 0).is_some() {}
-                let end = input.peek().map_or(open.text.len(), |&(i, _, _)| i);
-                Some(open.text[start..end].to_owned())
-            } else {
-                None
-            };
+            let text = (unit.len() > ch.len_utf8()).then(|| unit.to_owned());
             if self.col + width as usize > self.cols {
                 self.wrap_row(cell);
             }

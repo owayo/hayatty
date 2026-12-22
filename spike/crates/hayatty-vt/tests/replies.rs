@@ -156,7 +156,8 @@ fn mode_reports_tell_what_the_core_really_tracks() {
     assert_eq!(ask(&mut t, "\x1b[?1005$p"), "\x1b[?1005;0$y");
     assert_eq!(ask(&mut t, "\x1b[?1016$p"), "\x1b[?1016;0$y");
     assert_eq!(ask(&mut t, "\x1b[?12345$p"), "\x1b[?12345;0$y");
-    assert_eq!(ask(&mut t, "\x1b[?2027$p"), "\x1b[?2027;0$y");
+    assert_eq!(ask(&mut t, "\x1b[?2027$p"), "\x1b[?2027;1$y");
+    assert_eq!(ask(&mut t, "\x1b[?9999$p"), "\x1b[?9999;0$y");
     // ANSI のモード。
     assert_eq!(ask(&mut t, "\x1b[20$p"), "\x1b[20;2$y");
     assert_eq!(ask(&mut t, "\x1b[20h\x1b[20$p"), "\x1b[20;1$y");

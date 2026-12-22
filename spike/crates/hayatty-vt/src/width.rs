@@ -5,6 +5,13 @@
 
 use unicode_width::UnicodeWidthChar;
 
+// Positive-width Indic marks and Hangul jamo can extend the preceding
+// character even when the base has no combining marks yet.
+#[inline]
+pub(crate) fn may_join(c: char) -> bool {
+    matches!(c, '\u{0900}'..='\u{0dff}' | '\u{1100}'..='\u{11ff}' | '\u{a960}'..='\u{a97f}' | '\u{d7b0}'..='\u{d7ff}')
+}
+
 /// 文字の表示幅（セル数）。0、1、2 のどれかを返す。制御文字は 0 とする。
 #[inline]
 pub fn char_width(c: char) -> u8 {

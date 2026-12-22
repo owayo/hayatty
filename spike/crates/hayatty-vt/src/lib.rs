@@ -16,6 +16,7 @@ pub mod audit;
 pub mod bulk;
 pub mod cell;
 mod clipboard;
+pub mod clusters;
 mod commands;
 mod convert;
 pub mod history;

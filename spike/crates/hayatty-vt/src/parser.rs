@@ -466,6 +466,16 @@ impl Terminal {
         if self.pending_wrap {
             return 0;
         }
+        // A three-byte symbol may finish a ZWJ cluster (for example 🐈‍⬛).
+        if self.modes.graphemes
+            && self.col > 0
+            && self.meta[self.cur_phys].flags & row_flag::HAS_EXTRA != 0
+            && self
+                .preceding_cell()
+                .is_some_and(|(_, cell)| cell.is_cluster())
+        {
+            return 0;
+        }
         if self.style_dirty {
             self.sync_style();
         }
@@ -489,7 +499,7 @@ impl Terminal {
             }
             let Some(c) = char::from_u32(cp) else { break };
             let w = usize::from(char_width(c));
-            if w == 0 || col + w > cols {
+            if w == 0 || col + w > cols || (self.modes.graphemes && crate::width::may_join(c)) {
                 break;
             }
             if col == start && col > 0 && row[col].kind() == WidthKind::WideRight {
@@ -1041,6 +1051,7 @@ impl Terminal {
             1006 => flag(self.mouse.sgr),
             2004 => flag(self.modes.bracketed_paste),
             2026 => flag(self.modes.sync_output),
+            2027 => flag(self.modes.graphemes),
             2031 => flag(self.modes.color_scheme_updates),
             _ => 0,
         }
@@ -1670,6 +1681,7 @@ impl Terminal {
             }
             2004 => self.modes.bracketed_paste = on,
             2026 => self.modes.sync_output = on,
+            2027 => self.modes.graphemes = on,
             2031 => self.modes.color_scheme_updates = on,
             // カーソルの点滅、その他の座標形式、代替スクロール（1007。代替画面で、ホイールを矢印キーとして
             // 送る）、Windows のキー入力の形式。描画と入力の側の話である。
