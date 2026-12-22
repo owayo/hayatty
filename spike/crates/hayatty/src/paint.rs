@@ -706,12 +706,14 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
         style: Style::default(),
         selected: false,
     };
-    let mut previous = None;
-    for (row, block) in app.visible_blocks().take(rows.end).enumerate() {
-        if row < rows.start {
-            previous = block.map(|b| b.prompt);
-            continue;
-        }
+    // 右端の印をコマンドの先頭にだけ描くため、更新範囲の直前も 1 行だけ調べる。
+    let mut blocks = app.blocks_in(rows.start.saturating_sub(1)..rows.end);
+    let mut previous = if rows.start == 0 {
+        None
+    } else {
+        blocks.next().flatten().map(|b| b.prompt)
+    };
+    for (row, block) in rows.clone().zip(blocks) {
         let y = TOP + row as i32 * lh;
         let mut row_bg = ui.base;
         if let Some(b) = block {
@@ -1782,6 +1784,25 @@ mod tests {
                 }
             }
             true
+        }
+    }
+
+    #[test]
+    fn partial_paint_looks_up_only_the_requested_rows_and_their_predecessor() {
+        use crate::app::tests::{BLOCK_LOOKUPS, app};
+        let mut a = app();
+        a.tab_mut().term.resize(80, 80);
+        for commands in [false, true] {
+            if commands {
+                a.tab_mut()
+                    .term
+                    .feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07");
+            }
+            for (rows, count) in [(79..80, 2), (0..1, 1), (6..9, 4), (0..80, 80)] {
+                BLOCK_LOOKUPS.set(0);
+                terminal_rows(&a, &mut Grid::default(), rows);
+                assert_eq!(BLOCK_LOOKUPS.get(), if commands { count } else { 0 });
+            }
         }
     }
 

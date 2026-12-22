@@ -760,6 +760,25 @@ mod tests {
     }
 
     #[test]
+    fn command_guides_match_full_paint() {
+        crate::app::tests::check_command_views(|a| {
+            let full = pixels(a, 1., None);
+            for row in 0..a.tab().term.rows() {
+                let band = Band::new(a, 1., row..row + 1);
+                let strip = pixels(a, 1., Some(&band));
+                let r = band.rect;
+                let width = (r.right - r.left) as usize;
+                for (dy, line) in strip.chunks_exact(width).enumerate() {
+                    let start = (r.top as usize + dy) * a.width as usize + r.left as usize;
+                    for x in [4..10, width - 14..width - 7] {
+                        assert_eq!(&line[x.clone()], &full[start + x.start..start + x.end]);
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
     fn echo_matches_full_paint_at_fractional_scale() {
         for dpi in [1.0, 1.25, 1.5] {
             let mut a = app();
