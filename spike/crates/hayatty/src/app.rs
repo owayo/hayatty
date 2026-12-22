@@ -5,6 +5,7 @@ mod grid_size;
 mod keyboard;
 mod mcp_panel;
 mod mouse;
+mod path_drop;
 mod repaint;
 mod scrollback;
 mod sync_output;
@@ -21,6 +22,7 @@ use hayatty_vt::{HistoryConfig, Terminal, TextPos, ViewPos, ViewRows, wrap::Wrap
 pub use keyboard::TerminalKey;
 pub use mcp_panel::McpButton;
 pub use mouse::{MouseButton, MouseModifiers};
+pub(crate) use path_drop::{DroppedPaths, FileDropTarget};
 pub(crate) use repaint::OutputDamage;
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -637,14 +639,7 @@ impl PendingPaste {
         if app.workspace().id == self.workspace
             && app.tab().id == self.tab
             && app.tab().term.modes().bracketed_paste == self.bracketed_requested
-            && !app.filtering()
-            && !app.settings
-            && app.editor.is_none()
-            && app.font.menu.is_none()
-            && app.rename.is_none()
-            && app.menu.is_none()
-            && app.grid_picker.is_none()
-            && app.mcp_panel.is_none()
+            && app.terminal_input_active()
             && !app.tab().can_bracket_paste(true)
         {
             app.write_terminal(PtyBytes::Owned(self.bytes));
@@ -1480,6 +1475,16 @@ impl App {
             self.refresh_pinned();
         }
         moved || block || selection
+    }
+    fn terminal_input_active(&self) -> bool {
+        !self.filtering()
+            && !self.settings
+            && self.editor.is_none()
+            && self.font.menu.is_none()
+            && self.rename.is_none()
+            && self.menu.is_none()
+            && self.grid_picker.is_none()
+            && self.mcp_panel.is_none()
     }
     pub fn paste(&mut self, text: &str) -> PasteResult {
         if self.mcp_panel.is_some() {
