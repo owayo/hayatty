@@ -414,7 +414,21 @@ impl Tab {
         );
         // 末尾からの距離を数え直さず、今読んでいる行から移動する。
         if delta > 0 {
-            start = hist.seek_back(start, width, delta as usize);
+            // 折り返し行は右端の詰め物を含めて表示時の幅になる。幅が同じで、
+            // 確定済みの同じ論理行内を戻るなら、末尾まで数え直さずに済む。
+            let back = delta as u32;
+            if start.row >= back
+                && let Some(top) = self.history.rows.first()
+                && top.wraps
+                && top.cells + u16::from(top.pad) == width
+                && start.line >= hist.first_id()
+                && start.line < hist.next_id()
+                && Some(start.line) != hist.open_line_id()
+            {
+                start.row -= back;
+            } else {
+                start = hist.seek_back(start, width, delta as usize);
+            }
         } else if delta < 0 {
             let mut skip = delta.unsigned_abs() as usize;
             if let Some(row) = self.history.rows.get(skip) {
@@ -3514,6 +3528,72 @@ pub(crate) mod tests {
         assert!(a.wheel(false, -2.0));
         assert!(a.tab().history.rows.is_empty());
     }
+    #[test]
+    fn scrolling_back_in_a_wrapped_line_loads_only_the_display_pass() {
+        let mut a = app();
+        let t = a.tab_mut();
+        t.term = Terminal::new(
+            80,
+            40,
+            HistoryConfig {
+                block_bytes: 4096,
+                keep_raw: 0,
+                cache_blocks: 0,
+                ..Default::default()
+            },
+        );
+        t.term.feed("あ".repeat(8000).as_bytes());
+        t.term.feed(b"\r\n");
+        t.term.feed(&b"B\r\n".repeat(39));
+        t.scroll(40);
+        assert_eq!(t.history.rows[0].row, 160);
+        // キャッシュを無効にし、行数を調べるためだけの再展開も検出する。
+        let before = t.term.history().stats().unpacked;
+        t.scroll(1);
+        assert_eq!(t.term.history().stats().unpacked - before, 1);
+        assert_eq!(t.history.rows.len(), 40);
+        assert_eq!(t.history.rows[0].row, 159);
+        assert_eq!(t.history.rows[39].row, 198);
+        let (start, end) = (t.pos((0, 0)), t.pos((39, 80)));
+        assert_eq!(t.term.extract_text(start, end), "あ".repeat(1600));
+        t.scroll(-1);
+        assert_eq!(t.history.rows[0].row, 160);
+    }
+
+    #[test]
+    fn scrolling_back_preserves_styled_padding_and_clamps_stale_rows() {
+        let mut a = app();
+        let t = a.tab_mut();
+        t.term = Terminal::new(9, 3, Default::default());
+        t.term.feed(b"\x1b[31m");
+        t.term.feed("あ".repeat(48).as_bytes());
+        t.term.feed("e\u{301}\x1b[0m\r\n\r\nx\r\ny".as_bytes());
+        t.scroll(2);
+        assert!(t.history.rows[0].pad);
+        for width in [9, 24] {
+            // 幅の変更直後で、表示中の行番号がまだ古い場合も含める。
+            if width != t.term.cols() {
+                t.term.resize(width, 3);
+            }
+            let top = t.history.rows[0];
+            let from = ViewPos {
+                line: top.line,
+                row: top.row,
+            };
+            let hist = t.term.history_mut();
+            let expected = hist.seek_back(from, width as u16, 1);
+            let mut view = ViewRows::new();
+            hist.rows_forward(expected, width as u16, 3, &mut view);
+            t.scroll(1);
+            assert_eq!(t.history.rows, view.rows);
+            assert_eq!(t.history.text, view.text);
+            assert_eq!(t.history.spans, view.spans);
+        }
+        t.term.history_mut().discard_oldest_block();
+        t.scroll(1);
+        assert!(t.history.rows.is_empty());
+    }
+
     #[test]
     fn rewrap_preserves_the_first_visible_cell() {
         let mut a = app();
