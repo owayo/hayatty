@@ -40,7 +40,7 @@ impl Slide {
         // A fractional translation can change glyph origins even if the
         // outer rectangle happens to round to the right height.
         if (shift as f32 * app.font.line_height() as f32 * dpi).fract() != 0.
-            || (!term.commands().is_empty() && (shift > 0 || start != 0 || end != rows))
+            || (app.tab().shows_command_guides() && (shift > 0 || start != 0 || end != rows))
             || !target.clone().all(|r| {
                 r.checked_add_signed(-shift)
                     .is_some_and(|src| previous[src] == term.row_id(r))
@@ -433,6 +433,39 @@ mod tests {
         assert!(repaint.band(&a, 1.).is_none());
     }
 
+    fn apply_updates(
+        a: &App,
+        dpi: f32,
+        screen: &mut [u32],
+        band: &Band,
+        slide: Option<Slide>,
+        parts: Vec<Range<usize>>,
+    ) {
+        let w = band.rect.right as usize;
+        if let Some(s) = slide {
+            let r = Band::new(a, dpi, s.target.clone()).rect;
+            let old = screen.to_vec();
+            for y in r.top..r.bottom {
+                let at = y as usize * w;
+                let from = (y - s.pixels(a, dpi)) as usize * w;
+                screen[at + r.left as usize..at + w]
+                    .copy_from_slice(&old[from + r.left as usize..from + w]);
+            }
+        }
+        for rows in parts {
+            let strip = Band::new(a, dpi, rows);
+            let update = pixels(a, dpi, Some(&strip));
+            let r = strip.rect;
+            for (row, src) in screen
+                .chunks_exact_mut(w)
+                .skip(r.top as usize)
+                .zip(update.chunks_exact((r.right - r.left) as usize))
+            {
+                row[r.left as usize..].copy_from_slice(src);
+            }
+        }
+    }
+
     #[test]
     fn separated_updates_and_scrolling_match_full_paint() {
         for dpi in [1., 1.25, 1.5, 1.75, 2.] {
@@ -475,29 +508,8 @@ mod tests {
                         assert!(slide.is_some(), "step {step}");
                         assert!(parts.iter().map(Range::len).sum::<usize>() <= 6);
                     }
+                    apply_updates(&a, dpi, &mut screen, &band, slide, parts);
                     let w = band.rect.right as usize;
-                    if let Some(s) = slide {
-                        let r = Band::new(&a, dpi, s.target.clone()).rect;
-                        let old = screen.clone();
-                        for y in r.top..r.bottom {
-                            let at = y as usize * w;
-                            let from = (y - s.pixels(&a, dpi)) as usize * w;
-                            screen[at + r.left as usize..at + w]
-                                .copy_from_slice(&old[from + r.left as usize..from + w]);
-                        }
-                    }
-                    for rows in parts {
-                        let strip = Band::new(&a, dpi, rows);
-                        let update = pixels(&a, dpi, Some(&strip));
-                        let r = strip.rect;
-                        for (row, src) in screen
-                            .chunks_exact_mut(w)
-                            .skip(r.top as usize)
-                            .zip(update.chunks_exact((r.right - r.left) as usize))
-                        {
-                            row[r.left as usize..].copy_from_slice(src);
-                        }
-                    }
                     let mismatch = screen.iter().zip(&full).position(|(a, b)| a != b);
                     assert!(
                         mismatch.is_none(),
@@ -509,6 +521,66 @@ mod tests {
                     screen = full;
                 }
                 repaint.presented(&mut a, dpi);
+            }
+        }
+    }
+
+    #[test]
+    fn command_marks_only_restrict_scrolling_on_the_primary_screen() {
+        for finished in [false, true] {
+            let mut a = app();
+            let _tx = connect_output(a.tab_mut());
+            let term = &mut a.tab_mut().term;
+            term.feed(&b"history\r\n".repeat(24));
+            term.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07editor\r\n\x1b]133;C\x07output\r\n");
+            if finished {
+                term.feed(b"\x1b]133;D;0\x07");
+            }
+            assert!(term.history().line_count() > 0);
+            assert_eq!(term.commands().back().unwrap().end.is_some(), finished);
+            let mut repaint = Repaint::default();
+            repaint.presented(&mut a, 1.);
+
+            a.tab_mut().term.feed(b"\x1b[?1049h");
+            assert!(repaint.band(&a, 1.).is_none());
+            for i in 1..=20 {
+                a.tab_mut()
+                    .term
+                    .feed(format!("\x1b[{i};1H{i:02} 日本語").as_bytes());
+            }
+            a.tab_mut().term.feed(b"\x1b[1;19r");
+            let mut screen = pixels(&a, 1., None);
+            repaint.presented(&mut a, 1.);
+            for alternate in [true, false] {
+                if !alternate {
+                    a.tab_mut().term.feed(b"\x1b[r\x1b[?1049l\x1b[1;19r");
+                    assert!(repaint.band(&a, 1.).is_none());
+                    screen = pixels(&a, 1., None);
+                    repaint.presented(&mut a, 1.);
+                }
+                assert_eq!(a.tab().term.alternate_screen(), alternate);
+                assert!(!a.tab().term.commands().is_empty());
+                for bytes in ["\x1b[S", "\x1b[T", "\x1b[5;1H\x1b[L", "\x1b[M"] {
+                    a.tab_mut().term.feed(bytes.as_bytes());
+                    let band = repaint.band(&a, 1.).unwrap();
+                    let mut parts = Vec::new();
+                    let slide = repaint.changes(&a, 1., &band, |_| true, |r| parts.push(r));
+                    assert_eq!(slide.is_some(), alternate, "{bytes:?}");
+                    let count = parts.iter().map(Range::len).sum::<usize>();
+                    if alternate {
+                        assert!(count <= 6, "{bytes:?} {parts:?}");
+                    } else {
+                        assert_eq!(count, a.tab().term.rows());
+                    }
+                    apply_updates(&a, 1., &mut screen, &band, slide, parts);
+                    let full = pixels(&a, 1., None);
+                    let mismatch = screen.iter().zip(full).position(|(a, b)| *a != b);
+                    assert_eq!(
+                        mismatch, None,
+                        "{bytes:?} alt={alternate} finished={finished}"
+                    );
+                    repaint.presented(&mut a, 1.);
+                }
             }
         }
     }
