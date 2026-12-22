@@ -9,6 +9,27 @@ use std::{
 type Entries = BTreeMap<PathBuf, String>;
 const MAX_BYTES: u64 = 1024 * 1024;
 
+struct SaveLock(fs::File);
+
+impl SaveLock {
+    fn acquire(file: &Path) -> io::Result<Self> {
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(file.with_extension("lock"))?;
+        lock.try_lock()?;
+        Ok(Self(lock))
+    }
+}
+
+impl Drop for SaveLock {
+    fn drop(&mut self) {
+        // A concurrently starting shell can hold a duplicate descriptor until exec.
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct DirectoryEmojis {
     file: Option<PathBuf>,
@@ -68,12 +89,7 @@ impl DirectoryEmojis {
         }
         // Another window may have saved a different directory since we opened.
         fs::create_dir_all(file.parent().unwrap())?;
-        let lock = fs::File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(file.with_extension("lock"))?;
-        lock.try_lock()?;
+        let _lock = SaveLock::acquire(file)?;
         let mut entries = read(file)?;
         let dir = key(dir);
         if emoji.is_empty() {
@@ -153,6 +169,19 @@ mod tests {
             assert!(a.workspace().emoji.is_empty());
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_duplicate_descriptor_does_not_prolong_the_save_lock() {
+        let file = std::env::temp_dir().join(format!("hayatty-emoji-{}.json", std::process::id()));
+        let first = SaveLock::acquire(&file).unwrap();
+        let _duplicate = first.0.try_clone().unwrap();
+        assert!(SaveLock::acquire(&file).is_err());
+        drop(first);
+        let next = SaveLock::acquire(&file);
+        fs::remove_file(file.with_extension("lock")).unwrap();
+        next.unwrap();
     }
 
     #[test]
