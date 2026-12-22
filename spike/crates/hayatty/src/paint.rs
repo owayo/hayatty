@@ -731,20 +731,55 @@ fn terminal_line(
     }
     // 結合文字が基底の ASCII と離れないように、書記素の境界で分ける。
     let mut start = 0;
-    for (i, cluster) in text.grapheme_indices(true) {
+    let mut clusters = text.grapheme_indices(true).peekable();
+    while let Some((i, cluster)) = clusters.next() {
         if matches!(cluster.as_bytes(), [b' '..=b'~']) {
             continue;
         }
         if start < i {
             x = ascii(c, x, &text[start..i]);
         }
-        terminal_text(app, c, x, y, Font::Mono, colors, cluster);
-        if let Some(base) = cluster.chars().next() {
-            x += cw * i32::from(hayatty_vt::width::char_width(base));
-        }
         start = i + cluster.len();
+        if wide_cluster(cluster) {
+            // 対象はすべて UTF-8 で 3 バイト。行の文字列をそのまま書体に渡す。
+            while start - i < 3 * MAX_RUN
+                && clusters.next_if(|(_, next)| wide_cluster(next)).is_some()
+            {
+                start += 3;
+            }
+            wide_text(c, x, y, cw, Font::Mono, colors.0, &text[i..start]);
+            x += 2 * cw * ((start - i) / 3) as i32;
+        } else {
+            terminal_text(app, c, x, y, Font::Mono, colors, cluster);
+            if let Some(base) = cluster.chars().next() {
+                x += cw * i32::from(hayatty_vt::width::char_width(base));
+            }
+        }
     }
     ascii(c, x, &text[start..])
+}
+
+fn wide_cluster(text: &str) -> bool {
+    text.len() == 3
+        && text
+            .chars()
+            .next()
+            .is_some_and(|ch| wide_glyph(ch as u32) && hayatty_vt::width::char_width(ch) == 2)
+}
+
+fn wide_text<C: Canvas>(c: &mut C, x: i32, y: i32, cw: i32, font: Font, ink: u32, text: &str) {
+    if (C::SINGLE_GLYPH_RUNS || text.len() > 3) && c.wide_run(x, y, font, ink, text) {
+        return;
+    }
+    for (i, ch) in text.chars().enumerate() {
+        c.text(
+            x + i as i32 * 2 * cw,
+            y,
+            font,
+            ink,
+            ch.encode_utf8(&mut [0; 4]),
+        );
+    }
 }
 
 // 全角用の書体で 1 字形ずつ配置できる BMP の範囲。結合文字は呼び出し側で除く。
@@ -996,19 +1031,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                             braille_dots(cell, text, |x, y, d| c.rect(x, y, d, d, 0, fg));
                         }
                     } else if kind == RunKind::Wide {
-                        if (!C::SINGLE_GLYPH_RUNS && cells == 2)
-                            || !c.wide_run(x, y, font, fg, text)
-                        {
-                            for (i, ch) in text.chars().enumerate() {
-                                c.text(
-                                    x + i as i32 * 2 * cw,
-                                    y,
-                                    font,
-                                    fg,
-                                    ch.encode_utf8(&mut [0; 4]),
-                                );
-                            }
-                        }
+                        wide_text(c, x, y, cw, font, fg, text);
                     } else if text == "─" {
                         c.rect(x, y + lh / 2, width, 1, 0, fg);
                     } else if cells > 1 && matches!(text, "█" | "░" | "▒" | "▓") {
@@ -2208,9 +2231,53 @@ pub(crate) fn rule_fixture(separate: bool, history: bool) -> App {
 }
 
 #[cfg(test)]
+pub(crate) use tests::line_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    pub(crate) fn line_fixture(a: &App, c: &mut impl Canvas, separate: bool) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let cw = a.font.cell_width();
+        let colors = (a.colors().fg, a.colors().base);
+        c.rect(0, 0, a.width, a.height, 0, colors.1);
+        for (row, line) in [
+            "日本語の出力を絞り込む。１２３",
+            "id=0123 日本語 42件の処理を完了",
+            "箱─┼─罫線 ⣷⣯ e\u{301} あ\u{3099} かな",
+            "東京✅🧑‍💻入力中 ｶﾀｶﾅ 𠮷",
+            "全角".repeat(40).as_str(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut x = 5;
+            let y = 3 + row as i32 * a.font.line_height();
+            if !separate {
+                terminal_line(a, c, x, y, colors, line);
+                continue;
+            }
+            // 比較用に ASCII 以外を 1 書記素ずつ描く。
+            let mut start = 0;
+            for (i, cluster) in line.grapheme_indices(true) {
+                if matches!(cluster.as_bytes(), [b' '..=b'~']) {
+                    continue;
+                }
+                if start < i {
+                    x = terminal_line(a, c, x, y, colors, &line[start..i]);
+                }
+                terminal_text(a, c, x, y, Font::Mono, colors, cluster);
+                x += cw
+                    * i32::from(hayatty_vt::width::char_width(
+                        cluster.chars().next().unwrap(),
+                    ));
+                start = i + cluster.len();
+            }
+            terminal_line(a, c, x, y, colors, &line[start..]);
+        }
+    }
 
     #[test]
     fn names_fit_without_splitting_graphemes_or_overdrawing_a_narrow_tab() {
@@ -3207,6 +3274,26 @@ mod tests {
         };
         terminal(&a, &mut c);
         assert_eq!(c.glyphs.last().unwrap().0, x + 8 * cw);
+    }
+
+    #[test]
+    fn filter_text_batches_wide_clusters_and_preserves_the_next_cell() {
+        let a = crate::app::tests::app();
+        let cw = a.font.cell_width();
+        let mut grouped = Grid {
+            cw,
+            ..Default::default()
+        };
+        let mut separate = Grid::default();
+        let text = format!("{}a\u{301}字\u{fe00}ｶﾅ日本語", "春".repeat(2 * MAX_RUN + 1));
+        let line = |c: &mut Grid| terminal_line(&a, c, 7, 3, (1, 2), &text);
+        let end = line(&mut grouped);
+        assert_eq!(end, line(&mut separate));
+        assert_eq!(end, 7 + (4 * MAX_RUN + 13) as i32 * cw);
+        assert_eq!(grouped.glyphs, separate.glyphs);
+        assert_eq!(grouped.calls, 8);
+        assert_eq!(grouped.glyphs[2 * MAX_RUN + 1].4, "a\u{301}");
+        assert_eq!(grouped.glyphs.last().unwrap().0, end - 2 * cw);
     }
 
     #[test]

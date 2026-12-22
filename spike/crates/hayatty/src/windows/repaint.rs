@@ -783,6 +783,10 @@ mod tests {
             ),
             |b| (b.rect.right - b.rect.left, b.rect.bottom - b.rect.top),
         );
+        capture(w, h, |dc| draw(dc, resources, a, dpi, band))
+    }
+
+    fn capture(w: i32, h: i32, paint: impl FnOnce(HDC)) -> Vec<u32> {
         // SAFETY: GDI の書き込み完了後に試験用の DIB を読み取る。
         unsafe {
             let dc = CreateCompatibleDC(null_mut());
@@ -796,13 +800,40 @@ mod tests {
             let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             assert!(!bits.is_null());
             let old = SelectObject(dc, bitmap);
-            draw(dc, resources, a, dpi, band);
+            paint(dc);
             GdiFlush();
             let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), (w * h) as usize).to_vec();
             SelectObject(dc, old);
             DeleteObject(bitmap);
             DeleteDC(dc);
             pixels
+        }
+    }
+
+    #[test]
+    fn filter_lines_match_individual_clusters() {
+        let mut a = app();
+        a.resize(486, 152);
+        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+            let pixels = |separate| {
+                capture(
+                    (a.width as f32 * dpi) as i32,
+                    (a.height as f32 * dpi) as i32,
+                    |dc| {
+                        let mut resources = RenderResources::default();
+                        // SAFETY: 復元するまで描画に使うフォントを保持する。
+                        unsafe {
+                            let saved = SaveDC(dc);
+                            SetBkMode(dc, TRANSPARENT as i32);
+                            let mut canvas = Surface::new(dc, dpi, &a.font, &mut resources);
+                            paint::line_fixture(&a, &mut canvas, separate);
+                            drop(canvas);
+                            RestoreDC(dc, saved);
+                        }
+                    },
+                )
+            };
+            assert!(pixels(false) == pixels(true), "dpi {dpi}");
         }
     }
 
