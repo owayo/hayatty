@@ -2816,6 +2816,35 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_rules_match_separate_cells_at_both_scales() {
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            for history in [false, true] {
+                let grouped = paint::rule_fixture(false, history);
+                let separate = paint::rule_fixture(true, history);
+                for scale in [1, 2] {
+                    let pixels = |a: &App| {
+                        bitmap(
+                            a.width as usize * scale,
+                            a.height as usize * scale,
+                            scale,
+                            || {
+                                let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                                c.rect(0, 0, a.width, a.height, 0, a.colors().base);
+                                paint::terminal_rows(a, &mut c, 0..5);
+                            },
+                        )
+                    };
+                    assert!(
+                        pixels(&grouped) == pixels(&separate),
+                        "scale {scale}, history {history}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
     fn batched_underlines_match_individual_rectangles() {
         use hayatty_vt::style::Underline::*;
         autoreleasepool(|_| {
