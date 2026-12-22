@@ -19,6 +19,7 @@ use crate::width::char_width;
 use crate::wrap;
 
 mod rectangle;
+mod tabs;
 
 /// 画面の大きさの範囲。
 pub const MIN_COLS: usize = 2;
@@ -378,6 +379,7 @@ pub struct Terminal {
     pub(crate) last_printed: Option<char>,
     pub(crate) mouse: MouseMode,
     pub(crate) charsets: Charsets,
+    tabs: tabs::TabStops,
 }
 
 impl Terminal {
@@ -432,6 +434,7 @@ impl Terminal {
             last_printed: None,
             mouse: MouseMode::default(),
             charsets: Charsets::default(),
+            tabs: tabs::TabStops::default(),
         }
     }
 
@@ -1173,9 +1176,16 @@ impl Terminal {
         self.pending_wrap = false;
     }
 
-    /// 次のタブ位置（8 桁ごと）へ進む。セルは書かない。
-    pub(crate) fn tab(&mut self) {
-        self.col = ((self.col / 8 + 1) * 8).min(self.cols - 1);
+    pub(crate) fn set_tab_stop(&mut self, enabled: bool) {
+        self.tabs.set(self.col, enabled);
+    }
+
+    pub(crate) fn clear_tab_stops(&mut self) {
+        self.tabs.clear();
+    }
+
+    pub(crate) fn reset_tab_stops(&mut self) {
+        self.tabs = tabs::TabStops::default();
     }
 
     /// CUP・HVP・VPA の行番号だけを物理位置に直す。相対移動や復元には加算しない。
@@ -1240,21 +1250,15 @@ impl Terminal {
         self.col = self.col.saturating_sub(n);
     }
 
-    /// 次のタブ位置へ、`n` 回進む（CHT）。
+    /// 次のタブ位置へ進む（HT、CHT）。右端の折り返し待ちは維持する。
+    #[inline]
     pub(crate) fn tab_forward(&mut self, n: usize) {
-        for _ in 0..n.min(self.cols) {
-            self.tab();
-        }
+        self.col = self.tabs.forward(self.col, self.cols - 1, n);
     }
 
     /// 前のタブ位置へ、`n` 回戻る（CBT）。
     pub(crate) fn tab_backward(&mut self, n: usize) {
-        for _ in 0..n.min(self.cols) {
-            if self.col == 0 {
-                break;
-            }
-            self.col = (self.col - 1) / 8 * 8;
-        }
+        self.col = self.tabs.backward(self.col, n);
         self.pending_wrap = false;
     }
 
@@ -1393,6 +1397,7 @@ impl Terminal {
         self.saved = SavedCursor::default();
         self.saved_alt = SavedCursor::default();
         self.charsets = Charsets::default();
+        self.reset_tab_stops();
         self.screen = ScreenState::default();
         self.modes = Modes::default();
         self.keyboard_stack = [0; 2];
