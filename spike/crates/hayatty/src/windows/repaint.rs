@@ -570,6 +570,43 @@ mod tests {
     }
 
     #[test]
+    fn styled_text_and_fallbacks_match_sequential_paint() {
+        for (case, line) in [
+            "\x1b[1mabcd\x1b[22mefgh".repeat(10),
+            "\x1b[48;5;236;31mabcd\x1b[32mefgh".repeat(10),
+            format!("\x1b[48;5;236m{}\x1b[K", "a".repeat(60)),
+            "│ item 0001   │ value 0002  ".repeat(3),
+            "─".repeat(80),
+            "Привет, мир! ".repeat(6),
+            "\x1b[41maaaa\x1b[42mbbbb".repeat(10),
+            "\x1b[1mBold\x1b[22me\u{301}水Ω✓✅".repeat(5),
+            "\x1b[1ma\x1b[4mb\x1b[9mc\x1b[7md\x1b[2me\x1b[0m".repeat(12),
+            "─ ─ │ │ Привет! │─".repeat(3),
+            "abcd  efgh  ".repeat(7),
+            "a".repeat(64) + "\x1b[4;31mtail",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut a = app();
+            a.resize(1024, 240);
+            a.tab_mut().term.feed(line.as_bytes());
+            for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+                a.selection = None;
+                let grouped = pixels(&a, dpi, None);
+                a.selection = Some(((0, 0), (0, 0)));
+                let sequential = pixels(&a, dpi, None);
+                let diff = grouped
+                    .iter()
+                    .zip(&sequential)
+                    .filter(|(p, q)| p != q)
+                    .count();
+                assert_eq!(diff, 0, "case {case} dpi {dpi}");
+            }
+        }
+    }
+
+    #[test]
     fn colored_ascii_matches_sequential_paint_at_fractional_scale() {
         let mut a = app();
         a.resize(1600, 480);

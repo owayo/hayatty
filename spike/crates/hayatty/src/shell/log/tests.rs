@@ -74,12 +74,42 @@ fn drains_both_streams_in_pipe_order_through_the_unterminated_tail() {
     fs::remove_dir(dir).unwrap();
 }
 
+// Use the test binary twice so READY comes from the grandchild after it
+// inherits the pipe. Starting PowerShell can itself exceed TIMEOUT on CI.
+#[cfg(windows)]
+const WRITER_ARGS: [&str; 4] = [
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "shell::log::tests::inherited_writer",
+];
+
+#[cfg(windows)]
+#[test]
+#[ignore = "subprocess fixture for interrupt_and_close_release_inherited_writers"]
+fn inherited_writer() {
+    const CHILD: &str = "HAYATTY_TEST_LOG_WRITER";
+    if std::env::var_os(CHILD).is_some() {
+        println!("READY");
+        thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(WRITER_ARGS)
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 #[test]
 fn interrupt_and_close_release_inherited_writers() {
     #[cfg(windows)]
-    let launch = script(
-        "powershell.exe -NoProfile -NonInteractive -Command Write-Output READY; Start-Sleep -Seconds 30",
-    );
+    let launch = Launch::log(
+        std::env::current_exe().unwrap(),
+        WRITER_ARGS.into_iter().map(Into::into).collect(),
+    )
+    .unwrap();
     #[cfg(target_os = "macos")]
     let launch = script("sleep 30 & echo READY; wait");
     for close in [false, true] {

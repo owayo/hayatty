@@ -727,6 +727,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
         #[cfg(windows)]
         if let Some((cells, used, _)) = live
             && selection.is_none()
+            && row_bg == ui.base
             && c.grouped_row(x0, y, &cells[..used.min(cells.len())], styles, ui.fg)
         {
             continue;

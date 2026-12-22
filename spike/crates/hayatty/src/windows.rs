@@ -106,6 +106,8 @@ fn forward_folder(class: &[u16], dir: &std::path::Path) -> bool {
 mod frames;
 #[path = "windows/repaint.rs"]
 mod repaint;
+#[path = "windows/styled.rs"]
+mod styled;
 const DATA: u32 = WM_APP + 1;
 const SYNC_TIMER: usize = 0x48594652;
 const UNICODE_TEXT: u32 = 13;
@@ -192,7 +194,8 @@ struct Surface<'a> {
     graphics: &'a std::cell::OnceCell<Option<GdiPlus>>,
     marks: &'a mut Vec<CommandMark>,
     origin: (i32, i32),
-    ascii_widths: std::cell::OnceCell<Option<[ABC; 95]>>,
+    ascii_widths: [std::cell::OnceCell<Option<[ABC; 95]>>; 2],
+    cyrillic: std::cell::OnceCell<[u16; 96]>,
     emoji_renderer: &'a mut Option<Box<EmojiRenderer>>,
     dc: HDC,
     dpi: f32,
@@ -424,7 +427,8 @@ impl<'a> Surface<'a> {
             graphics: &resources.graphics,
             marks: &mut resources.marks,
             emoji_renderer: &mut resources.emoji,
-            ascii_widths: std::cell::OnceCell::new(),
+            ascii_widths: Default::default(),
+            cyrillic: std::cell::OnceCell::new(),
             origin: (0, 0),
             symbol: &mut set.symbol,
             cell: (ui.cell_width(), ui.line_height()),
@@ -680,13 +684,24 @@ impl Surface<'_> {
         }
     }
 
+    fn widths(&self, slot: usize) -> Option<&[ABC; 95]> {
+        // SAFETY: caller selected this face before the first lookup.
+        self.ascii_widths[slot]
+            .get_or_init(|| {
+                let mut result = [ABC::default(); 95];
+                (unsafe { GetCharABCWidthsW(self.dc, 32, 126, result.as_mut_ptr()) } != 0)
+                    .then_some(result)
+            })
+            .as_ref()
+    }
+
     // ASCII の書体を選択した状態から始める。全角を先に描けるか行全体を検査する。
     fn mixed_row(&mut self, x: i32, y: i32, cells: &[hayatty_vt::Cell], ink: u32) -> Option<()> {
         use hayatty_vt::WidthKind::{Narrow, WideLeft, WideRight};
         let mono = Font::Mono as usize;
         let ja = mono + 2;
         let table = self.ascii_glyphs(mono);
-        let widths = self.ascii_widths.get()?.as_ref()?;
+        let widths = self.widths(0)?;
         let mut ascii = InkRun {
             ink,
             ..InkRun::EMPTY
@@ -788,6 +803,14 @@ impl Canvas for Surface<'_> {
             return false;
         }
         let head = &cells[..cells.len().min(32)];
+        // A plain ASCII prefix already excludes the mixed-font and ink
+        // grouping paths. Avoid looking up a style separately for each cell.
+        if head.iter().all(|c| matches!(c.0, 32..=126)) {
+            return self.plain_row(x, y, cells, fg);
+        }
+        if styled::candidate(head, styles) {
+            return self.styled_row(x, y, cells, styles, fg).is_some();
+        }
         let single_style = head.iter().all(|c| c.style() == cells[0].style());
         if single_style {
             // 先頭で書体が 2 回以上切り替わる行だけ調べる。
@@ -806,11 +829,7 @@ impl Canvas for Surface<'_> {
         if unsafe { SelectObject(self.dc, self.fonts[font]).is_null() } {
             return false;
         }
-        let Some(widths) = self.ascii_widths.get_or_init(|| {
-            let mut result = [ABC::default(); 95];
-            (unsafe { GetCharABCWidthsW(self.dc, 32, 126, result.as_mut_ptr()) } != 0)
-                .then_some(result)
-        }) else {
+        let Some(widths) = self.widths(0) else {
             return false;
         };
         if single_style {
