@@ -137,6 +137,15 @@ fn truncate_cells(s: &str, n: usize) -> std::borrow::Cow<'_, str> {
     s.into()
 }
 
+// 絵文字フォントに依存せず、通常の未読の丸と形でも区別する。
+fn draw_bell(c: &mut impl Canvas, x: i32, y: i32, ink: u32) {
+    c.rect(x + 5, y, 2, 3, 1, ink);
+    c.rect(x + 2, y + 2, 8, 9, 4, ink);
+    c.rect(x + 2, y + 6, 8, 4, 0, ink);
+    c.rect(x, y + 9, 12, 2, 1, ink);
+    c.rect(x + 4, y + 12, 4, 2, 1, ink);
+}
+
 pub fn draw(app: &App, c: &mut impl Canvas) {
     let mut names = NameBuffer::default();
     let ui = app.colors();
@@ -186,8 +195,12 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
                 }
             }
             let label = space.display_name();
-            let name = names.fit_name(c, &label, left - 90);
+            let bell = space.tabs.iter().any(|t| t.term.has_bell());
+            let name = names.fit_name(c, &label, left - if bell { 106 } else { 90 });
             c.text(48, y + 5, Font::Body, ui.fg, name);
+            if bell {
+                draw_bell(c, left - 54, y + 8, ui.warning);
+            }
             c.text(
                 48,
                 y + 28,
@@ -278,7 +291,11 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
             );
         }
         let label = t.display_name();
-        let name = names.fit_name(c, &label, width - 74);
+        let bell = t.term.has_bell();
+        let name = names.fit_name(c, &label, width - if bell { 90 } else { 74 });
+        if bell {
+            draw_bell(c, x + width - 48, BAR + 13, ui.warning);
+        }
         c.text(
             x + 38,
             BAR + 10,
@@ -1766,6 +1783,36 @@ mod tests {
             }
             true
         }
+    }
+
+    #[test]
+    fn bell_stays_visible_beside_unread_and_close_marks() {
+        let mut app = crate::app::tests::app();
+        let tab = &mut app.spaces[0].tabs[0];
+        tab.term.feed(b"\x07");
+        tab.unread = true;
+        let right = app.left() + 4 + app.tab_width();
+        let warning = app.colors().warning;
+        let tab_bell = (right - 48, BAR + 22, 12, 2, warning);
+        let workspace_bell = (app.left() - 54, LIST + 17, 12, 2, warning);
+        let unread = (right - 22, BAR + 17, 7, 7, app.colors().accent);
+        for hover in [Target::None, Target::Close(0)] {
+            app.hover = hover;
+            let mut grid = Grid::default();
+            draw(&app, &mut grid);
+            assert!(grid.rects.contains(&tab_bell));
+            assert!(grid.rects.contains(&workspace_bell));
+            if hover == Target::None {
+                assert!(grid.rects.contains(&unread));
+            } else {
+                assert!(grid.glyphs.iter().any(|g| g.0 == right - 25 && g.4 == "×"));
+            }
+        }
+        app.select_tab(0);
+        let mut grid = Grid::default();
+        draw(&app, &mut grid);
+        assert!(!grid.rects.contains(&tab_bell));
+        assert!(!grid.rects.contains(&workspace_bell));
     }
 
     #[test]

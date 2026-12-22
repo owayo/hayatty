@@ -534,6 +534,34 @@ fn the_reply_buffer_is_bounded() {
 }
 
 #[test]
+fn bells_are_latched_until_acknowledged_and_osc_terminators_never_ring() {
+    let mut t = term();
+    assert!(t.is_bell_run(b"\x07\x07"));
+    assert!(!t.is_bell_run(b""));
+    assert!(!t.is_bell_run(b"\x07x"));
+    for byte in b"\x1b]0;Title\x07" {
+        assert!(!t.is_bell_run(&[*byte]));
+        t.feed(&[*byte]);
+        assert!(!t.has_bell());
+    }
+    for byte in b"A\x07B" {
+        t.feed(&[*byte]);
+    }
+    assert_eq!(t.row_text(0), "AB");
+    assert!(t.has_bell());
+    t.feed(b"\x1b[?1049h\x1b[?1049l");
+    assert!(t.has_bell());
+    t.clear_bell();
+    assert!(!t.has_bell());
+    t.feed(b"\xe3");
+    assert!(!t.is_bell_run(b"\x07"));
+    t.feed(b"\x07");
+    assert!(t.has_bell());
+    t.feed(b"\x1bc");
+    assert!(!t.has_bell());
+}
+
+#[test]
 fn sequences_that_are_not_executed_are_counted() {
     let mut t = term();
     t.feed(b"\x1b[1;5;31;53mx\x1b[5m\x1b[38;5m\x1b[4:3m\x1b[0m");
@@ -582,7 +610,7 @@ fn sequences_that_are_not_executed_are_counted() {
     assert_eq!(c(SeqKey::esc([b'(', 0], b'0'), Outcome::Unsupported), 1);
     assert_eq!(c(SeqKey::esc([b'(', 0], b'B'), Outcome::Ignored), 1);
     assert_eq!(c(csi(0, [b' ', 0], b'q'), Outcome::Ignored), 1);
-    assert_eq!(c(SeqKey::c0(0x07), Outcome::Ignored), 2);
+    assert_eq!(c(SeqKey::c0(0x07), Outcome::Ignored), 0);
     assert_eq!(c(SeqKey::c0(0x0E), Outcome::Unsupported), 1);
     assert_eq!(
         c(
@@ -659,7 +687,7 @@ fn the_audit_records_every_sequence_with_its_outcome() {
             expect("CSI J", Outcome::Executed),
             expect("OSC 0", Outcome::Ignored),
             expect("CSI n", Outcome::Executed),
-            expect("C0 BEL", Outcome::Ignored),
+            expect("C0 BEL", Outcome::Executed),
         ]
     );
     assert_eq!(t.take_replies(), b"\x1b[1;4R");

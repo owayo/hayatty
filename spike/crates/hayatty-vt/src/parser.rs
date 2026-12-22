@@ -383,6 +383,13 @@ impl Terminal {
         initial_len - input.len()
     }
 
+    /// 通常の出力を伴わず、BEL だけを実行する入力か。OSC 終端などは通常の解析に任せる。
+    #[inline]
+    pub fn is_bell_run(&self, bytes: &[u8]) -> bool {
+        matches!(bytes, [0x07, rest @ ..] if self.parser.state == State::Ground
+            && self.parser.utf8_need == 0 && rest.iter().all(|&b| b == 0x07))
+    }
+
     /// C0 制御文字を実行する。
     ///
     /// 行末の CR と LF は、`feed` が自分で処理する。ここへ来るのは、そのほかの制御文字である。
@@ -394,7 +401,11 @@ impl Terminal {
             0x08 => self.cursor_left(1),
             b'\t' => self.tab(),
             0x1B => self.parser.state = State::Escape,
-            // SO、SI、BEL、NUL など。この試作では何もしない。件数だけを数える。
+            0x07 => {
+                self.ring_bell();
+                self.note(Outcome::Executed, || SeqKey::c0(b));
+            }
+            // SO、SI、NUL など。この試作では何もしない。件数だけを数える。
             _ => self.note_c0(b),
         }
     }
