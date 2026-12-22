@@ -617,6 +617,20 @@ mod tests {
     }
 
     #[test]
+    fn braille_runs_match_separate_cells_at_fractional_scales() {
+        for history in [false, true] {
+            let grouped = crate::paint::braille_fixture(false, history);
+            let separate = crate::paint::braille_fixture(true, history);
+            for scale in [1., 1.25, 1.5, 1.75, 2.] {
+                assert!(
+                    pixels(&grouped, scale, None) == pixels(&separate, scale, None),
+                    "scale {scale}, history {history}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn styled_text_and_fallbacks_match_sequential_paint() {
         for (case, line) in [
             "\x1b[1mabcd\x1b[22mefgh".repeat(10),

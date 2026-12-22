@@ -1163,6 +1163,38 @@ impl Canvas for Surface<'_> {
         }
         self.rect(x, y, w, h, 1, ink);
     }
+    fn braille_run(&mut self, cell: [i32; 4], ink: u32, text: &str) -> bool {
+        // 隣の斜体のはみ出しを消さないよう、点の部分だけを一括で塗る。
+        let mut polys = Vec::with_capacity(text.len() / 3 * 8);
+        paint::braille_dots(cell, text, |x, y, d| {
+            let (l, t, r, b) = (self.x(x), self.y(y), self.x(x + d), self.y(y + d));
+            polys.push([
+                POINT { x: l, y: t },
+                POINT { x: r, y: t },
+                POINT { x: r, y: b },
+                POINT { x: l, y: b },
+            ]);
+        });
+        if polys.is_empty() {
+            return true;
+        }
+        let counts = vec![4; polys.len()];
+        // SAFETY: 各多角形は 4 頂点。配列は呼び出し中有効で、選択した GDI オブジェクトを戻す。
+        unsafe {
+            let old_brush = SelectObject(self.dc, GetStockObject(DC_BRUSH));
+            let old_pen = SelectObject(self.dc, GetStockObject(NULL_PEN));
+            SetDCBrushColor(self.dc, rgb(ink));
+            let ok = PolyPolygon(
+                self.dc,
+                polys.as_ptr().cast(),
+                counts.as_ptr(),
+                polys.len() as i32,
+            );
+            SelectObject(self.dc, old_pen);
+            SelectObject(self.dc, old_brush);
+            ok != 0
+        }
+    }
     fn underline_pattern(
         &mut self,
         kind: hayatty_vt::style::Underline,
