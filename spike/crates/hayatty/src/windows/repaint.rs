@@ -98,15 +98,21 @@ fn runs(
     }
 }
 
+// 絵文字の位置は DPI の倍率を掛ける前の行の上端で記録する。
+fn logical_rows(app: &App, rows: &Range<usize>) -> Range<i32> {
+    let top = |row: usize| TOP + row as i32 * app.font.line_height();
+    top(rows.start)..top(rows.end)
+}
+
 impl Band {
     fn new(app: &App, dpi: f32, rows: Range<usize>) -> Self {
         let px = |n: i32| (n as f32 * dpi).round() as i32;
-        let y = |row: usize| px(TOP + row as i32 * app.font.line_height());
+        let y = logical_rows(app, &rows);
         let rect = RECT {
             left: px(app.left()),
-            top: y(rows.start),
+            top: px(y.start),
             right: px(app.width),
-            bottom: y(rows.end),
+            bottom: px(y.end),
         };
         Self { rows, rect }
     }
@@ -130,6 +136,7 @@ impl Repaint {
         app: &App,
         dpi: f32,
         band: &Band,
+        emoji: Option<&mut EmojiRenderer>,
         apply: impl FnOnce(&Slide) -> bool,
         mut visit: impl FnMut(Range<usize>),
     ) -> Option<Slide> {
@@ -144,6 +151,13 @@ impl Repaint {
                 visit(band.rows.clone());
                 return None;
             };
+            // 転送が成功してから、空いた行を描き直す前に移す。
+            if let Some(emoji) = emoji {
+                emoji.scroll_rows(
+                    logical_rows(app, &slide.area),
+                    slide.shift as i32 * app.font.line_height(),
+                );
+            }
             if slide.area.contains(&old_cursor) {
                 old_cursor = old_cursor.saturating_add_signed(slide.shift);
             }
@@ -182,7 +196,12 @@ impl Repaint {
         slide
     }
 
-    pub(super) fn invalidate(&mut self, hwnd: HWND, app: &App, allow_move: bool) -> bool {
+    pub(super) fn invalidate(
+        &mut self,
+        hwnd: HWND,
+        app: &App,
+        emoji: Option<&mut EmojiRenderer>,
+    ) -> bool {
         let dpi = scale(hwnd);
         let Some(band) = self.band(app, dpi) else {
             self.pending = None;
@@ -193,7 +212,8 @@ impl Repaint {
             app,
             dpi,
             &band,
-            |s| allow_move && self.pending.is_none() && s.move_window(hwnd, app, dpi),
+            emoji,
+            |s| self.pending.is_none() && s.move_window(hwnd, app, dpi),
             |rows| {
                 let rect = Band::new(app, dpi, rows).rect;
                 // SAFETY: Windows copies the rectangle into its update region.
@@ -304,8 +324,7 @@ fn draw(dc: HDC, resources: &mut RenderResources, app: &App, dpi: f32, band: Opt
     unsafe {
         let saved = SaveDC(dc);
         SetBkMode(dc, TRANSPARENT as i32);
-        let row_top = |row: usize| TOP + row as i32 * app.font.line_height();
-        let updated = band.map(|b| row_top(b.rows.start)..row_top(b.rows.end));
+        let updated = band.map(|b| logical_rows(app, &b.rows));
         let mut canvas = Surface::for_paint(dc, dpi, &app.font, resources, updated);
         if let Some(band) = band {
             canvas.origin = (band.rect.left, band.rect.top);
@@ -396,7 +415,7 @@ mod tests {
         a.tab_mut().term.feed(line);
         let band = repaint.band(&a, 1.).unwrap();
         let mut rows = Vec::new();
-        let slide = repaint.changes(&a, 1., &band, |_| true, |r| rows.extend(r));
+        let slide = repaint.changes(&a, 1., &band, None, |_| true, |r| rows.extend(r));
         assert_eq!(slide.unwrap().shift, -1);
         assert!(rows.contains(&3) && rows.contains(&4));
         assert!(!rows.contains(&2));
@@ -408,6 +427,9 @@ mod tests {
         let _tx = connect_output(a.tab_mut());
         let mut repaint = Repaint::default();
         a.tab_mut().term.feed(&b"history\r\n".repeat(40));
+        a.tab_mut().term.feed("\x1b[8;1H✅\x1b[20;1H".as_bytes());
+        let mut resources = RenderResources::default();
+        pixels_with(&a, 1., None, &mut resources);
         repaint.presented(&mut a, 1.);
         a.tab_mut().term.feed(b"tail\r\n");
         let band = repaint.band(&a, 1.).unwrap();
@@ -417,6 +439,7 @@ mod tests {
             &a,
             1.,
             &band,
+            resources.emoji.as_deref_mut(),
             |_| {
                 attempted = true;
                 false
@@ -424,6 +447,10 @@ mod tests {
             |r| parts.push(r),
         );
         assert!(attempted && slide.is_none());
+        let emoji = resources.emoji.as_mut().unwrap();
+        assert!(emoji.visible());
+        emoji.begin(Some(logical_rows(&a, &(7..8))));
+        assert!(!emoji.visible());
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0], 0..a.tab().term.rows());
         for dpi in [1.25, 1.5, 1.75, 2.] {
@@ -440,6 +467,7 @@ mod tests {
         band: &Band,
         slide: Option<Slide>,
         parts: Vec<Range<usize>>,
+        resources: &mut RenderResources,
     ) {
         let w = band.rect.right as usize;
         if let Some(s) = slide {
@@ -454,7 +482,7 @@ mod tests {
         }
         for rows in parts {
             let strip = Band::new(a, dpi, rows);
-            let update = pixels(a, dpi, Some(&strip));
+            let update = pixels_with(a, dpi, Some(&strip), resources);
             let r = strip.rect;
             for (row, src) in screen
                 .chunks_exact_mut(w)
@@ -500,7 +528,7 @@ mod tests {
                 let full = pixels(&a, dpi, None);
                 if let Some(band) = repaint.band(&a, dpi) {
                     let mut parts = Vec::new();
-                    let slide = repaint.changes(&a, dpi, &band, |_| true, |r| parts.push(r));
+                    let slide = repaint.changes(&a, dpi, &band, None, |_| true, |r| parts.push(r));
                     if step == 0 {
                         assert_eq!(parts, [0..1, 19..20]);
                     }
@@ -508,7 +536,15 @@ mod tests {
                         assert!(slide.is_some(), "step {step}");
                         assert!(parts.iter().map(Range::len).sum::<usize>() <= 6);
                     }
-                    apply_updates(&a, dpi, &mut screen, &band, slide, parts);
+                    apply_updates(
+                        &a,
+                        dpi,
+                        &mut screen,
+                        &band,
+                        slide,
+                        parts,
+                        &mut RenderResources::default(),
+                    );
                     let w = band.rect.right as usize;
                     let mismatch = screen.iter().zip(&full).position(|(a, b)| a != b);
                     assert!(
@@ -564,7 +600,7 @@ mod tests {
                     a.tab_mut().term.feed(bytes.as_bytes());
                     let band = repaint.band(&a, 1.).unwrap();
                     let mut parts = Vec::new();
-                    let slide = repaint.changes(&a, 1., &band, |_| true, |r| parts.push(r));
+                    let slide = repaint.changes(&a, 1., &band, None, |_| true, |r| parts.push(r));
                     assert_eq!(slide.is_some(), alternate, "{bytes:?}");
                     let count = parts.iter().map(Range::len).sum::<usize>();
                     if alternate {
@@ -572,7 +608,15 @@ mod tests {
                     } else {
                         assert_eq!(count, a.tab().term.rows());
                     }
-                    apply_updates(&a, 1., &mut screen, &band, slide, parts);
+                    apply_updates(
+                        &a,
+                        1.,
+                        &mut screen,
+                        &band,
+                        slide,
+                        parts,
+                        &mut RenderResources::default(),
+                    );
                     let full = pixels(&a, 1., None);
                     let mismatch = screen.iter().zip(full).position(|(a, b)| *a != b);
                     assert_eq!(
@@ -581,6 +625,85 @@ mod tests {
                     );
                     repaint.presented(&mut a, 1.);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_emoji_does_not_change_scroll_damage() {
+        let check = |icon: &str| {
+            let mut a = app();
+            a.spaces[0].emoji = icon.to_owned();
+            let _tx = connect_output(a.tab_mut());
+            a.tab_mut().term.feed(&b"row\r\n".repeat(24));
+            let mut resources = RenderResources::default();
+            let mut screen = pixels_with(&a, 1., None, &mut resources);
+            assert_eq!(resources.emoji.is_some(), !icon.is_empty());
+            let mut repaint = Repaint::default();
+            repaint.presented(&mut a, 1.);
+            a.tab_mut().term.feed(b"next\r\n");
+            let band = repaint.band(&a, 1.).unwrap();
+            let mut parts = Vec::new();
+            let slide = repaint.changes(
+                &a,
+                1.,
+                &band,
+                resources.emoji.as_deref_mut(),
+                |_| true,
+                |r| parts.push(r),
+            );
+            assert!(slide.is_some());
+            let rows = parts.iter().map(Range::len).sum::<usize>();
+            apply_updates(&a, 1., &mut screen, &band, slide, parts, &mut resources);
+            assert!(screen == pixels(&a, 1., None));
+            assert_eq!(resources.emoji.is_some(), !icon.is_empty());
+            rows
+        };
+        let rows = check("");
+        assert!(rows <= 4);
+        assert_eq!(check("🚀"), rows);
+    }
+
+    #[test]
+    fn scrolling_emoji_match_full_paint_and_expire_at_fractional_scales() {
+        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut a = app();
+            let _tx = connect_output(a.tab_mut());
+            // 4 行分ならどの倍率でも整数ピクセル。中間の絵文字は転送だけで移す。
+            a.tab_mut()
+                .term
+                .feed("\x1b[3;18r\x1b[4;1H✅\x1b[12;1H🚀✅\x1b[15;1H👍🏽\x1b[15;1H".as_bytes());
+            let mut resources = RenderResources::default();
+            let mut screen = pixels_with(&a, dpi, None, &mut resources);
+            assert!(resources.emoji.is_some());
+            let mut repaint = Repaint::default();
+            repaint.presented(&mut a, dpi);
+            for (bytes, moved, visible) in [
+                ("\x1b[4S", true, true),
+                ("\x1b[11;1H\x1b[2K", false, true),
+                ("\x1b[4T", true, true),
+                ("\x1b[12;1H\x1b[2K", false, false),
+                ("\x1b[5;1H✅", false, true),
+                ("\x1b[4S", true, false),
+            ] {
+                a.tab_mut().term.feed(bytes.as_bytes());
+                let band = repaint.band(&a, dpi).unwrap();
+                let mut parts = Vec::new();
+                let slide = repaint.changes(
+                    &a,
+                    dpi,
+                    &band,
+                    resources.emoji.as_deref_mut(),
+                    |_| true,
+                    |r| parts.push(r),
+                );
+                assert_eq!(slide.is_some(), moved, "{dpi} {bytes:?}");
+                apply_updates(&a, dpi, &mut screen, &band, slide, parts, &mut resources);
+                let full = pixels(&a, dpi, None);
+                let mismatch = screen.iter().zip(full).position(|(a, b)| *a != b);
+                assert_eq!(mismatch, None, "{dpi} {bytes:?}");
+                assert_eq!(resources.emoji.is_some(), visible, "{dpi} {bytes:?}");
+                repaint.presented(&mut a, dpi);
             }
         }
     }
@@ -644,6 +767,15 @@ mod tests {
     }
 
     fn pixels(a: &App, dpi: f32, band: Option<&Band>) -> Vec<u32> {
+        pixels_with(a, dpi, band, &mut RenderResources::default())
+    }
+
+    fn pixels_with(
+        a: &App,
+        dpi: f32,
+        band: Option<&Band>,
+        resources: &mut RenderResources,
+    ) -> Vec<u32> {
         let (w, h) = band.map_or(
             (
                 (a.width as f32 * dpi) as i32,
@@ -664,7 +796,7 @@ mod tests {
             let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             assert!(!bits.is_null());
             let old = SelectObject(dc, bitmap);
-            draw(dc, &mut RenderResources::default(), a, dpi, band);
+            draw(dc, resources, a, dpi, band);
             GdiFlush();
             let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), (w * h) as usize).to_vec();
             SelectObject(dc, old);

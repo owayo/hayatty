@@ -1435,7 +1435,7 @@ impl State {
     fn request_output(&mut self, hwnd: HWND, request: frames::Request) {
         self.frames.request(hwnd, request, || {
             self.repaint
-                .invalidate(hwnd, &self.app, self.resources.emoji.is_none())
+                .invalidate(hwnd, &self.app, self.resources.emoji.as_deref_mut())
         });
     }
 }
