@@ -2,39 +2,45 @@
 
 [README](../README.en.md) · [日本語](usage.ja.md)
 
+## Display language
+
+Choose **Settings → General → Display language** (設定 → 一般 → 表示言語) and select **Auto**, **日本語** or **English**. The change takes effect in this window and persists after a restart. Reopen the Explorer menu to see its new title.
+
+**Auto** checks the OS language list in order at startup or when you select it again. Hayatty uses the first Japanese or English entry, falling back to English if neither is present. New installations and older configurations without this setting use Auto. In `config.toml`, set `display-language` to `"auto"`, `"ja"` or `"en"`. Restart after manual edits. This setting leaves shell locale, terminal output, IME, cell widths and shortcuts unchanged.
+
 ## Workspaces and tabs
 
-Choose **Hayatty** from the Windows Start menu or open `Hayatty.app` on Mac. Use 新規ワークスペース in the sidebar to group sessions and **+** in the tab strip to add a shell. Each workspace remembers its selected tab.
+Choose **Hayatty** from the Windows Start menu or open `Hayatty.app` on Mac. Use New workspace in the sidebar to group sessions and **+** in the tab strip to add a shell. Each workspace remembers its selected tab.
 
 New tabs open in the working directory of the selected tab in that workspace. After `cd`, Hayatty uses the latest directory reported by PowerShell or zsh. If the directory has been deleted, the new shell starts in its default directory.
 
-Right-click a tab to rename or close it. Choose MCP接続… to switch to that tab and open the [MCP panel](#share-a-tab-over-mcp). Sharing requires approval in the panel.
+Right-click a tab to rename or close it. Choose MCP connection… to switch to that tab and open the [MCP panel](#share-a-tab-over-mcp). Sharing requires approval in the panel.
 
 | Menu item | What closes |
 |---|---|
-| 右のタブを閉じる | All tabs to the right of the tab you clicked |
-| その他のタブを閉じる | All other tabs in the same workspace |
-| すべてのタブを閉じる | The workspace and all its tabs. Closing the last workspace also closes the window. |
+| Close tabs to the right | All tabs to the right of the tab you clicked |
+| Close other tabs | All other tabs in the same workspace |
+| Close all tabs | The workspace and all its tabs. Closing the last workspace also closes the window. |
 
-By default, Hayatty asks for confirmation before closing a group of tabs, the last tab, a workspace, or a window. To change this, open Settings (設定) → General (一般) → ワークスペースを閉じる前に確認.
+By default, Hayatty asks for confirmation before closing a group of tabs, the last tab, a workspace, or a window. To change this, open Settings → General → Confirm before closing a workspace.
 
-On Windows, the text beside the Hayatty icon tells you what will close and which running processes will stop. The confirmation dialog shows **キャンセル** (Cancel) on the left and **閉じる** (Close) on the right. Close has focus by default. Press Enter to close or Esc to cancel.
+On Windows, the text beside the Hayatty icon tells you what will close and which running processes will stop. The confirmation dialog shows **Cancel** on the left and **Close** on the right. Close has focus by default. Press Enter to close or Esc to cancel.
 
-Double-click a workspace or tab name to rename it. In the workspace dialog, **絵文字を選択** opens an emoji-only grid. Click a category icon or press Tab to switch categories. Search by Japanese reading (`うれしなき`), synonym (`いいね`), English keyword (`deploy`) or shortcode (`:+1:`). Separate terms with spaces to narrow the results, as in `ねこ 顔`. Use the arrow keys to move and Enter to choose an emoji. You can also paste one directly. Choose **なし** to return to the default icon. Click **保存** to save.
+Double-click a workspace or tab name to rename it. In the workspace dialog, **Select emoji** opens an emoji-only grid. Click a category icon or press Tab to switch categories. Search by Japanese reading (`うれしなき`), synonym (`いいね`), English keyword (`deploy`) or shortcode (`:+1:`). Separate terms with spaces to narrow the results, as in `ねこ 顔`. Use the arrow keys to move and Enter to choose an emoji. You can also paste one directly. Choose **None** to return to the default icon. Click **Save**.
 
-Drag an edge or corner to resize the window, or click the dimensions in the status bar (for example, **73 × 14**). Choose a preset or enter the number of columns and rows. Press Tab to switch fields, Enter or **適用** to apply, or Esc to close without resizing. Hayatty remembers the window size on exit.
+Drag an edge or corner to resize the window, or click the dimensions in the status bar (for example, **73 × 14**). Choose a preset or enter the number of columns and rows. Press Tab to switch fields, Enter or **Apply** to apply, or Esc to close without resizing. Hayatty remembers the window size on exit.
 
-To save a preset, enter both numbers and click **追加** (Add). Select a preset and edit the numbers to **更新** (Update) it, or click **削除** (Delete) to remove it. Changes to the list are saved immediately under `window-sizes` in `config.toml`. You can save up to 100 presets. Use **‹** and **›** to browse five at a time.
+To save a preset, enter both numbers and click **Add**. Select a preset and edit the numbers to **Update** it, or click **Delete** to remove it. Changes to the list are saved immediately under `window-sizes` in `config.toml`. You can save up to 100 presets. Use **‹** and **›** to browse five at a time.
 
 If the requested size is below the window minimum or exceeds the available screen area, Hayatty explains why and leaves the window unchanged. On Mac, exit full screen before applying a size.
 
-The app icon, sidebar toggle and Settings (設定) sit at the top left of the title bar. Click the app icon to see which version of Hayatty is running. The same version appears at the top of every Settings tab. From the command line, run `hayatty --version`.
+The app icon, sidebar toggle and Settings sit at the top left of the title bar. Click the app icon to see which version of Hayatty is running. The same version appears at the top of every Settings tab. From the command line, run `hayatty --version`.
 
-In **General (一般)**, single-window mode is on by default. On Windows, launching Hayatty again or choosing **Hayatty で開く** in Explorer adds a workspace to a window using the same settings directory. On Mac, launching the executable again adds a workspace to the last active window. On Mac, run `/Applications/Hayatty.app/Contents/MacOS/hayatty --directory "$PWD"` to open the current directory in the last active Hayatty window. Turning single-window mode off opens a separate window. On Mac, clicking the Dock icon brings the window with the selected tab to the front. Enable **先頭タブと同じフォルダならタブで開く** to add a tab when the requested directory matches a workspace’s first tab. The active workspace takes priority.
+In **General**, single-window mode is on by default. On Windows, launching Hayatty again or choosing **Open with Hayatty** in Explorer adds a workspace to a window using the same settings directory. On Mac, launching the executable again adds a workspace to the last active window. On Mac, run `/Applications/Hayatty.app/Contents/MacOS/hayatty --directory "$PWD"` to open the current directory in the last active Hayatty window. Turning single-window mode off opens a separate window. On Mac, clicking the Dock icon brings the window with the selected tab to the front. Enable **Open as tab if first tab’s folder matches** to add a tab when the requested directory matches a workspace’s first tab. The active workspace takes priority.
 
-Enable **起動時に前回のワークスペースを復元** to restore workspace and tab names, order, emoji, directories and selections. It starts off. Only the selected tab starts a shell at launch. Other tabs start a fresh shell when you first select them or send them a command via AppleScript. Hayatty saves neither commands nor output. A batch file opens separately.
+Enable **Restore workspaces on startup** to restore workspace and tab names, order, emoji, directories and selections. It starts off. Only the selected tab starts a shell at launch. Other tabs start a fresh shell when you first select them or send them a command via AppleScript. Hayatty saves neither commands nor output. A batch file opens separately.
 
-**Appearance (外観)** covers themes and the sidebar. **Controls (操作)** covers copying and filtering. **Windows 連携** only appears on Windows.
+**Theme** covers themes and the sidebar. **Input** covers copying and filtering. **Windows** only appears on Windows.
 
 ## Log windows
 
@@ -44,11 +50,11 @@ The log tab is read-only. Standard input returns EOF. Standard output and standa
 
 ## Fonts
 
-Open **Settings (設定) → Fonts (フォント)** to choose a UI font and size (default 14), separate Japanese and Latin terminal fonts, and a shared terminal size (default 13). Type part of a font name and click a result or use the arrow keys and Enter. The preview and the terminal update immediately.
+Open **Settings → Fonts** to choose a UI font and size (default 14), separate Japanese and Latin terminal fonts, and a shared terminal size (default 13). Type part of a font name and click a result or use the arrow keys and Enter. The preview and the terminal update immediately.
 
 Windows prefers BIZ UDGothic for Japanese and Cascadia Mono for Latin letters and digits. The respective fallbacks are Yu Gothic and Consolas. On Mac, Japanese uses the system fallback. Latin text uses Fira Code Regular when installed and Menlo otherwise.
 
-**既定に戻す** resets both terminal fonts and the terminal size while preserving the UI settings. To reset a single font, choose the first entry marked **既定** in its list.
+**Reset** resets both terminal fonts and the terminal size while preserving the UI settings. To reset a single font, choose the first entry marked **Default** in its list.
 
 ## Configuration file
 
@@ -77,11 +83,11 @@ terminal-font-codepoint-map = { "U+100000-U+100004" = "My Symbol Font" }
 
 ## Appearance
 
-Under **Theme (テーマ)**, choose Dark, Blue, Plum or Light. **Custom (カスタム)** lets you set the background, text and accent colors using swatches, RGB sliders or a six-digit hex value such as `#63E6CB`. The window previews changes immediately. Choose **Apply (適用)** to save, or press Esc to discard the preview. Switching to a preset keeps your custom colors for later.
+Under **Theme**, choose Dark, Blue, Plum or Light. **Custom** lets you set the background, text and accent colors using swatches, RGB sliders or a six-digit hex value such as `#63E6CB`. The window previews changes immediately. Choose **Apply (Apply)** to save, or press Esc to discard the preview. Switching to a preset keeps your custom colors for later.
 
 Themes change the interface and the terminal’s default background and text. Colors set explicitly by commands stay the same.
 
-When an editor queries the terminal, Hayatty reports the saved theme’s text, background and cursor colors and its light or dark setting. Previewing changes keeps the previous replies. The Windows system version of ConPTY can intercept color queries. If your editor misses them, enable bundled ConPTY under **Windows 連携** and start a new shell.
+When an editor queries the terminal, Hayatty reports the saved theme’s text, background and cursor colors and its light or dark setting. Previewing changes keeps the previous replies. The Windows system version of ConPTY can intercept color queries. If your editor misses them, enable bundled ConPTY under **Windows** and start a new shell.
 
 The right side shows added and deleted lines for the repository in the active tab’s working directory. Counts compare tracked files with `HEAD`, including staged edits and excluding untracked files.
 
@@ -133,31 +139,31 @@ When the receiving app has bracketed paste turned off, a pasted newline can run 
 
 ## Use the mouse in terminal apps
 
-When you enable mouse support in Vim or tmux, **マウス送信中** appears in the bottom right. Hayatty sends clicks, wheel events and drags as requested by the app. Hold `Shift` before dragging to select text in Hayatty or hold `Shift` and right-click a command to open its menu. Hayatty keeps pointer positions local while you browse scrollback or filter output.
+When you enable mouse support in Vim or tmux, **Mouse on** appears in the bottom right. Hayatty sends clicks, wheel events and drags as requested by the app. Hold `Shift` before dragging to select text in Hayatty or hold `Shift` and right-click a command to open its menu. Hayatty keeps pointer positions local while you browse scrollback or filter output.
 
-Click **マウス送信中** to pause reporting for the current tab and **マウス停止中** to resume. To disable it across tabs, turn off **端末内のアプリにマウス操作を送る** in **Settings → Controls**.
+Click **Mouse on** to pause reporting for the current tab and **Mouse off** to resume. To disable it across tabs, turn off **Send mouse events to terminal apps** in **Settings → Input**.
 
-By default, moving the pointer without pressing a button sends nothing. If an app responds when you hover over an item, enable **マウスを動かすだけでアプリに位置を送る** in **Controls**. This also requires **端末内のアプリにマウス操作を送る** to be on.
+By default, moving the pointer without pressing a button sends nothing. If an app responds when you hover over an item, enable **Send pointer motion without clicks** in **Input**. This also requires **Send mouse events to terminal apps** to be on.
 
-When an app requests pointer movement, the indicator changes to **移動も送信中**. Each time the pointer enters a different terminal cell, Hayatty sends its row and column to the app. Over SSH, the remote host receives this information too. Click the indicator to pause all mouse reporting for the tab.
+When an app requests pointer movement, the indicator changes to **All motion**. Each time the pointer enters a different terminal cell, Hayatty sends its row and column to the app. Over SSH, the remote host receives this information too. Click the indicator to pause all mouse reporting for the tab.
 
 ## Copy commands and filter output
 
-An app in the focused tab can copy text to your clipboard using OSC 52. Screen wrapping adds no line breaks. Programs running over SSH can also overwrite the clipboard. To block writes, turn off **端末からクリップボードへの書き込みを許可** under **設定 → 一般**. Writes are on by default and limited to 1 MiB of UTF-8 text. Hayatty never answers clipboard read requests.
+An app in the focused tab can copy text to your clipboard using OSC 52. Screen wrapping adds no line breaks. Programs running over SSH can also overwrite the clipboard. To block writes, turn off **Allow terminal clipboard writes** under **Settings → General**. Writes are on by default and limited to 1 MiB of UTF-8 text. Hayatty never answers clipboard read requests.
 
 Drag to select a range, double-click to select a word, or triple-click to select the entire line, including wrapped text. For Japanese, a change of script between kanji, hiragana, and katakana marks a word boundary. Hold `Shift` while selecting if an app such as Vim handles the mouse.
 
-Releasing the mouse copies the selection by default. Turn off **選択した文字を自動でコピー** in **Settings → Controls** to disable automatic copying. Manual copy is always available with `Ctrl` + `Shift` + `C` on Windows or `⌘` + `C` on Mac.
+Releasing the mouse copies the selection by default. Turn off **Copy on selection** in **Settings → Input** to disable automatic copying. Manual copy is always available with `Ctrl` + `Shift` + `C` on Windows or `⌘` + `C` on Mac.
 
 In PowerShell and zsh, right-click a command or its output, or use **⋮** on the right. Copy the command, output, both, prompt or working directory.
 
-When the prompt scrolls above the window during long output, **出力をコピー** (Copy output), **フィルタ** (Filter) and **⋮** stay at the top. These controls act on the entire command output visible at the top of the terminal, even when you scroll back to an earlier command. Narrow windows use shorter labels (**出力** and **絞込**). Open **⋮** for actions that do not fit.
+When the prompt scrolls above the window during long output, **Copy output**, **Filter** and **⋮** stay at the top. These controls act on the entire command output visible at the top of the terminal, even when you scroll back to an earlier command. Narrow windows use shorter labels (**Output** and **Find**). Open **⋮** for actions that do not fit.
 
 Press `Ctrl` + `Shift` + `O` on Windows or `⇧` + `⌘` + `O` on Mac to open the pinned command’s menu. If nothing is pinned, the menu targets the last command visible on screen. Use `↑` and `↓` or `Tab` and `Shift` + `Tab` to move, `Enter` to choose and `Esc` to close. If a new prompt disables the menu, reopen it.
 
-Choose **表示中の出力を MCP へ…** to preview only the part of that command’s output that was on screen when you opened the menu. To share it, [approve the connection](#share-a-tab-over-mcp). If you are sharing a fixed selection, the client keeps seeing that selection until you approve the update.
+Choose **Share visible output via MCP…** to preview only the part of that command’s output that was on screen when you opened the menu. To share it, [approve the connection](#share-a-tab-over-mcp). If you are sharing a fixed selection, the client keeps seeing that selection until you approve the update.
 
-New output leaves your reading position in the history intact. Use `Shift` + `Page Up` and `Shift` + `Page Down` to move by page and **最新へ** at the bottom to jump to the latest output.
+New output leaves your reading position in the history intact. Use `Shift` + `Page Up` and `Shift` + `Page Down` to move by page and **Latest** at the bottom to jump to the latest output.
 
 Scrollback defaults to 16 MiB per tab and 256 MiB across all tabs in a window. When the total exceeds the limit, Hayatty discards the oldest block from the tab using the most memory. To change the limits, add these settings to `config.toml` with positive integers followed by `MiB`, then restart Hayatty.
 
@@ -169,18 +175,18 @@ limit-total = "256MiB"
 
 If you resize the window while reading a long line in history or filtered output, Hayatty keeps the part you were reading in view. Your text selection stays in place as long as the terminal keeps the same number of rows and columns.
 
-By default, copying a command with or without its output adds the last prompt symbol (`>`, `$`, `%` or `#`) once before the command. For example, `PS C:\work> git status` becomes `> git status`. If the symbol is unclear, Hayatty uses `>` for PowerShell and `$` for Unix shells. Turn off **コマンドのコピー時にプロンプト記号を付ける** in Settings to copy commands for execution. Copying output or a text selection preserves the original text.
+By default, copying a command with or without its output adds the last prompt symbol (`>`, `$`, `%` or `#`) once before the command. For example, `PS C:\work> git status` becomes `> git status`. If the symbol is unclear, Hayatty uses `>` for PowerShell and `$` for Unix shells. Turn off **Include prompt when copying commands** in Settings to copy commands for execution. Copying output or a text selection preserves the original text.
 
-The bottom bar acts on the selected or latest block. Type in Filter (フィルタ) to keep matching lines. **Aa** toggles case sensitivity and 除外 excludes matches. Use 結果をコピー to copy all matching lines and Esc to restore the terminal. Shell integration leaves your startup files intact.
+The bottom bar acts on the selected or latest block. Type in Filter to keep matching lines. **Aa** toggles case sensitivity and Omit excludes matches. Use Copy results to copy all matching lines and Esc to restore the terminal. Shell integration leaves your startup files intact.
 
 ## Share a tab over MCP
 
-Open **Settings (設定) → MCP** and click **設定をコピー** for [Codex config.toml](https://developers.openai.com/codex/mcp/) or [Claude Code .mcp.json](https://code.claude.com/docs/en/mcp). Add the Hayatty entry to your existing configuration. Copy it again if you move the app, as it includes the executable path.
+Open **Settings → MCP** and click **Copy settings** for [Codex config.toml](https://developers.openai.com/codex/mcp/) or [Claude Code .mcp.json](https://code.claude.com/docs/en/mcp). Add the Hayatty entry to your existing configuration. Copy it again if you move the app, as it includes the executable path.
 
-1. Right-click the tab and choose **MCP接続…**. You can leave the terminal text unselected.
-2. Choose permissions and click **接続を受け付ける**. The default is **読み取り専用** (read only).
-3. Ask the AI to find the waiting tab, for example “Connect to Hayatty workspace 1, tab 2 and show me the code.” The client uses `list_pending_tabs` and `connect_tab`. Use **宛先をコピー（任意）** only if you want to share the target manually.
-4. **Within five minutes of starting the invitation**, compare the six digits returned by the AI with the code in Hayatty. Check the permissions, then click **番号の一致を確認して許可** if the codes match. Click **このタブを停止** if the connection is unexpected or the codes differ.
+1. Right-click the tab and choose **MCP connection…**. You can leave the terminal text unselected.
+2. Choose permissions and click **Accept connections**. The default is **Read only**.
+3. Ask the AI to find the waiting tab, for example “Connect to Hayatty workspace 1, tab 2 and show me the code.” The client uses `list_pending_tabs` and `connect_tab`. Use **Copy address (optional)** only if you want to share the target manually.
+4. **Within five minutes of starting the invitation**, compare the six digits returned by the AI with the code in Hayatty. Check the permissions, then click **Codes match, allow** if the codes match. Click **Stop sharing tab** if the connection is unexpected or the codes differ.
 
 Approval lasts 15 minutes for that connection. Click the MCP icon on the tab to pause, resume or stop. Stop and reconnect to change permissions.
 
@@ -190,19 +196,19 @@ Closing the last window also stops MCP bridges started from the same installatio
 
 At every permission level, each `read_output` call returns the text visible in that tab at the time of the request. This includes new output and any history you scroll into view. Pause before displaying sensitive information. Reads are unavailable during filtering or when the screen exceeds 200 lines or 32 KiB.
 
-To share specific lines, select them in the regular terminal before opening the panel. The preview stays fixed even as new output arrives. Choose **共有内容を確認** to review it before approval or during a pause.
+To share specific lines, select them in the regular terminal before opening the panel. The preview stays fixed even as new output arrives. Choose **Review content** to review it before approval or during a pause.
 
 | Permission | What the client can do |
 |---|---|
-| 読み取り専用 (default) | Read shared output. The AI cannot type or send Enter. |
-| 入力まで許可 | Read shared output and type a single line using `send_command`. You press Enter yourself. |
-| 実行まで許可 | Read shared output and type a command. The AI can use `enter: true` to execute it. |
+| Read only (default) | Read shared output. The AI cannot type or send Enter. |
+| Allow typing | Read shared output and type a single line using `send_command`. You press Enter yourself. |
+| Allow execution | Read shared output and type a command. The AI can use `enter: true` to execute it. |
 
 Input goes to the program currently running in that tab and appends to any existing input. If SSH disconnects, text may reach the local shell. Each command is limited to one line of up to 120 cells without newlines or control characters. A `queued` response confirms that Hayatty accepted the input. It does not report execution status.
 
 ### Managing shares and keyboard shortcuts
 
-To find a tab in another workspace, open **共有一覧** at the top right of the panel. Choose a row by workspace number, tab number and connection status to open that tab's panel in the same window. Choose **すべて停止** to stop all shares. Closing the panel leaves approved sharing active. Stopping cannot retract data already sent.
+To find a tab in another workspace, open **Shared tabs** at the top right of the panel. Choose a row by workspace number, tab number and connection status to open that tab's panel in the same window. Choose **Stop all** to stop all shares. Closing the panel leaves approved sharing active. Stopping cannot retract data already sent.
 
 Open the panel with `Cmd` + `Shift` + `M` on macOS or `Ctrl` + `Shift` + `M` on Windows. Move between buttons with `Tab` or `Shift` + `Tab` and press `Enter` or `Space` to activate one. Use `↑` and `↓` to move through the list or scroll the preview. The preview also supports `Page Up`, `Page Down`, `Home` and `End`. `Esc` returns from the list or shared output to the main panel. Press `Esc` again to close it.
 
@@ -210,11 +216,11 @@ Sharing is off by default. If your AI client starts the bridge automatically, di
 
 ### Review a command suggestion and share the result
 
-On a connected tab, click **コマンド案を依頼** to copy a request. Keep the panel open and paste the request into your chat. Tell the AI the host and what you want to do, for example “Check free disk space on host.example.com.” The invitation accepts one suggestion and lasts up to two minutes. Press Esc to cancel it.
+On a connected tab, click **Request a command** to copy a request. Keep the panel open and paste the request into your chat. Tell the AI the host and what you want to do, for example “Check free disk space on host.example.com.” The invitation accepts one suggestion and lasts up to two minutes. Press Esc to cancel it.
 
-The panel shows the host the AI has in mind and the full command. **コマンドをコピー** copies it without a trailing newline. Hayatty cannot verify the SSH destination. Before pasting, check that the session is still on the intended host and that you want to run the command.
+The panel shows the host the AI has in mind and the full command. **Copy command** copies it without a trailing newline. Hayatty cannot verify the SSH destination. Before pasting, check that the session is still on the intended host and that you want to run the command.
 
-When sharing the current screen, ask the client to read it again after execution. For a fixed selection, select the new output on the same tab and click its MCP icon. Check the match code and preview. **この範囲への更新を許可** replaces the selection. **変更しない** keeps the original selection. Updating the selection leaves the original expiry time in place.
+When sharing the current screen, ask the client to read it again after execution. For a fixed selection, select the new output on the same tab and click its MCP icon. Check the match code and preview. **Share this selection** replaces the selection. **Keep current** keeps the original selection. Updating the selection leaves the original expiry time in place.
 
 ## AppleScript on macOS
 
@@ -239,16 +245,16 @@ end tell
 
 ## Open Hayatty from Windows File Explorer
 
-Enable **同梱版の ConPTY を使う（試験中）** under **Windows 連携** to try the bundled version for new shells. It can process large amounts of output faster. Turn it off to use the system version. Keep the `ConPTY` folder next to `hayatty.exe` when extracting the ZIP. Missing files or a SHA-256 mismatch also select the system version.
+Enable **Use bundled ConPTY (experimental)** under **Windows** to try the bundled version for new shells. It can process large amounts of output faster. Turn it off to use the system version. Keep the `ConPTY` folder next to `hayatty.exe` when extracting the ZIP. Missing files or a SHA-256 mismatch also select the system version.
 
 ### Microsoft Store edition
 
-Use **設定 → Windows 連携** to enable the **Hayatty (Microsoft Store)** desktop shortcut and the **Hayatty で開く (Microsoft Store)** menu independently. Both start off. Right-click a folder or its background to open the Store edition there. The standalone edition retains its own settings. A file with the same name prevents shortcut creation. If you edit or replace the shortcut, turning the option off leaves that file in place.
+Use **Settings → Windows** to enable the **Hayatty (Microsoft Store)** desktop shortcut and the **Open with Hayatty (Microsoft Store)** menu independently. Both start off. Right-click a folder or its background to open the Store edition there. The standalone edition retains its own settings. A file with the same name prevents shortcut creation. If you edit or replace the shortcut, turning the option off leaves that file in place.
 
 ### Standalone edition
 
-Right-click a folder or the empty space inside it and select **Hayatty で開く** to start PowerShell there. The installer registers the Windows 11 primary menu extension. Registering an [unsigned development package](https://learn.microsoft.com/en-us/windows/msix/package/unsigned-package) requires administrator approval. If the extension is unavailable, look under [Show more options](https://blogs.windows.com/blog/2021/07/19/extending-the-context-menu-and-share-dialog-in-windows-11/). From the command line, use `hayatty.exe --directory <folder>`.
+Right-click a folder or the empty space inside it and select **Open with Hayatty** to start PowerShell there. The installer registers the Windows 11 primary menu extension. Registering an [unsigned development package](https://learn.microsoft.com/en-us/windows/msix/package/unsigned-package) requires administrator approval. If the extension is unavailable, look under [Show more options](https://blogs.windows.com/blog/2021/07/19/extending-the-context-menu-and-share-dialog-in-windows-11/). From the command line, use `hayatty.exe --directory <folder>`.
 
-The installer selects **Add "Open in Hayatty" to Explorer** by default. You can change this in Settings (右クリックに「Hayatty で開く」を追加). Updates retain your choice.
+The installer selects **Add "Open in Hayatty" to Explorer** by default. You can change this in Settings (Add “Open with Hayatty” to folder menu). Updates retain your choice.
 
-In Settings, enable **.bat と .cmd を Hayatty で開く** to run a file in its own folder by double-clicking it in Explorer. The window retains the output and exit code. Open only files you trust. This option starts off and can be disabled in the same place. It changes Explorer actions for the current user only. Your default Windows console host stays unchanged.
+In Settings, enable **Open .bat and .cmd in Hayatty** to run a file in its own folder by double-clicking it in Explorer. The window retains the output and exit code. Open only files you trust. This option starts off and can be disabled in the same place. It changes Explorer actions for the current user only. Your default Windows console host stays unchanged.
