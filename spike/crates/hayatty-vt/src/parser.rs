@@ -145,6 +145,7 @@ enum StringPart {
 /// 変えないためである。
 pub(crate) struct ParserExt {
     pub(crate) clipboard: crate::clipboard::Clipboard,
+    pub(crate) notification: Option<Box<crate::Notification>>,
     /// 中間バイトの、先頭の 2 つ。`Parser::ninterm` より後ろの値は、前のシーケンスの残りである。
     interm: [u8; 2],
     /// 上限を超えて中身を捨てたときに、先に読み取っておいた OSC の番号。
@@ -161,6 +162,7 @@ impl ParserExt {
     pub(crate) fn new() -> Self {
         ParserExt {
             clipboard: Default::default(),
+            notification: None,
             interm: [0; 2],
             osc_number: SeqKey::NO_NUMBER,
             string_kind: SeqKind::Dcs,
@@ -1108,6 +1110,8 @@ impl Terminal {
         let rest = parts.next().unwrap_or_default();
         let outcome = match number {
             8 => self.osc_link(rest),
+            9 | 777 if prefix.iter().all(u8::is_ascii_digit) => self.osc_notification(number, rest),
+            9 | 777 => Outcome::Malformed,
             133 | 633 if self.shell_mark(rest) => Outcome::Executed,
             4 | 10..=12 | 104 | 110..=112 => {
                 if prefix.iter().all(u8::is_ascii_digit) {
@@ -1116,10 +1120,10 @@ impl Terminal {
                     Outcome::Malformed
                 }
             }
-            // タイトル、作業ディレクトリ、通知、色の設定と初期化、クリップボードへの書き込み、プロンプトの印、
+            // タイトル、作業ディレクトリ、色の設定と初期化、クリップボードへの書き込み、プロンプトの印、
             // エージェントの状態の通知（7501。Codex が、待機中・作業中・完了を知らせる）。
             // 画面の文字にも応答にも影響しない。クリップボードの読み出しには、決して答えない。
-            0..=2 | 7 | 9 | 13..=19 | 52 | 113..=119 | 133 | 633 | 777 | 7501 => Outcome::Ignored,
+            0..=2 | 7 | 13..=19 | 52 | 113..=119 | 133 | 633 | 7501 => Outcome::Ignored,
             _ => Outcome::Unsupported,
         };
         self.parser.osc = osc;

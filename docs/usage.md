@@ -109,6 +109,12 @@ At the end of a line, `→` also accepts one directory at a time. For example, w
 
 Windows uses PSReadLine with inline predictions. Older versions without prediction support keep their usual keys. On Mac, zsh uses zsh-turbo or zsh-autosuggestions if loaded. Otherwise, Hayatty suggests a matching command from the last 200 history entries. These bindings apply only to shell prompts in Hayatty.
 
+## Notifications from background tabs
+
+When a tool in a background shell sends an OSC 9 message or an OSC 777 `notify` title and message, the sidebar shows the notification. Click the notification in the status bar to open the tab that sent it. If the window is in the background, the app can also draw attention to its taskbar or Dock icon.
+
+Hayatty keeps the latest notification per tab, up to 32 per window. Closing a tab removes its notification. The title and message come from the program running in the terminal.
+
 ## Keyboard shortcuts
 
 | Action | Windows | macOS |
@@ -122,6 +128,7 @@ Windows uses PSReadLine with inline predictions. Older versions without predicti
 | Close workspace | `Ctrl` + `Shift` + `Alt` + `W` | `⇧` + `⌘` + `W` |
 | New or close tab | `Ctrl` + `Shift` + `T` / `Ctrl` + `Shift` + `W` | `⌘` + `T` / `⌘` + `W` |
 | Select tab | `Ctrl` + `1`…`9` | `⌃` + `1`…`9` |
+| Open the latest notification | `Ctrl` + `Shift` + `U` | `⇧` + `⌘` + `U` |
 | Next or previous tab | `Ctrl` + `Tab` / `Ctrl` + `Shift` + `Tab` | `⌃` + `Tab` / `⌃` + `⇧` + `Tab` |
 | Toggle sidebar | `Ctrl` + `Shift` + `B` | `⌘` + `B` |
 | Settings | `Ctrl` + `Shift` + `,` | `⌘` + `,` |
