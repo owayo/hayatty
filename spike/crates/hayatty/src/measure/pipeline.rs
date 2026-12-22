@@ -1,5 +1,5 @@
 //! One fresh process per sample. All hooks live behind the measure-ui feature.
-use super::{CHANGED, START, now_ns, samples};
+use super::{CHANGED, Counts, START, Samples, now_ns, samples};
 use crate::{
     platform,
     shell::{Launch, Output, Shell},
@@ -55,7 +55,18 @@ fn parameter(name: &str, default: usize, max: usize) -> io::Result<usize> {
     }
 }
 
+fn start_mode() -> io::Result<&'static str> {
+    let mac = cfg!(target_os = "macos");
+    match env::var("HAYATTY_PTY_START").as_deref() {
+        Err(env::VarError::NotPresent) => Ok(if mac { "ready" } else { "first" }),
+        Ok("first") => Ok("first"),
+        Ok("ready") if mac => Ok("ready"),
+        _ => Err(io::Error::other("invalid PTY start mode")),
+    }
+}
+
 fn suite(root: &Path, report: &Path) -> io::Result<()> {
+    let start = start_mode()?;
     let rounds = parameter("HAYATTY_PTY_ROUNDS", 5, 100)?;
     let mb = parameter("HAYATTY_PTY_MB", 150, 150)?;
     let only_input = env::var("HAYATTY_PTY_INPUT").ok();
@@ -84,6 +95,7 @@ fn suite(root: &Path, report: &Path) -> io::Result<()> {
     #[cfg(windows)]
     fs::copy(release.join("hayatty-emit.exe"), root.join("writer.exe"))?;
     let mut rows = Vec::new();
+    let mut excluded = Vec::new();
     for round in 0..rounds {
         for i in 0..INPUTS.len() {
             let input = INPUTS[(i + round) % INPUTS.len()];
@@ -129,6 +141,7 @@ fn suite(root: &Path, report: &Path) -> io::Result<()> {
                         .current_dir(&dir)
                         .env("XDG_CONFIG_HOME", &dir)
                         .env("HAYATTY_READ_MODE", mode)
+                        .env("HAYATTY_PTY_START", start)
                         .args(["--measure-pty-trial", stage])
                         .spawn()?;
                     let started = Instant::now();
@@ -165,10 +178,14 @@ fn suite(root: &Path, report: &Path) -> io::Result<()> {
                         return Err(io::Error::other("incomplete read"));
                     }
                     let seconds = metrics["seconds"].as_f64().unwrap();
-                    rows.push(
-                        json!({"round":round+1,"input":input,"stage":stage,"mode":mode,
-                        "bytes":size,"mb_s":size as f64/1e6/seconds,"metrics":metrics}),
-                    );
+                    let mut sample = json!({"round":round+1,"input":input,"stage":stage,
+                        "mode":mode,"bytes":size,"metrics":metrics});
+                    if sample["metrics"]["excluded"].is_string() {
+                        excluded.push(sample);
+                    } else {
+                        sample["mb_s"] = json!(size as f64 / 1e6 / seconds);
+                        rows.push(sample);
+                    }
                     fs::remove_dir_all(dir)?;
                 }
             }
@@ -181,17 +198,19 @@ fn suite(root: &Path, report: &Path) -> io::Result<()> {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
     let data = json!({"schema":1, "head":head, "os":env::consts::OS,"arch":env::consts::ARCH,
-        "version":crate::version(), "rounds":rounds,"samples":rows});
+        "version":crate::version(), "rounds":rounds,"window_start":start,"samples":rows,"excluded_samples":excluded});
     fs::File::create_new(report)?.write_all(&serde_json::to_vec_pretty(&data)?)
 }
 
 struct Trial {
+    started: Instant,
+    start: &'static str,
     stage: String,
     #[cfg(target_os = "macos")]
     mode: String,
 }
 static TRIAL: OnceLock<Trial> = OnceLock::new();
-static GO: OnceLock<Instant> = OnceLock::new();
+static FIRST_QUEUED: OnceLock<Instant> = OnceLock::new();
 static STATS: Mutex<Stats> = Mutex::new(Stats::new());
 static IN_QUEUE: AtomicU64 = AtomicU64::new(0);
 static PEAK: AtomicU64 = AtomicU64::new(0);
@@ -235,9 +254,13 @@ fn cpu_ns() -> u64 {
     }
 }
 
+thread_local! {
+    static READER_START: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub fn reader_finished() {
     if active() {
-        READER_CPU.store(cpu_ns(), Relaxed);
+        READER_CPU.store(cpu_ns().saturating_sub(READER_START.get()), Relaxed);
     }
 }
 pub fn record_read(n: usize) {
@@ -249,6 +272,7 @@ pub fn waited(start: Instant) {
     WAIT.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
 }
 pub fn queued(n: usize) {
+    FIRST_QUEUED.get_or_init(Instant::now);
     let size = IN_QUEUE.fetch_add(n as u64, Relaxed) + n as u64;
     PEAK.fetch_max(size, Relaxed);
 }
@@ -258,6 +282,7 @@ pub fn stalled(start: Instant) {
 }
 
 struct Stats {
+    first_handoff: Option<Duration>,
     bytes: u64,
     drains: u64,
     empty: u64,
@@ -273,6 +298,7 @@ struct Stats {
 impl Stats {
     const fn new() -> Self {
         Self {
+            first_handoff: None,
             bytes: 0,
             drains: 0,
             empty: 0,
@@ -289,7 +315,11 @@ impl Stats {
 }
 pub fn consumed(n: usize) {
     IN_QUEUE.fetch_sub(n as u64, Relaxed);
-    STATS.lock().unwrap().bytes += n as u64;
+    let mut s = STATS.lock().unwrap();
+    if s.bytes == 0 {
+        s.first_handoff = FIRST_QUEUED.get().map(Instant::elapsed);
+    }
+    s.bytes += n as u64;
 }
 pub fn fed(start: Instant) {
     let elapsed = start.elapsed();
@@ -323,19 +353,77 @@ pub fn ended(status: &str, term: &Terminal) {
     drop(s);
     let mut m = samples();
     m.end_received = true;
+    if is("hidden") {
+        m.window.finished = Some((Instant::now(), m.counts));
+    }
     CHANGED.notify_all();
 }
-pub fn first_frame() {
-    if active() && GO.get().is_none() {
-        STATS.lock().unwrap().cpu_start = cpu_ns();
-    }
-}
-pub fn ready() -> bool {
-    !is("window") && !is("hidden") || GO.get().is_some()
+
+#[derive(Default)]
+pub(super) struct WindowTiming {
+    first: Option<Instant>,
+    go: Option<Instant>,
+    writer_waiting: bool,
+    ready: Option<Instant>,
+    finished: Option<(Instant, Counts)>,
 }
 
-fn snapshot(seconds: f64) -> Option<Value> {
-    let counts = samples().counts;
+// Called on the UI thread with the same mutex used by the waiting writer.
+// Reset all counters before publishing GO, even when the driver has not run yet.
+fn begin(m: &mut Samples) {
+    m.counts = Counts::default();
+    let mut stats = STATS.lock().unwrap();
+    *stats = Stats::new();
+    stats.cpu_start = cpu_ns();
+    m.window.go = Some(Instant::now());
+}
+
+pub(super) fn painted(m: &mut Samples, end: Instant) {
+    let Some(t) = TRIAL.get() else { return };
+    if m.window.first.is_none() {
+        m.window.first = Some(end);
+        if t.start == "first" {
+            begin(m);
+        }
+    }
+    if m.end_received && is("window") && m.window.finished.is_none() {
+        STATS.lock().unwrap().cpu_end = cpu_ns();
+        m.window.finished = Some((end, m.counts));
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn steady_start() -> bool {
+    TRIAL.get().is_some_and(|t| t.start == "ready")
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl WindowTiming {
+    fn settled(&self, previous: Option<u64>, paints: u64) -> bool {
+        // In first-frame trials output is already flowing. Do not wait for
+        // those paints to stop or the readiness time would include the run.
+        self.writer_waiting
+            && self.first.is_some()
+            && previous.is_some_and(|p| self.go.is_some() || p == paints)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn ui_probe(previous: &mut Option<u64>) -> bool {
+    let mut m = samples();
+    if !m.window.settled(*previous, m.counts.paints) {
+        *previous = m.window.first.map(|_| m.counts.paints);
+        return false;
+    }
+    m.window.ready = Some(Instant::now());
+    if m.window.go.is_none() {
+        begin(&mut m);
+    }
+    CHANGED.notify_all();
+    true
+}
+
+fn snapshot(seconds: f64, counts: Counts) -> Option<Value> {
     let s = STATS.lock().unwrap();
     if !is("core") && !matches!(s.end.as_deref(), Some("Exit 0" | "Exited")) {
         return None;
@@ -346,6 +434,7 @@ fn snapshot(seconds: f64) -> Option<Value> {
     }
     Some(
         json!({"seconds":seconds,"read_bytes":read,"consumed_bytes":s.bytes,
+        "end_status":s.end, "first_handoff_ms":s.first_handoff.map(|d| d.as_secs_f64()*1000.),
         "read_upper_bounds":BINS,"reads":READS.each_ref().map(|n|n.load(Relaxed)),
         "kevent_ms":WAIT.load(Relaxed) as f64/1e6,"queue_stalls":STALLS.load(Relaxed),
         "queue_wait_ms":BLOCKED.load(Relaxed) as f64/1e6,"peak_queued_and_sending_bytes":PEAK.load(Relaxed),
@@ -361,35 +450,62 @@ fn snapshot(seconds: f64) -> Option<Value> {
     )
 }
 
-pub(super) fn window() -> Option<Value> {
-    super::wait(|s| s.first_ns.is_some())?;
-    let mut m = samples();
-    m.counts = Default::default();
-    GO.set(Instant::now()).ok()?;
-    CHANGED.notify_all();
-    let (m, timeout) = CHANGED
-        .wait_timeout_while(m, LIMIT, |m| {
-            if is("hidden") {
-                !m.end_received
-            } else {
-                !m.end_painted
-            }
-        })
-        .unwrap();
-    let seconds = GO.get()?.elapsed().as_secs_f64();
-    if timeout.timed_out() || (is("window") && m.counts.paints == 0) {
-        return None;
+impl WindowTiming {
+    fn interval(&self, stage: &str) -> Option<(Duration, Counts)> {
+        let (end, counts) = self.finished?;
+        let elapsed = end.checked_duration_since(self.go?)?;
+        if elapsed.is_zero() || (stage == "window" && counts.paints == 0) {
+            return None;
+        }
+        Some((elapsed, counts))
     }
-    drop(m);
-    snapshot(seconds)
 }
 
-pub fn wait_for_window() {
-    if !ready() {
-        let _wait = CHANGED
-            .wait_timeout_while(samples(), super::TIMEOUT, |_| !ready())
+fn exclusion(stage: &str, paints: u64) -> Option<&'static str> {
+    (stage == "hidden" && paints > 0).then_some("hidden_painted")
+}
+
+pub(super) fn window() -> Option<Value> {
+    let trial = TRIAL.get()?;
+    super::wait(|m| {
+        m.window.go.is_some() && (!cfg!(target_os = "macos") || m.window.ready.is_some())
+    })?;
+    let (m, _) = CHANGED
+        .wait_timeout_while(samples(), LIMIT, |m| m.window.finished.is_none())
+        .unwrap();
+    // Freeze the endpoint at the final paint (or EOF), not when this thread
+    // is scheduled. A small first-frame trial can finish before UI readiness.
+    let (elapsed, counts) = m.window.interval(&trial.stage)?;
+    let first = m.window.first?;
+    let ready = m.window.ready;
+    let go = m.window.go?;
+    drop(m);
+    let ms = |instant: Instant| instant.duration_since(trial.started).as_secs_f64() * 1000.;
+    let mut report = snapshot(elapsed.as_secs_f64(), counts)?;
+    report["start"] = json!(trial.start);
+    report["first_frame_ms"] = json!(ms(first));
+    report["ui_ready_ms"] = json!(ready.map(ms));
+    report["start_ms"] = json!(ms(go));
+    report["excluded"] = json!(exclusion(&trial.stage, counts.paints));
+    Some(report)
+}
+
+pub fn wait_for_window() -> bool {
+    if is("window") || is("hidden") {
+        let mut m = samples();
+        m.window.writer_waiting = true;
+        let (mut m, _) = CHANGED
+            .wait_timeout_while(m, super::TIMEOUT, |m| m.window.go.is_none())
             .unwrap();
+        if m.window.go.is_none() {
+            m.window.writer_waiting = false;
+            return false;
+        }
     }
+    if active() {
+        READER_START.set(cpu_ns());
+    }
+    true
 }
 
 fn headless(launch: Launch) -> Option<Value> {
@@ -444,7 +560,7 @@ fn headless(launch: Launch) -> Option<Value> {
             }
         }
     }
-    snapshot(start.elapsed().as_secs_f64())
+    snapshot(start.elapsed().as_secs_f64(), Counts::default())
 }
 
 pub fn trial(stage: &str) -> ExitCode {
@@ -465,6 +581,11 @@ pub fn trial(stage: &str) -> ExitCode {
     }
     TRIAL
         .set(Trial {
+            started: Instant::now(),
+            start: match start_mode() {
+                Ok(mode) => mode,
+                Err(_) => return ExitCode::FAILURE,
+            },
             stage: stage.into(),
             #[cfg(target_os = "macos")]
             mode: env::var("HAYATTY_READ_MODE").unwrap_or_else(|_| "native".into()),
@@ -510,4 +631,40 @@ fn read_buckets_are_inclusive() {
     for (n, i) in [(1, 0), (64, 0), (65, 1), (1024, 2), (1025, 3), (65537, 6)] {
         assert_eq!(BINS.partition_point(|&max| max < n), i);
     }
+}
+
+#[test]
+fn a_ready_trial_waits_for_the_writer_and_two_quiet_probes() {
+    let mut timing = WindowTiming::default();
+    assert!(!timing.settled(Some(0), 0));
+    timing.first = Some(Instant::now());
+    assert!(!timing.settled(Some(1), 1));
+    timing.writer_waiting = true;
+    assert!(!timing.settled(None, 1));
+    assert!(!timing.settled(Some(1), 2));
+    assert!(timing.settled(Some(2), 2));
+    timing.go = timing.first;
+    assert!(timing.settled(Some(2), 3));
+}
+
+#[test]
+fn a_missing_endpoint_or_final_paint_cannot_pass_as_a_complete_sample() {
+    let start = Instant::now();
+    let mut timing = WindowTiming {
+        go: Some(start),
+        ..Default::default()
+    };
+    assert!(timing.interval("hidden").is_none());
+    let end = start + Duration::from_millis(1);
+    timing.finished = Some((end, Counts::default()));
+    assert!(timing.interval("window").is_none());
+    assert!(timing.interval("hidden").is_some());
+    assert_eq!(exclusion("hidden", 0), None);
+    timing.finished.as_mut().unwrap().1.paints = 1;
+    assert_eq!(
+        timing.interval("window").unwrap().0,
+        Duration::from_millis(1)
+    );
+    assert_eq!(exclusion("hidden", 1), Some("hidden_painted"));
+    assert_eq!(exclusion("window", 1), None);
 }

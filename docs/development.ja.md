@@ -179,7 +179,13 @@ CPU は 1 コアを 100% とし、メモリは各区間の約 2 秒後に取得�
 
 Windows と macOS の両方で `make measure-pty` を使います。4 種類の合成ログを各約 150 MB、5 巡測り、結果を `spike/target/hayatty-pty-<時刻>-<PID>.json` に保存します。`HAYATTY_PTY_MB`（1〜150）と `HAYATTY_PTY_ROUNDS`（1〜100）で短縮できます。端末の操作は控えてください。Windows では OS 標準の ConPTY に接続した cmd.exe から hayatty-emit を実行します。macOS は /bin/cat の出力を、通知ごとに 1 回読む `single`、最大 64 回読み都度渡す `drain`、まとめて渡す `batch`、連続出力中に最大 32 回読み直す `retry`、さらに QoS を指定する `native` で比べます。キューの上限は共通です。
 
-`HAYATTY_PTY_LOG=1` を設定して `make measure-pty` を実行すると、両 OS で同じ合成ログを `--log` のパイプ経由で測れます。`core` は引き続き入力ファイルを直接解析します。`window` は初回描画後の開始合図から出力終了を反映した描画までを測ります。通常の PTY と比べるときはこの変数を解除し、同じ入力、画面サイズ、履歴上限で測ってください。
+`HAYATTY_PTY_LOG=1` を設定して `make measure-pty` を実行すると、両 OS で同じ合成ログを `--log` のパイプ経由で測れます。`core` は引き続き入力ファイルを直接解析します。`window` は開始合図から出力終了を反映した描画までを測ります。通常の PTY と比べるときはこの変数を解除し、同じ入力、画面サイズ、履歴上限で測ってください。
+
+`hidden` と `window` は macOS では `HAYATTY_PTY_START=ready` が既定です。起動完了後、ウィンドウが前面に見えていて、書き手が待機し、画面の更新間隔を空けてメインキューを 2 回確認しても描画回数が増えないときに開始します。`HAYATTY_PTY_START=first` では初回描画の直後に開始します。Windows は `first` のみです。同じ開始条件の試行同士を比較してください。
+
+`metrics` の `first_frame_ms`、`ui_ready_ms`（macOS のみ）、`start_ms` は試行の初期化から初回描画、UI の準備完了、計測開始までの経過時間です。`first` では出力中にも準備完了を記録するので、描画が止まるのは待ちません。`first_handoff_ms` は最初のデータのキュー投入開始から消費開始まで、`queue_wait_ms` はキューの空きを待った時間の合計です。
+
+`hidden` の計測区間に描画が入った試行は `samples` から外し、`excluded_samples` に理由 `hidden_painted` と描画回数を残します。除外した試行には速度 `mb_s` を付けません。開始待ちは 10 秒、親プロセスが試行全体を待つ上限は 240 秒です。
 
 `HAYATTY_PTY_INPUT=ascii` と `HAYATTY_PTY_STAGE=window` で、入力と段階を絞れます。`core` と `history` にも本体と同じ圧縮処理を使います。`make measure-history` では ASCII 150 MB の端末コアについて、同期圧縮と本体の方式を 5 巡比べ、圧縮待ちを毎回解消した場合の保持行数と照合します。他プロセスの負荷が 8% を超えた測定は最大 5 回までやり直します。中央値には 8% 以下の行を使ってください。
 

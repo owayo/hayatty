@@ -70,7 +70,9 @@ pub(super) fn open(command: PathBuf, args: Vec<OsString>, dir: PathBuf, wake: Wa
     std::thread::spawn(move || {
         let _worker = worker;
         #[cfg(feature = "measure-ui")]
-        crate::measure::pipeline::wait_for_window();
+        if !crate::measure::pipeline::wait_for_window() {
+            return;
+        }
         let mut cmd = Command::new(command);
         cmd.args(args).current_dir(dir);
         let result = run(cmd, &control, &sink);

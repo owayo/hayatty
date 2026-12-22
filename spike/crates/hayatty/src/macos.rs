@@ -1153,6 +1153,34 @@ fn process_output(timer: bool) {
     });
 }
 
+// The first paint can precede activation and the queued occlusion update.
+// Let AppKit service both, then dispatch a probe across a display interval.
+#[cfg(feature = "measure-ui")]
+fn probe_window(mut previous: Option<u64>) {
+    use crate::measure::pipeline;
+    VIEW.with_borrow(|slot| {
+        let Some(view) = slot else { return };
+        let visible = view.window().is_some_and(|w| {
+            w.isKeyWindow()
+                && w.occlusionState()
+                    .contains(objc2_app_kit::NSWindowOcclusionState::Visible)
+        });
+        if visible {
+            if pipeline::steady_start() {
+                view.displayIfNeeded();
+            }
+            if pipeline::ui_probe(&mut previous) {
+                return;
+            }
+        } else {
+            previous = None;
+        }
+        if let Ok(when) = DispatchTime::try_from(display_interval(view)) {
+            let _ = DispatchQueue::main().after(when, move || probe_window(previous));
+        }
+    });
+}
+
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
@@ -1160,6 +1188,13 @@ define_class!(
     struct View;
     unsafe impl NSObjectProtocol for View {}
     unsafe impl NSApplicationDelegate for View {
+        #[cfg(feature = "measure-ui")]
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn launched(&self, _note: &NSNotification) {
+            if crate::measure::pipeline::active() {
+                DispatchQueue::main().exec_async(|| probe_window(None));
+            }
+        }
         #[unsafe(method(applicationDidChangeScreenParameters:))]
         fn screen_parameters_changed(&self, _note: &NSNotification) {
             DISPLAY_INTERVAL.set(None);
