@@ -156,6 +156,78 @@ fn control_characters() {
 }
 
 #[test]
+fn dec_special_graphics_switch_between_g0_and_g1() {
+    let input = b"\x1b(0lqk\x1b(Blqk\x1b)0x\x0ex\x0fx\x0emqj\x1b)Bmqj";
+    for chunk in [input.len(), 1] {
+        let mut t = term(20, 2);
+        for part in input.chunks(chunk) {
+            t.feed(part);
+        }
+        assert_eq!(t.row_text(0), "┌─┐lqkx│x└─┘mqj");
+        assert_eq!(t.cursor(), (0, 15));
+        assert_eq!(t.unhandled().iter().count(), 0);
+    }
+}
+
+#[test]
+fn dec_special_graphics_after_two_byte_letters_survive_every_split() {
+    let input = "\x1b(0éΩlqkЯx日\x1b(Bélqk".as_bytes();
+    for split in 0..=input.len() {
+        let mut t = term(20, 2);
+        t.feed(&input[..split]);
+        t.feed(&input[split..]);
+        assert_eq!(t.row_text(0), "éΩ┌─┐Я│日élqk", "split {split}");
+        assert_eq!(t.cursor(), (0, 13));
+    }
+}
+
+#[test]
+fn dec_special_graphics_use_one_cell_per_byte() {
+    let mut t = term(40, 2);
+    t.feed(b"\x1b(0\x1b[31mA^_\x60abcdefghijklmnopqrstuvwxyz{|}~");
+    let expected = "A^ ◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·";
+    assert_eq!(t.row_text(0), expected);
+    assert_eq!(t.cursor(), (0, expected.chars().count()));
+    for (col, ch) in expected.chars().enumerate() {
+        assert_eq!(t.row_cells(0)[col].kind(), WidthKind::Narrow);
+        assert_eq!(hayatty_vt::width::char_width(ch), 1);
+        assert_eq!(style_at(&t, 0, col).fg, Color::indexed(1));
+    }
+}
+
+#[test]
+fn dec_special_graphics_are_saved_with_the_cursor_and_reset_by_ris() {
+    let mut t = term(20, 2);
+    // G1 を選択したまま保存し、両方の文字集合と選択を変えてから戻す。
+    t.feed(b"\x1b)0\x0e\x1b7\x1b)B\x1b(0\x0f\x1b8q\x0fq");
+    assert_eq!(t.row_text(0), "─q");
+    // G0 と G1、現在の選択と保存先のすべてを初期化する。
+    t.feed(b"\x1b(0\x0e\x1bcq\x1b(0q\x0eq");
+    assert_eq!(t.row_text(0), "q─q");
+    t.feed(b"\x1b8q\x1b(0q\x0eq");
+    assert_eq!(t.row_text(0), "q─q");
+}
+
+#[test]
+fn dec_special_graphics_are_saved_separately_on_the_alternate_screen() {
+    let mut t = term(20, 2);
+    t.feed(b"\x1b(0\x1b[?1049h\x1b(B\x1b7\x1b(0\x1b8q");
+    assert_eq!(t.row_text(0), "q");
+    t.feed(b"\x1b[?1049lq");
+    assert_eq!(t.row_text(0), "─");
+}
+
+#[test]
+fn dec_special_graphics_repeat_the_printed_character_across_charset_changes() {
+    let mut t = term(6, 3);
+    t.feed(b"q\x1b(0\x1b[2bq\x1b(B\x1b[2b");
+    assert_eq!(t.row_text(0), "qqq───");
+    assert!(t.pending_wrap());
+    t.feed(b"\r\n\x1b[?7l\x1b(0lqqqqqqk");
+    assert_eq!(t.row_text(1), "┌────┐");
+}
+
+#[test]
 fn sgr_colors_and_attributes() {
     let mut t = term(40, 3);
     t.feed(b"\x1b[31ma\x1b[1;4;48;5;200mb\x1b[38;2;10;20;30mc\x1b[0md");

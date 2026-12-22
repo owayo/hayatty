@@ -480,7 +480,12 @@ impl Terminal {
                 self.ring_bell();
                 self.note(Outcome::Executed, || SeqKey::c0(b));
             }
-            // SO、SI、NUL など。この試作では何もしない。件数だけを数える。
+            // SO で G1、SI で G0 を選ぶ。各文字集合の指定は保つ。
+            0x0E | 0x0F => {
+                self.charsets.use_g1 = b == 0x0E;
+                self.note(Outcome::Executed, || SeqKey::c0(b));
+            }
+            // NUL など。件数だけを数える。
             _ => self.note_c0(b),
         }
     }
@@ -566,6 +571,8 @@ impl Terminal {
         if !self.prepare_utf8_run() {
             return 0;
         }
+        // 特殊図形を選んでいる間は、後続の ASCII を print_ascii で変換する。
+        let include_ascii = !self.charsets.graphics();
         let start = self.col;
         let base = self.cur_phys * self.cols;
         let row = &mut self.cells[base..base + self.cols];
@@ -585,7 +592,7 @@ impl Terminal {
                 }
                 i += 2;
                 cp
-            } else if (0x20..0x7f).contains(&b0) {
+            } else if include_ascii && (0x20..0x7f).contains(&b0) {
                 i += 1;
                 u32::from(b0)
             } else {
@@ -1109,7 +1116,7 @@ impl Terminal {
     fn note_c0(&mut self, code: u8) {
         self.unhandled.bump_c0(code);
         if self.audit_on {
-            self.audit_push(SeqKey::c0(code), crate::audit::c0_outcome(code));
+            self.audit_push(SeqKey::c0(code), Outcome::Ignored);
         }
     }
 
@@ -1468,15 +1475,18 @@ impl Terminal {
         self.note(outcome, || SeqKey::esc([0; 2], b));
     }
 
-    /// ESC に中間バイトが続くシーケンスを実行する。この試作が扱うものは無い。
+    /// ESC に中間バイトが続くシーケンスを実行する。
     fn esc_intermediate_dispatch(&mut self, b: u8) {
         let (interm, n) = (self.intermediates(), self.parser.ninterm);
         let outcome = match (n, interm[0], b) {
             (3.., _, _) => Outcome::Malformed,
-            // 文字集合の指定。この試作は ASCII しか持たないので、ASCII への指定は何もしなくてよい。
-            (1, b'(' | b')' | b'*' | b'+', b'B') => Outcome::Ignored,
-            // 罫線の文字集合などは、表示が変わる。この試作は持っていない。
-            (1, b'(' | b')' | b'*' | b'+', _) => Outcome::Unsupported,
+            // G0 または G1 に DEC 特殊図形（0）か ASCII（B）を指定する。
+            (1, b'(' | b')', b'0' | b'B') => {
+                let slot = usize::from(interm[0] == b')');
+                self.charsets.dec_special[slot] = b == b'0';
+                Outcome::Executed
+            }
+            (1, b'*' | b'+', b'B') => Outcome::Ignored,
             // 7 ビットと 8 ビットの制御文字の切り替えと、UTF-8 への切り替え。
             (1, b' ', b'F' | b'G') | (1, b'%', b'G') => Outcome::Ignored,
             _ => Outcome::Unsupported,
