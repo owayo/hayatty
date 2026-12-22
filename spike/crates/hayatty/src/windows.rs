@@ -1162,6 +1162,61 @@ impl Canvas for Surface<'_> {
         }
         self.rect(x, y, w, h, 1, ink);
     }
+    fn underline_pattern(
+        &mut self,
+        kind: hayatty_vt::style::Underline,
+        origin: i32,
+        bounds: [i32; 4],
+        ink: u32,
+    ) {
+        const COUNTS: [i32; paint::RULE_BATCH] = [4; paint::RULE_BATCH];
+        // SAFETY: DC とストックオブジェクトは描画中有効。各矩形を 4 頂点で渡し、
+        // 描画後に以前のブラシとペンを戻す。隣り合う矩形は境界を同じ座標に丸める。
+        unsafe {
+            let brush = GetStockObject(DC_BRUSH);
+            let old_brush = SelectObject(self.dc, brush);
+            let old_pen = SelectObject(self.dc, GetStockObject(NULL_PEN));
+            SetDCBrushColor(self.dc, rgb(ink));
+            paint::underline_batches(
+                kind,
+                origin,
+                bounds,
+                |x, y, w, h| {
+                    let (l, t, r, b) = (self.x(x), self.y(y), self.x(x + w), self.y(y + h));
+                    [
+                        POINT { x: l, y: t },
+                        POINT { x: r, y: t },
+                        POINT { x: r, y: b },
+                        POINT { x: l, y: b },
+                    ]
+                },
+                |polys| {
+                    if PolyPolygon(
+                        self.dc,
+                        polys.as_ptr().cast(),
+                        COUNTS.as_ptr(),
+                        polys.len() as i32,
+                    ) == 0
+                    {
+                        for [a, _, b, _] in polys {
+                            FillRect(
+                                self.dc,
+                                &RECT {
+                                    left: a.x,
+                                    top: a.y,
+                                    right: b.x,
+                                    bottom: b.y,
+                                },
+                                brush,
+                            );
+                        }
+                    }
+                },
+            );
+            SelectObject(self.dc, old_pen);
+            SelectObject(self.dc, old_brush);
+        }
+    }
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
         unsafe {
             let brush = GetStockObject(DC_BRUSH);
@@ -3441,6 +3496,40 @@ mod tests {
             DeleteObject(bitmap);
             DeleteDC(dc);
             ReleaseDC(null_mut(), display);
+        }
+    }
+
+    #[test]
+    fn batched_underlines_match_rectangles_at_fractional_scales() {
+        use hayatty_vt::style::Underline::*;
+        let app = App::empty(640, 400, Arc::new(|| {}));
+        let mut resources = RenderResources::default();
+        // SAFETY: 同じ DC 上で上下の領域を比較し、バッファの範囲内だけを読む。
+        unsafe {
+            let display = GetDC(null_mut());
+            let buffer = repaint::Buffer::new(display, 768, 80).unwrap();
+            ReleaseDC(null_mut(), display);
+            let dc = buffer.dc;
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                let mut c = Surface::new(dc, scale, &app.font, &mut resources);
+                for kind in [Double, Curly, Dotted, Dashed] {
+                    c.rect(0, 0, 384, 40, 0, 0xffffff);
+                    paint::underline_segments(kind, 0, [0, 0, 384, 20], |x, y, w, h| {
+                        c.rect(x, y, w, h, 0, 0xcc2233)
+                    });
+                    c.underline_pattern(kind, 0, [0, 20, 37, 20], 0xcc2233);
+                    c.underline_pattern(kind, 0, [37, 20, 347, 20], 0xcc2233);
+                    for y in c.px(15)..c.px(20) {
+                        for x in 0..c.px(384) {
+                            assert_eq!(
+                                GetPixel(dc, x, y),
+                                GetPixel(dc, x, y + c.px(20)),
+                                "{kind:?} {scale} {x},{y}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 

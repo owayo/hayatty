@@ -585,6 +585,8 @@ pub fn offscreen(app: &mut App) {
             "line",
             "cyrillic",
             "overline",
+            "curly-partial",
+            "curly",
             "italic",
             "bold-italic",
             "italic-japanese",
@@ -607,6 +609,12 @@ pub fn offscreen(app: &mut App) {
                 "italic" => format!("\x1b[3m{}\x1b[0m", "a".repeat(width)),
                 "bold-italic" => format!("\x1b[1;3m{}\x1b[0m", "a".repeat(width)),
                 "italic-japanese" => format!("\x1b[3m{}\x1b[0m", "東京".repeat(width / 4)),
+                "curly-partial" => format!(
+                    "\x1b[4:3m{}\x1b[24m{}",
+                    "a".repeat(width / 8),
+                    "a".repeat(width - width / 8)
+                ),
+                "curly" => format!("\x1b[4:3m{}\x1b[24m", "a".repeat(width)),
                 "overline" => format!("\x1b[53m{}\x1b[55m", "a".repeat(width)),
                 "background" => "\x1b[48;5;236;31mabcd\x1b[32mefgh".repeat(width / 8) + "\x1b[0m",
                 "theme" => format!("\x1b[48;5;236m{}\x1b[K\x1b[0m", "a".repeat(width)),

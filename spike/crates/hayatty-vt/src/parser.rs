@@ -16,7 +16,7 @@ use crate::cell::{Cell, WidthKind};
 use crate::palette::{FOREGROUND, parse_color};
 use crate::row::row_flag;
 use crate::scan;
-use crate::style::{Color, Style, attr};
+use crate::style::{Color, Style, Underline, attr};
 use crate::term::{MouseTracking, Terminal};
 use crate::width::char_width;
 
@@ -44,6 +44,9 @@ fn write_sgr_reply(out: &mut impl Write, style: Style) -> io::Result<()> {
     ] {
         if style.attrs & flag != 0 {
             out.write_all(code)?;
+            if flag == attr::UNDERLINE && style.underline() != Underline::Single {
+                write!(out, ":{}", style.underline() as u16)?;
+            }
         }
     }
     for (code, color) in [(38, style.fg), (48, style.bg), (58, style.ul)] {
@@ -1727,27 +1730,27 @@ impl Terminal {
                 2 => st.attrs |= attr::DIM,
                 3 => st.attrs |= attr::ITALIC,
                 4 => {
-                    if subs > 0 && params[i + 1] == 0 {
-                        st.attrs &= !attr::UNDERLINE;
-                    } else {
-                        st.attrs |= attr::UNDERLINE;
-                        if subs > 0 && params[i + 1] > 1 {
-                            // 二重線、波線、点線、破線。この試作は、下線の種類を持たない。
+                    let kind = match &params[i + 1..i + 1 + subs] {
+                        [] | [1] => Underline::Single,
+                        [0] => Underline::None,
+                        [2] => Underline::Double,
+                        [3] => Underline::Curly,
+                        [4] => Underline::Dotted,
+                        [5] => Underline::Dashed,
+                        _ => {
                             outcome = Outcome::Partly;
+                            Underline::Single
                         }
-                    }
+                    };
+                    st.set_underline(kind);
                 }
                 7 => st.attrs |= attr::REVERSE,
                 8 => st.attrs |= attr::HIDDEN,
                 9 => st.attrs |= attr::STRIKE,
-                21 => {
-                    // 二重の下線。下線として残す。
-                    st.attrs |= attr::UNDERLINE;
-                    outcome = Outcome::Partly;
-                }
+                21 => st.set_underline(Underline::Double),
                 22 => st.attrs &= !(attr::BOLD | attr::DIM),
                 23 => st.attrs &= !attr::ITALIC,
-                24 => st.attrs &= !attr::UNDERLINE,
+                24 => st.set_underline(Underline::None),
                 27 => st.attrs &= !attr::REVERSE,
                 28 => st.attrs &= !attr::HIDDEN,
                 29 => st.attrs &= !attr::STRIKE,
