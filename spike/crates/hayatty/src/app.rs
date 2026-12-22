@@ -3,6 +3,7 @@ mod context_menu;
 mod directory_emojis;
 mod grid_size;
 mod keyboard;
+mod links;
 mod mcp_panel;
 mod mouse;
 mod path_drop;
@@ -20,6 +21,7 @@ use crate::{
 use hayatty_vt::CommandBlock;
 use hayatty_vt::{HistoryConfig, Terminal, TextPos, ViewPos, ViewRows, wrap::Wrap};
 pub use keyboard::TerminalKey;
+pub(crate) use links::Destination;
 pub use mcp_panel::McpButton;
 pub use mouse::{MouseButton, MouseModifiers};
 pub(crate) use path_drop::{DroppedPaths, FileDropTarget};
@@ -720,6 +722,7 @@ pub struct App {
     pub first: usize,
     pub sidebar: bool,
     pub hover: Target,
+    links: links::Links,
     pub focused: bool,
     // ワークスペースとタブの ID。閉じたタブの添字を別のタブが引き継ぐことがある。
     focus_target: Option<(usize, usize)>,
@@ -805,6 +808,7 @@ impl App {
             first: 0,
             sidebar: read_from(&config, Setting::Sidebar),
             hover: Target::None,
+            links: Default::default(),
             focused: true,
             focus_target: None,
             selection: None,
@@ -1076,6 +1080,7 @@ impl App {
         self.refresh_pinned();
         self.selection = None;
         self.hover = Target::None;
+        self.links = Default::default();
         self.marked.clear();
         self.menu = None;
         self.refresh_git(true);
@@ -1083,6 +1088,7 @@ impl App {
     pub fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
         if !focused {
+            self.links = Default::default();
             self.selecting = false;
         }
         self.changes.set_window_focus(focused);
@@ -1239,6 +1245,7 @@ impl App {
         }
         self.width = w;
         self.height = h;
+        self.links = Default::default();
         self.grid_button.set(None);
         let (cols, rows) = self.size();
         let visible = self.filter_rows();
@@ -1423,6 +1430,7 @@ impl App {
         }
         if foreground.repaint || slice.is_none() {
             self.refresh_pinned();
+            self.refresh_link();
         }
         if more {
             (self.wake)();
@@ -1608,6 +1616,7 @@ impl App {
         true
     }
     pub fn scroll(&mut self, sidebar: bool, lines: i32) {
+        self.links = Default::default();
         if let Some(panel) = &mut self.mcp_panel {
             panel.scroll(lines);
             return;
@@ -2148,6 +2157,7 @@ impl App {
     }
     #[cfg(windows)]
     pub fn cancel_drag(&mut self) {
+        self.cancel_link_press();
         if self.reporting_drag() {
             self.stop_mouse();
         }

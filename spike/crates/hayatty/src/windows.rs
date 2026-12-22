@@ -22,10 +22,10 @@ use windows_sys::{
         Graphics::{Dwm::*, Gdi::*, GdiPlus as gp},
         System::{Console::*, DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*},
         UI::{
-            Controls::TASKDIALOG_BUTTON,
+            Controls::{TASKDIALOG_BUTTON, WM_MOUSELEAVE},
             HiDpi::*,
             Input::{Ime::*, KeyboardAndMouse::*},
-            Shell::{DragFinish, DragQueryFileW, DragQueryPoint, HDROP},
+            Shell::{DragFinish, DragQueryFileW, DragQueryPoint, HDROP, ShellExecuteW},
             WindowsAndMessaging::*,
         },
     },
@@ -1458,6 +1458,39 @@ fn resize_grid(hwnd: HWND, cols: i32, rows: i32) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn open_link(hwnd: HWND, destination: Destination) {
+    let Some(destination) = destination.checked() else {
+        error("実行ファイル、またはアクセスできないリンク先です。");
+        return;
+    };
+    // SAFETY: both strings remain alive for the synchronous call. The target is
+    // passed as a document, never as command-line parameters.
+    unsafe {
+        if let Destination::File(path) = &destination
+            && MessageBoxW(
+                hwnd,
+                wide(&format!("既定のアプリでファイルを開きますか？\n\n{path}")).as_ptr(),
+                w!("Hayatty"),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+            ) != IDYES
+        {
+            return;
+        }
+        if ShellExecuteW(
+            hwnd,
+            w!("open"),
+            wide(destination.preview()).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        ) as isize
+            <= 32
+        {
+            error("リンク先を開けませんでした。");
+        }
+    }
+}
+
 fn act(hwnd: HWND, action: Action) {
     unsafe {
         match action {
@@ -2120,6 +2153,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
                 return DefWindowProcW(hwnd, msg, w, l);
             }
+            WM_MOUSELEAVE => {
+                if with_app(|a| a.update_hover(Target::None, 0, 0)) == Some(true) {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                return 0;
+            }
             WM_MOUSEMOVE => {
                 let (x, y) = position(hwnd, l);
                 let changed = with_app(|a| {
@@ -2128,6 +2167,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         return false;
                     }
                     if w & 1 != 0 && GetCapture() == hwnd {
+                        a.cancel_link_press();
                         return a.drag(x, y);
                     }
                     let hover = a.hit(x, y);
@@ -2135,16 +2175,25 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     if hover == Target::Screen && w & 0x13 == 0 && a.wants_hover() {
                         a.mouse_moved(x, y, mouse_modifiers(w));
                     }
+                    let changed = a.update_hover(hover, x, y);
+                    let link = a.hovered_link().is_some();
+                    if changed && link {
+                        TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            ..Default::default()
+                        });
+                    }
                     SetCursor(LoadCursorW(
                         null_mut(),
                         match hover {
+                            Target::Screen if link => IDC_HAND,
                             Target::Screen => IDC_IBEAM,
                             Target::None => IDC_ARROW,
                             _ => IDC_HAND,
                         },
                     ));
-                    let changed = hover != a.hover;
-                    a.hover = hover;
                     changed
                 });
                 if changed != Some(true) {
@@ -2156,6 +2205,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 SetFocus(hwnd);
                 let (x, y) = position(hwnd, l);
                 let button = mouse_button(msg);
+                if button == MouseButton::Left
+                    && with_app(|a| a.press_link(x, y, mouse_modifiers(w).control)) == Some(true)
+                {
+                    SetCapture(hwnd);
+                    return 0;
+                }
                 if with_app(|a| a.mouse_down(x, y, button, mouse_modifiers(w))) == Some(true) {
                     SetCapture(hwnd);
                     return 0;
@@ -2187,6 +2242,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
                 let (x, y) = position(hwnd, l);
+                if msg == WM_LBUTTONUP
+                    && GetCapture() == hwnd
+                    && let Some(destination) =
+                        with_app(|a| a.release_link(x, y, mouse_modifiers(w).control)).flatten()
+                {
+                    ReleaseCapture();
+                    open_link(hwnd, destination);
+                    return 0;
+                }
                 let released = with_app(|a| {
                     let handled = a.mouse_up(x, y, mouse_button(msg));
                     (handled, a.reporting_drag())
