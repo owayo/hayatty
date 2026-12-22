@@ -15,6 +15,13 @@ pub(crate) fn may_join(c: char) -> bool {
 /// 文字の表示幅（セル数）。0、1、2 のどれかを返す。制御文字は 0 とする。
 #[inline]
 pub fn char_width(c: char) -> u8 {
+    run_width(c, false)
+}
+
+/// 3 バイト文字を連続して書ける幅。直前の単独の文字につながり得るときは 0 を返す。
+/// 結合判定が無効なら、バイト数によらず通常の文字幅を返す。
+#[inline]
+pub(crate) fn run_width(c: char, graphemes: bool) -> u8 {
     let cp = c as u32;
     // よく出る範囲は、表を引かずに決める。表と食い違わないことを試験で確かめている。
     if (0x20..0x7F).contains(&cp) {
@@ -27,6 +34,12 @@ pub fn char_width(c: char) -> u8 {
         || (0xFF01..=0xFF60).contains(&cp)
     {
         return 2;
+    }
+    if (0x2500..=0x259f).contains(&cp) {
+        return 1;
+    }
+    if graphemes && may_join(c) {
+        return 0;
     }
     table_width(c)
 }
@@ -51,6 +64,13 @@ mod tests {
         for cp in 0..=0x10FFFFu32 {
             if let Some(c) = char::from_u32(cp) {
                 assert_eq!(char_width(c), table_width(c), "U+{cp:04X}");
+                if c.len_utf8() == 3 {
+                    let w = if may_join(c) { 0 } else { table_width(c) };
+                    assert_eq!(run_width(c, true), w, "U+{cp:04X}");
+                }
+                if c < '\u{900}' {
+                    assert!(!may_join(c), "U+{cp:04X}");
+                }
             }
         }
     }

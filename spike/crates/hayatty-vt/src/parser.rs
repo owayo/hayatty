@@ -18,7 +18,6 @@ use crate::row::row_flag;
 use crate::scan;
 use crate::style::{Color, Style, Underline, attr};
 use crate::term::{MouseTracking, Terminal};
-use crate::width::char_width;
 
 fn mouse_tracking_mode(mode: u16) -> Option<MouseTracking> {
     match mode {
@@ -558,8 +557,8 @@ impl Terminal {
                 break;
             }
             let Some(c) = char::from_u32(cp) else { break };
-            let w = usize::from(char_width(c));
-            if w == 0 || col + w > cols || (self.modes.graphemes && crate::width::may_join(c)) {
+            let w = usize::from(crate::width::run_width(c, self.modes.graphemes));
+            if w == 0 || col + w > cols {
                 break;
             }
             if col == start && col > 0 && row[col].kind() == WidthKind::WideRight {

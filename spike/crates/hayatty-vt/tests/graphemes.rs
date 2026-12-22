@@ -114,3 +114,29 @@ fn cluster_growth_is_bounded_and_clear_releases_storage() {
     t.feed(b"\x1b[2J");
     assert!(t.row_extra(0).is_none());
 }
+
+#[test]
+fn run_boundaries_preserve_clusters_across_input_splits() {
+    // 末尾が 2 バイトと 3 バイトの絵文字、インド系の母音記号、ハングル字母。
+    for unit in [
+        "👩\u{200d}©",
+        "🐈‍⬛",
+        "का",
+        "가",
+        "🇯🇵",
+        "✌🏽",
+        "❤️",
+        "か\u{3099}",
+    ] {
+        let text = format!("Я{unit}日本─α");
+        let mut whole = term(12, 3);
+        whole.feed(text.as_bytes());
+        assert_eq!(whole.cell_text(0, 1), unit);
+        for split in 0..=text.len() {
+            let mut t = term(12, 3);
+            t.feed(&text.as_bytes()[..split]);
+            t.feed(&text.as_bytes()[split..]);
+            assert_eq!(t.debug_dump(), whole.debug_dump(), "{unit} at {split}");
+        }
+    }
+}
