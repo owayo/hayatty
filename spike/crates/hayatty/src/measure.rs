@@ -20,6 +20,8 @@ pub mod pipeline;
 
 const KEYS: usize = 40;
 const BURST: usize = 400;
+const LOAD_CHUNKS: usize = 32 * 1024;
+const LOAD_BYTES: usize = 8192;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const STAMP: &str = "HAYATTY_MEASURE_START_NS";
 const PROMPT: &[u8] = b"$ ";
@@ -203,6 +205,7 @@ fn log_line(colors: u8, width: usize) -> String {
 
 pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
     let emoji = env::var_os("HAYATTY_MEASURE_EMOJI").is_some();
+    let split = env::var_os("HAYATTY_MEASURE_SPLIT").is_some();
     let mut next_line = false;
     send(Output::from_bytes(PROMPT));
     for command in input {
@@ -210,6 +213,21 @@ pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
             continue;
         };
         match bytes.as_slice() {
+            b"x" if split => {
+                send(Output::from_bytes(b"\x1b[?25l"));
+                thread::sleep(Duration::from_millis(1));
+                send(Output::from_bytes(b"x"));
+                send(Output::from_bytes(b"\x1b[?25h"));
+            }
+            b"?" if split => {
+                let chunk = [b'a'; LOAD_BYTES];
+                for _ in 0..LOAD_CHUNKS {
+                    if !send(Output::from_bytes(&chunk)) {
+                        return;
+                    }
+                }
+                send(Output::from_bytes(END));
+            }
             b"x" => {
                 if emoji && next_line {
                     send(Output::from_bytes("\r\n✅ done\r\n".as_bytes()));
@@ -344,6 +362,41 @@ fn typing_trial(post: &impl Fn(Option<u8>), pause_ms: impl Fn(usize) -> u64) -> 
     }))
 }
 
+// Send keys without an echo while a bounded queue supplies continuous output.
+fn typing_under_load(post: &impl Fn(Option<u8>)) -> Option<Value> {
+    let before = {
+        let mut s = samples();
+        s.end_received = false;
+        s.end_painted = false;
+        s.counts
+    };
+    let cpu = platform::usage()?.0;
+    let start = Instant::now();
+    post(Some(b'?'));
+    let mut keys = 0;
+    let after = loop {
+        let (s, _) = CHANGED
+            .wait_timeout_while(samples(), Duration::from_millis(83), |s| !s.end_painted)
+            .unwrap();
+        if s.end_painted {
+            break s.counts;
+        }
+        drop(s);
+        if start.elapsed() >= TIMEOUT {
+            return None;
+        }
+        post(Some(b'%'));
+        keys += 1;
+    };
+    let seconds = start.elapsed().as_secs_f64();
+    Some(json!({
+        "keys": keys, "seconds": seconds, "events": after.delta(before),
+        "cpu_percent": (platform::usage()?.0 - cpu) / (seconds * 10.),
+        "paints_per_s": (after.paints - before.paints) as f64 / seconds,
+        "mb_per_s": (LOAD_CHUNKS * LOAD_BYTES) as f64 / 1e6 / seconds
+    }))
+}
+
 fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     wait(|s| s.first_ns.is_some())?;
     let first = samples().first_ns?;
@@ -391,8 +444,8 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     thread::sleep(Duration::from_secs(10));
     let elapsed = start.elapsed().as_secs_f64();
     let (cpu_end, wake_end) = platform::usage()?;
-    let s = samples();
-    Some(json!({
+    let idle_events = samples().counts.delta(idle);
+    let mut report = json!({
         "schema": 1,
         "os": env::consts::OS, "arch": env::consts::ARCH, "version": crate::version(),
         "budgets": { "first_ms": if cfg!(windows) {100} else {60}, "idle_wakes_per_s": 1,
@@ -405,9 +458,14 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
             "paints_per_s": (after.paints - before.paints) as f64 / burst_s,
             "events": after.delta(before) },
         "idle": { "seconds": elapsed, "cpu_ms": cpu_end - cpu, "wakes": wake_end - wakes,
-            "source": if cfg!(windows) {"GetMessageW"} else {"ri_interrupt_wkups"},
-            "wakes_per_s": (wake_end - wakes) as f64 / elapsed, "events": s.counts.delta(idle) }
-    }))
+            "source": if cfg!(windows) {"GetMessageW + MsgWaitForMultipleObjectsEx"} else {"ri_interrupt_wkups"},
+            "wakes_per_s": (wake_end - wakes) as f64 / elapsed, "events": idle_events }
+    });
+    if env::var_os("HAYATTY_MEASURE_SPLIT").is_some() {
+        report["split_echo"] = json!(true);
+        report["typing_under_load"] = typing_under_load(post)?;
+    }
+    Some(report)
 }
 
 fn distribution(mut durations: Vec<Duration>) -> Value {

@@ -1,5 +1,10 @@
 //! Pace continuous PTY output, but let a visible input response through.
 use super::*;
+use hayatty_pty::OwnedHandle;
+use windows_sys::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
+    TIMER_ALL_ACCESS,
+};
 
 pub(super) const TIMER: usize = SYNC_TIMER + 1;
 
@@ -7,6 +12,7 @@ pub(super) const TIMER: usize = SYNC_TIMER + 1;
 pub(super) enum Request {
     Output,
     Input,
+    FollowUp,
     Timer,
 }
 
@@ -16,6 +22,10 @@ pub(super) struct Frames {
     last: Option<Instant>,
     deadline: Option<Instant>,
     requested: bool,
+    remaining: u8,
+    next_follow_up: Option<Instant>,
+    fast: bool,
+    timer: Option<OwnedHandle>,
 }
 
 impl Frames {
@@ -26,6 +36,10 @@ impl Frames {
             last: None,
             deadline: None,
             requested: false,
+            remaining: 0,
+            next_follow_up: None,
+            fast: false,
+            timer: None,
         }
     }
 
@@ -39,11 +53,41 @@ impl Frames {
         self.cancel(hwnd);
         self.last = None;
         self.requested = false;
+        self.remaining = 0;
+        self.next_follow_up = None;
     }
 
     fn cancel(&mut self, hwnd: HWND) {
+        self.timer = None;
+        self.fast = false;
         if self.deadline.take().is_some() {
             unsafe { KillTimer(hwnd, TIMER) };
+        }
+    }
+
+    // The window thread owns this auto-reset timer for the entire wait.
+    pub(super) fn wait_handle(&self) -> Option<HANDLE> {
+        self.timer.as_ref().map(OwnedHandle::as_raw)
+    }
+
+    fn arm(&mut self, delay: Duration) {
+        // SAFETY: unnamed, non-inheritable handle, no callback. SetTimer
+        // remains armed for nested window loops and unsupported systems.
+        unsafe {
+            let due = -(delay.as_nanos().div_ceil(100) as i64);
+            self.timer = OwnedHandle::from_raw(CreateWaitableTimerExW(
+                null(),
+                null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            ))
+            .filter(|timer| SetWaitableTimer(timer.as_raw(), &due, 0, None, null(), 0) != 0);
+        }
+    }
+
+    pub(super) fn painted(&mut self, end: Instant) {
+        if let Some(start) = self.last {
+            self.next_follow_up = Some(end + (end - start).max(Duration::from_millis(1)));
         }
     }
 
@@ -66,7 +110,11 @@ impl Frames {
         covered: impl FnOnce() -> bool,
     ) -> Option<Duration> {
         let pending = self.deadline.is_some_and(|due| now < due);
-        if request != Request::Input {
+        let follow = request == Request::FollowUp && self.remaining > 0;
+        if request != Request::Input && self.fast && pending {
+            return None;
+        }
+        if request != Request::Input && !follow && !self.fast {
             // Reposted DATA can arrive before WM_TIMER. Never postpone the deadline.
             if pending {
                 return None;
@@ -81,6 +129,15 @@ impl Frames {
             // DWM may uncover the window without sending it a paint message.
             return (!pending).then_some(Duration::from_secs(1));
         }
+        if follow
+            && !self.fast
+            && let Some(next) = self.next_follow_up
+        {
+            if pending && self.deadline.is_some_and(|due| due <= next) {
+                return None;
+            }
+            return Some(next.saturating_duration_since(now).min(self.interval));
+        }
         Some(Duration::ZERO)
     }
 
@@ -92,6 +149,9 @@ impl Frames {
     ) {
         if request == Request::Timer && self.deadline.is_none() {
             return;
+        }
+        if request == Request::Input {
+            self.remaining = 3;
         }
         if self.requested {
             // Output may have touched additional rows before WM_PAINT arrived.
@@ -106,6 +166,13 @@ impl Frames {
         let Some(delay) = self.delay(now, request, || covered(hwnd)) else {
             return;
         };
+        let follow = request == Request::FollowUp
+            && self.remaining > 0
+            && !self.fast
+            && delay <= self.interval;
+        if follow {
+            self.remaining -= 1;
+        }
         self.cancel(hwnd);
         // SAFETY: both timer IDs are local to this window. No callback or
         // pointer is retained. A failed timer must not lose the last frame.
@@ -119,6 +186,10 @@ impl Frames {
                 ) != 0
             {
                 self.deadline = Some(now + delay);
+                if follow {
+                    self.fast = true;
+                    self.arm(delay);
+                }
             } else {
                 self.requested = invalidate();
             }
@@ -284,6 +355,41 @@ mod tests {
     }
 
     #[test]
+    fn short_follow_ups_share_one_deadline_then_revert_to_the_display_interval() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut frames = Frames {
+            last: Some(start),
+            remaining: 3,
+            interval: ms(17),
+            ..Frames::new()
+        };
+        frames.painted(start + ms(2));
+        let now = start + ms(3);
+        assert_eq!(frames.delay(now, Request::FollowUp, || false), Some(ms(1)));
+        frames.fast = true;
+        frames.deadline = Some(start + ms(4));
+        for request in [Request::FollowUp, Request::Output, Request::Timer] {
+            assert_eq!(frames.delay(now, request, || panic!()), None);
+        }
+        assert_eq!(
+            frames.delay(start + ms(4), Request::Timer, || false),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            frames.delay(now, Request::Input, || false),
+            Some(Duration::ZERO)
+        );
+        frames.fast = false;
+        frames.deadline = None;
+        frames.remaining = 0;
+        assert_eq!(
+            frames.delay(now, Request::FollowUp, || panic!()),
+            Some(ms(14))
+        );
+    }
+
+    #[test]
     fn a_stale_timer_does_not_repeat_an_already_requested_input_paint() {
         let mut frames = Frames::new();
         frames.requested = true;
@@ -305,9 +411,7 @@ mod tests {
             let mut frames = Frames {
                 monitor: null_mut(),
                 interval: Duration::from_nanos(1_000_000_000u64.div_ceil(hz)),
-                last: None,
-                deadline: None,
-                requested: false,
+                ..Frames::new()
             };
             let mut count = 0;
             for tick in 0..10_000 {

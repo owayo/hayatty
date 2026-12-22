@@ -211,10 +211,12 @@ Each run writes a new `spike/target/hayatty-ui-<timestamp>-<pid>.json`. Set `CAR
 | `typing` | For 40 characters, `echo_ms` measures receipt to the paint containing the echo. The trial waits 35–65 ms after each echo paint before sending the next character. `paints_per_key` includes extra redraws. |
 | `rapid_typing` | Repeats the 40-character trial with an 8–14 ms pause to check for delays when echoes arrive within one refresh interval on a 60 Hz display. |
 | `output` | Paint rate and median and p99 paint duration (`draw_ms`) during 400 lines of output paced at roughly 4 ms per line. Each phase's `events` gives the paint count and total duration, coalesced UI notifications and Git launches. |
-| `idle` | Process CPU time, wakes, paints and Git launches over 10 seconds after a 2-second settling period. Git is the only child the app launches in this scenario. Windows counts returns from `GetMessageW`. macOS counts process interrupt wakeups. |
+| `idle` | Process CPU time, wakes, paints and Git launches over 10 seconds after a 2-second settling period. Git is the only child the app launches in this scenario. Windows counts returns from `GetMessageW` and `MsgWaitForMultipleObjectsEx`. macOS counts process interrupt wakeups. |
 | `offscreen` | Prompt, ASCII, colored text, gauges, Japanese, grouped and mixed text, and command markers at 120 columns × 40 rows, 1120 × 710, 1920 × 1080 and 3840 × 2160. Each case reuses a 1× bitmap. After one warm-up, `draw_ms` gives the median and 99th percentile of 31 draws and `total_draw_ms` gives their sum. |
 
 On macOS, run `HAYATTY_MEASURE_LOG=1 make measure-ui` to measure typing below a fixed log and full redraws by color count. The trial uses Menlo 13, 120 columns × 40 rows and no sidebar. It fills 39 rows with blank, plain or 2–6 color lines. After each screen is painted it waits 100 ms, then types 40 characters on the last row at the `rapid_typing` cadence. Results appear in `fixed_log`. With 40 samples, p99 is the maximum of each trial.
+
+Set `HAYATTY_MEASURE_SPLIT` to `1` and run `make measure-ui` to hide the cursor, send the echoed character 1 ms later and restore the cursor in separate messages. Both typing trials time the paint containing the character. During 256 MiB of continuous output, `typing_under_load` sends a key every 83 ms and reports paints per second, CPU usage (100% per core) and throughput in MB/s. Unset the variable before other trials.
 
 Set `HAYATTY_MEASURE_EMOJI` to `1` and run `make measure-ui` to print “✅ done” on a separate line every other keystroke. Check `typing.echo_ms` for input latency. Compare the `emoji` and `ascii` scenes in `offscreen` to measure the cost of an emoji at the start of each line. Unset the variable to resume normal measurements.
 
