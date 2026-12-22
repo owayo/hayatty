@@ -13,6 +13,7 @@ use std::io::{self, Write};
 
 use crate::audit::{Outcome, SeqKey, SeqKind};
 use crate::cell::{Cell, WidthKind};
+use crate::palette::{FOREGROUND, parse_color};
 use crate::row::row_flag;
 use crate::scan;
 use crate::style::{Color, Style, attr};
@@ -1056,60 +1057,124 @@ impl Terminal {
     }
 
     fn osc_dispatch(&mut self, number: u32, bel: bool) -> Outcome {
-        let terminator = if bel { "\x07" } else { "\x1b\\" };
         // 番号の後ろ（最初の `;` より後ろ）。
         let osc = std::mem::take(&mut self.parser.osc);
-        let rest: &[u8] = match osc.iter().position(|&b| b == b';') {
-            Some(at) => &osc[at + 1..],
-            None => &[],
-        };
+        let mut parts = osc.splitn(2, |&b| b == b';');
+        let prefix = parts.next().unwrap_or_default();
+        let rest = parts.next().unwrap_or_default();
         let outcome = match number {
             8 => self.osc_link(rest),
             133 | 633 if self.shell_mark(rest) => Outcome::Executed,
-            // 文字、背景、カーソルの色。問い合わせには、尋ねたときの終端で答える。
-            10..=12 if rest == b"?" => {
-                let (r, g, b) = match number {
-                    10 => self.reply_config.foreground,
-                    11 => self.reply_config.background,
-                    _ => self.reply_config.cursor,
-                };
-                self.reply_fmt(format_args!(
-                    "\x1b]{number};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}{terminator}"
-                ))
-            }
-            // 256 色の表。`番号;?` の組に答える。色を変える指定は使わない。
-            4 => {
-                let mut fields = rest.split(|&b| b == b';');
-                let mut outcome = Outcome::Ignored;
-                let mut answered = 0;
-                while let (Some(index), Some(value)) = (fields.next(), fields.next()) {
-                    let index = std::str::from_utf8(index)
-                        .ok()
-                        .and_then(|t| t.parse::<u8>().ok());
-                    if let (Some(index), b"?") = (index, value) {
-                        if answered == MAX_PALETTE_ANSWERS {
-                            outcome = Outcome::Dropped;
-                            break;
-                        }
-                        answered += 1;
-                        let (r, g, b) = palette_rgb(index);
-                        outcome = self.reply_fmt(format_args!(
-                            "\x1b]4;{index};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}{terminator}"
-                        ));
-                    }
+            4 | 10..=12 | 104 | 110..=112 => {
+                if prefix.iter().all(u8::is_ascii_digit) {
+                    self.osc_colors(number, rest, if bel { "\x07" } else { "\x1b\\" })
+                } else {
+                    Outcome::Malformed
                 }
-                outcome
             }
             // タイトル、作業ディレクトリ、通知、色の設定と初期化、クリップボードへの書き込み、プロンプトの印、
             // エージェントの状態の通知（7501。Codex が、待機中・作業中・完了を知らせる）。
             // 画面の文字にも応答にも影響しない。クリップボードの読み出しには、決して答えない。
-            0..=2 | 7 | 9 | 10..=19 | 52 | 104 | 110..=119 | 133 | 633 | 777 | 7501 => {
-                Outcome::Ignored
-            }
+            0..=2 | 7 | 9 | 13..=19 | 52 | 113..=119 | 133 | 633 | 777 | 7501 => Outcome::Ignored,
             _ => Outcome::Unsupported,
         };
         self.parser.osc = osc;
         outcome
+    }
+
+    /// 設定と照会を届いた順に処理する。応答数の上限を超えても、後続の設定は受け付ける。
+    fn osc_colors(&mut self, number: u32, rest: &[u8], end: &str) -> Outcome {
+        fn index(bytes: &[u8]) -> Option<u8> {
+            if !bytes.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            std::str::from_utf8(bytes).ok()?.parse().ok()
+        }
+        let mut fields = rest.split(|&b| b == b';');
+        let mut seen = Seen::default();
+        let mut dropped = false;
+        match number {
+            4 => {
+                let mut answers = 0;
+                while let Some(key) = fields.next() {
+                    let Some(value) = fields.next() else {
+                        seen.add(Outcome::Malformed);
+                        break;
+                    };
+                    let Some(i) = index(key) else {
+                        seen.add(Outcome::Malformed);
+                        continue;
+                    };
+                    if value == b"?" {
+                        if answers == MAX_PALETTE_ANSWERS {
+                            dropped = true;
+                            continue;
+                        }
+                        answers += 1;
+                        let [_, r, g, b] = self.palette.indexed(i).to_be_bytes();
+                        let result = self.reply_fmt(format_args!(
+                            "\x1b]4;{i};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}{end}"
+                        ));
+                        dropped |= result == Outcome::Dropped;
+                        seen.add(result);
+                    } else if let Some(color) = parse_color(value) {
+                        self.palette.set(usize::from(i), color);
+                        seen.add(Outcome::Executed);
+                    } else {
+                        seen.add(Outcome::Malformed);
+                    }
+                }
+            }
+            104 if rest.is_empty() => {
+                self.palette.reset_indexed();
+                return Outcome::Executed;
+            }
+            104 => {
+                for field in fields {
+                    if let Some(i) = index(field) {
+                        self.palette.set(usize::from(i), Color::DEFAULT);
+                        seen.add(Outcome::Executed);
+                    } else {
+                        seen.add(Outcome::Malformed);
+                    }
+                }
+            }
+            10..=12 => {
+                let rgb = |(r, g, b)| u32::from_be_bytes([0, r, g, b]);
+                for (code, value) in (number..=12).zip(fields) {
+                    if value == b"?" {
+                        let config = &self.reply_config;
+                        let color = match code {
+                            10 => self.palette.foreground(rgb(config.foreground)),
+                            11 => self.palette.background(rgb(config.background)),
+                            _ => self.palette.cursor(rgb(config.cursor)),
+                        };
+                        let [_, r, g, b] = color.to_be_bytes();
+                        let result = self.reply_fmt(format_args!(
+                            "\x1b]{code};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}{end}"
+                        ));
+                        dropped |= result == Outcome::Dropped;
+                        seen.add(result);
+                    } else if let Some(color) = parse_color(value) {
+                        self.palette.set(FOREGROUND + (code - 10) as usize, color);
+                        seen.add(Outcome::Executed);
+                    } else {
+                        seen.add(Outcome::Malformed);
+                    }
+                }
+            }
+            110..=112 if rest.is_empty() => {
+                self.palette
+                    .set(FOREGROUND + (number - 110) as usize, Color::DEFAULT);
+                return Outcome::Executed;
+            }
+            _ => return Outcome::Malformed,
+        }
+        if dropped {
+            Outcome::Dropped
+        } else {
+            seen.combined()
+        }
     }
 
     /// DCS、SOS、PM、APC を読み終えた。`complete` は、正しい終端（ST）で終わったか。
@@ -1748,40 +1813,6 @@ fn leading_number(head: &[u8], tail: &[u8]) -> u32 {
         n = n * 10 + u32::from(b - b'0');
     }
     if digits == 0 { SeqKey::NO_NUMBER } else { n }
-}
-
-/// 256 色の表の色。0〜15 は基本の 16 色、16〜231 は 6×6×6 の色、232〜255 は灰色。xterm の既定の値である。
-pub(crate) fn palette_rgb(index: u8) -> (u8, u8, u8) {
-    const BASE: [(u8, u8, u8); 16] = [
-        (0x00, 0x00, 0x00),
-        (0xCD, 0x00, 0x00),
-        (0x00, 0xCD, 0x00),
-        (0xCD, 0xCD, 0x00),
-        (0x00, 0x00, 0xEE),
-        (0xCD, 0x00, 0xCD),
-        (0x00, 0xCD, 0xCD),
-        (0xE5, 0xE5, 0xE5),
-        (0x7F, 0x7F, 0x7F),
-        (0xFF, 0x00, 0x00),
-        (0x00, 0xFF, 0x00),
-        (0xFF, 0xFF, 0x00),
-        (0x5C, 0x5C, 0xFF),
-        (0xFF, 0x00, 0xFF),
-        (0x00, 0xFF, 0xFF),
-        (0xFF, 0xFF, 0xFF),
-    ];
-    match index {
-        0..=15 => BASE[usize::from(index)],
-        16..=231 => {
-            let i = index - 16;
-            let level = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
-            (level(i / 36), level(i / 6 % 6), level(i % 6))
-        }
-        _ => {
-            let v = 8 + (index - 232) * 10;
-            (v, v, v)
-        }
-    }
 }
 
 #[inline]

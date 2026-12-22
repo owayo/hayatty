@@ -8,6 +8,7 @@ struct View {
     size: (i32, i32),
     dpi: f32,
     alternate: bool,
+    palette_generation: u64,
     running: bool,
     mouse: Option<&'static str>,
     command: Option<(TextPos, Option<TextPos>, Option<i32>)>,
@@ -37,6 +38,7 @@ impl View {
             size: (app.width, app.height),
             dpi,
             alternate: tab.term.alternate_screen(),
+            palette_generation: app.display_palette().generation(),
             running: tab.shell.is_some(),
             mouse: app.mouse_status(),
             command: tab
@@ -85,5 +87,29 @@ impl OutputDamage {
         self.scroll = (!app.holding_frame()).then(|| app.tab().term.scroll_generation());
         app.chrome_dirty = false;
         app.tab_mut().term.clear_dirty_rows();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_edits_need_one_full_repaint_per_batch() {
+        let mut a = crate::app::tests::app();
+        let mut damage = OutputDamage::default();
+        damage.presented(&mut a, 1.);
+        let changes = b"\x1b]4;1;#123456;2;#abc\x07\x1b]11;#000000\x07";
+        a.tab_mut().term.feed(changes);
+        assert!(damage.rows(&a, 1.).is_none());
+        damage.presented(&mut a, 1.);
+        a.tab_mut().term.feed(changes);
+        assert_eq!(damage.rows(&a, 1.), Some(0..1));
+        a.tab_mut().term.feed(b"\x1b]4;1;?\x07\x1b]11;#invalid\x07");
+        assert_eq!(damage.rows(&a, 1.), Some(0..1));
+        a.tab_mut().term.feed(b"\x1b]104\x07\x1b]111\x07");
+        assert!(damage.rows(&a, 1.).is_none());
+        damage.presented(&mut a, 1.);
+        assert_eq!(damage.rows(&a, 1.), Some(0..1));
     }
 }

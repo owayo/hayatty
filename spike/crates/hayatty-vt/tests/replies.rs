@@ -710,3 +710,89 @@ fn display_segment_requires_an_unambiguous_reset() {
         assert_eq!(t.row_text(0), "");
     }
 }
+
+#[test]
+fn palette_changes_follow_input_order_and_local_resets() {
+    let mut t = term();
+    let mut other = term();
+    let original = ask(&mut other, "\x1b]4;1;?;255;?\x07");
+    let data = b"\x1b]4;1;#abcdef;1;?;255;rgb:f/0000/8;255;?\x07";
+    for byte in data {
+        t.feed(&[*byte]);
+    }
+    assert_eq!(
+        t.take_replies(),
+        b"\x1b]4;1;rgb:abab/cdcd/efef\x07\x1b]4;255;rgb:ffff/0000/8888\x07"
+    );
+    assert_eq!(ask(&mut other, "\x1b]4;1;?;255;?\x07"), original);
+    assert_eq!(
+        ask(&mut t, "\x1b]104;1\x1b\\\x1b]4;1;?;255;?\x1b\\"),
+        "\x1b]4;1;rgb:cdcd/0000/0000\x1b\\\x1b]4;255;rgb:ffff/0000/8888\x1b\\"
+    );
+    assert_eq!(ask(&mut t, "\x1b]104\x07\x1b]4;1;?;255;?\x07"), original);
+    t.feed(b"\x1b]4;1;#fff;255;#fff\x07\x1b]104;1;255\x07");
+    assert_eq!(ask(&mut t, "\x1b]4;1;?;255;?\x07"), original);
+}
+
+#[test]
+fn dynamic_colours_return_to_the_latest_defaults() {
+    let mut t = term();
+    let query = "\x1b]10;?;?;?\x07";
+    t.feed(b"\x1b]10;#123;#010203;rgb:ab/cd/ef\x1b\\\x1b]104\x07");
+    t.set_reply_config(ReplyConfig {
+        foreground: (1, 2, 3),
+        background: (4, 5, 6),
+        cursor: (7, 8, 9),
+        ..ReplyConfig::default()
+    });
+    assert_eq!(
+        ask(&mut t, query),
+        "\x1b]10;rgb:1111/2222/3333\x07\x1b]11;rgb:0101/0202/0303\x07\x1b]12;rgb:abab/cdcd/efef\x07"
+    );
+    t.feed(b"\x1b]111\x07");
+    assert_eq!(
+        ask(&mut t, query),
+        "\x1b]10;rgb:1111/2222/3333\x07\x1b]11;rgb:0404/0505/0606\x07\x1b]12;rgb:abab/cdcd/efef\x07"
+    );
+    t.feed(b"\x1b]110\x1b\\\x1b]112\x07");
+    let reset = "\x1b]10;rgb:0101/0202/0303\x07\x1b]11;rgb:0404/0505/0606\x07\x1b]12;rgb:0707/0808/0909\x07";
+    assert_eq!(ask(&mut t, query), reset);
+    t.feed(b"\x1b]12;#aaa\x07\x1bc");
+    assert_eq!(ask(&mut t, query), reset);
+}
+
+#[test]
+fn malformed_colours_do_not_change_or_clear_the_palette() {
+    let mut t = term();
+    let before = t.screen_allocated_bytes();
+    let invalid = [
+        "#ff",
+        "#00ff0g",
+        "rgb:a/b",
+        "rgb:1//2",
+        "rgb:01/02/03/04",
+        "rgb:12345/a/b",
+    ];
+    for spec in invalid {
+        t.feed(format!("\x1b]11;{spec}\x07\x1b]4;1;{spec}\x07").as_bytes());
+    }
+    t.feed(b"\x1b]4;256;#abc;-1;#abc;1\x07\x1b]11;#abc\x18");
+    assert_eq!(t.screen_allocated_bytes(), before);
+    assert_eq!(
+        ask(&mut t, "\x1b]11;?\x07"),
+        "\x1b]11;rgb:1e1e/1e1e/1e1e\x07"
+    );
+    t.feed(b"\x1b]4;1;#000000\x07\x1b]104;no\x07\x1b]104x\x07");
+    assert!(t.screen_allocated_bytes() > before);
+    let batch = format!("\x1b]4{};1;#abcdef\x07", ";1;?".repeat(20));
+    assert_eq!(
+        ask(&mut t, &batch),
+        "\x1b]4;1;rgb:0000/0000/0000\x07".repeat(16)
+    );
+    assert_eq!(
+        ask(&mut t, "\x1b]4;1;?\x07"),
+        "\x1b]4;1;rgb:abab/cdcd/efef\x07"
+    );
+    t.feed(b"\x1b]104\x1b\\");
+    assert_eq!(t.screen_allocated_bytes(), before);
+}

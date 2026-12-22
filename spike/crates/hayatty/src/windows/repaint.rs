@@ -316,7 +316,7 @@ fn draw(dc: HDC, resources: &mut RenderResources, app: &App, dpi: f32, band: Opt
                 app.width - app.left(),
                 band.rows.len() as i32 * height,
                 0,
-                app.colors().base,
+                app.terminal_background(),
             );
             paint::terminal_rows(app, &mut canvas, band.rows.clone());
         } else {

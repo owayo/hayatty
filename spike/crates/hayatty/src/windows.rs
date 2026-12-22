@@ -607,7 +607,7 @@ impl InkRun {
         runs: &'a mut [Self; 4],
         cells: &[hayatty_vt::Cell],
         styles: &[hayatty_vt::Style],
-        fg: u32,
+        colors: paint::RowInk<'_>,
         glyphs: &[u16; 95],
         widths: &[ABC; 95],
         origin: impl Fn(usize) -> i32,
@@ -627,7 +627,7 @@ impl InkRun {
             if style.attrs != 0 || style.bg != Color::DEFAULT {
                 return None;
             }
-            let ink = paint::color(style.fg, fg);
+            let ink = colors.palette.resolve(style.fg, colors.fg);
             let k = ch as usize - 32;
             let glyph = glyphs[k];
             let abc = widths[k];
@@ -797,7 +797,7 @@ impl Canvas for Surface<'_> {
         y: i32,
         cells: &[hayatty_vt::Cell],
         styles: &[hayatty_vt::Style],
-        fg: u32,
+        colors: paint::RowInk<'_>,
     ) -> bool {
         if cells.len() < 16 {
             return false;
@@ -806,10 +806,10 @@ impl Canvas for Surface<'_> {
         // A plain ASCII prefix already excludes the mixed-font and ink
         // grouping paths. Avoid looking up a style separately for each cell.
         if head.iter().all(|c| matches!(c.0, 32..=126)) {
-            return self.plain_row(x, y, cells, fg);
+            return self.plain_row(x, y, cells, colors.fg);
         }
         if styled::candidate(head, styles) {
-            return self.styled_row(x, y, cells, styles, fg).is_some();
+            return self.styled_row(x, y, cells, styles, colors).is_some();
         }
         let single_style = head.iter().all(|c| c.style() == cells[0].style());
         if single_style {
@@ -839,14 +839,16 @@ impl Canvas for Surface<'_> {
             return style.attrs == 0
                 && style.bg == hayatty_vt::Color::DEFAULT
                 && self
-                    .mixed_row(x, y, cells, paint::color(style.fg, fg))
+                    .mixed_row(x, y, cells, colors.palette.resolve(style.fg, colors.fg))
                     .is_some();
         }
         let glyphs = self.ascii_glyphs(font);
         let mut storage = [InkRun::EMPTY; 4];
-        let Some(runs) = InkRun::group(&mut storage, cells, styles, fg, glyphs, widths, |col| {
-            self.x(x + col as i32 * self.cell.0)
-        }) else {
+        let Some(runs) =
+            InkRun::group(&mut storage, cells, styles, colors, glyphs, widths, |col| {
+                self.x(x + col as i32 * self.cell.0)
+            })
+        else {
             return false;
         };
         let (top, _) = self.text_origin(font, y);
@@ -2843,9 +2845,24 @@ mod tests {
         let glyphs = [9; 95];
         let x = |i: usize| 5 + (i as i32 * 17 + 1) / 2;
         let mut storage = [InkRun::EMPTY; 4];
-        let runs =
-            InkRun::group(&mut storage, &cells(512), &styles, 0, &glyphs, &widths, x).unwrap();
+        let mut term = hayatty_vt::Terminal::new(80, 24, Default::default());
+        term.feed(b"\x1b]4;1;#123456\x07");
+        let colors = paint::RowInk {
+            fg: 0,
+            palette: term.palette(),
+        };
+        let runs = InkRun::group(
+            &mut storage,
+            &cells(512),
+            &styles,
+            colors,
+            &glyphs,
+            &widths,
+            x,
+        )
+        .unwrap();
         assert_eq!(runs.len(), 2);
+        assert_eq!(runs[1].ink, 0x123456);
         for (i, r) in runs.iter().enumerate() {
             assert_eq!(r.len, 256);
             let mut left = r.left;
@@ -2855,7 +2872,16 @@ mod tests {
             }
         }
         let can_group = |row: &[Cell], styles: &[Style], widths: &[ABC; 95]| {
-            InkRun::group(&mut [InkRun::EMPTY; 4], row, styles, 0, &glyphs, widths, x).is_some()
+            InkRun::group(
+                &mut [InkRun::EMPTY; 4],
+                row,
+                styles,
+                colors,
+                &glyphs,
+                widths,
+                x,
+            )
+            .is_some()
         };
         assert!(!can_group(&cells(513), &styles, &widths));
         let mut row = cells(20);

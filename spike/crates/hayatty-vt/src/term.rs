@@ -10,6 +10,7 @@ use crate::audit::{AuditRecord, Unhandled};
 use crate::bulk;
 use crate::cell::{Cell, WidthKind};
 use crate::history::{History, HistoryConfig, OpenLine};
+use crate::palette::Palette;
 use crate::parser::{Parser, ParserExt};
 use crate::row::{RowExtra, RowMeta, row_flag, row_take_len};
 use crate::style::{Color, Style, StyleTable, attr};
@@ -33,10 +34,10 @@ struct StyleCacheEntry {
     style: Style,
     tmpl: u64,
     erase: Cell,
-    valid: bool,
 }
 
 impl StyleCacheEntry {
+    // 既定スタイルは表の詰め直し後も必ず番号 0。初期値もそのままヒットに使える。
     const EMPTY: StyleCacheEntry = StyleCacheEntry {
         style: Style {
             fg: Color::DEFAULT,
@@ -47,7 +48,6 @@ impl StyleCacheEntry {
         },
         tmpl: 0,
         erase: Cell::EMPTY,
-        valid: false,
     };
 
     /// スタイルを置く場所を決める。
@@ -294,6 +294,7 @@ pub struct Terminal {
     pub(crate) keyboard_stack: [u16; 2],
     pub(crate) modify_other_keys: u8,
     pub(crate) reply_config: ReplyConfig,
+    pub(crate) palette: Palette,
     /// 端末への問い合わせに対する応答。解釈した順にたまる。
     pub(crate) replies: Vec<u8>,
     /// 実行しなかったシーケンスの件数。
@@ -359,6 +360,7 @@ impl Terminal {
             keyboard_stack: [0; 2],
             modify_other_keys: 0,
             reply_config: ReplyConfig::default(),
+            palette: Palette::default(),
             replies: Vec::new(),
             unhandled: Unhandled::default(),
             commands: Default::default(),
@@ -459,6 +461,15 @@ impl Terminal {
         &self.reply_config
     }
 
+    /// 一時色を解除したときに戻る ANSI 16 色。全タブで同じ表を共有できる。
+    pub fn set_ansi_colors(&mut self, ansi: &'static [u32; 16]) {
+        self.palette.set_ansi(ansi);
+    }
+
+    pub fn palette(&self) -> &Palette {
+        &self.palette
+    }
+
     /// 応答がたまっているか。
     pub fn has_replies(&self) -> bool {
         !self.replies.is_empty()
@@ -522,6 +533,7 @@ impl Terminal {
             + self.extras.capacity() * std::mem::size_of::<Option<Box<RowExtra>>>()
             + self.map.capacity() * std::mem::size_of::<u16>()
             + self.styles.allocated_bytes()
+            + self.palette.allocated_bytes()
             + self.off.as_ref().map_or(0, |o| o.allocated_bytes())
     }
 
@@ -620,7 +632,7 @@ impl Terminal {
         self.style_dirty = false;
         let slot = StyleCacheEntry::slot(&self.cur_style);
         let hit = self.style_cache[slot];
-        if hit.valid && hit.style == self.cur_style {
+        if hit.style == self.cur_style {
             self.tmpl = hit.tmpl;
             self.erase_cell = hit.erase;
             return;
@@ -643,7 +655,6 @@ impl Terminal {
             style: self.cur_style,
             tmpl: self.tmpl,
             erase: self.erase_cell,
-            valid: true,
         };
     }
 
@@ -1142,6 +1153,7 @@ impl Terminal {
     /// 履歴も消すのは、xterm、alacritty_terminal、libghostty-vt に合わせたものである。
     pub(crate) fn full_reset(&mut self) {
         self.commands = Default::default();
+        self.palette.reset();
         self.leave_alt_screen();
         self.off = None;
         self.hist.clear();

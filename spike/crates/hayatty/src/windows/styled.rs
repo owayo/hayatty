@@ -77,7 +77,7 @@ impl Surface<'_> {
         y: i32,
         cells: &[Cell],
         styles: &[Style],
-        fg: u32,
+        colors: paint::RowInk<'_>,
     ) -> Option<()> {
         if cells.len() > LIMIT {
             return None;
@@ -98,7 +98,7 @@ impl Surface<'_> {
             if style.bg != background || !matches!(style.attrs, 0 | attr::BOLD) {
                 return None;
             }
-            let ink = paint::color(style.fg, fg);
+            let ink = colors.palette.resolve(style.fg, colors.fg);
             let heavy = style.attrs == attr::BOLD;
             let font = if heavy { Font::Bold } else { Font::Mono } as usize;
             let next = self.x(x + (col as i32 + 1) * cw);
@@ -167,7 +167,7 @@ impl Surface<'_> {
                 cells.len() as i32 * cw,
                 lh,
                 0,
-                paint::color(background, 0),
+                colors.palette.resolve(background, 0),
             );
         }
         if rules {
@@ -176,7 +176,9 @@ impl Surface<'_> {
                 let cell = cells[col];
                 let start = x + col as i32 * cw;
                 col += 1;
-                let ink = paint::color(styles[cell.style() as usize].fg, fg);
+                let ink = colors
+                    .palette
+                    .resolve(styles[cell.style() as usize].fg, colors.fg);
                 match cell.0 & Cell::CONTENT_MASK {
                     HORIZONTAL => {
                         while col < cells.len() && cells[col] == cell {
