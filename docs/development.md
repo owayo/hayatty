@@ -178,6 +178,20 @@ CPU (100% per core) and memory cover Hayatty plus its host versus the classic co
 
 Each run saves its results to `spike/target/cmd-<timestamp>-<pid>.json`. You can also use `-Report` with the two-way measurements [before](benchmarks/cmd-2026-12-21.json) and [after](benchmarks/cmd-history-2026-12-21.json) the history compression change.
 
+### Measure time to the first prompt on Windows
+
+Alternate runs with host tracking (`track`) and normal startup (`normal`). Start a fresh process each time with 1 or 20 sessions. Test the inbox version first, then set `HAYATTY_CONPTY_DIR` to the bundled directory and repeat. The output gives the time from each session’s creation request to receiving the first cmd prompt (µs), plus the benchmark process’s CPU time during two idle seconds (ms) and private bytes after all prompts arrive. It excludes rendering and child process resource usage.
+
+```powershell
+mise exec -- cargo build --locked --release --manifest-path spike/Cargo.toml -p hayatty-bench --example conpty_prompt
+foreach ($n in 1, 20) {
+    1..5 | ForEach-Object {
+        ./spike/target/release/examples/conpty_prompt.exe track $n
+        ./spike/target/release/examples/conpty_prompt.exe normal $n
+    }
+}
+```
+
 ### Measure PTY and rendering stages
 
 Run `make measure-pty` on either desktop. Each of the four synthetic logs defaults to ~150 MB and five rounds. Adjust `HAYATTY_PTY_MB` (1–150) and `HAYATTY_PTY_ROUNDS` (1–100). Leave the windows untouched. Reports go to `spike/target/hayatty-pty-<time>-<pid>.json`. Windows runs hayatty-emit under cmd.exe with inbox ConPTY. macOS runs /bin/cat. Compare one read per event (`single`), up to 64 individual reads (`drain`), grouped delivery (`batch`), up to 32 consecutive empty reads during a burst (`retry`) and the same with user-initiated QoS (`native`). All modes use the same queue limits.

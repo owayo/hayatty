@@ -10,31 +10,12 @@ use std::time::Duration;
 
 use hayatty_pty::{
     Backend, ClosePath, EnvPlan, Finished, ReaderEvent, Session, SessionOptions, command_line,
-    pinned_bundle,
 };
 
 const CHILD: &str = env!("CARGO_BIN_EXE_hayatty-ptychild");
 
-fn bundled() -> Option<Backend> {
-    let dir = std::env::var_os("HAYATTY_CONPTY_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/conpty-pkg/x64")
-        });
-    match pinned_bundle(&dir) {
-        Ok(files) => Some(Backend::Bundled(files)),
-        Err(e) => {
-            eprintln!("同梱版は試さない: {e}");
-            None
-        }
-    }
-}
-
-fn backends() -> Vec<Backend> {
-    let mut all = vec![Backend::Inbox];
-    all.extend(bundled());
-    all
-}
+mod common;
+use common::backends;
 
 fn report_path(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
@@ -67,6 +48,7 @@ fn run_child(backend: &Backend, name: &str, args: &[&str], never_release: bool) 
     let mut options = SessionOptions::new(backend, &line, &env);
     options.never_release = never_release;
     let session = Session::start(&options).expect("疑似コンソールと子プロセスを始められる");
+    assert!(session.host().is_none());
     let released = session.released();
     let mut output = Vec::new();
     // 子が終わるまでの出力を受け取る。
@@ -477,6 +459,7 @@ fn closing_the_input_pipe_ends_the_session() {
         let env = EnvPlan::product();
         let options = SessionOptions::new(&backend, &line, &env);
         let mut session = Session::start(&options).expect("始められる");
+        assert!(session.host().is_none());
         // 子がコンソールにつながるのを待つ。
         std::thread::sleep(Duration::from_millis(400));
         assert!(session.child().wait(0).unwrap().is_none(), "{name}");

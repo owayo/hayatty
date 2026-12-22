@@ -189,6 +189,7 @@ fn run_once(
     let command = command_line(&argv);
     let env = EnvPlan::product();
     let mut options = SessionOptions::new(backend, &command, &env);
+    options.track_host = true;
     options.cols = cols;
     options.rows = rows;
     let session = Session::start(&options).map_err(|e| e.to_string())?;
