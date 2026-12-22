@@ -2356,6 +2356,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 return 0;
             }
             WM_DPICHANGED => {
+                // 移動先でウィンドウの大きさが変わらず、WM_SIZE が来ない場合もある。
+                with_app(|a| a.set_display_scale((w as u16).max(96) as f32 / 96.0));
                 let rect = &*(l as *const RECT);
                 SetWindowPos(
                     hwnd,
@@ -2380,8 +2382,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     });
                     return 0;
                 }
-                let (x, y) = position(hwnd, l);
+                let dpi = scale(hwnd);
+                let x = (l as u16 as f32 / dpi) as i32;
+                let y = ((l >> 16) as u16 as f32 / dpi) as i32;
                 with_app(|a| {
+                    a.set_display_scale(dpi);
                     a.maximized = IsZoomed(hwnd) != 0;
                     a.resize(x, y);
                     a.change_visibility(true);
@@ -2834,12 +2839,14 @@ pub fn run(launch: Launch) -> ExitCode {
         let wake = Arc::new(move || {
             PostMessageW(addr as HWND, DATA, 0, 0);
         });
-        let app = App::new(
-            (rc.right as f32 / scale(hwnd)) as i32,
-            (rc.bottom as f32 / scale(hwnd)) as i32,
+        let dpi = scale(hwnd);
+        let mut app = App::new(
+            (rc.right as f32 / dpi) as i32,
+            (rc.bottom as f32 / dpi) as i32,
             wake,
             launch,
         );
+        app.set_display_scale(dpi);
         STATE.with(|s| {
             *s.borrow_mut() = Some(State {
                 app,

@@ -206,6 +206,9 @@ pub struct ReplyConfig {
     /// セル 1 つの大きさ（ピクセル）。
     pub cell_width_px: u16,
     pub cell_height_px: u16,
+    /// 端数を含む倍率ではグリッド全体の幅と高さを独立に丸める。
+    /// (0, 0) ならセル寸法と行列数から計算する。
+    pub grid_px: (u32, u32),
 }
 
 impl Default for ReplyConfig {
@@ -217,6 +220,7 @@ impl Default for ReplyConfig {
             dark: true,
             cell_width_px: 8,
             cell_height_px: 16,
+            grid_px: (0, 0),
         }
     }
 }
