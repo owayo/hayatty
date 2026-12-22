@@ -166,6 +166,8 @@ An app in the focused tab can copy text to your clipboard using OSC 52. Screen w
 
 Drag to select a range, double-click to select a word, or triple-click to select the entire line, including wrapped text. For Japanese, a change of script between kanji, hiragana, and katakana marks a word boundary. Hold `Shift` while selecting if an app such as Vim handles the mouse.
 
+On the primary screen, keep dragging past the top or bottom of the terminal to scroll. Move farther past the edge to speed up or back inside to stop. You can also turn the wheel while holding the button to keep the starting point fixed. If scrollback drops either endpoint, Hayatty cancels the selection to avoid copying a different range.
+
 Releasing the mouse copies the selection by default. Turn off **Copy on selection** in **Settings → Input** to disable automatic copying. Manual copy is always available with `Ctrl` + `Shift` + `C` on Windows or `⌘` + `C` on Mac.
 
 In PowerShell and zsh, right-click a command or its output, or use **⋮** on the right. Copy the command, output, both, prompt or working directory.

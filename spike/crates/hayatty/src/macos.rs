@@ -1488,6 +1488,7 @@ define_class!(
         fn resigned_key(&self, _note: &NSNotification) {
             if let Ok(mut app) = self.ivars().try_borrow_mut() {
                 app.set_focused(false);
+                self.update_selection_timer(&mut app);
                 self.setNeedsDisplay(true);
             }
         }
@@ -1623,6 +1624,15 @@ define_class!(
         fn drag(&self,event:&NSEvent){
             self.mouse_drag(event,true);
         }
+        #[unsafe(method(hayattySelectionScroll:))]
+        fn selection_scroll(&self, _sender: Option<&AnyObject>) {
+            let mut app = self.ivars().borrow_mut();
+            app.selection_timer = false;
+            if app.selection_scroll_tick() {
+                self.update_selection_timer(&mut app);
+                self.setNeedsDisplay(true);
+            }
+        }
         #[unsafe(method(mouseUp:))]
         fn release_selection(&self,event:&NSEvent){
             let (x,y)=self.coords(event);
@@ -1635,7 +1645,9 @@ define_class!(
             let text = {
                 let mut app = self.ivars().borrow_mut();
                 if app.mouse_up(x,y,MouseButton::Left){ return; }
-                app.finish_selection().then(|| app.copy())
+                let copy = app.finish_selection();
+                self.update_selection_timer(&mut app);
+                copy.then(|| app.copy())
             };
             if let Some(text) = text {
                 self.copy(text);
@@ -1670,6 +1682,7 @@ define_class!(
             let (x,y)=self.coords(event);
             let mut app=self.ivars().borrow_mut();
             if app.pointer_wheel(x,y,event.scrollingDeltaY(),event.hasPreciseScrollingDeltas(),mouse_modifiers(event)) {
+                self.update_selection_timer(&mut app);
                 self.setNeedsDisplay(true);
             }
         }
@@ -1767,10 +1780,36 @@ impl View {
         app.cancel_link_press();
         if app.reporting_drag() {
             app.mouse_moved(x, y, mouse_modifiers(event));
-        } else if left && app.drag(x, y) {
-            self.setNeedsDisplay(true);
+        } else if left {
+            let changed = app.drag(x, y);
+            self.update_selection_timer(&mut app);
+            if changed {
+                self.setNeedsDisplay(true);
+            }
         }
     }
+
+    fn update_selection_timer(&self, app: &mut App) {
+        let needed = app.wants_selection_scroll();
+        if app.selection_timer == needed {
+            return;
+        }
+        app.selection_timer = needed;
+        // Schedule a single main-run-loop callback. Cancel only our own
+        // selector on this view, leaving output and display scheduling alone.
+        let tick = sel!(hayattySelectionScroll:);
+        let argument = None::<&AnyObject>;
+        unsafe {
+            if needed {
+                let delay = f64::from(App::SELECTION_SCROLL_MS) / 1000.0;
+                let _: () =
+                    msg_send![self, performSelector: tick, withObject: argument, afterDelay: delay];
+            } else {
+                let _: () = msg_send![NSObject::class(), cancelPreviousPerformRequestsWithTarget: self, selector: tick, object: argument];
+            }
+        }
+    }
+
     fn coords(&self, e: &NSEvent) -> (i32, i32) {
         let pos = self.convertPoint_fromView(e.locationInWindow(), None);
         (pos.x as i32, pos.y as i32)

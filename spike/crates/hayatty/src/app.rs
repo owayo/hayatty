@@ -752,6 +752,7 @@ pub struct App {
     clipboard_write: bool,
     copy_on_select: bool,
     selecting: bool,
+    pub(crate) selection_timer: bool,
     mouse: mouse::MouseState,
     mouse_enabled: bool,
     mouse_motion_enabled: bool,
@@ -846,6 +847,7 @@ impl App {
             clipboard_write: read_from(&config, Setting::ClipboardWrite),
             copy_on_select: read_from(&config, Setting::CopyOnSelect),
             selecting: false,
+            selection_timer: false,
             mouse: mouse::MouseState::default(),
             mouse_enabled: read_from(&config, Setting::Mouse),
             mouse_motion_enabled: read_from(&config, Setting::MouseMotion),
@@ -1513,6 +1515,9 @@ impl App {
         if history_changed {
             repaint |= self.enforce_scrollback();
         }
+        if foreground.received || history_changed {
+            repaint |= self.clear_expired_drag();
+        }
         let git_changed = self.refresh_git(foreground.prompt);
         self.chrome_dirty |= git_changed || foreground.prompt;
         repaint |= git_changed;
@@ -1753,12 +1758,18 @@ impl App {
                 .min(self.spaces.len().saturating_sub(self.visible()));
         } else {
             self.stop_mouse();
-            self.selection = None;
+            let drag = self.drag_pointer();
+            if drag.is_none() {
+                self.selection = None;
+            }
             if let Some(f) = &mut self.tab_mut().filter {
                 f.scroll_by(lines, visible);
             } else {
                 self.release_frame();
                 self.tab_mut().scroll(lines);
+                if let Some((x, y)) = drag {
+                    self.move_drag(x, y);
+                }
                 self.refresh_pinned();
             }
         }
@@ -2287,7 +2298,7 @@ impl App {
                 self.tab_mut().selected = block;
                 self.selection = Some(
                     self.selection_at(x, y, clicks)
-                        .unwrap_or(Selection::Drag(p, p)),
+                        .unwrap_or_else(|| self.begin_drag(p, x, y)),
                 );
                 self.selecting = true;
             }
@@ -2303,23 +2314,15 @@ impl App {
             editor.drag_to(x - sx, y - sy);
             return true;
         }
-        if self.selecting
-            && let Some(Selection::Drag(a, end)) = self.selection
-        {
-            let next = self.point(x, y);
-            if end != next {
-                self.selection = Some(Selection::Drag(a, next));
-                return true;
-            }
-        }
-        false
+        self.move_drag(x, y)
     }
     // ボタンを離したときに一度だけコピーする。選択なしで通常のコピーを
     // 呼ぶと、直近のコマンドと出力がクリップボードに入ってしまう。
     pub fn finish_selection(&mut self) -> bool {
+        self.clear_expired_drag();
         std::mem::take(&mut self.selecting)
             && self.copy_on_select
-            && self.range().is_some_and(|(start, end)| start != end)
+            && self.text_range().is_some()
             && self.rename.is_none()
             && !self.settings
             && !self.filtering()

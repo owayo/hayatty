@@ -110,6 +110,7 @@ mod repaint;
 mod styled;
 const DATA: u32 = WM_APP + 1;
 const LANGUAGE_TIMER: usize = SYNC_TIMER + 3;
+const SELECTION_TIMER: usize = SYNC_TIMER + 4;
 const SYNC_TIMER: usize = 0x48594652;
 const UNICODE_TEXT: u32 = 13;
 fn wide(s: &str) -> Vec<u16> {
@@ -1406,6 +1407,23 @@ impl State {
         });
     }
 }
+fn update_selection_timer(hwnd: HWND, app: &mut App) {
+    let needed = app.wants_selection_scroll();
+    if needed == app.selection_timer {
+        return;
+    }
+    // The window owns this timer. Repeated mouse motion must not reset its deadline.
+    unsafe {
+        if needed {
+            app.selection_timer =
+                SetTimer(hwnd, SELECTION_TIMER, App::SELECTION_SCROLL_MS, None) != 0;
+        } else {
+            KillTimer(hwnd, SELECTION_TIMER);
+            app.selection_timer = false;
+        }
+    }
+}
+
 fn clipboard(hwnd: HWND, copy: bool, part: Option<Part>) {
     if copy {
         if let Some(text) = with_app(|a| match part {
@@ -2349,7 +2367,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     }
                     if w & 1 != 0 && GetCapture() == hwnd {
                         a.cancel_link_press();
-                        return a.drag(x, y);
+                        let changed = a.drag(x, y);
+                        update_selection_timer(hwnd, a);
+                        return changed;
                     }
                     let hover = a.hit(x, y);
                     // Ignore movement from a button press outside the terminal.
@@ -2483,14 +2503,20 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
             }
             WM_CAPTURECHANGED => {
-                with_app(App::cancel_drag);
+                with_app(|a| {
+                    a.cancel_drag();
+                    update_selection_timer(hwnd, a);
+                });
                 return 0;
             }
             WM_MOUSEWHEEL => {
                 let (x, y) = mouse_position(hwnd, l);
                 let delta = f64::from((w >> 16) as i16) / 120.0;
-                if with_app(|a| a.pointer_wheel(x, y, delta, false, mouse_modifiers(w)))
-                    != Some(true)
+                if with_app(|a| {
+                    let changed = a.pointer_wheel(x, y, delta, false, mouse_modifiers(w));
+                    update_selection_timer(hwnd, a);
+                    changed
+                }) != Some(true)
                 {
                     return 0;
                 }
@@ -2510,7 +2536,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         s.surrogate = None;
                     });
                 }
-                with_app(|a| a.set_focused(msg == WM_SETFOCUS));
+                with_app(|a| {
+                    a.set_focused(msg == WM_SETFOCUS);
+                    update_selection_timer(hwnd, a);
+                });
             }
             WM_CHAR => {
                 #[cfg(feature = "measure-ui")]
@@ -2521,6 +2550,19 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     let mut buf = [0; 8];
                     let bytes = char_input(&mut s.surrogate, w as u16, &mut buf);
                     !bytes.is_empty() && s.app.write(bytes)
+                }) != Some(true)
+                {
+                    return 0;
+                }
+            }
+            WM_TIMER if w == SELECTION_TIMER => {
+                if with_app(|a| {
+                    if GetCapture() != hwnd {
+                        a.cancel_drag();
+                    }
+                    let changed = a.selection_timer && a.selection_scroll_tick();
+                    update_selection_timer(hwnd, a);
+                    changed
                 }) != Some(true)
                 {
                     return 0;
