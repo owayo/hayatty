@@ -109,6 +109,12 @@ At the end of a line, `→` also accepts one directory at a time. For example, w
 
 Windows uses PSReadLine with inline predictions. Older versions without prediction support keep their usual keys. On Mac, zsh uses zsh-turbo or zsh-autosuggestions if loaded. Otherwise, Hayatty suggests a matching command from the last 200 history entries. These bindings apply only to shell prompts in Hayatty.
 
+## Tab progress
+
+When a tool reports progress via OSC 9;4, the tab shows a percentage such as `42%` next to its name. The symbols `!`, `Ⅱ` and `…` indicate an error, a pause and an unknown percentage. Each tab keeps its own latest value when you switch tabs.
+
+The indicator disappears when the tool clears it, shell integration reports the end of the command or the next prompt, or the shell exits.
+
 ## Notifications from background tabs
 
 When a tool in a background shell sends an OSC 9 message or an OSC 777 `notify` title and message, the sidebar shows the notification. Click the notification in the status bar to open the tab that sent it. If the window is in the background, the app can also draw attention to its taskbar or Dock icon.

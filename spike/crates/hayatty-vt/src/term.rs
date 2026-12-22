@@ -1264,6 +1264,7 @@ impl Terminal {
     pub(crate) fn full_reset(&mut self) {
         self.commands = Default::default();
         self.pext.notification = None;
+        self.pext.progress = None;
         self.palette.reset();
         self.leave_alt_screen();
         self.off = None;
