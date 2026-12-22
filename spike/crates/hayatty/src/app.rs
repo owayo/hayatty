@@ -13,6 +13,7 @@ mod scrollback;
 mod search;
 mod selection;
 mod sync_output;
+mod title;
 pub use crate::{blocks::Part, preferences::confirm_close};
 use crate::{
     blocks::{self, Filter},
@@ -90,6 +91,7 @@ struct TabUpdate {
     paste: Option<crate::shell::paste_mode::Review>,
     bell_changed: bool,
     progress_changed: bool,
+    title_changed: bool,
     history_changed: bool,
     prompt: bool,
     directory_changed: bool,
@@ -150,6 +152,7 @@ pub struct Tab {
     pub mouse_paused: bool,
     pub custom_name: Option<String>,
     pub title: String,
+    title_refresh: Option<Box<title::Refresh>>,
     pub folder: String,
     pub dir: PathBuf,
     generation: u64,
@@ -256,7 +259,11 @@ impl Tab {
     }
 
     pub fn display_name(&self) -> Cow<'_, str> {
-        match self.custom_name.as_deref() {
+        match self
+            .custom_name
+            .as_deref()
+            .or_else(|| self.application_title())
+        {
             Some(name) => name.into(),
             None if self.id == 1 => self.title.as_str().into(),
             None => format!("{} {}", self.title, self.id).into(),
@@ -380,6 +387,7 @@ impl Tab {
                     }
                     self.term.cancel_sync_output();
                     self.term.cancel_clipboard_transfer();
+                    self.term.clear_title();
                     self.share = None;
                     self.status = Some(status);
                     self.shell = None;
@@ -392,6 +400,7 @@ impl Tab {
             }
         }
         update.received = received != 0;
+        update.title_changed = update.received && self.term.take_title_change();
         #[cfg(target_os = "macos")]
         if update.received && self.term.take_directory_change() {
             update.directory_changed = true;
@@ -1228,6 +1237,7 @@ impl App {
             shell,
             deferred,
             trim_after: None,
+            title_refresh: None,
             term,
             status: None,
             unread: false,
@@ -1641,7 +1651,8 @@ impl App {
         }
         let away = !self.focused || self.presentation.hidden;
         let notice = foreground.received && self.notices.collect(ws.id, tab, !away, away);
-        let header = foreground.bell_changed || foreground.progress_changed || notice;
+        let title = foreground.title_changed && tab.title_repaint(!self.presentation.hidden, true);
+        let header = foreground.bell_changed || foreground.progress_changed || title || notice;
         self.chrome_dirty |= header || foreground.directory_changed;
         let mut repaint = expired || foreground.repaint || header;
         let mut more = foreground.full_batch;
@@ -1705,8 +1716,14 @@ impl App {
                     self.directory_emojis.apply(emoji, &t.dir);
                 }
                 let notice = background.received && self.notices.collect(space, t, false, away);
+                let title = background.title_changed
+                    && t.title_repaint(
+                        !self.presentation.hidden && visible_tabs.contains(&index),
+                        false,
+                    );
                 let changed = background.repaint
                     || background.bell_changed
+                    || title
                     || notice
                     || (background.progress_changed && visible_tabs.contains(&index));
                 self.chrome_dirty |= changed;
@@ -3087,6 +3104,7 @@ pub(crate) mod tests {
             shell: None,
             deferred: false,
             trim_after: None,
+            title_refresh: None,
             status: None,
             unread: false,
             history: ViewRows::new(),

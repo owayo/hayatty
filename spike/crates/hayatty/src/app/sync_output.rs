@@ -272,7 +272,8 @@ impl App {
                     tab.trim_after = None;
                 }
             }
-            self.expire_frame(now)
+            let title = self.flush_titles(now, false);
+            self.expire_frame(now) || title
         } else {
             self.handle_wake()
         };
@@ -283,16 +284,20 @@ impl App {
             self.presentation.timer_armed = !delay.is_zero() && schedule(delay);
             if !self.presentation.timer_armed {
                 repaint |= self.release_frame();
+                repaint |= self.flush_titles(Instant::now(), true);
             }
         } else if !self.presentation.timer_armed
             && self
                 .spaces
                 .iter()
                 .flat_map(|ws| &ws.tabs)
-                .any(|tab| tab.trim_after.is_some())
+                .any(|tab| tab.trim_after.is_some() || tab.title_pending())
         {
             // Never delay a subsequent synchronized frame beyond its hold time.
             self.presentation.timer_armed = schedule(HOLD);
+            if !self.presentation.timer_armed {
+                repaint |= self.flush_titles(Instant::now(), true);
+            }
         }
         repaint
     }

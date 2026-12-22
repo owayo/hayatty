@@ -18,6 +18,8 @@ On Mac, the sidebar can also show the folder name from shells that send only OSC
 
 Right-click a tab to rename or close it. Choose MCP connection… to switch to that tab and open the [MCP panel](#share-a-tab-over-mcp). Sharing requires approval in the panel.
 
+Until you name a tab, it shows the title the app sends with OSC 0 or 2. An empty title or a shell exit restores the original label. Only names you set yourself are saved for the next launch.
+
 | Menu item | What closes |
 |---|---|
 | Close tabs to the right | All tabs to the right of the tab you clicked |

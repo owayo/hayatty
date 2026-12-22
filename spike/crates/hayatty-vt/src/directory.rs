@@ -60,11 +60,12 @@ impl Terminal {
         let Some(path) = crate::commands::percent_decode(&rest[slash..]) else {
             return Outcome::Malformed;
         };
-        if path.starts_with("//") || path.contains('\\')
+        if path.starts_with("//")
+            || path.contains('\\')
             || path.split('/').any(|p| p == "..")
             || matches!(path.split('/').nth(1), Some("net" | "Network"))
-            || path.chars().any(|c| c.is_control() || matches!(c,
-              '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+            || crate::title::unsafe_label(&path)
+        {
             return Outcome::Malformed;
         }
         self.pext.directory = Some(Box::new(DirectoryReport {

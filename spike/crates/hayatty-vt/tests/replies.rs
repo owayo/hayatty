@@ -632,7 +632,7 @@ fn sequences_that_are_not_executed_are_counted() {
     // そのほか。
     assert_eq!(c(csi(0, [0; 2], b's'), Outcome::Unsupported), 1);
     assert_eq!(c(SeqKey::osc(9999), Outcome::Unsupported), 1);
-    assert_eq!(c(SeqKey::osc(0), Outcome::Ignored), 1);
+    assert_eq!(c(SeqKey::osc(0), Outcome::Ignored), 0);
     assert_eq!(c(SeqKey::osc(133), Outcome::Dropped), 1);
     assert_eq!(c(SeqKey::esc([b'(', 0], b'0'), Outcome::Unsupported), 1);
     assert_eq!(c(SeqKey::esc([b'(', 0], b'B'), Outcome::Ignored), 1);
@@ -706,7 +706,7 @@ fn the_audit_records_every_sequence_with_its_outcome() {
             expect("モード ?9999 h", Outcome::Unsupported),
             expect("CSI ? h", Outcome::Partly),
             expect("CSI J", Outcome::Executed),
-            expect("OSC 0", Outcome::Ignored),
+            expect("OSC 0", Outcome::Executed),
             expect("CSI n", Outcome::Executed),
             expect("C0 BEL", Outcome::Executed),
         ]

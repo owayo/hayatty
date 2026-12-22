@@ -39,16 +39,7 @@ impl Terminal {
             return Outcome::Dropped;
         }
         // 送信元と同じ行に表示するため、改行や文字の向きを変える制御文字を許さない。
-        if body.trim().is_empty()
-            || text.chars().any(|c| {
-                c.is_control()
-                    || matches!(
-                        c,
-                        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
-                            | '\u{2066}'..='\u{2069}'
-                    )
-            })
-        {
+        if body.trim().is_empty() || crate::title::unsafe_label(text) {
             return Outcome::Malformed;
         }
         let pending = self.pext.notification.get_or_insert_default();

@@ -40,6 +40,7 @@ Hayatty combines **hayate** (疾風, a swift wind) with **tty**, a term for a te
 |---|---|
 | Workspaces | Group tabs by project. Give each workspace a name and an emoji. |
 | Working directory | New tabs inherit the selected tab’s working directory. Mac also supports shells that send OSC 7. |
+| Tab titles | Tabs show the title set by the app with OSC 0 or 2. A name you set takes precedence. |
 | Tab progress | See the progress of tools that send OSC 9;4 next to the tab name. |
 | Window size | Click the columns × rows display in the status bar to resize the window. Save frequently used sizes as presets. |
 | Copy and filter | Select commands or output. The controls stay at the top while you scroll through long output. Open **⋮** to preview the visible part of a command’s output before sharing it over MCP. Copying a wrapped line preserves the original text. |

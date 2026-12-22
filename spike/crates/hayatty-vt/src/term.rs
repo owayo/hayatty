@@ -1281,6 +1281,7 @@ impl Terminal {
         self.pext.notification = None;
         self.pext.progress = None;
         self.clear_directory_report();
+        self.clear_title();
         self.palette.reset();
         self.leave_alt_screen();
         self.off = None;

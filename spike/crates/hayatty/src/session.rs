@@ -192,10 +192,13 @@ mod tests {
         app.add();
         app.spaces[0].tabs[1].custom_name = Some("日本語".into());
         app.spaces[0].tabs[1].term.feed(b"not part of the layout");
+        app.spaces[0].tabs[0].term.feed(b"\x1b]0;dynamic-title\x07");
+        app.spaces[0].tabs[1].term.feed(b"\x1b]2;dynamic-title\x07");
         app.new_space(Launch::shell());
         app.select(0);
         let json = serde_json::to_string(&Layout::capture(&app)).unwrap();
         assert!(!json.contains("not part of the layout"));
+        assert!(!json.contains("dynamic-title"));
         let mut restored = App::empty(800, 500, Arc::new(|| {}));
         assert!(
             serde_json::from_str::<Layout>(&json)
