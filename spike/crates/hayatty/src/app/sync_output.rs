@@ -341,7 +341,7 @@ mod tests {
 
     #[test]
     fn queries_cross_read_and_frame_boundaries_in_both_tabs() {
-        let start = "a\x1b[?2026h日\x1b[6n".as_bytes();
+        let start = "a\x1b[?2026h日\x1b[6n\x1b[?6n".as_bytes();
         let end = "本\x1b[?2026l\x1b[6n".as_bytes();
         let bytes = [start, end].concat();
         for split in 0..=bytes.len() {
@@ -370,7 +370,8 @@ mod tests {
                     let Input::Write(bytes) = event else { panic!() };
                     replies.extend_from_slice(bytes.as_slice());
                 }
-                assert_eq!(replies, b"\x1b[1;4R\x1b[1;6R", "split {split}");
+                assert_eq!(replies, b"\x1b[1;4R\x1b[?1;4;1R\x1b[1;6R", "split {split}");
+                assert_eq!(tab.term.counters().replies_dropped, 0);
             }
         }
     }
