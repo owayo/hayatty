@@ -216,6 +216,8 @@ Each run writes a new `spike/target/hayatty-ui-<timestamp>-<pid>.json`. Set `CAR
 
 On macOS, run `HAYATTY_MEASURE_LOG=1 make measure-ui` to measure typing below a fixed log and full redraws by color count. The trial uses Menlo 13, 120 columns × 40 rows and no sidebar. It fills 39 rows with blank, plain or 2–6 color lines. After each screen is painted it waits 100 ms, then types 40 characters on the last row at the `rapid_typing` cadence. Results appear in `fixed_log`. With 40 samples, p99 is the maximum of each trial.
 
+Set `HAYATTY_MEASURE_ROWS` to `1` and run `make measure-ui` to compare 40 keystrokes that update the input row alone (`single`) with 40 that also update the bottom row (`pair`). The trial then streams 200 lines each of ASCII and Japanese at 16 ms intervals. Check `grid` for the actual column and row counts. The total in `events.paint_ms` excludes scrolling before paint. Process CPU usage in `cpu_percent` includes scrolling. Unset the variable before other trials.
+
 Set `HAYATTY_MEASURE_SPLIT` to `1` and run `make measure-ui` to hide the cursor, send the echoed character 1 ms later and restore the cursor in separate messages. Both typing trials time the paint containing the character. During 256 MiB of continuous output, `typing_under_load` sends a key every 83 ms and reports paints per second, CPU usage (100% per core) and throughput in MB/s. Unset the variable before other trials.
 
 Set `HAYATTY_MEASURE_EMOJI` to `1` and run `make measure-ui` to print “✅ done” on a separate line every other keystroke. Check `typing.echo_ms` for input latency. Compare the `emoji` and `ascii` scenes in `offscreen` to measure the cost of an emoji at the start of each line. Unset the variable to resume normal measurements.

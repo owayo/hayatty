@@ -498,7 +498,14 @@ impl Terminal {
     /// 表示上の行の、物理的な番号。
     #[inline]
     pub(crate) fn phys(&self, row: usize) -> usize {
-        usize::from(self.map[self.slot(row)])
+        usize::from(self.row_id(row))
+    }
+
+    /// 表示行に対応する物理行の番号。スクロールで動いた行の追跡に使う。
+    /// 画面の切り替えやリサイズをまたいで比較せず、内容の変更は別に確認する。
+    #[inline]
+    pub fn row_id(&self, row: usize) -> u16 {
+        self.map[self.slot(row)]
     }
 
     /// 表示上の行のセル。

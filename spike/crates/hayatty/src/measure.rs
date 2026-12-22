@@ -20,6 +20,7 @@ pub mod pipeline;
 
 const KEYS: usize = 40;
 const BURST: usize = 400;
+const LOG_ROWS: usize = 200;
 const LOAD_CHUNKS: usize = 32 * 1024;
 const LOAD_BYTES: usize = 8192;
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -62,6 +63,9 @@ fn launch(root: &Path, report: &Path) -> io::Result<()> {
     let mut settings = String::from(
         "single-window = false\nconfirm-workspace-close = false\nshow-git-diff = true\n",
     );
+    if row_trial() {
+        fs::write(config.join("window-size.json"), "[2510,1370]")?;
+    }
     if fixed_log() {
         fs::write(config.join("window-size.json"), "[996,765]")?;
         settings.push_str(
@@ -123,6 +127,7 @@ impl Counts {
 
 #[derive(Default)]
 struct Samples {
+    grid: (usize, usize),
     window: pipeline::WindowTiming,
     counts: Counts,
     prompt_received: bool,
@@ -184,6 +189,10 @@ pub fn trial() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn row_trial() -> bool {
+    env::var_os("HAYATTY_MEASURE_ROWS").is_some()
+}
+
 fn fixed_log() -> bool {
     env::var_os("HAYATTY_MEASURE_LOG").is_some()
 }
@@ -207,12 +216,43 @@ pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
     let emoji = env::var_os("HAYATTY_MEASURE_EMOJI").is_some();
     let split = env::var_os("HAYATTY_MEASURE_SPLIT").is_some();
     let mut next_line = false;
+    let mut pair = false;
     send(Output::from_bytes(PROMPT));
     for command in input {
         let Input::Write(bytes) = command else {
             continue;
         };
         match bytes.as_slice() {
+            b"@" => {
+                let fill = format!("\x1b[H{}\x1b[H", ("a".repeat(80) + "\r\n").repeat(80));
+                send(Output::from_bytes(fill.as_bytes()));
+            }
+            b"+" => pair = true,
+            b"x" if pair => {
+                next_line = !next_line;
+                let line: &[u8] = if next_line {
+                    b"\x1b7\x1b[999Hx\x1b8x"
+                } else {
+                    b"\x1b7\x1b[999Hy\x1b8x"
+                };
+                send(Output::from_bytes(line));
+            }
+            b"A" | b"J" => {
+                let text = if bytes.as_slice() == b"A" {
+                    "abcd"
+                } else {
+                    "日本"
+                };
+                let line = format!("\r\n{}", text.repeat(20));
+                send(Output::from_bytes(b"\x1b[999H"));
+                for _ in 0..LOG_ROWS {
+                    if !send(Output::from_bytes(line.as_bytes())) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(16));
+                }
+                send(Output::from_bytes(END));
+            }
             b"x" if split => {
                 send(Output::from_bytes(b"\x1b[?25l"));
                 thread::sleep(Duration::from_millis(1));
@@ -276,7 +316,7 @@ pub fn received(bytes: &[u8]) {
     if active() && !pipeline::active() {
         let mut s = samples();
         s.prompt_received |= bytes == PROMPT;
-        s.echoed |= bytes == b"x";
+        s.echoed |= bytes == b"x" || bytes.ends_with(b"\x1b8x");
         s.end_received |= bytes == END || bytes.ends_with(b"\r\n$ ");
     }
 }
@@ -288,6 +328,7 @@ pub fn painted(begin: Instant, app: &App) {
     let end = Instant::now();
     let mut s = samples();
     s.counts.paints += 1;
+    s.grid = (app.tab().term.cols(), app.tab().term.rows());
     let duration = end.duration_since(begin);
     s.counts.paint_time += duration;
     if let Some(paints) = &mut s.burst_paints {
@@ -397,6 +438,33 @@ fn typing_under_load(post: &impl Fn(Option<u8>)) -> Option<Value> {
     }))
 }
 
+fn row_session(post: &impl Fn(Option<u8>)) -> Option<Value> {
+    post(Some(b'@'));
+    thread::sleep(Duration::from_millis(200));
+    let single = typing_trial(post, |_| 40)?;
+    post(Some(b'+'));
+    let pair = typing_trial(post, |_| 40)?;
+    let mut report = json!({"schema": 1, "grid": samples().grid, "single": single, "pair": pair});
+    for (key, name) in [(b'A', "ascii"), (b'J', "japanese")] {
+        let before = {
+            let mut s = samples();
+            s.end_received = false;
+            s.end_painted = false;
+            s.counts
+        };
+        let cpu = platform::usage()?.0;
+        let start = Instant::now();
+        post(Some(key));
+        let after = wait(|s| s.end_painted)?;
+        let seconds = start.elapsed().as_secs_f64();
+        report[name] = json!({
+            "lines": LOG_ROWS, "seconds": seconds, "events": after.delta(before),
+            "cpu_percent": (platform::usage()?.0 - cpu) / (seconds * 10.)
+        });
+    }
+    Some(report)
+}
+
 fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     wait(|s| s.first_ns.is_some())?;
     let first = samples().first_ns?;
@@ -405,6 +473,9 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     let initial = samples().counts;
     if initial.git == 0 {
         return None;
+    }
+    if row_trial() {
+        return row_session(post);
     }
     if fixed_log() {
         let mut runs = Vec::new();
@@ -476,7 +547,7 @@ fn distribution(mut durations: Vec<Duration>) -> Value {
 }
 
 pub fn offscreen(app: &mut App) {
-    if !active() || pipeline::active() || samples().report.is_none() {
+    if !active() || pipeline::active() || row_trial() || samples().report.is_none() {
         return;
     }
     let mut cases = Vec::new();

@@ -10,16 +10,96 @@ struct Band {
     rect: RECT,
 }
 
-#[derive(Default)]
-pub(super) struct Repaint {
-    damage: OutputDamage,
-    pending: Option<Band>,
-    buffer: Option<Buffer>,
+// Physical row IDs are a permutation, so the surviving part of a single
+// scroll has exactly one source. A second, incompatible move falls back.
+struct Slide {
+    area: Range<usize>,
+    target: Range<usize>,
+    shift: isize,
 }
 
-impl Repaint {
-    fn band(&self, app: &App, dpi: f32) -> Option<Band> {
-        let rows = self.damage.rows(app, dpi)?;
+impl Slide {
+    fn find(previous: &[u16], app: &App, dpi: f32) -> Option<Self> {
+        let term = &app.tab().term;
+        let rows = term.rows();
+        if rows != previous.len() || matches!(app.hover, Target::More(_)) {
+            return None;
+        }
+        let changed = |&r: &usize| term.row_id(r) != previous[r];
+        let start = (0..rows).find(changed)?;
+        let end = (start..rows).rfind(changed)? + 1;
+        let area = start..end;
+        let source = area.clone().find(|&r| previous[r] == term.row_id(start))?;
+        let up = source - start;
+        let down = area.len() - up;
+        let (target, shift) = if up <= down {
+            (start..end - up, -(up as isize))
+        } else {
+            (start + down..end, down as isize)
+        };
+        // A fractional translation can change glyph origins even if the
+        // outer rectangle happens to round to the right height.
+        if (shift as f32 * app.font.line_height() as f32 * dpi).fract() != 0.
+            || (!term.commands().is_empty() && (shift > 0 || start != 0 || end != rows))
+            || !target.clone().all(|r| {
+                r.checked_add_signed(-shift)
+                    .is_some_and(|src| previous[src] == term.row_id(r))
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            area,
+            target,
+            shift,
+        })
+    }
+
+    fn pixels(&self, app: &App, dpi: f32) -> i32 {
+        (self.shift as f32 * app.font.line_height() as f32 * dpi).round() as i32
+    }
+
+    fn move_window(&self, hwnd: HWND, app: &App, dpi: f32) -> bool {
+        let rect = Band::new(app, dpi, self.area.clone()).rect;
+        // Windows invalidates exposed pixels, including any portion whose
+        // source was obscured. Never read the window DC as a backing store.
+        unsafe {
+            GetUpdateRect(hwnd, null_mut(), 0) == 0
+                && ScrollWindowEx(
+                    hwnd,
+                    0,
+                    self.pixels(app, dpi),
+                    &rect,
+                    &rect,
+                    null_mut(),
+                    null_mut(),
+                    SW_INVALIDATE,
+                ) != 0
+        }
+    }
+}
+
+fn runs(
+    rows: Range<usize>,
+    mut includes: impl FnMut(usize) -> bool,
+    mut visit: impl FnMut(Range<usize>),
+) {
+    let mut start = None;
+    let end = rows.end;
+    for row in rows {
+        if includes(row) {
+            start.get_or_insert(row);
+        } else if let Some(first) = start.take() {
+            visit(first..row);
+        }
+    }
+    if let Some(first) = start {
+        visit(first..end);
+    }
+}
+
+impl Band {
+    fn new(app: &App, dpi: f32, rows: Range<usize>) -> Self {
         let px = |n: i32| (n as f32 * dpi).round() as i32;
         let y = |row: usize| px(TOP + row as i32 * app.font.line_height());
         let rect = RECT {
@@ -28,17 +108,126 @@ impl Repaint {
             right: px(app.width),
             bottom: y(rows.end),
         };
-        Some(Band { rows, rect })
+        Self { rows, rect }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Repaint {
+    damage: OutputDamage,
+    previous: Vec<u16>,
+    pending: Option<Band>,
+    buffer: Option<Buffer>,
+}
+
+impl Repaint {
+    fn band(&self, app: &App, dpi: f32) -> Option<Band> {
+        Some(Band::new(app, dpi, self.damage.rows(app, dpi)?))
     }
 
-    pub(super) fn invalidate(&mut self, hwnd: HWND, app: &App) -> bool {
-        self.pending = self.band(app, scale(hwnd));
-        let area = self.pending.as_ref().map_or(null(), |b| &b.rect);
-        unsafe { InvalidateRect(hwnd, area, 0) != 0 }
+    fn changes(
+        &self,
+        app: &App,
+        dpi: f32,
+        band: &Band,
+        apply: impl FnOnce(&Slide) -> bool,
+        mut visit: impl FnMut(Range<usize>),
+    ) -> Option<Slide> {
+        let term = &app.tab().term;
+        let mut old_cursor = self.damage.cursor;
+        let slide = if self.damage.scroll != Some(term.scroll_generation()) || app.holding_frame() {
+            let Some(slide) = (self.damage.scroll.is_some() && !app.holding_frame())
+                .then(|| Slide::find(&self.previous, app, dpi))
+                .flatten()
+                .filter(apply)
+            else {
+                visit(band.rows.clone());
+                return None;
+            };
+            if slide.area.contains(&old_cursor) {
+                old_cursor = old_cursor.saturating_add_signed(slide.shift);
+            }
+            Some(slide)
+        } else {
+            None
+        };
+        runs(
+            band.rows.clone(),
+            |r| {
+                r == old_cursor
+                    || r == term.cursor().0
+                    || term.row_meta(r).is_dirty()
+                    || slide.as_ref().is_some_and(|s| {
+                        // First command dots depend on the preceding row. The rows
+                        // vacated by the move must be painted even if no text arrived.
+                        r == s.target.start
+                            || r == s.area.end
+                            || (s.area.contains(&r) && !s.target.contains(&r))
+                    })
+            },
+            &mut visit,
+        );
+        slide
+    }
+
+    pub(super) fn invalidate(&mut self, hwnd: HWND, app: &App, allow_move: bool) -> bool {
+        let dpi = scale(hwnd);
+        let Some(band) = self.band(app, dpi) else {
+            self.pending = None;
+            return unsafe { InvalidateRect(hwnd, null(), 0) != 0 };
+        };
+        let mut ok = true;
+        self.changes(
+            app,
+            dpi,
+            &band,
+            |s| allow_move && self.pending.is_none() && s.move_window(hwnd, app, dpi),
+            |rows| {
+                let rect = Band::new(app, dpi, rows).rect;
+                // SAFETY: Windows copies the rectangle into its update region.
+                ok &= unsafe { InvalidateRect(hwnd, &rect, 0) != 0 };
+            },
+        );
+        if !ok {
+            ok = unsafe { InvalidateRect(hwnd, &band.rect, 0) != 0 };
+        }
+        self.pending = Some(band);
+        ok
     }
 
     fn presented(&mut self, app: &mut App, dpi: f32) {
+        let term = &app.tab().term;
+        self.previous.clear();
+        self.previous
+            .extend((0..term.rows()).map(|r| term.row_id(r)));
         self.damage.presented(app, dpi);
+    }
+
+    fn copy(
+        &mut self,
+        dst: HDC,
+        resources: &mut RenderResources,
+        app: &App,
+        dpi: f32,
+        rect: RECT,
+        band: Option<&Band>,
+    ) {
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        if self
+            .buffer
+            .as_ref()
+            .is_none_or(|b| b.width < w || b.height < h || b.height > 4 * h)
+        {
+            self.buffer = Buffer::new(dst, w, h);
+        }
+        if let Some(buffer) = &self.buffer {
+            draw(buffer.dc, resources, app, dpi, band);
+            // SAFETY: the source bitmap covers the entire strip.
+            if unsafe { BitBlt(dst, rect.left, rect.top, w, h, buffer.dc, 0, 0, SRCCOPY) } != 0 {
+                return;
+            }
+        }
+        draw(dst, resources, app, dpi, None);
     }
 
     pub(super) fn release(&mut self, hwnd: HWND, resources: &mut RenderResources) {
@@ -59,31 +248,30 @@ impl Repaint {
             let dst = BeginPaint(hwnd, &mut ps);
             let r = ps.rcPaint;
             let band = self.pending.take().filter(|b| {
-                r.left == b.rect.left
-                    && r.top == b.rect.top
-                    && r.right == b.rect.right
-                    && r.bottom == b.rect.bottom
+                r.left >= b.rect.left
+                    && r.top >= b.rect.top
+                    && r.right <= b.rect.right
+                    && r.bottom <= b.rect.bottom
             });
-            let mut rect = r;
-            if band.is_none() {
-                GetClientRect(hwnd, &mut rect);
-            }
-            let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-            if !dst.is_null() && w > 0 && h > 0 {
-                if self
-                    .buffer
-                    .as_ref()
-                    .is_none_or(|b| b.width < w || b.height < h || b.height > 4 * h)
-                {
-                    self.buffer = Buffer::new(dst, w, h);
-                }
-                let mut copied = false;
-                if let Some(buffer) = &self.buffer {
-                    draw(buffer.dc, resources, app, dpi, band.as_ref());
-                    copied = BitBlt(dst, rect.left, rect.top, w, h, buffer.dc, 0, 0, SRCCOPY) != 0;
-                }
-                if !copied {
-                    draw(dst, resources, app, dpi, None);
+            if !dst.is_null() && r.right > r.left && r.bottom > r.top {
+                if let Some(band) = band {
+                    // Include any extra invalidation inside the bounds (e.g.
+                    // an uncovered part of a scroll), preserving gaps between rows.
+                    runs(
+                        band.rows,
+                        |row| {
+                            let strip = Band::new(app, dpi, row..row + 1);
+                            RectVisible(dst, &strip.rect) != 0
+                        },
+                        |rows| {
+                            let strip = Band::new(app, dpi, rows);
+                            self.copy(dst, resources, app, dpi, strip.rect, Some(&strip));
+                        },
+                    );
+                } else {
+                    let mut rect = RECT::default();
+                    GetClientRect(hwnd, &mut rect);
+                    self.copy(dst, resources, app, dpi, rect, None);
                 }
                 if SetTimer(hwnd, RELEASE, 1000, None) == 0 {
                     self.release(hwnd, resources);
@@ -180,6 +368,117 @@ mod tests {
     use super::*;
     use crate::app::tests::{app, connect_output};
     use crate::shell::Output;
+
+    #[test]
+    fn repaint_when_source_pixels_are_unavailable_or_the_view_changes() {
+        let mut a = app();
+        let _tx = connect_output(a.tab_mut());
+        let mut repaint = Repaint::default();
+        a.tab_mut().term.feed(&b"history\r\n".repeat(40));
+        repaint.presented(&mut a, 1.);
+        a.tab_mut().term.feed(b"tail\r\n");
+        let band = repaint.band(&a, 1.).unwrap();
+        let mut parts = Vec::new();
+        let mut attempted = false;
+        let slide = repaint.changes(
+            &a,
+            1.,
+            &band,
+            |_| {
+                attempted = true;
+                false
+            },
+            |r| parts.push(r),
+        );
+        assert!(attempted && slide.is_none());
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0], 0..a.tab().term.rows());
+        for dpi in [1.25, 1.5, 1.75, 2.] {
+            assert!(repaint.band(&a, dpi).is_none());
+        }
+        a.scroll(false, 1);
+        assert!(repaint.band(&a, 1.).is_none());
+    }
+
+    #[test]
+    fn separated_updates_and_scrolling_match_full_paint() {
+        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut a = app();
+            let _tx = connect_output(a.tab_mut());
+            for i in 0..19 {
+                a.tab_mut()
+                    .term
+                    .feed(format!("{i:02} \x1b[41m日本語\x1b[0m\r\n").as_bytes());
+            }
+            let mut repaint = Repaint::default();
+            let mut screen = pixels(&a, dpi, None);
+            repaint.presented(&mut a, dpi);
+            for (step, bytes) in [
+                "\x1b[1;1HX\x1b[20;1HY",
+                "\r\nnext",
+                "\x1b[2S",
+                "\x1b[T",
+                "\x1b[4;15r\x1b[S",
+                "\x1b[2T",
+                "\x1b[r\x1b[?1049h",
+                "alternate\r\nabc\x1b[20;1H",
+                "\r\nmore",
+                "\x1b[?1049l",
+                "\x1b[1;1H\x1b]133;A\x07prompt\x1b]133;B\x07",
+                "\x1b[20;1H\r\noutput",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                a.tab_mut().term.feed(bytes.as_bytes());
+                let full = pixels(&a, dpi, None);
+                if let Some(band) = repaint.band(&a, dpi) {
+                    let mut parts = Vec::new();
+                    let slide = repaint.changes(&a, dpi, &band, |_| true, |r| parts.push(r));
+                    if step == 0 {
+                        assert_eq!(parts, [0..1, 19..20]);
+                    }
+                    if dpi == 1. && (1..=5).contains(&step) {
+                        assert!(slide.is_some(), "step {step}");
+                        assert!(parts.iter().map(Range::len).sum::<usize>() <= 6);
+                    }
+                    let w = band.rect.right as usize;
+                    if let Some(s) = slide {
+                        let r = Band::new(&a, dpi, s.target.clone()).rect;
+                        let old = screen.clone();
+                        for y in r.top..r.bottom {
+                            let at = y as usize * w;
+                            let from = (y - s.pixels(&a, dpi)) as usize * w;
+                            screen[at + r.left as usize..at + w]
+                                .copy_from_slice(&old[from + r.left as usize..from + w]);
+                        }
+                    }
+                    for rows in parts {
+                        let strip = Band::new(&a, dpi, rows);
+                        let update = pixels(&a, dpi, Some(&strip));
+                        let r = strip.rect;
+                        for (row, src) in screen
+                            .chunks_exact_mut(w)
+                            .skip(r.top as usize)
+                            .zip(update.chunks_exact((r.right - r.left) as usize))
+                        {
+                            row[r.left as usize..].copy_from_slice(src);
+                        }
+                    }
+                    let mismatch = screen.iter().zip(&full).position(|(a, b)| a != b);
+                    assert!(
+                        mismatch.is_none(),
+                        "dpi {dpi}, step {step}, pixel {:?}",
+                        mismatch.map(|i| (i % w, i / w))
+                    );
+                } else {
+                    assert!(matches!(step, 6 | 9 | 10));
+                    screen = full;
+                }
+                repaint.presented(&mut a, dpi);
+            }
+        }
+    }
 
     #[test]
     fn partial_repaints_keep_only_visible_emoji_alive() {

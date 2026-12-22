@@ -52,8 +52,8 @@ impl View {
 #[derive(Default)]
 pub(crate) struct OutputDamage {
     view: Option<View>,
-    cursor: usize,
-    scroll: Option<u64>,
+    pub(crate) cursor: usize,
+    pub(crate) scroll: Option<u64>,
 }
 
 impl OutputDamage {

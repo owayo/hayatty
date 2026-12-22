@@ -223,6 +223,8 @@ make measure-ui
 
 macOS では `HAYATTY_MEASURE_LOG=1 make measure-ui` で固定ログを残した入力と色数別の全面描画を測れます。Menlo 13、サイドバーなし、120 列 × 40 行で、上の 39 行を空行、単色、2〜6 色に変えます。各画面の描画から 100 ms 待って最下行に 40 文字を入力し、`rapid_typing` と同じ間隔で測った結果を `fixed_log` に保存します。40 回の p99 はその試行の最大値です。
 
+環境変数 `HAYATTY_MEASURE_ROWS` を `1` に設定して `make measure-ui` を実行すると、入力行だけを更新する場合（`single`）と最下行も更新する場合（`pair`）を各 40 打鍵で比較できます。続いて ASCII と日本語を 16 ms 間隔で 200 行ずつ流します。`grid` で実際の列数と行数を確認してください。`events.paint_ms` は描画処理の合計で、描画前のスクロール処理は含みません。`cpu_percent` はスクロール処理も含むプロセス全体の CPU 使用率です。ほかの計測の前に変数を削除してください。
+
 環境変数 `HAYATTY_MEASURE_SPLIT` を `1` に設定して `make measure-ui` を実行すると、疑似エコーがカーソルを隠し、1 ms 後に文字を送り、カーソルを戻します。`typing` と `rapid_typing` は文字を含む描画までを測ります。`typing_under_load` は 256 MiB の連続出力中に 83 ms 間隔でキーを送り、毎秒の描画回数、CPU 使用率（1 コアで 100%）、処理速度（MB/s）を記録します。ほかの計測の前に変数を削除してください。
 
 カラー絵文字を含む場合は環境変数 `HAYATTY_MEASURE_EMOJI` を `1` に設定して `make measure-ui` を実行します。2 打鍵ごとに「✅ done」を別の行に出力します。`typing.echo_ms` で応答時間を、`offscreen` の `emoji` と `ascii` で各行の先頭に絵文字がある場合とない場合の描画時間を比較できます。通常の計測に戻すときは変数を削除します。
