@@ -1171,7 +1171,12 @@ impl Terminal {
 
     /// カーソルの位置（CPR）。`private` が真なら DECXCPR の形にする。
     fn reply_cursor_position(&mut self, private: bool) -> Outcome {
-        let (row, col) = (self.row + 1, self.col + 1);
+        let top = if self.modes.origin {
+            self.region_top
+        } else {
+            0
+        };
+        let (row, col) = (self.row.saturating_sub(top) + 1, self.col + 1);
         if private {
             self.reply_fmt(format_args!("\x1b[?{row};{col};1R"))
         } else {
@@ -1189,6 +1194,7 @@ impl Terminal {
         }
         match mode {
             1 => flag(self.modes.app_cursor_keys),
+            6 => flag(self.modes.origin),
             7 => flag(self.autowrap),
             25 => flag(self.modes.cursor_visible),
             66 => flag(self.modes.app_keypad),
@@ -1551,7 +1557,7 @@ impl Terminal {
         let mode = if n > 0 { params[0] } else { 0 };
         match final_byte {
             // 表示属性（`m`）は、ここへ来る前に `sgr_dispatch` が処理している。
-            b'H' | b'f' => self.cursor_to(arg(0, 1) - 1, arg(1, 1) - 1),
+            b'H' | b'f' => self.cursor_address(arg(0, 1) - 1, arg(1, 1) - 1),
             b'A' => self.cursor_up(arg(0, 1)),
             b'B' | b'e' => self.cursor_down(arg(0, 1)),
             b'C' | b'a' => self.cursor_right(arg(0, 1)),
@@ -1570,7 +1576,7 @@ impl Terminal {
             }
             b'd' => {
                 let col = self.cursor().1;
-                self.cursor_to(arg(0, 1) - 1, col);
+                self.cursor_address(arg(0, 1) - 1, col);
             }
             b'J' => {
                 if mode > 3 {
@@ -1805,6 +1811,10 @@ impl Terminal {
         }
         match mode {
             1 => self.modes.app_cursor_keys = on,
+            6 => {
+                self.modes.origin = on;
+                self.cursor_address(0, 0);
+            }
             66 => self.modes.app_keypad = on,
             7 => {
                 self.autowrap = on;
@@ -1880,7 +1890,7 @@ impl Terminal {
             12 | 1005 | 1015 | 1016 | 9001 => {
                 return Outcome::Ignored;
             }
-            // 原点モード、画面の反転、書記素クラスタのモードなど。
+            // 画面の反転など。
             _ => return Outcome::Unsupported,
         }
         Outcome::Executed
