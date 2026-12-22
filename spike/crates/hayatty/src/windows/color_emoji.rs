@@ -66,6 +66,17 @@ impl EmojiRenderer {
         }
     }
 
+    /// 画素が移った範囲だけ、端末の行の論理座標を追従させる。
+    pub(super) fn scroll_rows(&mut self, area: std::ops::Range<i32>, shift: i32) {
+        self.rows.retain_mut(|y| {
+            if !area.contains(y) {
+                return true;
+            }
+            *y += shift;
+            area.contains(y)
+        });
+    }
+
     pub(super) fn visible(&self) -> bool {
         self.chrome || !self.rows.is_empty()
     }
@@ -179,6 +190,24 @@ mod tests {
     use super::*;
     use std::ptr::null_mut;
     use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+
+    #[test]
+    fn scroll_keeps_chrome_and_only_moves_rows_inside_the_area() {
+        let mut r = EmojiRenderer::new().unwrap();
+        r.chrome = true;
+        r.rows = vec![20, 40, 60, 100, 120];
+        let storage = r.rows.as_ptr();
+        r.scroll_rows(40..120, -20);
+        assert_eq!(r.rows, [20, 40, 80, 120]);
+        r.scroll_rows(40..120, 40);
+        assert_eq!(r.rows, [20, 80, 120]);
+        assert_eq!(r.rows.as_ptr(), storage);
+        r.scroll_rows(20..140, 120);
+        assert!(r.rows.is_empty());
+        assert!(r.visible());
+        r.begin(None);
+        assert!(!r.visible());
+    }
 
     #[test]
     fn cached_pixels_match_the_first_draw_and_expire_at_idle() {
