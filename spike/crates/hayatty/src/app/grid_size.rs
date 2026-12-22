@@ -1,5 +1,5 @@
 //! Window size in terminal cells. The picker and its presets live only while open.
-use super::{Action, App, BOTTOM, OverlayKey, PAD, TOP, Target};
+use super::{Action, App, BOTTOM, GRID_VERTICAL_INSETS, OverlayKey, PAD, Target};
 use crate::{
     paint::{Canvas, Font},
     preferences,
@@ -349,7 +349,7 @@ impl App {
         maximum: (i32, i32),
     ) -> Result<(i32, i32), &'static str> {
         let width = (self.left() + 2 * PAD + cols * self.font.cell_width()).max(minimum.0);
-        let height = (TOP + BOTTOM + rows * self.font.line_height()).max(minimum.1);
+        let height = (GRID_VERTICAL_INSETS + rows * self.font.line_height()).max(minimum.1);
         if self.grid_for(width, height) != (cols as usize, rows as usize) {
             return Err("最小サイズを下回ります");
         }
@@ -374,7 +374,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::{
-        app::tests::app,
+        app::{TOP, tests::app},
         paint::{self, UiIcon},
         shell::{Input, Shell},
     };
@@ -389,7 +389,12 @@ mod tests {
             for size in [10, 13, 24] {
                 a.font.terminal_size = size;
                 let (w, h) = a.grid_window_size(100, 30, (0, 0), (4000, 3000)).unwrap();
+                let line = a.font.line_height();
+                assert_eq!(h - BOTTOM - (TOP + 30 * line), 24);
+                assert_eq!(a.grid_for(w, h - 1), (100, 29));
                 assert_eq!(a.grid_for(w, h), (100, 30));
+                assert_eq!(a.grid_for(w, h + line - 1), (100, 30));
+                assert_eq!(a.grid_for(w, h + line), (100, 31));
                 assert!(
                     a.grid_window_size(100, 30, (w + 1, h + 1), (4000, 3000))
                         .is_ok()
