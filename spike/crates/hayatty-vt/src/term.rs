@@ -162,6 +162,8 @@ pub struct Modes {
     pub cursor_visible: bool,
     /// 矢印キーを、アプリケーション用の符号で送る（DECCKM、`?1`）。
     pub app_cursor_keys: bool,
+    /// マウス報告を求めていない代替画面で、ホイールを上下キーとして送る（?1007）。
+    pub alternate_scroll: bool,
     /// テンキーを、アプリケーション用の符号で送る（DECKPAM と DECKPNM）。
     pub app_keypad: bool,
     /// 貼り付けを、前後の印で囲んで送る（`?2004`）。
@@ -181,6 +183,7 @@ impl Default for Modes {
         Modes {
             cursor_visible: true,
             app_cursor_keys: false,
+            alternate_scroll: false,
             app_keypad: false,
             bracketed_paste: false,
             focus_events: false,
