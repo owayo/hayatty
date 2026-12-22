@@ -216,6 +216,8 @@ Each run writes a new `spike/target/hayatty-ui-<timestamp>-<pid>.json`. Set `CAR
 
 On macOS, run `HAYATTY_MEASURE_LOG=1 make measure-ui` to measure typing below a fixed log and full redraws by color count. The trial uses Menlo 13, 120 columns × 40 rows and no sidebar. It fills 39 rows with blank, plain or 2–6 color lines. After each screen is painted it waits 100 ms, then types 40 characters on the last row at the `rapid_typing` cadence. Results appear in `fixed_log`. With 40 samples, p99 is the maximum of each trial.
 
+Set `HAYATTY_MEASURE_EMOJI` to `1` and run `make measure-ui` to print “✅ done” on a separate line every other keystroke. Check `typing.echo_ms` for input latency. Compare the `emoji` and `ascii` scenes in `offscreen` to measure the cost of an emoji at the start of each line. Unset the variable to resume normal measurements.
+
 In this mode, `offscreen` measures ASCII in one to six colors. Each row contains 96 characters at 120 columns × 40 rows or 384 characters at 3840 × 2160. Multi-color rows change color every four characters.
 
 The `mixed` scene combines timestamps, log levels, IDs, results and counts. The `grouped` scene puts the same ASCII characters first and the same Japanese characters last. Both fill 96 cells per row at 120 columns, so you can compare the cost of switching between character widths.

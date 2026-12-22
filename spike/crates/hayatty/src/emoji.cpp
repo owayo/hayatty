@@ -1,25 +1,28 @@
-// GDI's TextOutW only draws a monochrome outline. Use the Windows color
-// font renderer on the small icon rectangle in the existing back buffer.
-#include <d2d1_2.h>
-#include <new>
-#include <dwrite.h>
-#include <wrl/client.h>
+// DirectWrite shapes the entire grapheme, including joiners and skin tones.
+// Draw the color layers into a small GDI bitmap without initializing a GPU device.
+#include <windows.h>
+#include <dwrite_2.h>
+#include <wrl/implements.h>
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
-struct EmojiRenderer {
-    ComPtr<ID2D1Factory> factory;
-    ComPtr<IDWriteFactory> writer;
-    ComPtr<ID2D1DCRenderTarget> target;
-    ComPtr<IDWriteTextFormat> format;
-    ComPtr<ID2D1SolidColorBrush> brush;
+COLORREF color(UINT32 rgb) {
+    return RGB(rgb >> 16, rgb >> 8, rgb);
+}
 
-    bool prepare() {
-        if (!factory && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())))
-            return false;
-        if (!writer && FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
-                __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(writer.GetAddressOf()))))
+struct EmojiRenderer final : Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+    Microsoft::WRL::ChainInterfaces<IDWriteTextRenderer, IDWritePixelSnapping>> {
+    ComPtr<IDWriteFactory2> writer;
+    ComPtr<IDWriteTextFormat> format;
+    ComPtr<IDWriteBitmapRenderTarget> target;
+    ComPtr<IDWriteRenderingParams> params;
+    COLORREF ink = 0;
+
+    bool prepare(HDC dc, UINT width, UINT height) {
+        if (!writer && FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED,
+                __uuidof(IDWriteFactory2), reinterpret_cast<IUnknown**>(writer.GetAddressOf()))))
             return false;
         if (!format) {
             if (FAILED(writer->CreateTextFormat(L"Segoe UI Emoji", nullptr,
@@ -29,43 +32,84 @@ struct EmojiRenderer {
             format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         }
+        if (!params && FAILED(writer->CreateRenderingParams(&params))) return false;
         if (!target) {
-            const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
-            if (FAILED(factory->CreateDCRenderTarget(&props, &target))) return false;
+            ComPtr<IDWriteGdiInterop> gdi;
+            if (FAILED(writer->GetGdiInterop(&gdi)) ||
+                FAILED(gdi->CreateBitmapRenderTarget(dc, width, height, &target))) return false;
         }
-        return brush || SUCCEEDED(target->CreateSolidColorBrush(D2D1::ColorF(0u), &brush));
+        SIZE size;
+        if (FAILED(target->GetSize(&size))) return false;
+        if ((size.cx != static_cast<LONG>(width) || size.cy != static_cast<LONG>(height))
+            && FAILED(target->Resize(width, height))) return false;
+        return SUCCEEDED(target->SetPixelsPerDip(width / 24.f));
+    }
+
+    IFACEMETHOD(IsPixelSnappingDisabled)(void*, BOOL* disabled) override {
+        *disabled = FALSE;
+        return S_OK;
+    }
+    IFACEMETHOD(GetCurrentTransform)(void*, DWRITE_MATRIX* matrix) override {
+        return target->GetCurrentTransform(matrix);
+    }
+    IFACEMETHOD(GetPixelsPerDip)(void*, FLOAT* value) override {
+        *value = target->GetPixelsPerDip();
+        return S_OK;
+    }
+    IFACEMETHOD(DrawGlyphRun)(void*, FLOAT x, FLOAT y, DWRITE_MEASURING_MODE mode,
+            const DWRITE_GLYPH_RUN* run, const DWRITE_GLYPH_RUN_DESCRIPTION* desc, IUnknown*) override {
+        ComPtr<IDWriteColorGlyphRunEnumerator> layers;
+        HRESULT hr = writer->TranslateColorGlyphRun(x, y, run, desc, mode, nullptr, 0, &layers);
+        if (hr == DWRITE_E_NOCOLOR)
+            return target->DrawGlyphRun(x, y, mode, run, params.Get(), ink);
+        if (FAILED(hr)) return hr;
+        for (;;) {
+            BOOL more;
+            hr = layers->MoveNext(&more);
+            if (FAILED(hr) || !more) return hr;
+            const DWRITE_COLOR_GLYPH_RUN* layer;
+            hr = layers->GetCurrentRun(&layer);
+            if (FAILED(hr)) return hr;
+            const auto& c = layer->runColor;
+            COLORREF fg = layer->paletteIndex == 0xffff ? ink :
+                RGB(c.r * 255 + .5f, c.g * 255 + .5f, c.b * 255 + .5f);
+            hr = target->DrawGlyphRun(layer->baselineOriginX, layer->baselineOriginY,
+                mode, &layer->glyphRun, params.Get(), fg);
+            if (FAILED(hr)) return hr;
+        }
+    }
+    IFACEMETHOD(DrawUnderline)(void*, FLOAT, FLOAT, const DWRITE_UNDERLINE*, IUnknown*) override {
+        return E_NOTIMPL;
+    }
+    IFACEMETHOD(DrawStrikethrough)(void*, FLOAT, FLOAT, const DWRITE_STRIKETHROUGH*, IUnknown*) override {
+        return E_NOTIMPL;
+    }
+    IFACEMETHOD(DrawInlineObject)(void*, FLOAT, FLOAT, IDWriteInlineObject*, BOOL, BOOL, IUnknown*) override {
+        return E_NOTIMPL;
     }
 };
 }
 
-// Release DirectWrite on the UI thread before it exits. A thread_local
-// destructor would release COM objects while the loader lock is held.
 extern "C" void* hayatty_emoji_create() noexcept {
-    return new (std::nothrow) EmojiRenderer;
+    return Microsoft::WRL::Make<EmojiRenderer>().Detach();
 }
 extern "C" void hayatty_emoji_destroy(void* handle) noexcept {
-    delete static_cast<EmojiRenderer*>(handle);
+    if (handle) static_cast<EmojiRenderer*>(handle)->Release();
 }
 
 extern "C" int hayatty_draw_emoji(void* handle, HDC dc, const RECT* bounds, const wchar_t* text,
                                   UINT32 count, UINT32 ink, UINT32 background) noexcept {
     if (!handle) return 0;
     auto& renderer = *static_cast<EmojiRenderer*>(handle);
-    if (!renderer.prepare()) return 0;
-    auto* target = renderer.target.Get();
-    if (FAILED(target->BindDC(dc, bounds))) return 0;
-    const float dpi = 96.f * (bounds->right - bounds->left) / 24.f;
-    target->SetDpi(dpi, dpi);
-    renderer.brush->SetColor(D2D1::ColorF(ink));
-    target->BeginDraw();
-    target->Clear(D2D1::ColorF(background));
-    target->DrawText(text, count, renderer.format.Get(), D2D1::RectF(0, 0, 24, 24),
-        renderer.brush.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    const HRESULT hr = target->EndDraw();
-    if (hr == D2DERR_RECREATE_TARGET) {
-        renderer.brush.Reset();
-        renderer.target.Reset();
-    }
-    return SUCCEEDED(hr);
+    const LONG w = bounds->right - bounds->left, h = bounds->bottom - bounds->top;
+    if (w <= 0 || h <= 0 || !renderer.prepare(dc, w, h)) return 0;
+    const HDC src = renderer.target->GetMemoryDC();
+    const RECT rect{0, 0, w, h};
+    SetDCBrushColor(src, color(background));
+    if (!FillRect(src, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)))) return 0;
+    renderer.ink = color(ink);
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(renderer.writer->CreateTextLayout(text, count, renderer.format.Get(),
+            24.f, 24.f, &layout)) || FAILED(layout->Draw(nullptr, &renderer, 0, 0))) return 0;
+    return BitBlt(dc, bounds->left, bounds->top, w, h, src, 0, 0, SRCCOPY);
 }

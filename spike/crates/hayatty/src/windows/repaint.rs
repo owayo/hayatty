@@ -43,6 +43,9 @@ impl Repaint {
 
     pub(super) fn release(&mut self, hwnd: HWND, resources: &mut RenderResources) {
         resources.marks = Vec::new();
+        if let Some(emoji) = &mut resources.emoji {
+            emoji.release_images();
+        }
         unsafe { KillTimer(hwnd, RELEASE) };
         self.buffer = None;
     }
@@ -78,12 +81,12 @@ impl Repaint {
                 if let Some(buffer) = &self.buffer {
                     draw(buffer.dc, resources, app, dpi, band.as_ref());
                     copied = BitBlt(dst, rect.left, rect.top, w, h, buffer.dc, 0, 0, SRCCOPY) != 0;
-                    if SetTimer(hwnd, RELEASE, 1000, None) == 0 {
-                        self.release(hwnd, resources);
-                    }
                 }
                 if !copied {
                     draw(dst, resources, app, dpi, None);
+                }
+                if SetTimer(hwnd, RELEASE, 1000, None) == 0 {
+                    self.release(hwnd, resources);
                 }
                 self.presented(app, dpi);
             }
@@ -101,7 +104,9 @@ fn draw(dc: HDC, resources: &mut RenderResources, app: &App, dpi: f32, band: Opt
     unsafe {
         let saved = SaveDC(dc);
         SetBkMode(dc, TRANSPARENT as i32);
-        let mut canvas = Surface::new(dc, dpi, &app.font, resources);
+        let row_top = |row: usize| TOP + row as i32 * app.font.line_height();
+        let updated = band.map(|b| row_top(b.rows.start)..row_top(b.rows.end));
+        let mut canvas = Surface::for_paint(dc, dpi, &app.font, resources, updated);
         if let Some(band) = band {
             canvas.origin = (band.rect.left, band.rect.top);
             let height = app.font.line_height();
@@ -175,6 +180,32 @@ mod tests {
     use super::*;
     use crate::app::tests::{app, connect_output};
     use crate::shell::Output;
+
+    #[test]
+    fn partial_repaints_keep_only_visible_emoji_alive() {
+        let mut a = app();
+        a.tab_mut().term.feed("✅\r\n".as_bytes());
+        let mut resources = RenderResources::default();
+        let mut repaint = Repaint::default();
+        let buffer = unsafe {
+            let screen = GetDC(null_mut());
+            let buffer = Buffer::new(screen, a.width, a.height);
+            ReleaseDC(null_mut(), screen);
+            buffer.unwrap()
+        };
+        draw(buffer.dc, &mut resources, &a, 1., None);
+        repaint.presented(&mut a, 1.);
+        a.tab_mut().term.feed(b"x");
+        let band = repaint.band(&a, 1.).unwrap();
+        assert_eq!(band.rows, 1..2);
+        draw(buffer.dc, &mut resources, &a, 1., Some(&band));
+        assert!(resources.emoji.is_some());
+        repaint.presented(&mut a, 1.);
+        a.tab_mut().term.feed(b"\x1b[1;1H\x1b[2K");
+        let band = repaint.band(&a, 1.).unwrap();
+        draw(buffer.dc, &mut resources, &a, 1., Some(&band));
+        assert!(resources.emoji.is_none());
+    }
 
     #[test]
     fn output_includes_old_cursor_scroll_and_changes_to_the_surrounding_ui() {

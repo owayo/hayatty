@@ -167,36 +167,15 @@ impl Drop for GdiPlus {
     }
 }
 
-unsafe extern "C" {
-    fn hayatty_emoji_create() -> *mut std::ffi::c_void;
-    fn hayatty_emoji_destroy(renderer: *mut std::ffi::c_void);
-    fn hayatty_draw_emoji(
-        renderer: *mut std::ffi::c_void,
-        dc: HDC,
-        bounds: *const RECT,
-        text: *const u16,
-        count: u32,
-        ink: u32,
-        background: u32,
-    ) -> i32;
-}
-
-#[derive(Default)]
-struct EmojiRenderer(std::cell::OnceCell<*mut std::ffi::c_void>);
-impl Drop for EmojiRenderer {
-    fn drop(&mut self) {
-        if let Some(ptr) = self.0.take() {
-            // SAFETY: uniquely owned by this window, on its creating thread.
-            unsafe { hayatty_emoji_destroy(ptr) };
-        }
-    }
-}
+#[path = "windows/color_emoji.rs"]
+mod color_emoji;
+use color_emoji::EmojiRenderer;
 
 #[derive(Default)]
 struct RenderResources {
     marks: Vec<CommandMark>,
     graphics: std::cell::OnceCell<Option<GdiPlus>>,
-    emoji: EmojiRenderer,
+    emoji: Option<Box<EmojiRenderer>>,
     fonts: Option<GdiFonts>,
 }
 struct GdiFonts {
@@ -213,9 +192,8 @@ struct Surface<'a> {
     graphics: &'a std::cell::OnceCell<Option<GdiPlus>>,
     marks: &'a mut Vec<CommandMark>,
     origin: (i32, i32),
-    drew_emoji: bool,
     ascii_widths: std::cell::OnceCell<Option<[ABC; 95]>>,
-    emoji_renderer: &'a mut EmojiRenderer,
+    emoji_renderer: &'a mut Option<Box<EmojiRenderer>>,
     dc: HDC,
     dpi: f32,
     fonts: &'a mut [HFONT; 10],
@@ -403,12 +381,26 @@ impl<'a> Surface<'a> {
             metrics.advance,
         )
     }
+    #[cfg(test)]
     fn new(
         dc: HDC,
         dpi: f32,
         ui: &crate::preferences::Fonts,
         resources: &'a mut RenderResources,
     ) -> Self {
+        Self::for_paint(dc, dpi, ui, resources, None)
+    }
+
+    fn for_paint(
+        dc: HDC,
+        dpi: f32,
+        ui: &crate::preferences::Fonts,
+        resources: &'a mut RenderResources,
+        band: Option<std::ops::Range<i32>>,
+    ) -> Self {
+        if let Some(renderer) = &mut resources.emoji {
+            renderer.begin(band);
+        }
         let names = [
             ui.family.as_str(),
             ui.name(FontTarget::Latin),
@@ -432,7 +424,6 @@ impl<'a> Surface<'a> {
             graphics: &resources.graphics,
             marks: &mut resources.marks,
             emoji_renderer: &mut resources.emoji,
-            drew_emoji: false,
             ascii_widths: std::cell::OnceCell::new(),
             origin: (0, 0),
             symbol: &mut set.symbol,
@@ -497,8 +488,8 @@ impl GdiFonts {
 impl Drop for Surface<'_> {
     fn drop(&mut self) {
         // 絵文字が画面からなくなったらカラー描画用のリソースを解放する。
-        if !self.drew_emoji && self.emoji_renderer.0.get().is_some() {
-            *self.emoji_renderer = EmojiRenderer::default();
+        if self.emoji_renderer.as_ref().is_some_and(|r| !r.visible()) {
+            *self.emoji_renderer = None;
         }
     }
 }
@@ -1009,29 +1000,19 @@ impl Canvas for Surface<'_> {
         background: u32,
         text: &str,
     ) {
-        self.drew_emoji = true;
         let size = cell_size.unwrap_or(24);
-        let units: Vec<u16> = text.encode_utf16().collect();
         let bounds = RECT {
             left: self.x(x),
             top: self.y(y),
             right: self.x(x + size),
             bottom: self.y(y + size),
         };
-        // SAFETY: the native renderer binds this DC only for the duration
-        // of the draw. The UTF-16 slice and rectangle remain live throughout.
-        if unsafe {
-            hayatty_draw_emoji(
-                *self.emoji_renderer.0.get_or_init(|| hayatty_emoji_create()),
-                self.dc,
-                &bounds,
-                units.as_ptr(),
-                units.len() as u32,
-                ink,
-                background,
-            )
-        } == 0
-        {
+        if self.emoji_renderer.is_none() {
+            *self.emoji_renderer = EmojiRenderer::new();
+        }
+        if !self.emoji_renderer.as_mut().is_some_and(|renderer| {
+            renderer.draw(self.dc, bounds, cell_size.map(|_| y), ink, background, text)
+        }) {
             self.text(
                 x,
                 y,
@@ -3035,9 +3016,9 @@ mod tests {
                 picker.draw(&mut c, app.colors(), 640, 400, None, "");
                 RestoreDC(dc, saved);
             }
-            assert!(renderer.emoji.0.get().is_some());
+            assert!(renderer.emoji.is_some());
             drop(Surface::new(dc, 1.0, &app.font, &mut renderer));
-            assert!(renderer.emoji.0.get().is_none());
+            assert!(renderer.emoji.is_none());
             SelectObject(dc, old);
             DeleteObject(bitmap);
             DeleteDC(dc);
