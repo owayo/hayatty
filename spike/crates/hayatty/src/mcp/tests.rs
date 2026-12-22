@@ -365,7 +365,7 @@ fn panel_freezes_selection_and_binds_to_original_tab_without_copying() {
     }
     let mut a = app();
     a.spaces[0].tabs[1].term.feed(b"private 12345 rest");
-    a.selection = Some(((0, 8), (0, 13)));
+    a.selection = Some(crate::app::Selection::Drag((0, 8), (0, 13)));
     let open = (a.width - 20, BAR + 18);
     let (x, y) = ((a.width - 480) / 2, (a.height - 328) / 2);
     assert_eq!(a.hit(open.0, open.1), Target::None);
@@ -395,7 +395,7 @@ fn panel_freezes_selection_and_binds_to_original_tab_without_copying() {
         format!("Hayatty workspace=1 tab=2\nread_output target_id={id}")
     );
     assert!(a.escape());
-    a.selection = Some(((0, 0), (0, 9)));
+    a.selection = Some(crate::app::Selection::Drag((0, 0), (0, 9)));
     a.open_mcp();
     assert_eq!(a.hit(x + 300, y + 250), Target::None);
     draw(&a, &mut Icons::default());
@@ -406,7 +406,7 @@ fn panel_freezes_selection_and_binds_to_original_tab_without_copying() {
         "12345"
     );
     assert!(a.escape());
-    a.selection = Some(((0, 0), (0, 9)));
+    a.selection = Some(crate::app::Selection::Drag((0, 0), (0, 9)));
     a.open_mcp();
     draw(&a, &mut Icons::default());
     a.spaces[0].tabs[1].term.feed(b"\rPRIVATE DATA");
@@ -476,7 +476,7 @@ fn keyboard_uses_visible_buttons_and_never_sends_input_or_implicitly_grants_acce
     let tab = &mut a.spaces[0].tabs[1];
     tab.shell = Some(crate::shell::Shell::mock(input, output));
     tab.term.feed(b"one\r\ntwo\r\nthree\r\nfour");
-    a.selection = Some(((0, 0), (3, 4)));
+    a.selection = Some(crate::app::Selection::Drag((0, 0), (3, 4)));
     a.open_mcp();
     a.write(b"ignored");
     a.paste("ignored");

@@ -2228,7 +2228,7 @@ mod tests {
         *t = hayatty_vt::Terminal::new(280, 3, Default::default());
         t.feed("日本語漢字列\x1b[1;4m東京\x1b[0mか\u{3099}。𠮷ＡＢ".as_bytes());
         let check = |a: &mut App| {
-            a.selection = Some(((0, 4), (0, 8)));
+            a.selection = Some(crate::app::Selection::Drag((0, 4), (0, 8)));
             let mut grid = Grid {
                 cw: a.font.cell_width(),
                 ..Default::default()
@@ -2289,7 +2289,7 @@ mod tests {
         let cw = a.font.cell_width();
         let x = a.left() + PAD;
         let draw_row = |a: &mut App| {
-            a.selection = Some(((0, 2), (0, 4)));
+            a.selection = Some(crate::app::Selection::Drag((0, 2), (0, 4)));
             let mut c = Grid {
                 cw,
                 ..Default::default()
@@ -2371,7 +2371,7 @@ mod tests {
         app.spaces[0].tabs[1]
             .term
             .feed("\x1b[38;5;35m█\x1b[38;5;242;48;2;16;16;16m░░\x1b[7m░".as_bytes());
-        app.selection = Some(((0, 2), (0, 3)));
+        app.selection = Some(crate::app::Selection::Drag((0, 2), (0, 3)));
         let mut grid = Grid::default();
         terminal(&app, &mut grid);
         let (w, h) = (app.font.cell_width(), app.font.line_height());
@@ -2409,7 +2409,7 @@ mod tests {
         a.tab_mut()
             .term
             .feed("███░░░░\x1b[4m░░\x1b[0m▒▓█".as_bytes());
-        a.selection = Some(((0, 4), (0, 6)));
+        a.selection = Some(crate::app::Selection::Drag((0, 4), (0, 6)));
         let cw = a.font.cell_width();
         let h = a.font.line_height();
         let x = a.left() + PAD;

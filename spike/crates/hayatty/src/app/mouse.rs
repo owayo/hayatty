@@ -432,6 +432,30 @@ mod tests {
     }
 
     #[test]
+    fn shift_keeps_multi_clicks_local_during_mouse_reporting() {
+        let (mut a, keys, _) = mouse_app(b"\x1b[?1000;1006halpha beta");
+        let x = a.left() + PAD;
+        let local = MouseModifiers {
+            local: true,
+            ..Default::default()
+        };
+        for clicks in 1..=3 {
+            assert!(a.mouse_down(x, TOP, Left, Default::default()));
+            assert!(a.mouse_up(x, TOP, Left));
+            check_bytes(&keys, b"\x1b[<0;1;1M");
+            check_bytes(&keys, b"\x1b[<0;1;1m");
+            assert!(!a.mouse_down(x, TOP, Left, local));
+            a.click_count(x, TOP, clicks);
+            assert!(!a.mouse_up(x, TOP, Left));
+            a.finish_selection();
+            assert!(keys.try_recv().is_err());
+            if clicks > 1 {
+                assert_eq!(a.copy(), if clicks == 2 { "alpha" } else { "alpha beta" });
+            }
+        }
+    }
+
+    #[test]
     fn local_selection_chrome_modals_and_history_are_never_forwarded() {
         let (mut a, keys, _) = mouse_app(b"\x1b[?1003;1006h");
         a.mouse_motion_enabled = true;

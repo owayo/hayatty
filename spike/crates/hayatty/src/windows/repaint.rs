@@ -553,7 +553,7 @@ mod tests {
         a.tab_mut().term.feed(&b"\r\n".repeat(22));
         assert_eq!(repaint.band(&a, 1.0).unwrap().rows, 0..20);
         assert!(repaint.band(&a, 1.25).is_none());
-        a.selection = Some(((0, 0), (0, 1)));
+        a.selection = Some(crate::app::Selection::Drag((0, 0), (0, 1)));
         assert!(repaint.band(&a, 1.0).is_none());
         a.selection = None;
         a.marked = "変換".into();
@@ -627,7 +627,7 @@ mod tests {
             for dpi in [1., 1.25, 1.5, 1.75, 2.] {
                 a.selection = None;
                 let grouped = pixels(&a, dpi, None);
-                a.selection = Some(((0, 0), (0, 0)));
+                a.selection = Some(crate::app::Selection::Drag((0, 0), (0, 0)));
                 let sequential = pixels(&a, dpi, None);
                 let diff = grouped
                     .iter()
@@ -651,7 +651,7 @@ mod tests {
             a.selection = None;
             let grouped = pixels(&a, dpi, None);
             // 長さ 0 の選択で見た目を変えずに、色の出現順で描く経路を通す。
-            a.selection = Some(((0, 0), (0, 0)));
+            a.selection = Some(crate::app::Selection::Drag((0, 0), (0, 0)));
             assert!(grouped == pixels(&a, dpi, None), "dpi {dpi}");
         }
     }
@@ -677,7 +677,7 @@ mod tests {
             a.selection = None;
             let grouped = pixels(&a, dpi, None);
             // 空の選択で書体ごとの一括描画を無効にする。
-            a.selection = Some(((0, 0), (0, 0)));
+            a.selection = Some(crate::app::Selection::Drag((0, 0), (0, 0)));
             assert!(grouped == pixels(&a, dpi, None), "dpi {dpi}");
         }
     }
@@ -692,7 +692,7 @@ mod tests {
             term.feed(format!("a日b{suffix}\r\n").as_bytes());
         }
         let actual = pixels(&a, 1., None);
-        a.selection = Some(((0, 0), (0, 0)));
+        a.selection = Some(crate::app::Selection::Drag((0, 0), (0, 0)));
         assert!(actual == pixels(&a, 1., None));
     }
 

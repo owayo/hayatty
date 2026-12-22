@@ -89,7 +89,7 @@ impl App {
         }
     }
 
-    fn pointer_cell(&self, x: i32, y: i32) -> Option<Point> {
+    pub(super) fn pointer_cell(&self, x: i32, y: i32) -> Option<Point> {
         if !self.terminal_input_active() || self.presentation.held() || !self.marked.is_empty() {
             return None;
         }
@@ -102,7 +102,7 @@ impl App {
         (row < self.tab().term.rows() && col < self.tab().term.cols()).then_some((row, col))
     }
 
-    fn link_at(&self, x: i32, y: i32) -> Option<Link> {
+    pub(super) fn link_at(&self, x: i32, y: i32) -> Option<Link> {
         let (row, col) = self.pointer_cell(x, y)?;
         let tab = self.tab();
         let cols = tab.term.cols();
