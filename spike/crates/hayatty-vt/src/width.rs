@@ -44,6 +44,13 @@ pub(crate) fn run_width(c: char, graphemes: bool) -> u8 {
     table_width(c)
 }
 
+/// 2 バイト文字のうち、1 セルで単独に書けるもの。結合記号の範囲は表で判定する。
+#[inline]
+pub(crate) fn narrow_two_byte(c: char) -> bool {
+    matches!(c, '\u{ae}'..='\u{2ff}' | '\u{370}'..='\u{482}' | '\u{48a}'..='\u{52f}')
+        || table_width(c) == 1
+}
+
 /// 幅の表を引く。
 #[inline]
 pub fn table_width(c: char) -> u8 {
@@ -64,6 +71,9 @@ mod tests {
         for cp in 0..=0x10FFFFu32 {
             if let Some(c) = char::from_u32(cp) {
                 assert_eq!(char_width(c), table_width(c), "U+{cp:04X}");
+                if c.len_utf8() == 2 {
+                    assert_eq!(narrow_two_byte(c), table_width(c) == 1, "U+{cp:04X}");
+                }
                 if c.len_utf8() == 3 {
                     let w = if may_join(c) { 0 } else { table_width(c) };
                     assert_eq!(run_width(c, true), w, "U+{cp:04X}");

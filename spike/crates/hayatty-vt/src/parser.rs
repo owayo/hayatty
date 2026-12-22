@@ -504,6 +504,12 @@ impl Terminal {
                         continue;
                     }
                 }
+            } else if (0xc2..=0xdf).contains(&b0) && i + 1 < input.len() {
+                let used = self.print_two_byte_run(&input[i..]);
+                if used != 0 {
+                    i += used;
+                    continue;
+                }
             }
             // それ以外は、1 バイトずつ進める。
             self.utf8_start(b0);
@@ -517,15 +523,13 @@ impl Terminal {
         i
     }
 
-    /// 3 バイトの文字が続く区間を、いまの行に収まるぶんだけ、まとめて書く。
-    ///
-    /// 返り値は消費したバイト数。折り返しが要る文字、幅が 0 の文字、正しくない並びに当たったら、
-    /// そこで止まる（その文字は消費しない）。結果は、1 文字ずつ `print_char` で書いた場合と同じである。
-    fn print_three_byte_run(&mut self, input: &[u8]) -> usize {
+    /// 折り返しや直前の書記素の処理が必要なら、1 文字ずつ書く処理に戻す。
+    #[inline]
+    fn prepare_utf8_run(&mut self) -> bool {
         if self.pending_wrap {
-            return 0;
+            return false;
         }
-        // A three-byte symbol may finish a ZWJ cluster (for example 🐈‍⬛).
+        // ZWJ に続く記号は直前の書記素に含まれる場合がある。
         if self.modes.graphemes
             && self.col > 0
             && self.meta[self.cur_phys].flags & row_flag::HAS_EXTRA != 0
@@ -533,10 +537,62 @@ impl Terminal {
                 .preceding_cell()
                 .is_some_and(|(_, cell)| cell.is_cluster())
         {
-            return 0;
+            return false;
         }
         if self.style_dirty {
             self.sync_style();
+        }
+        true
+    }
+
+    /// 2 バイト文字で始まり、途中に表示可能な ASCII を含む幅 1 の区間を書く。
+    /// 不正な並びや幅 0 の文字は消費せず、次の反復で通常の復号処理に渡す。
+    #[inline(never)]
+    fn print_two_byte_run(&mut self, input: &[u8]) -> usize {
+        if !self.prepare_utf8_run() {
+            return 0;
+        }
+        let start = self.col;
+        let base = self.cur_phys * self.cols;
+        let row = &mut self.cells[base..base + self.cols];
+        let mut col = start;
+        let mut i = 0;
+        while col < row.len() && i < input.len() {
+            let b0 = input[i];
+            let cp = if (0xc2..=0xdf).contains(&b0) {
+                let Some(&b1) = input.get(i + 1) else { break };
+                if b1 & 0xc0 != 0x80 {
+                    break;
+                }
+                let cp = (u32::from(b0 & 0x1f) << 6) | u32::from(b1 & 0x3f);
+                let Some(c) = char::from_u32(cp) else { break };
+                if !crate::width::narrow_two_byte(c) {
+                    break;
+                }
+                i += 2;
+                cp
+            } else if (0x20..0x7f).contains(&b0) {
+                i += 1;
+                u32::from(b0)
+            } else {
+                break;
+            };
+            row[col] = Cell(self.tmpl | u64::from(cp));
+            col += 1;
+        }
+        if col > start {
+            self.finish_utf8_run(col, false);
+        }
+        i
+    }
+
+    /// 3 バイトの文字が続く区間を、いまの行に収まるぶんだけ、まとめて書く。
+    ///
+    /// 返り値は消費したバイト数。折り返しが要る文字、幅が 0 の文字、正しくない並びに当たったら、
+    /// そこで止まる（その文字は消費しない）。結果は、1 文字ずつ `print_char` で書いた場合と同じである。
+    fn print_three_byte_run(&mut self, input: &[u8]) -> usize {
+        if !self.prepare_utf8_run() {
+            return 0;
         }
         let cols = self.cols;
         let tmpl = self.tmpl;
@@ -561,10 +617,6 @@ impl Terminal {
             if w == 0 || col + w > cols {
                 break;
             }
-            if col == start && col > 0 && row[col].kind() == WidthKind::WideRight {
-                // 上書きの始まりが全角文字の右半分に当たる。残る左半分を空にする。
-                row[col - 1] = Cell::blank(row[col - 1].style());
-            }
             if w == 2 {
                 row[col] = Cell(tmpl | Cell::WIDE_LEFT | u64::from(cp));
                 row[col + 1] = Cell(tmpl | Cell::WIDE_RIGHT);
@@ -575,17 +627,28 @@ impl Terminal {
             col += w;
             i += 3;
         }
-        if col == start {
-            return 0;
+        if col > start {
+            self.finish_utf8_run(col, wide);
         }
-        // REP のために、最後に書いた文字を覚える。書き込みは、連なり 1 つにつき 1 回である。
-        // ループの中で覚えると、文字ごとに保つ値が 1 つ増える。書き終えてから、最後の 3 バイトを
-        // 読み直す（ループが、正しい 3 バイトの文字だと確かめた後である）。
-        if let [.., b0, b1, b2] = input[..i] {
-            let cp =
-                (u32::from(b0 & 0x0F) << 12) | (u32::from(b1 & 0x3F) << 6) | u32::from(b2 & 0x3F);
-            self.last_printed = char::from_u32(cp);
+        i
+    }
+
+    /// 1 文字以上書いた後に、全角文字の境界、REP、行の印とカーソルを一度だけ更新する。
+    fn finish_utf8_run(&mut self, col: usize, wide: bool) {
+        let start = self.col;
+        let cols = self.cols;
+        let phys = self.cur_phys;
+        let row = &mut self.cells[phys * cols..(phys + 1) * cols];
+        if start > 0 && row[start - 1].kind() == WidthKind::WideLeft {
+            // 区間が全角文字の右半分から始まった。残った左半分を空にする。
+            row[start - 1] = Cell::blank(row[start - 1].style());
         }
+        let last = if wide && row[col - 1].kind() == WidthKind::WideRight {
+            col - 2
+        } else {
+            col - 1
+        };
+        self.last_printed = char::from_u32(row[last].codepoint());
         // 右端のセルの中身が変わったか。変わるのは、右端のセルまで書いた場合と、上書きの終わりが
         // 右端にある全角文字の左半分に当たって、右端の右半分を空にした場合である。どちらの場合も、
         // 右端のセルに詰め物は残らない。次の行とのつながりは、印を落とすだけで切れる。
@@ -613,7 +676,6 @@ impl Terminal {
         } else {
             self.col = col;
         }
-        i
     }
 
     /// 先頭バイトを受け取る。続きが要る場合は、受け付ける範囲を覚える。

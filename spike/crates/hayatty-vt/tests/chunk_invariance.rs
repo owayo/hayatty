@@ -393,3 +393,41 @@ fn empty_input_is_accepted() {
     t.feed(b"");
     assert_eq!(t.row_text(0), "a");
 }
+
+#[test]
+fn mixed_two_byte_runs_match_byte_at_a_time() {
+    let cases: &[&[u8]] = &[
+        "Пример 2 café\r\nΓειά σου!\x1b[4b\r\néΩЯx\x1b[2b\r\nüΒйz\r\n".as_bytes(),
+        "日界語文\r\x1b[C\x1b[31mЯé\x1b[0mΩ\x1b[4hαZ\x1b[4l".as_bytes(),
+        "ab日本語\x1b[4GЖé!πß\r\n中日中日\x1b[2GéαβЖεζ".as_bytes(),
+        "\x1b[?7léàŁαβξηЗчЯ56\x1b[?7hêΓε\r\nПривет\x1b[6n".as_bytes(),
+        "👩‍©Aα\u{301}Жβ\u{0483}й\u{ad}ñ\u{7ff}ü👋🏽Σ".as_bytes(),
+        "\x1b[?2027l🐈‍⬛à€é\x1b[?2027hकाआΩ🇯🇵µə".as_bytes(),
+        b"\xc3\xa9\x7f\xc2\x91\xc3\xb1\xc0\x80\xce\xbb\xc2\x1b[2b\xc3\xa9\xdf",
+        b"\xce\x91\xc3B\xd1\x83\xe2\x80\xd0\x94\xff\xc3\xb1\xc1\xaf\x1b[6n",
+    ];
+    for &bytes in cases {
+        let make = || {
+            Terminal::new(
+                8,
+                2,
+                HistoryConfig {
+                    block_bytes: 128,
+                    keep_raw: 0,
+                    ..Default::default()
+                },
+            )
+        };
+        let mut scalar = make();
+        for b in bytes {
+            scalar.feed(std::slice::from_ref(b));
+        }
+        let expected = state_of(&mut scalar);
+        for cut in 0..=bytes.len() {
+            let mut t = make();
+            t.feed(&bytes[..cut]);
+            t.feed(&bytes[cut..]);
+            assert_eq!(state_of(&mut t), expected, "{bytes:?} at {cut}");
+        }
+    }
+}
