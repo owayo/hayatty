@@ -126,16 +126,65 @@ pub(crate) struct Parser {
     osc_overflow: bool,
 }
 
+/// XTGETTCAP は Co（色数）だけに対応する。途中で取り消せるように、
+/// 終端までは各名前の照合結果を 1 ビットずつ持ち、入力そのものは残さない。
+#[derive(Clone, Copy, Default)]
+struct Termcap {
+    colors: u8,
+    count: u8,
+    matched: u8,
+}
+
+impl Termcap {
+    const MAX_NAMES: u8 = u8::BITS as u8;
+    const CO: &[u8] = b"436f";
+
+    fn push(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.count == Self::MAX_NAMES {
+                break;
+            }
+            if byte == b';' {
+                self.finish_name();
+            } else if Self::CO.get(usize::from(self.matched)) == Some(&byte.to_ascii_lowercase()) {
+                self.matched += 1;
+            } else {
+                // 4 桁を超えた名前や一致しなかった名前は、次の区切りまで無効。
+                self.matched = u8::MAX;
+            }
+        }
+    }
+
+    fn finish_name(&mut self) {
+        if usize::from(self.matched) == Self::CO.len() {
+            self.colors |= 1 << self.count;
+        }
+        self.count += 1;
+        self.matched = 0;
+    }
+}
+
 /// DECRQSS は引数のないヘッダーに続く 1 バイトだけを受け付ける。
-/// 入力の断片をためず、余分なバイトを読んだら終端まで読み飛ばす。
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// XTGETTCAP はセミコロンで区切られた名前ごとに判定する。
+#[derive(Clone, Copy)]
 enum StringPart {
     Head,
     OtherHead,
     Setting,
     Sgr,
     Margins,
+    Termcap(Termcap),
     Skip,
+}
+
+impl StringPart {
+    fn dcs_body(self, head: [u8; 2], final_byte: u8) -> Self {
+        match (self, head, final_byte) {
+            (Self::Head, [b'$', 0], b'q') => Self::Setting,
+            (Self::Head, [b'+', 0], b'q') => Self::Termcap(Termcap::default()),
+            _ => Self::Skip,
+        }
+    }
 }
 
 /// パーサの状態のうち、めったに使わないもの。
@@ -860,14 +909,7 @@ impl Terminal {
                                 }
                                 0x40..=0x7E => {
                                     p.string_final = h;
-                                    p.string_part = if h == b'q'
-                                        && p.string_head == [b'$', 0]
-                                        && p.string_part == StringPart::Head
-                                    {
-                                        StringPart::Setting
-                                    } else {
-                                        StringPart::Skip
-                                    };
+                                    p.string_part = p.string_part.dcs_body(p.string_head, h);
                                 }
                                 _ => p.string_part = StringPart::OtherHead,
                             }
@@ -882,6 +924,10 @@ impl Terminal {
                         self.pext.string_part = match (self.pext.string_part, &input[i..i + len]) {
                             (StringPart::Setting, b"m") => StringPart::Sgr,
                             (StringPart::Setting, b"r") => StringPart::Margins,
+                            (StringPart::Termcap(mut names), bytes) => {
+                                names.push(bytes);
+                                StringPart::Termcap(names)
+                            }
                             _ => StringPart::Skip,
                         };
                         i += len;
@@ -1395,11 +1441,7 @@ impl Terminal {
         } else {
             match (kind, head, final_byte) {
                 (SeqKind::Dcs, [b'$', 0], b'q') => self.reply_setting(),
-                // terminfo の問い合わせ（XTGETTCAP）には「無効」と答える。
-                (SeqKind::Dcs, [b'+', 0], b'q') => match self.reply(b"\x1bP0+r\x1b\\") {
-                    Outcome::Executed => Outcome::Unsupported,
-                    other => other,
-                },
+                (SeqKind::Dcs, [b'+', 0], b'q') => self.reply_termcap(),
                 // そのほかの DCS（Sixel など）と APC（画像の表示など）は、対応していない。
                 (SeqKind::Dcs | SeqKind::Apc, _, _) => Outcome::Unsupported,
                 // SOS と PM には、決まった使い道が無い。
@@ -1407,6 +1449,38 @@ impl Terminal {
             }
         };
         self.note(outcome, || SeqKey::string(kind, head, final_byte));
+    }
+
+    fn reply_termcap(&mut self) -> Outcome {
+        // Co = 256。応答は固定し、未知の名前も入力からは転記しない。
+        const COLORS: &[u8] = b"\x1bP1+r436f=323536\x1b\\";
+        const FAILURE: &[u8] = b"\x1bP0+r\x1b\\";
+        const _: () = assert!(Termcap::MAX_NAMES as usize * COLORS.len() <= REPLY_RESERVE);
+
+        let mut names = match self.pext.string_part {
+            StringPart::Termcap(names) => names,
+            // ヘッダーに引数が付いていた場合も、無効と答える。
+            _ => Termcap::default(),
+        };
+        let mut dropped = names.count == Termcap::MAX_NAMES;
+        if !dropped {
+            names.finish_name();
+        }
+        let mut seen = Seen::default();
+        for i in 0..names.count {
+            let (reply, outcome) = if names.colors & (1 << i) != 0 {
+                (COLORS, Outcome::Executed)
+            } else {
+                (FAILURE, Outcome::Unsupported)
+            };
+            seen.add(outcome);
+            dropped |= self.reply(reply) == Outcome::Dropped;
+        }
+        if dropped {
+            Outcome::Dropped
+        } else {
+            seen.combined()
+        }
     }
 
     /// DECRQSS。全属性と 3 色分の RGB を付けても 96 バイトに収まる。

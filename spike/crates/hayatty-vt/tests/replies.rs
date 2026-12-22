@@ -498,7 +498,10 @@ fn unsupported_setting_queries_never_echo_input() {
     let mut t = term();
     assert_eq!(ask(&mut t, "\x1bP$qx\x1b\\"), "\x1bP0$r\x1b\\");
     assert_eq!(ask(&mut t, "\x1bP$q q\x1b\\"), "\x1bP0$r\x1b\\");
-    assert_eq!(ask(&mut t, "\x1bP+q544e;636f\x1b\\"), "\x1bP0+r\x1b\\");
+    assert_eq!(
+        ask(&mut t, "\x1bP+q544e;636f\x1b\\"),
+        "\x1bP0+r\x1b\\\x1bP0+r\x1b\\"
+    );
     let u = t.unhandled();
     assert_eq!(
         u.count(
@@ -532,6 +535,68 @@ fn unsupported_setting_queries_never_echo_input() {
     // 終端（ST）が来ないまま打ち切られた問い合わせには、答えない。
     assert_eq!(ask(&mut t, "\x1bP$qm\x18"), "");
     assert_eq!(ask(&mut t, "\x1bP$qm\x1b[0m"), "");
+}
+
+#[test]
+fn xtgettcap_reports_only_co_in_query_order() {
+    let mut t = term();
+    let colors = "\x1bP1+r436f=323536\x1b\\";
+    let failure = "\x1bP0+r\x1b\\";
+    let key = SeqKey::string(SeqKind::Dcs, [b'+', 0], b'q');
+    assert_eq!(ask(&mut t, "\x1bP+q436f\x1b\\"), colors);
+    assert_eq!(
+        ask(&mut t, "\x1bP+q544e;436F;636f;436f\x1b\\A\x1b[6n"),
+        format!("{failure}{colors}{failure}{colors}\x1b[1;2R")
+    );
+    assert_eq!(t.unhandled().count(key, Outcome::Partly), 1);
+    for name in ["", "436", "436g", "436f00", "input", "00436f"] {
+        assert_eq!(ask(&mut t, &format!("\x1bP+q{name}\x1b\\")), failure);
+    }
+    assert_eq!(ask(&mut t, "\x1bP1+q436f\x1b\\"), failure);
+    t.feed(b"\x1bP+q436f");
+    t.feed(&vec![b'0'; 65_536]);
+    assert_eq!(
+        ask(&mut t, ";436f\x1b\\B\x1bP+q436F\x1b\\C"),
+        format!("{failure}{colors}{colors}")
+    );
+    assert_eq!(t.row_text(0), "ABC");
+}
+
+#[test]
+fn xtgettcap_waits_for_st_and_discards_cancelled_queries() {
+    let mut t = term();
+    for &byte in b"\x1bP+q436f;436;436F\x1b" {
+        t.feed(&[byte]);
+        assert!(!t.has_replies());
+    }
+    assert_eq!(
+        ask(&mut t, "\\A"),
+        "\x1bP1+r436f=323536\x1b\\\x1bP0+r\x1b\\\x1bP1+r436f=323536\x1b\\"
+    );
+    assert_eq!(ask(&mut t, "\x1bP+q436f;436f\x18B\x1bP+q436f\x1aC"), "");
+    assert_eq!(ask(&mut t, "\x1bP+q436f;436f\x1b[5nD"), "\x1b[0n");
+    assert_eq!(t.row_text(0), "ABCD");
+}
+
+#[test]
+fn xtgettcap_bounds_queries_and_streams_whole_replies() {
+    let mut t = term();
+    let query = format!("\x1bP+q436f{}\x1b\\", ";436f".repeat(7));
+    let colors = "\x1bP1+r436f=323536\x1b\\".repeat(8);
+    let key = SeqKey::string(SeqKind::Dcs, [b'+', 0], b'q');
+    let mut streamed = Vec::new();
+    t.feed_with_replies(query.repeat(100).as_bytes(), |chunk| {
+        assert!(chunk.len() <= REPLY_BUFFER_MAX);
+        assert_eq!(chunk.len() % colors.len(), 0);
+        streamed.extend(chunk);
+    });
+    assert_eq!(streamed, colors.repeat(100).as_bytes());
+    assert_eq!(t.counters().replies_dropped, 0);
+    assert_eq!(t.unhandled().count(key, Outcome::Dropped), 0);
+    let too_many = format!("\x1bP+q436f{}\x1b\\Z", ";436f".repeat(1024));
+    assert_eq!(ask(&mut t, &too_many), colors);
+    assert_eq!(t.unhandled().count(key, Outcome::Dropped), 1);
+    assert_eq!(t.row_text(0), "Z");
 }
 
 #[test]
