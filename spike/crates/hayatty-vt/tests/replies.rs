@@ -281,6 +281,7 @@ fn colour_queries_are_answered_with_the_terminator_that_was_used() {
         dark: false,
         cell_width_px: 9,
         cell_height_px: 20,
+        grid_px: (0, 0),
     });
     assert_eq!(
         ask(&mut t, "\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07"),

@@ -1530,7 +1530,13 @@ impl Terminal {
                     usize::from(self.reply_config.cell_height_px),
                 );
                 return match mode {
-                    14 => self.reply_fmt(format_args!("\x1b[4;{};{}t", rows * ch, cols * cw)),
+                    14 => {
+                        let (w, h) = match self.reply_config.grid_px {
+                            (0, 0) => (cols * cw, rows * ch),
+                            (w, h) => (w as usize, h as usize),
+                        };
+                        self.reply_fmt(format_args!("\x1b[4;{h};{w}t"))
+                    }
                     16 => self.reply_fmt(format_args!("\x1b[6;{ch};{cw}t")),
                     18 => self.reply_fmt(format_args!("\x1b[8;{rows};{cols}t")),
                     // タイトルの出し入れ、ウィンドウの操作。タイトルの報告には答えない。

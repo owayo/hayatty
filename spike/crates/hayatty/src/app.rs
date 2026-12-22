@@ -191,6 +191,33 @@ fn configure_colors(term: &mut Terminal, theme: Theme) {
     });
 }
 
+struct GridMetrics {
+    left: i32,
+    width: i32,
+    height: i32,
+    scale: f32,
+}
+
+impl GridMetrics {
+    fn apply(&self, term: &mut Terminal) {
+        // GDI と同じく、グリッドの両端をピクセル座標に変換してから差を取る。
+        let px = |n: i32| (n as f32 * self.scale).round() as u32;
+        let grid_px = (
+            px(self.left + self.width * term.cols() as i32) - px(self.left),
+            px(TOP + self.height * term.rows() as i32) - px(TOP),
+        );
+        let config = hayatty_vt::ReplyConfig {
+            cell_width_px: px(self.width) as u16,
+            cell_height_px: px(self.height) as u16,
+            grid_px,
+            ..*term.reply_config()
+        };
+        if config != *term.reply_config() {
+            term.set_reply_config(config);
+        }
+    }
+}
+
 impl Tab {
     pub(crate) fn progress(&self) -> Option<hayatty_vt::Progress> {
         self.shell.as_ref()?;
@@ -875,6 +902,7 @@ pub struct App {
     pub message: Option<String>,
     pub width: i32,
     pub height: i32,
+    display_scale: f32,
     pub spaces: Vec<Workspace>,
     pub(crate) directory_emojis: directory_emojis::DirectoryEmojis,
     pub current: usize,
@@ -973,6 +1001,7 @@ impl App {
             message: None,
             width,
             height,
+            display_scale: 1.0,
             spaces: vec![],
             current: 0,
             first: 0,
@@ -1017,6 +1046,24 @@ impl App {
             ((width - self.left() - 2 * PAD) / self.font.cell_width()).clamp(8, 1000) as usize,
             ((height - GRID_VERTICAL_INSETS) / self.font.line_height()).clamp(2, 500) as usize,
         )
+    }
+    fn grid_metrics(&self) -> GridMetrics {
+        GridMetrics {
+            left: self.left() + PAD,
+            width: self.font.cell_width(),
+            height: self.font.line_height(),
+            scale: self.display_scale,
+        }
+    }
+    pub fn set_display_scale(&mut self, scale: f32) {
+        if self.display_scale == scale {
+            return;
+        }
+        self.display_scale = scale;
+        let metrics = self.grid_metrics();
+        for tab in self.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
+            metrics.apply(&mut tab.term);
+        }
     }
     fn grid_bottom(&self) -> i32 {
         TOP + self.tab().term.rows() as i32 * self.font.line_height()
@@ -1137,6 +1184,16 @@ impl App {
         self.append_tab(launch, false);
         self.select(self.current);
     }
+    fn new_terminal(&self, cols: usize, rows: usize) -> Terminal {
+        let mut term = Terminal::new(
+            cols,
+            rows,
+            HistoryConfig::with_budget(self.scrollback.per_terminal),
+        );
+        configure_colors(&mut term, self.appearance.selected);
+        self.grid_metrics().apply(&mut term);
+        term
+    }
     pub(crate) fn append_tab(&mut self, launch: Launch, deferred: bool) {
         let (cols, rows) = if deferred { (2, 1) } else { self.size() };
         let folder = folder_name(&launch.dir);
@@ -1145,16 +1202,11 @@ impl App {
         let log = launch.is_log();
         let shell =
             (!deferred).then(|| Shell::open(launch, cols as u16, rows as u16, self.wake.clone()));
+        let mut term = self.new_terminal(cols, rows);
         let ws = &mut self.spaces[self.current];
         // A script holding a closed tab's ID must never target its replacement.
         let id = ws.next_tab;
         ws.next_tab += 1;
-        let mut term = Terminal::new(
-            cols,
-            rows,
-            HistoryConfig::with_budget(self.scrollback.per_terminal),
-        );
-        configure_colors(&mut term, self.appearance.selected);
         if log {
             // A pipe has no terminal driver to translate bare LF to CRLF.
             term.feed(b"\x1b[20h");
@@ -1189,18 +1241,14 @@ impl App {
             return;
         }
         let (cols, rows) = self.size();
+        let term = self.new_terminal(cols, rows);
         let tab = &mut self.spaces[workspace].tabs[index];
         let launch = tab.shell_launch();
         if tab.dir != launch.dir {
             tab.dir.clone_from(&launch.dir);
             tab.folder = folder_name(&tab.dir);
         }
-        tab.term = Terminal::new(
-            cols,
-            rows,
-            HistoryConfig::with_budget(self.scrollback.per_terminal),
-        );
-        configure_colors(&mut tab.term, self.appearance.selected);
+        tab.term = term;
         crate::compression::enable(&mut tab.term, &self.wake);
         tab.shell = Some(Shell::open(
             launch,
@@ -1457,10 +1505,12 @@ impl App {
             self.presentation.clear();
             self.tab_mut().term.cancel_sync_output();
         }
+        let metrics = self.grid_metrics();
         let foreground = (self.current, self.workspace().active);
         for (i, ws) in self.spaces.iter_mut().enumerate() {
             for (j, tab) in ws.tabs.iter_mut().enumerate() {
                 if tab.deferred {
+                    metrics.apply(&mut tab.term);
                     continue;
                 }
                 let width_changed = cols != tab.term.cols();
@@ -1469,6 +1519,7 @@ impl App {
                     tab.send(Input::Resize(cols as u16, rows as u16));
                     tab.refresh_history((i, j) == foreground && !self.presentation.hidden);
                 }
+                metrics.apply(&mut tab.term);
                 if let Some(f) = &mut tab.filter {
                     if width_changed {
                         f.reflow(cols, visible);
@@ -3124,6 +3175,100 @@ pub(crate) mod tests {
         send(&tx);
         a.handle_wake();
         assert!(a.take_clipboard_write().is_none());
+    }
+
+    fn size_replies(term: &mut Terminal) -> Vec<u8> {
+        term.feed(b"\x1b[16t\x1b[14t\x1b[18t");
+        term.take_replies()
+    }
+
+    #[test]
+    fn size_replies_follow_the_font_even_when_the_grid_is_unchanged() {
+        let mut a = app();
+        a.font = preferences::Fonts::defaults();
+        for size in [13, 20] {
+            a.font.terminal_size = size;
+            let (w, h) = (a.font.cell_width(), a.font.line_height());
+            #[cfg(windows)]
+            if size == 20 {
+                assert_eq!((w, h), (12, 24));
+            }
+            // 右端と下端の余り、サイドバー、余白はグリッドに含めない。
+            a.resize(
+                a.left() + 2 * PAD + 80 * w + 1,
+                GRID_VERTICAL_INSETS + 10 * h + 1,
+            );
+            let expected = format!("\x1b[6;{h};{w}t\x1b[4;{};{}t\x1b[8;10;80t", 10 * h, 80 * w);
+            for tab in a.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
+                assert_eq!(size_replies(&mut tab.term), expected.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn fractional_dpi_rounds_grid_boundaries_only_once() {
+        let mut a = app();
+        a.font.terminal_size = 15;
+        assert_eq!(a.font.cell_width(), 9);
+        a.resize(a.left() + 2 * PAD + 720, GRID_VERTICAL_INSETS + 180);
+        a.set_display_scale(1.25);
+        // The grid is 900 px wide, even though one 11.25 px cell reports 11 px.
+        assert_eq!(
+            size_replies(&mut a.tab_mut().term),
+            b"\x1b[6;23;11t\x1b[4;225;900t\x1b[8;10;80t"
+        );
+        a.resize(a.left() + 2 * PAD + 720 + 36, GRID_VERTICAL_INSETS + 180);
+        assert_eq!(
+            size_replies(&mut a.tab_mut().term),
+            b"\x1b[6;23;11t\x1b[4;225;945t\x1b[8;10;84t"
+        );
+    }
+
+    #[test]
+    fn scale_changes_reach_hidden_and_new_tabs_without_resizing_the_grid() {
+        let mut a = app();
+        a.font = preferences::Fonts::defaults();
+        a.font.terminal_size = 13;
+        let (w, h) = (a.font.cell_width(), a.font.line_height());
+        a.resize(a.left() + 2 * PAD + 80 * w, GRID_VERTICAL_INSETS + 10 * h);
+        a.change_visibility(false);
+        a.set_display_scale(2.0);
+        a.change_visibility(true);
+        a.appearance.selected = Theme::custom([0x123456, 0x999999, 0x888888]);
+        a.refresh_terminal_colors();
+        for tab in a.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
+            assert_eq!(
+                size_replies(&mut tab.term),
+                format!(
+                    "\x1b[6;{};{}t\x1b[4;{};{}t\x1b[8;10;80t",
+                    h * 2,
+                    w * 2,
+                    h * 20,
+                    w * 160
+                )
+                .as_bytes()
+            );
+        }
+        a.append_tab(Launch::shell(), true);
+        assert_eq!(
+            size_replies(&mut a.tab_mut().term),
+            format!(
+                "\x1b[6;{};{}t\x1b[4;{};{}t\x1b[8;1;2t",
+                h * 2,
+                w * 2,
+                h * 2,
+                w * 4
+            )
+            .as_bytes()
+        );
+        a.set_display_scale(1.0);
+        let term = &mut a.spaces[1].tabs[0].term;
+        assert_eq!(term.reply_config().background, (0x12, 0x34, 0x56));
+        assert_eq!(
+            size_replies(term),
+            format!("\x1b[6;{h};{w}t\x1b[4;{};{}t\x1b[8;10;80t", h * 10, w * 80).as_bytes()
+        );
     }
 
     #[test]

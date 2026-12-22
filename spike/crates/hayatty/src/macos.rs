@@ -1491,6 +1491,7 @@ define_class!(
         #[unsafe(method(applicationDidChangeScreenParameters:))]
         fn screen_parameters_changed(&self, _note: &NSNotification) {
             DISPLAY_INTERVAL.set(None);
+            self.sync_display_scale();
         }
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn reopen(&self, sender: &NSApplication, _visible: bool) -> bool {
@@ -1502,6 +1503,11 @@ define_class!(
         #[unsafe(method(windowDidChangeScreen:))]
         fn screen_changed(&self, _note: &NSNotification) {
             DISPLAY_INTERVAL.set(None);
+            self.sync_display_scale();
+        }
+        #[unsafe(method(windowDidChangeBackingProperties:))]
+        fn backing_changed(&self, _note: &NSNotification) {
+            self.sync_display_scale();
         }
         #[unsafe(method(windowDidBecomeKey:))]
         fn became_key(&self, _note: &NSNotification) {
@@ -1528,6 +1534,9 @@ define_class!(
                     let Some(window) = view.window() else { return };
                     let visible = window.occlusionState().contains(objc2_app_kit::NSWindowOcclusionState::Visible);
                     if let Ok(mut app) = view.ivars().try_borrow_mut() {
+                        if visible {
+                            app.set_display_scale(window.backingScaleFactor() as f32);
+                        }
                         app.change_visibility(visible);
                     }
                     if visible {
@@ -1769,6 +1778,14 @@ define_class!(
     }
 );
 impl View {
+    fn sync_display_scale(&self) {
+        if let Some(window) = self.window()
+            && let Ok(mut app) = self.ivars().try_borrow_mut()
+        {
+            app.set_display_scale(window.backingScaleFactor() as f32);
+        }
+    }
+
     fn drop_target(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<FileDropTarget> {
         if !sender
             .draggingSourceOperationMask()
@@ -2398,6 +2415,7 @@ pub fn run(launch: Launch) -> ExitCode {
         ns.setDelegate(Some(ProtocolObject::from_ref(&*view)));
         window.setAcceptsMouseMovedEvents(true);
         window.center();
+        view.sync_display_scale();
         window.makeFirstResponder(Some(&view));
         window.makeKeyAndOrderFront(None);
         #[allow(deprecated)]

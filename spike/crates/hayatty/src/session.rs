@@ -156,8 +156,12 @@ mod tests {
                 assert_eq!((tab.term.cols(), tab.term.rows()), (2, 1));
             }
         }
+        app.set_display_scale(2.0);
         app.select_tab(2);
         assert!(app.tab().shell.is_some());
+        let config = app.tab().term.reply_config();
+        assert_eq!(i32::from(config.cell_width_px), app.font.cell_width() * 2);
+        assert_eq!(i32::from(config.cell_height_px), app.font.line_height() * 2);
         assert_eq!(app.tab().dir, dir);
         assert_eq!((app.tab().term.cols(), app.tab().term.rows()), app.size());
         app.spaces[0].tabs[2].shell = None;
