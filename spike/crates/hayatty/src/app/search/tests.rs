@@ -239,3 +239,25 @@ fn query_limit_preserves_utf8_and_closing_cancels_the_wake() {
     a.escape();
     assert!(!a.search_tick(false));
 }
+
+#[test]
+fn wrapped_match_keeps_its_cell_after_background_reflow() {
+    let mut a = fixture(8, 3, "0123456789target-tail\r\n1\r\n2\r\n3\r\n4");
+    a.toggle_history_search();
+    a.write("target");
+    settle(&mut a);
+    assert_eq!(a.copy(), "target");
+    let anchor = a.tab().history_anchor.unwrap();
+    assert_eq!(anchor.cell, 10);
+    assert_eq!(a.tab().history.row_text(0), "89target");
+    a.escape();
+    a.select_tab(0);
+    let (w, h) = a
+        .grid_window_size(10, 3, (0, 0), (i32::MAX, i32::MAX))
+        .unwrap();
+    a.resize(w, h);
+    assert!(a.spaces[0].tabs[1].history.rows.is_empty());
+    a.select_tab(1);
+    assert_eq!(a.tab().history_anchor, Some(anchor));
+    assert_eq!(a.tab().history.row_text(0), "target-tai");
+}
