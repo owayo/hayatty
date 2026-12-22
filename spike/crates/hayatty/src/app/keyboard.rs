@@ -68,6 +68,10 @@ impl App {
 
     pub fn send_key(&mut self, key: TerminalKey, mods: KeyModifiers) -> bool {
         use TerminalKey::*;
+        if self.searching() {
+            self.search_key(key, mods);
+            return true;
+        }
         if matches!(key, Character('c' | 'C'))
             && mods.ctrl
             && !mods.alt

@@ -85,6 +85,7 @@ impl App {
         let tab = self.tab();
         let mode = tab.term.mouse_mode().tracking;
         if !self.mouse_enabled
+            || self.searching()
             || mode == MouseTracking::Off
             || tab.shell.is_none()
             || tab.filter.is_some()
@@ -105,6 +106,7 @@ impl App {
         let tab = self.tab();
         let mode = tab.term.mouse_mode();
         if mode.tracking == MouseTracking::Off
+            || self.searching()
             || !self.mouse_enabled
             || tab.mouse_paused
             || tab.shell.is_none()

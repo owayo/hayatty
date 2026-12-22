@@ -19,6 +19,7 @@ impl View {
     fn current(app: &App, dpi: f32) -> Option<Self> {
         let tab = app.tab();
         if app.settings
+            || app.searching()
             || app.rename.is_some()
             || app.menu.is_some()
             || app.mcp_panel.is_some()

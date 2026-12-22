@@ -348,6 +348,30 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
     titlebar(app, c);
     c.rect(left, BAR, w - left, 42, 0, ui.side);
     c.rect(left, BAR + 41, w - left, 1, 0, ui.line);
+    if app.searching() {
+        app.draw_search(c);
+    } else {
+        draw_tabs(app, c, &mut names);
+    }
+    let tab = app.tab();
+    if let Some(f) = &tab.filter {
+        filtered(app, c, f);
+    } else {
+        terminal(app, c);
+    }
+    status_bar(app, c);
+    overlays(app, c);
+    if let Some(panel) = &app.mcp_panel {
+        panel.draw(app, c);
+    }
+    if let Some(picker) = &app.grid_picker {
+        picker.draw(app, c);
+    }
+}
+
+fn draw_tabs(app: &App, c: &mut impl Canvas, names: &mut NameBuffer) {
+    let ui = app.colors();
+    let left = app.left();
     let ws = app.workspace();
     let width = app.tab_width();
     let mut x = left + 4;
@@ -436,20 +460,6 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
     }
     c.rect(x + 14, BAR + 20, 13, 1, 0, ui.fg);
     c.rect(x + 20, BAR + 14, 1, 13, 0, ui.fg);
-    let tab = app.tab();
-    if let Some(f) = &tab.filter {
-        filtered(app, c, f);
-    } else {
-        terminal(app, c);
-    }
-    status_bar(app, c);
-    overlays(app, c);
-    if let Some(panel) = &app.mcp_panel {
-        panel.draw(app, c);
-    }
-    if let Some(picker) = &app.grid_picker {
-        picker.draw(app, c);
-    }
 }
 // 省略する名前があるときだけ、同じ描画中の候補と書記素の境界を使い回す。
 #[derive(Default)]
@@ -807,7 +817,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
     let styles = app.display_styles();
     let link = app.hovered_link();
     let x0 = left + PAD;
-    let selection = app.range();
+    let selection = app.range().or_else(|| app.search_range());
     let (cw, lh) = (app.font.cell_width(), app.font.line_height());
     let mut run = CellRun {
         bytes: [0; 3 * MAX_RUN],
@@ -1021,7 +1031,12 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
         }
     }
     let ((row, col), visible) = app.display_cursor();
-    if visible && rows.contains(&row) && tab.history.rows.is_empty() && tab.shell.is_some() {
+    if visible
+        && !app.searching()
+        && rows.contains(&row)
+        && tab.history.rows.is_empty()
+        && tab.shell.is_some()
+    {
         let (x, y) = if !app.marked.is_empty()
             && app.rename.is_none()
             && app.font.menu.is_none()

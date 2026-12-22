@@ -56,7 +56,7 @@ impl App {
 }
 
 impl Tab {
-    fn visible_point(&self, pos: TextPos) -> Point {
+    pub(super) fn visible_point(&self, pos: TextPos) -> Point {
         let history = self.history.rows.iter().map(|r| TextPos {
             line: r.line,
             cell: r.cell_start,
