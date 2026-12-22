@@ -544,7 +544,9 @@ impl Shell {
         std::thread::spawn(move || {
             let _worker = worker;
             #[cfg(feature = "measure-ui")]
-            crate::measure::pipeline::wait_for_window();
+            if !crate::measure::pipeline::wait_for_window() {
+                return;
+            }
             #[cfg(windows)]
             let result = event
                 .and_then(|event| run_conpty(launch, cols, rows, commands, sink.clone(), event));

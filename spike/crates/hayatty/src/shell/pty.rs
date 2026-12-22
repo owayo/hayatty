@@ -290,6 +290,10 @@ impl InputEvent {
             drop(master);
             child.wait()?;
         }
+        #[cfg(feature = "measure-ui")]
+        if crate::measure::pipeline::active() && !child.wait()?.success() {
+            return Err(io::Error::other("measurement writer failed"));
+        }
         result
     }
 

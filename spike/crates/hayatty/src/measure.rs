@@ -121,6 +121,7 @@ impl Counts {
 
 #[derive(Default)]
 struct Samples {
+    window: pipeline::WindowTiming,
     counts: Counts,
     prompt_received: bool,
     first_ns: Option<u128>,
@@ -261,7 +262,6 @@ pub fn painted(begin: Instant, app: &App) {
         return;
     }
     let end = Instant::now();
-    pipeline::first_frame();
     let mut s = samples();
     s.counts.paints += 1;
     let duration = end.duration_since(begin);
@@ -270,8 +270,7 @@ pub fn painted(begin: Instant, app: &App) {
         paints.push(duration);
     }
     // A window background alone does not complete the synthetic echo trial.
-    // The PTY pipeline starts its writer only after the first frame.
-    if s.prompt_received || pipeline::active() {
+    if s.prompt_received {
         s.first_ns.get_or_insert_with(now_ns);
     }
     // Only the fixed-log trial sends keys after its setup marker.
@@ -291,6 +290,7 @@ pub fn painted(begin: Instant, app: &App) {
         s.echoed = false;
     }
     s.end_painted = s.end_received;
+    pipeline::painted(&mut s, end);
     CHANGED.notify_all();
 }
 
