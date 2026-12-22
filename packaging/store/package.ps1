@@ -37,6 +37,8 @@ $stage = Join-Path $work 'app'
 try {
     $xml.Save("$stage\AppxManifest.xml")
     Copy-Item -LiteralPath $binaryPath -Destination "$stage\hayatty.exe"
+    & "$PSScriptRoot\..\explorer\build.ps1" -OutputDir "$work\explorer" -Store
+    Copy-Item -LiteralPath "$work\explorer\Hayatty.Store.Explorer.dll" -Destination $stage
     Copy-Item -LiteralPath "$root\LICENSE" -Destination "$stage\LICENSE.txt"
     New-HayattyConPty "$stage\ConPTY"
     Add-Type -AssemblyName System.Drawing
@@ -66,6 +68,8 @@ try {
     & $makeappx.FullName unpack /p $msix /d "$work\unpacked" /o
     if ($LASTEXITCODE) { throw 'MakeAppx unpack failed.' }
     Assert-HayattyConPty "$work\unpacked\ConPTY"
+    & "$work\explorer\check.exe" "$work\unpacked\Hayatty.Store.Explorer.dll"
+    if ($LASTEXITCODE) { throw 'Packaged Store Explorer command failed its activation test.' }
     & "$work\unpacked\hayatty.exe" --check | Out-Host
     if ($LASTEXITCODE) { throw 'Packaged terminal checks failed.' }
     if (!$TestOnly) {

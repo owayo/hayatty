@@ -2,8 +2,11 @@
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
          xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+         xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+         xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+         xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-         IgnorableNamespaces="uap uap5 rescap">
+         IgnorableNamespaces="uap uap5 desktop4 desktop5 com rescap">
   <Identity Name="Hayatty.PackageTest" Publisher="CN=Hayatty.PackageTest"
             ProcessorArchitecture="x64" Version="1.0.0.0"/>
   <Properties>
@@ -25,6 +28,23 @@
                           Square150x150Logo="Assets\Square150x150Logo.png"
                           Square44x44Logo="Assets\Square44x44Logo.png"/>
       <Extensions>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer DisplayName="Hayatty (Microsoft Store)">
+              <com:Class Id="BA38361A-5C5C-40BA-B8DA-9850502A9979" Path="Hayatty.Store.Explorer.dll" ThreadingModel="STA"/>
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop5:ItemType Type="Directory">
+              <desktop5:Verb Id="HayattyStoreOpenHere" Clsid="BA38361A-5C5C-40BA-B8DA-9850502A9979"/>
+            </desktop5:ItemType>
+            <desktop5:ItemType Type="Directory\Background">
+              <desktop5:Verb Id="HayattyStoreOpenHere" Clsid="BA38361A-5C5C-40BA-B8DA-9850502A9979"/>
+            </desktop5:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
         <uap5:Extension Category="windows.appExecutionAlias" Executable="hayatty.exe" EntryPoint="Windows.FullTrustApplication">
           <uap5:AppExecutionAlias>
             <uap5:ExecutionAlias Alias="hayatty.exe"/>

@@ -28,6 +28,8 @@ mod preferences;
 mod rename;
 mod session;
 mod shell;
+#[cfg(all(windows, feature = "store"))]
+mod store;
 #[cfg(target_os = "macos")]
 mod symbol_fonts;
 mod theme;

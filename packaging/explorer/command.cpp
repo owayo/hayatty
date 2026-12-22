@@ -11,6 +11,65 @@
 #include <string>
 
 using namespace Microsoft::WRL;
+#ifdef HAYATTY_STORE
+#include "store.h"
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+static std::wstring executable() {
+    wchar_t path[MAX_PATH];
+    DWORD n = GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase), path, ARRAYSIZE(path));
+    if (!n || n >= ARRAYSIZE(path)) return {};
+    return std::wstring(path, wcsrchr(path, L'\\') + 1) + L"hayatty.exe";
+}
+
+static bool enabled(const std::wstring&) {
+    std::wstring app, state;
+    return SUCCEEDED(store::package(app, state)) && store::menu(state, 0) == S_OK;
+}
+
+static HRESULT launch(const std::wstring&, const std::wstring& args) {
+    std::wstring app, state;
+    HRESULT hr = store::package(app, state);
+    if (FAILED(hr)) return hr;
+    ComPtr<IApplicationActivationManager> manager;
+    hr = CoCreateInstance(CLSID_ApplicationActivationManager, nullptr, CLSCTX_LOCAL_SERVER,
+                          IID_PPV_ARGS(&manager));
+    if (FAILED(hr)) return hr;
+    DWORD pid;
+    return manager->ActivateApplication(app.c_str(), args.c_str(), AO_NONE, &pid);
+}
+
+// Query (0) returns S_OK/S_FALSE. Enable (1) and disable (2) are followed by
+// a fresh query in settings, including when the write fails.
+extern "C" __declspec(dllexport) HRESULT WINAPI HayattyIntegration(DWORD kind, DWORD action) try {
+    if (kind > 1 || action > 2) return E_INVALIDARG;
+    std::wstring app, state;
+    HRESULT hr = store::package(app, state);
+    if (FAILED(hr)) return hr;
+    if (action == 1 && !CreateDirectoryW(state.c_str(), nullptr)) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_ALREADY_EXISTS) return HRESULT_FROM_WIN32(error);
+    }
+    if (kind == 1) {
+        hr = store::menu(state, action);
+        if (action && SUCCEEDED(hr)) SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+        return hr;
+    }
+    struct Apartment {
+        HRESULT result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        ~Apartment() { if (SUCCEEDED(result)) CoUninitialize(); }
+    } apartment;
+    if (FAILED(apartment.result) && apartment.result != RPC_E_CHANGED_MODE) return apartment.result;
+    PWSTR desktop = nullptr;
+    hr = SHGetKnownFolderPath(FOLDERID_Desktop, KF_FLAG_NO_PACKAGE_REDIRECTION, nullptr, &desktop);
+    if (FAILED(hr)) return hr;
+    std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> owned(desktop, CoTaskMemFree);
+    return store::desktop(state, std::wstring(desktop) + L"\\Hayatty (Microsoft Store).lnk",
+                          L"shell:AppsFolder\\" + app, action);
+} catch (...) { return E_OUTOFMEMORY; }
+
+#define COMMAND_ID "BA38361A-5C5C-40BA-B8DA-9850502A9979"
+#else
+#define COMMAND_ID "C47963D6-58D5-4ACF-A249-D2ED0A084018"
 static std::wstring executable() {
     // Only start this user's managed installation.
     PWSTR local = nullptr;
@@ -72,7 +131,8 @@ static HRESULT launch(const std::wstring& exe, const std::wstring& args) {
     return hr;
 }
 
-class __declspec(uuid("C47963D6-58D5-4ACF-A249-D2ED0A084018")) OpenHere final
+#endif
+class __declspec(uuid(COMMAND_ID)) OpenHere final
     : public RuntimeClass<RuntimeClassFlags<ClassicCom>, IExplorerCommand, IObjectWithSite> {
     ComPtr<IUnknown> site;
 
@@ -104,7 +164,11 @@ public:
         return site ? site->QueryInterface(iid, out) : E_FAIL;
     }
     IFACEMETHODIMP GetTitle(IShellItemArray*, PWSTR* title) override {
+#ifdef HAYATTY_STORE
+        return SHStrDupW(L"Hayatty で開く (Microsoft Store)", title);
+#else
         return SHStrDupW(L"Hayatty で開く", title);
+#endif
     }
     IFACEMETHODIMP GetIcon(IShellItemArray*, PWSTR* icon) override try {
         auto exe = executable();

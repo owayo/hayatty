@@ -2064,6 +2064,8 @@ impl App {
                 self.marked.clear();
                 self.page = page;
                 self.message = None;
+                #[cfg(all(windows, feature = "store"))]
+                self.store_integration(None);
             }
             Target::Preference(i) => return self.setting(i),
             Target::Theme(i) => self.apply_theme(THEMES[i]),
@@ -2217,6 +2219,8 @@ impl App {
             let config = preferences::snapshot();
             self.options
                 .extend(SETTINGS.iter().map(|(key, _)| read_from(&config, *key)));
+            #[cfg(all(windows, feature = "store"))]
+            self.store_integration(None);
         }
     }
     pub fn colors(&self) -> &Theme {
@@ -2300,9 +2304,38 @@ impl App {
     pub fn preference_height(&self) -> i32 {
         if self.page == Page::Controls { 43 } else { 45 }
     }
+    #[cfg(all(windows, feature = "store"))]
+    fn store_integration(&mut self, change: Option<(u32, bool)>) {
+        if self.page != Page::Windows {
+            return;
+        }
+        let integration = match crate::store::Integration::open() {
+            Ok(integration) => integration,
+            Err(error) => {
+                self.message = Some(error);
+                return;
+            }
+        };
+        self.message = change.and_then(|(kind, on)| integration.apply(kind, Some(on)).err());
+        for ((key, _), option) in SETTINGS.iter().zip(&mut self.options) {
+            if let Some(kind) = crate::store::kind(*key) {
+                match integration.apply(kind, None) {
+                    Ok(actual) => *option = actual,
+                    Err(error) => {
+                        self.message.get_or_insert(error);
+                    }
+                }
+            }
+        }
+    }
     fn setting(&mut self, i: usize) -> Action {
         let key = SETTINGS[i].0;
         let on = !self.options[i];
+        #[cfg(all(windows, feature = "store"))]
+        if let Some(kind) = crate::store::kind(key) {
+            self.store_integration(Some((kind, on)));
+            return Action::None;
+        }
         #[cfg(windows)]
         if key == Setting::Batch {
             return Action::Associate(i, on);

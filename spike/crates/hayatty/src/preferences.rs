@@ -22,6 +22,10 @@ pub enum Setting {
     Batch,
     #[cfg(windows)]
     FolderMenu,
+    #[cfg(all(windows, feature = "store"))]
+    StoreDesktop,
+    #[cfg(all(windows, feature = "store"))]
+    StoreMenu,
     #[cfg(windows)]
     BundledConpty,
 }
@@ -48,6 +52,10 @@ pub const SETTINGS: &[(Setting, &str)] = &[
     (Setting::Batch, ".bat と .cmd を Hayatty で開く"),
     #[cfg(all(windows, not(feature = "store")))]
     (Setting::FolderMenu, "右クリックに「Hayatty で開く」を追加"),
+    #[cfg(all(windows, feature = "store"))]
+    (Setting::StoreDesktop, "デスクトップにショートカットを作成"),
+    #[cfg(all(windows, feature = "store"))]
+    (Setting::StoreMenu, "右クリックに「Hayatty で開く」を追加"),
     #[cfg(windows)]
     (Setting::BundledConpty, "同梱版の ConPTY を使う（試験中）"),
 ];
@@ -83,6 +91,8 @@ impl Setting {
             | Self::MouseMotion => Page::Controls,
             #[cfg(windows)]
             Self::Batch | Self::FolderMenu | Self::BundledConpty => Page::Windows,
+            #[cfg(all(windows, feature = "store"))]
+            Self::StoreDesktop | Self::StoreMenu => Page::Windows,
         }
     }
 }
@@ -120,11 +130,18 @@ fn key_name(key: Setting) -> Option<&'static str> {
         Setting::MouseMotion => "mouse-motion",
         #[cfg(windows)]
         Setting::Batch | Setting::FolderMenu => return None,
+        #[cfg(all(windows, feature = "store"))]
+        Setting::StoreDesktop | Setting::StoreMenu => return None,
         #[cfg(windows)]
         Setting::BundledConpty => "bundled-conpty",
     })
 }
 fn initial(key: Setting) -> bool {
+    #[cfg(all(windows, feature = "store"))]
+    if crate::store::kind(key).is_some() {
+        // The actual state is queried on entry to the Windows page.
+        return false;
+    }
     #[cfg(windows)]
     if key == Setting::BundledConpty {
         return false;
@@ -723,6 +740,13 @@ theme = "blue"
     #[cfg(windows)]
     #[test]
     fn only_the_unpacked_build_offers_registry_integration() {
+        #[cfg(feature = "store")]
+        for key in [Setting::StoreDesktop, Setting::StoreMenu] {
+            assert_eq!(key.page(), Page::Windows);
+            assert!(SETTINGS.iter().any(|(item, _)| *item == key));
+            assert!(!read_from(&DocumentMut::new(), key));
+            assert!(key_name(key).is_none());
+        }
         for key in [Setting::Batch, Setting::FolderMenu] {
             assert_eq!(
                 SETTINGS.iter().any(|(item, _)| *item == key),

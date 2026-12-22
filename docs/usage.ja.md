@@ -52,7 +52,7 @@ Windows では日本語に BIZ UDゴシック、英数字に Cascadia Mono を�
 
 ## 設定ファイル
 
-設定は両 OS とも `~/.config/hayatty/config.toml` に保存し、初回に旧版の設定を引き継ぎます。`XDG_CONFIG_HOME` に絶対パスを指定すると、そこが `~/.config` の代わりになります。同じフォルダに `window-size.json` と、復元を有効にした場合は `workspaces.json` が入ります。エクスプローラーとの連携には Windows のレジストリを使います。
+設定は両 OS とも `~/.config/hayatty/config.toml` に保存し、初回に旧版の設定を引き継ぎます。`XDG_CONFIG_HOME` に絶対パスを指定すると、そこが `~/.config` の代わりになります。同じフォルダに `window-size.json` と、復元を有効にした場合は `workspaces.json` が入ります。通常版ではエクスプローラーとの連携に Windows のレジストリを使います。
 
 ```toml
 ui-font-size = 14
@@ -234,9 +234,15 @@ end tell
 
 ## Windows のエクスプローラーから開く
 
-フォルダ本体かフォルダ内の空白部分を右クリックし、**Hayatty で開く** を選ぶと、その場所で PowerShell が起動します。Windows 11 では最初のメニューに表示する拡張機能をインストーラーが登録します。[未署名の開発用パッケージ](https://learn.microsoft.com/en-us/windows/msix/package/unsigned-package) の登録には管理者の承認が必要です。登録できなかった場合は [その他のオプションを確認](https://blogs.windows.com/blog/2021/07/19/extending-the-context-menu-and-share-dialog-in-windows-11/) から開けます。コマンドラインでは `hayatty.exe --directory <フォルダ>` で同じ場所を指定できます。
-
 「Windows 連携」で「同梱版の ConPTY を使う（試験中）」をオンにすると、大量のログなどの出力をより速く処理できる場合があります。次に開くシェルから有効です。オフにすると OS 標準に戻ります。ZIP を展開するときは `hayatty.exe` と同じ場所に `ConPTY` フォルダを残してください。同梱ファイルがない場合や SHA-256 が一致しない場合も OS 標準で起動します。
+
+### Microsoft Store 版
+
+「設定」→「Windows 連携」でデスクトップの **Hayatty (Microsoft Store)** と右クリックの **Hayatty で開く (Microsoft Store)** を個別に選べます。どちらも初期状態はオフです。フォルダ本体かフォルダ内の空白部分から、その場所で Store 版を起動できます。通常版の設定には影響しません。デスクトップに同名のファイルがあると作成できません。作成したリンクを編集したり別のファイルに置き換えたりすると、解除時もそのファイルは残ります。
+
+### 通常版
+
+フォルダ本体かフォルダ内の空白部分を右クリックし、**Hayatty で開く** を選ぶと、その場所で PowerShell が起動します。Windows 11 では最初のメニューに表示する拡張機能をインストーラーが登録します。[未署名の開発用パッケージ](https://learn.microsoft.com/en-us/windows/msix/package/unsigned-package) の登録には管理者の承認が必要です。登録できなかった場合は [その他のオプションを確認](https://blogs.windows.com/blog/2021/07/19/extending-the-context-menu-and-share-dialog-in-windows-11/) から開けます。コマンドラインでは `hayatty.exe --directory <フォルダ>` で同じ場所を指定できます。
 
 インストーラーの **右クリックに「Hayatty で開く」を追加** は初回はオンです。インストール後も「設定」で変更でき、更新時にはその選択を引き継ぎます。
 
