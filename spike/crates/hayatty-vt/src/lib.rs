@@ -45,5 +45,7 @@ pub use parser::{OSC_MAX_BYTES, REPLY_BUFFER_MAX};
 pub use progress::Progress;
 pub use row::{RowMeta, row_flag};
 pub use style::{Color, Style};
-pub use term::{Counters, MAX_COLS, MAX_ROWS, MIN_COLS, Modes, ReplyConfig, Terminal, TextPos};
+pub use term::{
+    Counters, CursorShape, MAX_COLS, MAX_ROWS, MIN_COLS, Modes, ReplyConfig, Terminal, TextPos,
+};
 pub use term::{MouseMode, MouseTracking};

@@ -155,9 +155,19 @@ impl MouseMode {
     }
 }
 
+/// DECSCUSR で選ぶ形状。点滅指定も同じ形で静止表示する。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorShape {
+    #[default]
+    Bar,
+    Block,
+    Underline,
+}
+
 /// 入力と描画の側が見るモード。コアは、状態を持つだけである。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Modes {
+    pub cursor_shape: CursorShape,
     /// カーソルを表示する（DECTCEM、`?25`）。
     pub cursor_visible: bool,
     /// 矢印キーを、アプリケーション用の符号で送る（DECCKM、`?1`）。
@@ -181,6 +191,7 @@ pub struct Modes {
 impl Default for Modes {
     fn default() -> Self {
         Modes {
+            cursor_shape: CursorShape::default(),
             cursor_visible: true,
             app_cursor_keys: false,
             alternate_scroll: false,

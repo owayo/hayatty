@@ -96,6 +96,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cursor_shape_only_repaints_the_cursor_row() {
+        let mut a = crate::app::tests::app();
+        let mut damage = OutputDamage::default();
+        a.tab_mut().term.feed(b"\x1b[3;2H");
+        for n in [2, 4, 6, 0] {
+            damage.presented(&mut a, 1.);
+            a.tab_mut().term.feed(format!("\x1b[{n} q").as_bytes());
+            assert_eq!(damage.rows(&a, 1.), Some(2..3));
+        }
+    }
+
+    #[test]
     fn palette_edits_need_one_full_repaint_per_batch() {
         let mut a = crate::app::tests::app();
         let mut damage = OutputDamage::default();

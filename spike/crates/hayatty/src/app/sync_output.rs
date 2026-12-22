@@ -1,7 +1,7 @@
 //! 同期出力中は、画面を読み出す側だけを止める。
 //! 端末への問い合わせ、キーのモード変更、履歴への書き込みはそのまま進める。
 use super::{App, Tab};
-use hayatty_vt::{Cell, CommandBlock, Palette, Style, TextPos, row::RowExtra};
+use hayatty_vt::{Cell, CommandBlock, CursorShape, Palette, Style, TextPos, row::RowExtra};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -32,7 +32,7 @@ struct Row {
 struct Frame {
     deadline: Instant,
     cursor: (usize, usize),
-    cursor_visible: bool,
+    cursor_shape: Option<CursorShape>,
     last_prompt: Option<TextPos>,
     cells: Vec<Cell>,
     rows: Vec<Row>,
@@ -77,7 +77,7 @@ impl Frame {
         Some(Box::new(Self {
             deadline,
             cursor: t.cursor(),
-            cursor_visible: t.modes().cursor_visible,
+            cursor_shape: t.modes().cursor_visible.then_some(t.modes().cursor_shape),
             last_prompt: t
                 .commands()
                 .back()
@@ -238,12 +238,15 @@ impl App {
         }
     }
 
-    pub(crate) fn display_cursor(&self) -> ((usize, usize), bool) {
+    pub(crate) fn display_cursor(&self) -> ((usize, usize), Option<CursorShape>) {
         match &self.presentation.frame {
-            Some(frame) => (frame.cursor, frame.cursor_visible),
+            Some(frame) => (frame.cursor, frame.cursor_shape),
             None => {
                 let t = &self.tab().term;
-                (t.cursor(), t.modes().cursor_visible)
+                (
+                    t.cursor(),
+                    t.modes().cursor_visible.then_some(t.modes().cursor_shape),
+                )
             }
         }
     }
@@ -405,8 +408,10 @@ mod tests {
         let (input, keys) = std::sync::mpsc::channel();
         let (tx, output) = std::sync::mpsc::channel();
         a.tab_mut().shell = Some(Shell::mock(input, output));
-        tx.send(Output::from_bytes(b"shown\x1b[?2026hhidden"))
-            .unwrap();
+        tx.send(Output::from_bytes(
+            b"shown\x1b[2 q\x1b[?2026hhidden\x1b[4 q",
+        ))
+        .unwrap();
         let mut armed = false;
         assert!(a.output_event(false, |d| {
             assert!(d > Duration::ZERO && d <= HOLD);
@@ -414,7 +419,8 @@ mod tests {
             true
         }));
         assert!(armed);
-        assert_eq!(a.display_cursor(), ((0, 5), true));
+        assert_eq!(a.display_cursor(), ((0, 5), Some(CursorShape::Block)));
+        assert_eq!(a.tab().term.modes().cursor_shape, CursorShape::Underline);
         assert_eq!(a.tab().term.row_text(0), "shownhidden");
         let deadline = a.presentation.frame.as_ref().unwrap().deadline;
         tx.send(Output::from_bytes(
@@ -423,14 +429,14 @@ mod tests {
         .unwrap();
         assert!(!a.output_event(false, |_| panic!("duplicate timer")));
         assert_eq!(a.presentation.frame.as_ref().unwrap().deadline, deadline);
-        assert_eq!(a.display_cursor(), ((0, 5), true));
+        assert_eq!(a.display_cursor(), ((0, 5), Some(CursorShape::Block)));
         let Input::Write(reply) = keys.try_recv().unwrap() else {
             panic!()
         };
         assert_eq!(reply.as_slice(), b"\x1b[1;13R\x1b[?2026;1$y");
         tx.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
         assert!(a.output_event(false, |_| panic!()));
-        assert_eq!(a.display_cursor(), ((0, 12), false));
+        assert_eq!(a.display_cursor(), ((0, 12), None));
         assert!(!a.presentation.held());
         assert!(!a.output_event(true, |_| panic!("stale timer")));
     }

@@ -799,6 +799,36 @@ mod tests {
     }
 
     #[test]
+    fn cursor_shape_replaces_only_one_row_across_scales() {
+        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut a = app();
+            let _tx = connect_output(a.tab_mut());
+            a.focused = true;
+            a.resize(640, 280);
+            a.tab_mut().term.feed("\x1b[3;1H語e\u{301}\r".as_bytes());
+            let mut repaint = Repaint::default();
+            repaint.presented(&mut a, dpi);
+            let mut screen = pixels(&a, dpi, None);
+            for seq in ["2 q", "4 q", "6 q", "3G\x1b[2 q", "?25l", "?25h", "0 q"] {
+                a.tab_mut().term.feed(format!("\x1b[{seq}").as_bytes());
+                let band = repaint.band(&a, dpi).unwrap();
+                assert_eq!(band.rows, 2..3);
+                let r = band.rect;
+                let strip = pixels(&a, dpi, Some(&band));
+                for (row, src) in screen
+                    .chunks_mut(r.right as usize)
+                    .skip(r.top as usize)
+                    .zip(strip.chunks_exact((r.right - r.left) as usize))
+                {
+                    row[r.left as usize..].copy_from_slice(src);
+                }
+                assert!(screen == pixels(&a, dpi, None), "dpi {dpi} after {seq}");
+                repaint.presented(&mut a, dpi);
+            }
+        }
+    }
+
+    #[test]
     fn synchronized_alternate_frames_match_full_paint_through_release() {
         for dpi in [1., 1.25, 1.5, 1.75, 2.] {
             let mut a = app();

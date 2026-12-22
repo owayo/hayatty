@@ -5,7 +5,7 @@ use crate::{
     theme::{SwitchColors, THEMES},
 };
 use hayatty_vt::{
-    Color, Style, WidthKind,
+    Color, CursorShape, Style, WidthKind,
     style::{Underline, attr},
 };
 
@@ -1087,16 +1087,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                     .get(cell.style() as usize)
                     .copied()
                     .unwrap_or_default();
-                if cell.is_cluster() {
-                    let text = extra.map_or("", |e| e.cluster(cell.codepoint()));
-                    paint_cell(col, width, style, text);
-                } else if cell.codepoint() != 0 {
-                    let ch =
-                        char::from_u32(cell.codepoint()).unwrap_or(char::REPLACEMENT_CHARACTER);
-                    paint_cell(col, width, style, ch.encode_utf8(&mut [0; 4]));
-                } else {
-                    paint_cell(col, width, style, "");
-                }
+                paint_cell(col, width, style, cell_text(cell, extra, &mut [0; 4]));
             }
             run.flush(&mut draw);
             deferred
@@ -1105,41 +1096,87 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
             paint_row(Some(first));
         }
     }
-    let ((row, col), visible) = app.display_cursor();
-    if visible
+    let ((row, col), shape) = app.display_cursor();
+    if let Some(shape) = shape
         && !app.searching()
         && rows.contains(&row)
         && tab.history.rows.is_empty()
         && tab.shell.is_some()
     {
-        let (x, y) = if !app.marked.is_empty()
+        let composing = !app.marked.is_empty()
             && app.rename.is_none()
             && app.font.menu.is_none()
-            && tab.filter.is_none()
-        {
+            && tab.filter.is_none();
+        let (x, y) = if composing {
             draw_preedit(app, c, row, col)
         } else {
             app.cursor()
         };
-        if app.focused {
-            c.rect(
-                x,
-                y + 1,
-                2,
-                app.font.line_height() - 2,
-                0,
-                palette.cursor(ui.accent),
-            );
+        let color = palette.cursor(ui.accent);
+        if !app.focused {
+            c.rect(x, y + lh - 2, cw, 2, 0, palette.cursor(ui.muted));
+        } else if composing || shape == CursorShape::Bar {
+            c.rect(x, y + 1, 2, lh - 2, 0, color);
         } else {
-            c.rect(
+            // 行のまとめ描きを維持し、最後にカーソルの下の 1 文字だけを描き直す。
+            let (cells, _, extra) = app.display_row(row);
+            let edge = cells
+                .get(col)
+                .is_some_and(|cell| cell.kind() == WidthKind::WideRight);
+            let start = col.saturating_sub(usize::from(edge));
+            let cell = cells.get(start).copied().unwrap_or_default();
+            let x = x0 + start as i32 * cw;
+            let width = if cell.kind() == WidthKind::WideLeft {
+                cw * 2
+            } else {
+                cw
+            };
+            if shape == CursorShape::Underline {
+                c.rect(x, y + lh - 2, width, 2, 0, color);
+                return;
+            }
+            c.rect(x, y, width, lh, 0, color);
+            let style = styles
+                .get(cell.style() as usize)
+                .copied()
+                .unwrap_or_default();
+            if style.attrs & attr::HIDDEN != 0 {
+                return;
+            }
+            let mut buf = [0; 4];
+            let text = cell_text(cell, extra, &mut buf);
+            let ink = if crate::theme::brightness(color) < 128 {
+                0xffffff
+            } else {
+                0
+            };
+            terminal_text(
+                app,
+                c,
                 x,
-                y + app.font.line_height() - 2,
-                app.font.cell_width(),
-                2,
-                0,
-                palette.cursor(ui.muted),
+                y,
+                Font::terminal(style.attrs),
+                (ink, color),
+                text,
             );
         }
+    }
+}
+
+#[inline]
+fn cell_text<'a>(
+    cell: hayatty_vt::Cell,
+    extra: Option<&'a hayatty_vt::row::RowExtra>,
+    buf: &'a mut [u8; 4],
+) -> &'a str {
+    if cell.is_cluster() {
+        extra.map_or("", |e| e.cluster(cell.codepoint()))
+    } else if cell.codepoint() != 0 {
+        char::from_u32(cell.codepoint())
+            .unwrap_or(char::REPLACEMENT_CHARACTER)
+            .encode_utf8(buf)
+    } else {
+        ""
     }
 }
 
@@ -2599,6 +2636,43 @@ mod tests {
             assert_eq!(draw(&a), original);
             assert_eq!(a.tab().term.cursor(), (0, 1));
         }
+    }
+
+    #[test]
+    fn cursor_shape_respects_wide_text_focus_visibility_and_preedit() {
+        let mut a = crate::app::tests::app();
+        let _tx = crate::app::tests::connect_output(a.tab_mut());
+        a.focused = true;
+        a.tab_mut().term.feed("語\r".as_bytes());
+        let (cw, lh) = (a.font.cell_width(), a.font.line_height());
+        let (x, y) = a.cursor();
+        let draw = |a: &App| {
+            let mut grid = Grid::default();
+            terminal_rows(a, &mut grid, 0..1);
+            grid
+        };
+        let rect = |a: &App| draw(a).rects.last().map(|&(x, y, w, h, _)| (x, y, w, h));
+        let bar = Some((x, y + 1, 2, lh - 2));
+        assert_eq!(rect(&a), bar);
+        a.tab_mut().term.feed(b"\x1b[4 q");
+        assert_eq!(rect(&a), Some((x, y + lh - 2, 2 * cw, 2)));
+        a.tab_mut().term.feed(b"\x1b[2 q");
+        assert_eq!(rect(&a), Some((x, y, 2 * cw, lh)));
+        assert_eq!(draw(&a).glyphs.last().unwrap().4, "語");
+        a.tab_mut().term.feed(b"\x1b[C");
+        assert_eq!(rect(&a), Some((x, y, 2 * cw, lh)));
+        a.tab_mut().term.feed(b"\r");
+        a.focused = false;
+        assert_eq!(rect(&a), Some((x, y + lh - 2, cw, 2)));
+        a.focused = true;
+        a.marked = "変換".into();
+        assert_eq!(rect(&a).map(|(_, _, w, h)| (w, h)), Some((2, lh - 2)));
+        a.marked.clear();
+        a.tab_mut().term.feed(b"\x1b[?25l");
+        assert!(draw(&a).rects.is_empty());
+        a.tab_mut().term.feed(b"\x1b[?25h\x1b[6 q");
+        assert_eq!(rect(&a), bar);
+        assert_eq!(a.tab().term.row_text(0), "語");
     }
 
     #[test]
