@@ -19,7 +19,7 @@ use windows_sys::core::HRESULT;
 
 use crate::fileinfo::file_version;
 use crate::handle::{OwnedHandle, pipe};
-use crate::process::{HostProcess, child_processes, open_process_for_query};
+use crate::process::{HostProcess, ProcessEntry, child_processes, open_process_for_query};
 use crate::sha256;
 
 // 配布スクリプトと同じ Directory.Packages.props の値をビルド時に埋め込む。
@@ -291,12 +291,31 @@ pub struct PseudoConsole {
 // 大きさの変更と閉じる処理は、別のスレッドから呼ばれることを前提に作られている。
 unsafe impl Send for PseudoConsole {}
 
-/// 疑似コンソールを作る間、ほかのスレッドが同時に作らないようにする。
-/// 実体のプロセスを「作る前には無く、作った後にある子プロセス」として見分けるためである。
+/// 計測するセッション同士だけ、作成前後のプロセス一覧の比較が重ならないようにする。
 static CREATE_LOCK: Mutex<()> = Mutex::new(());
 
+fn new_host(before: &[ProcessEntry], after: Vec<ProcessEntry>) -> Option<ProcessEntry> {
+    let mut added = after.into_iter().filter(|p| {
+        (p.exe.eq_ignore_ascii_case("conhost.exe") || p.exe.eq_ignore_ascii_case("OpenConsole.exe"))
+            && !before.iter().any(|old| old.pid == p.pid)
+    });
+    let host = added.next()?;
+    // 計測しないセッションも同時に作られ、候補が複数あれば特定できない。
+    added.next().is_none().then_some(host)
+}
+
+fn find_host(before: Vec<ProcessEntry>) -> Option<HostProcess> {
+    let after = child_processes(std::process::id()).ok()?;
+    let p = new_host(&before, after)?;
+    Some(HostProcess {
+        pid: p.pid,
+        exe: p.exe,
+        handle: open_process_for_query(p.pid).ok()?,
+    })
+}
+
 impl PseudoConsole {
-    /// 疑似コンソールを作る。
+    /// 実体のプロセスを追跡せずに疑似コンソールを作る。
     ///
     /// `flags` は `CreatePseudoConsole` の `dwFlags` で、ふつうは 0 にする。カーソル位置を引き継ぐ
     /// 指定（`PSEUDOCONSOLE_INHERIT_CURSOR`）は使わない。`pipe_buffer` は、パイプのバッファの
@@ -308,18 +327,26 @@ impl PseudoConsole {
         flags: u32,
         pipe_buffer: u32,
     ) -> io::Result<(PseudoConsole, PtyEnds)> {
+        Self::create_with_tracking(backend, cols, rows, flags, pipe_buffer, false)
+    }
+
+    pub(crate) fn create_with_tracking(
+        backend: &Backend,
+        cols: u16,
+        rows: u16,
+        flags: u32,
+        pipe_buffer: u32,
+        track_host: bool,
+    ) -> io::Result<(PseudoConsole, PtyEnds)> {
         let api = Arc::new(Api::load(backend)?);
         // 入力: 端末が書き、疑似コンソールが読む。出力: 疑似コンソールが書き、端末が読む。
         let (in_read, in_write) = pipe(pipe_buffer)?;
         let (out_read, out_write) = pipe(pipe_buffer)?;
 
-        let guard = CREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let me = std::process::id();
-        let before: Vec<u32> = child_processes(me)
-            .unwrap_or_default()
-            .iter()
-            .map(|p| p.pid)
-            .collect();
+        let guard = track_host.then(|| CREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+        let before = guard
+            .as_ref()
+            .and_then(|_| child_processes(std::process::id()).ok());
         let mut hpc: HPCON = 0;
         // SAFETY: 2 つのハンドルは開いたパイプの端で、`hpc` は有効な出力先である。
         // 疑似コンソールは、渡したハンドルを自分用に複製する。
@@ -333,24 +360,7 @@ impl PseudoConsole {
             )
         };
         check(hr, "疑似コンソールの作成")?;
-        // 実体のプロセス（conhost.exe か OpenConsole.exe）を、いま増えた子プロセスの中から探す。
-        let host = child_processes(me)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|p| !before.contains(&p.pid))
-            .find(|p| {
-                let name = p.exe.to_ascii_lowercase();
-                name == "conhost.exe" || name == "openconsole.exe"
-            })
-            .and_then(|p| {
-                open_process_for_query(p.pid)
-                    .ok()
-                    .map(|handle| HostProcess {
-                        pid: p.pid,
-                        exe: p.exe,
-                        handle,
-                    })
-            });
+        let host = before.and_then(find_host);
         drop(guard);
 
         Ok((
@@ -379,7 +389,7 @@ impl PseudoConsole {
         self.backend
     }
 
-    /// 実体のプロセス。見つけられなかったときは `None`。
+    /// 実体のプロセス。追跡しないときや、見つけられなかったときは `None`。
     pub fn host(&self) -> Option<&HostProcess> {
         self.host.as_ref()
     }
@@ -469,4 +479,49 @@ impl Drop for PseudoConsole {
 /// 値がポインタとして渡される箇所のための変換。
 pub(crate) fn hpcon_as_ptr(hpc: HPCON) -> *const c_void {
     hpc as *const c_void
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EnvPlan, Session, SessionOptions};
+    use std::time::Duration;
+
+    #[test]
+    fn ordinary_sessions_skip_both_snapshots_and_the_tracking_lock() {
+        let guard = CREATE_LOCK.lock().unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let env = EnvPlan::product();
+            let options = SessionOptions::new(&Backend::Inbox, "cmd.exe /d /c exit 0", &env);
+            let session = Session::start(&options).unwrap();
+            send.send((crate::process::SNAPSHOTS.get(), session.host().is_some()))
+                .unwrap();
+            session.finish(Duration::from_secs(10)).unwrap()
+        });
+        let result = recv.recv_timeout(Duration::from_secs(15));
+        drop(guard);
+        let finished = worker.join().unwrap();
+        assert_eq!(result.unwrap(), (0, false));
+        assert_eq!(finished.exit_code, Some(0));
+        assert!(finished.host_cpu.is_none());
+        assert!(finished.host_exit_time.is_none());
+        assert!(finished.host_exit_qpc.is_none());
+    }
+
+    #[test]
+    fn only_a_unique_new_console_host_can_be_identified() {
+        let entry = |pid, exe: &str| ProcessEntry {
+            pid,
+            parent: 1,
+            exe: exe.into(),
+        };
+        let before = [entry(2, "conhost.exe")];
+        let mut after = vec![before[0].clone(), entry(3, "cmd.exe")];
+        assert!(new_host(&before, after.clone()).is_none());
+        after.push(entry(4, "OPENCONSOLE.EXE"));
+        assert_eq!(new_host(&before, after.clone()).unwrap().pid, 4);
+        after.push(entry(5, "ConHost.exe"));
+        assert!(new_host(&before, after).is_none());
+    }
 }

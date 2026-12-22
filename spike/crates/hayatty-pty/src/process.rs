@@ -645,8 +645,15 @@ pub struct ProcessEntry {
     pub exe: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SNAPSHOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `parent` を親に持つプロセスの一覧。
 pub fn child_processes(parent: u32) -> io::Result<Vec<ProcessEntry>> {
+    #[cfg(test)]
+    SNAPSHOTS.set(SNAPSHOTS.get() + 1);
     // SAFETY: 引数は定数と 0 である。
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if raw == INVALID_HANDLE_VALUE {

@@ -74,6 +74,8 @@ pub struct SessionOptions<'a> {
     pub flags: u32,
     /// パイプのバッファの大きさの希望（0 は OS の既定）。
     pub pipe_buffer: u32,
+    /// 計測用に実体のプロセスを探し、PID、CPU 時間と終了時刻を取得する。既定では探さない。
+    pub track_host: bool,
     /// 1 回の読み取りに使うバッファの大きさ。
     pub read_buffer: usize,
     /// 読むスレッドから受け取り側への待ち行列に、何個までためるか。あふれる間、読むスレッドは待つ。
@@ -96,6 +98,7 @@ impl<'a> SessionOptions<'a> {
             rows: 40,
             flags: 0,
             pipe_buffer: 0,
+            track_host: false,
             read_buffer: 64 * 1024,
             queue_chunks: 4096,
             command_line,
@@ -375,12 +378,13 @@ impl Session {
         options: &SessionOptions<'_>,
         sink: Option<Box<dyn OutputSink>>,
     ) -> io::Result<Session> {
-        let (mut pc, ends) = PseudoConsole::create(
+        let (mut pc, ends) = PseudoConsole::create_with_tracking(
             options.backend,
             options.cols,
             options.rows,
             options.flags,
             options.pipe_buffer,
+            options.track_host,
         )?;
         // 直接受け取る場合にキューへ送るのは、最後の Eof か Failed の 1 件だけ。
         let slots = if sink.is_some() {

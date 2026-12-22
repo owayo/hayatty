@@ -560,6 +560,7 @@ impl Rig {
         let command = command_line(&args);
         let env = EnvPlan::product();
         let mut options = SessionOptions::new(backend, &command, &env);
+        options.track_host = true;
         options.cols = self.cols;
         options.rows = self.rows;
         options.read_buffer = cond.read_buffer;

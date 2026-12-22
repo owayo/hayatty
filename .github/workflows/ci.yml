@@ -108,6 +108,12 @@ jobs:
           INSTALL_DIR: ${{ runner.temp }}/Hayatty App
         shell: pwsh
         run: .\install.bat
+      - name: Test inbox and installed ConPTY sessions
+        if: runner.os == 'Windows'
+        working-directory: spike
+        env:
+          HAYATTY_CONPTY_DIR: ${{ runner.temp }}/Hayatty App/ConPTY
+        run: cargo test --locked -p hayatty-pty --test conpty --test host
       - name: Install and verify the app (Apple silicon)
         if: runner.os == 'macOS'
         env:

@@ -178,6 +178,20 @@ CPU は 1 コアを 100% とし、メモリは各区間の約 2 秒後に取得�
 
 各回の結果は `spike/target/cmd-<日時>-<PID>.json` に保存されます。`-Report` は以前の 2 構成の結果（[履歴圧縮の変更前](benchmarks/cmd-2026-12-21.json)・[変更後](benchmarks/cmd-history-2026-12-21.json)）にも使えます。
 
+### Windows でプロンプトが届くまでの時間を測る
+
+新しいプロセスで毎回実行し、実体の追跡あり（`track`）と通常の起動（`normal`）を交互に比べます。引数は 1 または 20 です。OS 標準版で測り、次に `HAYATTY_CONPTY_DIR` に同梱版のフォルダーを指定して繰り返します。各セッションで作成開始から cmd の最初のプロンプトを受け取るまでの時間（µs）と、全セッションの起動後に計測プロセスが待機中の 2 秒間に使った CPU 時間（ms）、専用バイト数を出力します。描画と子プロセスの資源使用量は含みません。
+
+```powershell
+mise exec -- cargo build --locked --release --manifest-path spike/Cargo.toml -p hayatty-bench --example conpty_prompt
+foreach ($n in 1, 20) {
+    1..5 | ForEach-Object {
+        ./spike/target/release/examples/conpty_prompt.exe track $n
+        ./spike/target/release/examples/conpty_prompt.exe normal $n
+    }
+}
+```
+
 ### PTY と描画の処理時間を分けて測る
 
 Windows と macOS の両方で `make measure-pty` を使います。4 種類の合成ログを各約 150 MB、5 巡測り、結果を `spike/target/hayatty-pty-<時刻>-<PID>.json` に保存します。`HAYATTY_PTY_MB`（1〜150）と `HAYATTY_PTY_ROUNDS`（1〜100）で短縮できます。端末の操作は控えてください。Windows では OS 標準の ConPTY に接続した cmd.exe から hayatty-emit を実行します。macOS は /bin/cat の出力を、通知ごとに 1 回読む `single`、最大 64 回読み都度渡す `drain`、まとめて渡す `batch`、連続出力中に最大 32 回読み直す `retry`、さらに QoS を指定する `native` で比べます。キューの上限は共通です。

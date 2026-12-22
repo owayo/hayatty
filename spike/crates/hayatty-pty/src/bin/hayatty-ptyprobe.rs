@@ -105,6 +105,7 @@ mod win {
             let line = command_line(&full);
             let env = EnvPlan::product();
             let mut options = SessionOptions::new(backend, &line, &env);
+            options.track_host = true;
             options.flags = flags;
             options.never_release = never_release;
             let session = Session::start(&options).expect("疑似コンソールを始められる");
@@ -378,7 +379,8 @@ mod win {
             // 実体のプロセスは、終えた後では取れないので、別に 1 回作って見る。
             let line = command_line(&[probe.child_exe.as_str(), "NUL", "hold", "50"]);
             let env = EnvPlan::product();
-            let options = SessionOptions::new(backend, &line, &env);
+            let mut options = SessionOptions::new(backend, &line, &env);
+            options.track_host = true;
             let s = Session::start(&options).expect("始められる");
             let info = s.host().map(|h| (h.pid, h.exe.clone()));
             let dup = s.console().is_some_and(|c| c.has_duplicate_host_handle());
@@ -735,7 +737,8 @@ mod win {
         // 入力のパイプを閉じたときの動き。
         let line = command_line(&[probe.child_exe.as_str(), "NUL", "hold", "20000"]);
         let env = EnvPlan::product();
-        let options = SessionOptions::new(backend, &line, &env);
+        let mut options = SessionOptions::new(backend, &line, &env);
+        options.track_host = true;
         let mut session = Session::start(&options).expect("始められる");
         std::thread::sleep(Duration::from_millis(300));
         let t0 = Instant::now();
