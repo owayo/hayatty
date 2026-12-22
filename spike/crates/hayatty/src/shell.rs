@@ -488,6 +488,18 @@ impl Shell {
         }
     }
 
+    pub fn send_reply(&self, bytes: Vec<u8>) {
+        // Only a live ConPTY has an input event. Keep synthetic shells and
+        // user input (including pasted escape sequences) byte-for-byte intact.
+        #[cfg(windows)]
+        let bytes = if self.ready.is_some() {
+            conpty_reply(bytes)
+        } else {
+            bytes
+        };
+        let _ = self.send(Input::Write(PtyBytes::Owned(bytes)));
+    }
+
     pub fn send(&self, command: Input) -> io::Result<()> {
         // キー、ボタン、リサイズ、端末の応答をまたいで前の位置を上書きしない。
         self.motion.take();
@@ -683,6 +695,32 @@ mod conpty_tests;
 pub mod paste_mode;
 
 #[cfg(windows)]
+const ESC: &[u8] = b"\x1b[0;0;27;1;0;1_";
+
+#[cfg(windows)]
+fn conpty_reply(data: Vec<u8>) -> Vec<u8> {
+    // The system ConPTY consumes OSC 4 responses as console commands. Send
+    // the opening ESC as a key event and keep BEL/ST and adjacent replies intact.
+    let mut start = 0;
+    let mut encoded = Vec::new();
+    for (i, seq) in data.windows(4).enumerate() {
+        if seq == b"\x1b]4;" {
+            if start == 0 {
+                encoded.reserve(data.len() + ESC.len());
+            }
+            encoded.extend_from_slice(&data[start..i]);
+            encoded.extend_from_slice(ESC);
+            start = i + 1;
+        }
+    }
+    if start == 0 {
+        return data;
+    }
+    encoded.extend_from_slice(&data[start..]);
+    encoded
+}
+
+#[cfg(windows)]
 fn write_conpty_input(session: &hayatty_pty::Session, bytes: &PtyBytes) -> io::Result<()> {
     let data = bytes.as_slice();
     if matches!(bytes, PtyBytes::Inline { .. })
@@ -693,7 +731,6 @@ fn write_conpty_input(session: &hayatty_pty::Session, bytes: &PtyBytes) -> io::R
     {
         // VT 入力が無効だと ConPTY が未対応の CSI を消費する。先頭の ESC だけを
         // win32-input-mode の文字イベントにして、後続を CSI として解釈させない。
-        const ESC: &[u8] = b"\x1b[0;0;27;1;0;1_";
         let mut buf = [0; ESC.len() + INLINE - 1];
         let len = ESC.len() + data.len() - 1;
         buf[..ESC.len()].copy_from_slice(ESC);

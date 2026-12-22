@@ -167,6 +167,8 @@ pub struct Modes {
     pub focus_events: bool,
     /// 同期出力の途中である（`?2026`）。描画の側は、解除されるまで表示を更新しない。
     pub sync_output: bool,
+    /// 端末の配色が明暗を切り替えたときに報告する（DECSET 2031）。
+    pub color_scheme_updates: bool,
 }
 
 impl Default for Modes {
@@ -178,6 +180,7 @@ impl Default for Modes {
             bracketed_paste: false,
             focus_events: false,
             sync_output: false,
+            color_scheme_updates: false,
         }
     }
 }
@@ -452,9 +455,14 @@ impl Terminal {
 
     // ----- 応答 -----
 
-    /// 応答を作るときに使う値を決める。
+    /// 応答を作るときに使う値を決める。明暗が変わると、購読中なら
+    /// 既存の応答の末尾に通知が加わる。呼び出し側は take_replies で送る。
     pub fn set_reply_config(&mut self, config: ReplyConfig) {
+        let changed = config.dark != self.reply_config.dark;
         self.reply_config = config;
+        if changed && self.modes.color_scheme_updates {
+            self.reply_color_scheme();
+        }
     }
 
     pub fn reply_config(&self) -> &ReplyConfig {
