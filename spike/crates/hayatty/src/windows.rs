@@ -104,6 +104,8 @@ fn forward_folder(class: &[u16], dir: &std::path::Path) -> bool {
 
 #[path = "windows/frames.rs"]
 mod frames;
+#[path = "windows/mixed.rs"]
+mod mixed;
 #[path = "windows/repaint.rs"]
 mod repaint;
 #[path = "windows/styled.rs"]
@@ -621,6 +623,24 @@ struct InkRun {
     dx: [i32; 2 * paint::MAX_RUN],
 }
 
+fn draw_glyphs(dc: HDC, ink: u32, left: i32, top: i32, glyphs: &[u16], dx: &[i32]) -> bool {
+    assert_eq!(glyphs.len(), dx.len());
+    // SAFETY: 選択済みの書体の字形と送りを同じ個数だけ渡す。
+    unsafe {
+        SetTextColor(dc, rgb(ink));
+        ExtTextOutW(
+            dc,
+            left,
+            top,
+            ETO_GLYPH_INDEX,
+            null(),
+            glyphs.as_ptr(),
+            glyphs.len() as u32,
+            dx.as_ptr(),
+        ) != 0
+    }
+}
+
 impl InkRun {
     const EMPTY: Self = Self {
         ink: 0,
@@ -648,20 +668,14 @@ impl InkRun {
     }
 
     fn draw(&self, dc: HDC, top: i32) -> bool {
-        // SAFETY: 選択済みの書体の字形と送りを同じ個数だけ渡す。
-        unsafe {
-            SetTextColor(dc, rgb(self.ink));
-            ExtTextOutW(
-                dc,
-                self.left,
-                top,
-                ETO_GLYPH_INDEX,
-                null(),
-                self.glyphs.as_ptr(),
-                self.len as u32,
-                self.dx.as_ptr(),
-            ) != 0
-        }
+        draw_glyphs(
+            dc,
+            self.ink,
+            self.left,
+            top,
+            &self.glyphs[..self.len],
+            &self.dx[..self.len],
+        )
     }
 
     // 1 行分の送りを描画順と独立して計算する。上限を超えたら描き始める前に戻す。
@@ -762,7 +776,19 @@ impl Surface<'_> {
     }
 
     // ASCII の書体を選択した状態から始める。全角を先に描けるか行全体を検査する。
-    fn mixed_row(&mut self, x: i32, y: i32, cells: &[hayatty_vt::Cell], ink: u32) -> Option<()> {
+    fn mixed_row(
+        &mut self,
+        x: i32,
+        y: i32,
+        cells: &[hayatty_vt::Cell],
+        styles: &[hayatty_vt::Style],
+        colors: paint::RowInk<'_>,
+    ) -> Option<()> {
+        let style = styles.get(cells[0].style() as usize)?;
+        if style.attrs != 0 || style.bg != hayatty_vt::Color::DEFAULT {
+            return None;
+        }
+        let ink = colors.palette.resolve(style.fg, colors.fg);
         use hayatty_vt::WidthKind::{Narrow, WideLeft, WideRight};
         let mono = Font::Mono as usize;
         let ja = mono + 2;
@@ -778,7 +804,10 @@ impl Surface<'_> {
         let mut col = 0;
         while col < cells.len() {
             let cell = cells[col];
-            if cell.style() != cells[0].style() || cell.is_cluster() {
+            if cell.style() != cells[0].style() {
+                return self.colored_mixed_row(x, y, cells, styles, colors);
+            }
+            if cell.is_cluster() {
                 return None;
             }
             let at = x + col as i32 * self.cell.0;
@@ -869,10 +898,18 @@ impl Canvas for Surface<'_> {
             return false;
         }
         let head = &cells[..cells.len().min(32)];
-        // A plain ASCII prefix already excludes the mixed-font and ink
-        // grouping paths. Avoid looking up a style separately for each cell.
+        // ASCII をまとめられなかった場合だけ、行の後半に全角がないか確認する。
+        let mixed = |surface: &mut Self| {
+            cells.len() <= 4 * paint::MAX_RUN
+                && cells
+                    .iter()
+                    .any(|c| c.kind() == hayatty_vt::WidthKind::WideLeft)
+                && surface
+                    .colored_mixed_row(x, y, cells, styles, colors)
+                    .is_some()
+        };
         if head.iter().all(|c| matches!(c.0, 32..=126)) {
-            return self.plain_row(x, y, cells, colors.fg);
+            return self.plain_row(x, y, cells, colors.fg) || mixed(self);
         }
         if styled::candidate(head, styles) {
             return self.styled_row(x, y, cells, styles, colors).is_some();
@@ -899,14 +936,7 @@ impl Canvas for Surface<'_> {
             return false;
         };
         if single_style {
-            let Some(style) = styles.get(cells[0].style() as usize) else {
-                return false;
-            };
-            return style.attrs == 0
-                && style.bg == hayatty_vt::Color::DEFAULT
-                && self
-                    .mixed_row(x, y, cells, colors.palette.resolve(style.fg, colors.fg))
-                    .is_some();
+            return self.mixed_row(x, y, cells, styles, colors).is_some();
         }
         let glyphs = self.ascii_glyphs(font);
         let mut storage = [InkRun::EMPTY; 4];
@@ -915,7 +945,7 @@ impl Canvas for Surface<'_> {
                 self.x(x + col as i32 * self.cell.0)
             })
         else {
-            return false;
+            return mixed(self);
         };
         let (top, _) = self.text_origin(font, y);
         runs.iter().all(|run| run.draw(self.dc, top))
