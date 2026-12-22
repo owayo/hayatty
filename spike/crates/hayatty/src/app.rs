@@ -9,6 +9,7 @@ mod mouse;
 mod path_drop;
 mod repaint;
 mod scrollback;
+mod selection;
 mod sync_output;
 pub use crate::{blocks::Part, preferences::confirm_close};
 use crate::{
@@ -26,6 +27,7 @@ pub use mcp_panel::McpButton;
 pub use mouse::{MouseButton, MouseModifiers};
 pub(crate) use path_drop::{DroppedPaths, FileDropTarget};
 pub(crate) use repaint::OutputDamage;
+pub(crate) use selection::Selection;
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::{
@@ -750,7 +752,7 @@ pub struct App {
     pub focused: bool,
     // ワークスペースとタブの ID。閉じたタブの添字を別のタブが引き継ぐことがある。
     focus_target: Option<(usize, usize)>,
-    pub selection: Option<(Point, Point)>,
+    pub selection: Option<Selection>,
     pub marked: String,
     next_id: usize,
     wake: Wake,
@@ -2061,7 +2063,11 @@ impl App {
                 .clamp(0, cols as i32) as usize,
         )
     }
+    #[cfg(test)]
     pub fn click(&mut self, x: i32, y: i32) -> Action {
+        self.click_count(x, y, 1)
+    }
+    pub fn click_count(&mut self, x: i32, y: i32, clicks: usize) -> Action {
         self.selecting = false;
         if self.rename.is_some() {
             self.rename_click(x, y);
@@ -2164,7 +2170,10 @@ impl App {
                 let block = self.block_at(p.0).map(|b| b.prompt);
                 self.release_frame();
                 self.tab_mut().selected = block;
-                self.selection = Some((p, p));
+                self.selection = Some(
+                    self.selection_at(x, y, clicks)
+                        .unwrap_or(Selection::Drag(p, p)),
+                );
                 self.selecting = true;
             }
             Target::About => return Action::About,
@@ -2180,22 +2189,22 @@ impl App {
             return true;
         }
         if self.selecting
-            && let Some((a, end)) = self.selection
+            && let Some(Selection::Drag(a, end)) = self.selection
         {
             let next = self.point(x, y);
             if end != next {
-                self.selection = Some((a, next));
+                self.selection = Some(Selection::Drag(a, next));
                 return true;
             }
         }
         false
     }
-    // ドラッグの終了時に一度だけコピーする。選択なしで通常のコピーを
+    // ボタンを離したときに一度だけコピーする。選択なしで通常のコピーを
     // 呼ぶと、直近のコマンドと出力がクリップボードに入ってしまう。
     pub fn finish_selection(&mut self) -> bool {
         std::mem::take(&mut self.selecting)
             && self.copy_on_select
-            && self.selection.is_some_and(|(start, end)| start != end)
+            && self.range().is_some_and(|(start, end)| start != end)
             && self.rename.is_none()
             && !self.settings
             && !self.filtering()
@@ -2207,9 +2216,6 @@ impl App {
             self.stop_mouse();
         }
         self.selecting = false;
-    }
-    pub fn range(&self) -> Option<(Point, Point)> {
-        self.selection.map(|(a, b)| (a.min(b), a.max(b)))
     }
     pub fn copy(&mut self) -> String {
         if let Some(editor) = &self.rename {
@@ -2224,11 +2230,10 @@ impl App {
         if self.filtering() {
             return self.copy_part(Part::Output);
         }
-        let Some((a, b)) = self.range().filter(|(a, b)| a != b) else {
+        let Some((a, b)) = self.text_range() else {
             return self.copy_part(Part::Both);
         };
-        let tab = self.tab_mut();
-        tab.term.extract_text(tab.pos(a), tab.pos(b))
+        self.tab_mut().term.extract_text(a, b)
     }
 
     fn refresh_git(&mut self, force: bool) -> bool {
@@ -3201,7 +3206,7 @@ pub(crate) mod tests {
             assert_eq!(paints, i);
         }
         assert!(!a.send_key(TerminalKey::Enter, KeyModifiers::default()));
-        a.selection = Some(((0, 0), (0, 2)));
+        a.selection = Some(crate::app::Selection::Drag((0, 0), (0, 2)));
         assert!(a.send_key(TerminalKey::Cursor('D'), KeyModifiers::default()));
         assert!(a.selection.is_none());
         a.tab_mut().selected = Some(TextPos { line: 0, cell: 0 });

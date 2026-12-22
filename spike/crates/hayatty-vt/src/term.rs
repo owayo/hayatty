@@ -1982,7 +1982,7 @@ impl Terminal {
     }
 
     /// 論理行が、前の論理行の続き（長すぎて区切った行）か。
-    fn line_continues_previous(&mut self, id: u64) -> bool {
+    pub fn line_continues_previous(&mut self, id: u64) -> bool {
         if id < self.hist.next_id() {
             self.hist
                 .with_line(id, |l| l.continues_previous())

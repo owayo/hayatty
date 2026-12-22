@@ -145,7 +145,9 @@ When an app requests pointer movement, the indicator changes to **移動も送�
 
 An app in the focused tab can copy text to your clipboard using OSC 52. Screen wrapping adds no line breaks. Programs running over SSH can also overwrite the clipboard. To block writes, turn off **端末からクリップボードへの書き込みを許可** under **設定 → 一般**. Writes are on by default and limited to 1 MiB of UTF-8 text. Hayatty never answers clipboard read requests.
 
-Drag to select terminal text. Releasing the mouse copies the selection by default. Turn off **選択した文字を自動でコピー** in **Settings → Controls** to disable automatic copying. Manual copy is always available with `Ctrl` + `Shift` + `C` on Windows or `⌘` + `C` on Mac.
+Drag to select a range, double-click to select a word, or triple-click to select the entire line, including wrapped text. For Japanese, a change of script between kanji, hiragana, and katakana marks a word boundary. Hold `Shift` while selecting if an app such as Vim handles the mouse.
+
+Releasing the mouse copies the selection by default. Turn off **選択した文字を自動でコピー** in **Settings → Controls** to disable automatic copying. Manual copy is always available with `Ctrl` + `Shift` + `C` on Windows or `⌘` + `C` on Mac.
 
 In PowerShell and zsh, right-click a command or its output, or use **⋮** on the right. Copy the command, output, both, prompt or working directory.
 

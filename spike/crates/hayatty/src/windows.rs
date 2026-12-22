@@ -1226,8 +1226,24 @@ impl Canvas for Surface<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DoubleClick {
+    time: u32,
+    x: i16,
+    y: i16,
+}
+
+impl DoubleClick {
+    fn followed_by(self, next: Self, timeout: u32, width: i32, height: i32) -> bool {
+        next.time.wrapping_sub(self.time) <= timeout
+            && i32::from(self.x.abs_diff(next.x)) * 2 <= width
+            && i32::from(self.y.abs_diff(next.y)) * 2 <= height
+    }
+}
+
 struct State {
     app: App,
+    double_click: Option<DoubleClick>,
     frames: frames::Frames,
     repaint: repaint::Repaint,
     resources: RenderResources,
@@ -2204,6 +2220,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK
             | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
+                let previous = state(|s| s.double_click.take()).flatten();
                 SetFocus(hwnd);
                 let (x, y) = position(hwnd, l);
                 let button = mouse_button(msg);
@@ -2232,13 +2249,37 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     InvalidateRect(hwnd, null(), 0);
                     return 0;
                 }
+                let target = with_app(|a| a.hit(x, y));
                 if matches!(
-                    with_app(|a| a.hit(x, y)),
+                    target,
                     Some(Target::Screen | Target::Palette(Control::Slider(_) | Control::Swatch(_)))
                 ) {
                     SetCapture(hwnd);
                 }
-                if let Some(action) = with_app(|a| a.click(x, y)) {
+                let mut clicks = 1;
+                if target == Some(Target::Screen) {
+                    // WM_LBUTTONDBLCLK is followed by an ordinary button down.
+                    // Compare native pixels and message times, even under heavy output.
+                    let now = DoubleClick {
+                        time: GetMessageTime() as u32,
+                        x: l as i16,
+                        y: (l >> 16) as i16,
+                    };
+                    if msg == WM_LBUTTONDBLCLK {
+                        state(|s| s.double_click = Some(now));
+                        clicks = 2;
+                    } else if previous.is_some_and(|last| {
+                        last.followed_by(
+                            now,
+                            GetDoubleClickTime(),
+                            GetSystemMetrics(SM_CXDOUBLECLK),
+                            GetSystemMetrics(SM_CYDOUBLECLK),
+                        )
+                    }) {
+                        clicks = 3;
+                    }
+                }
+                if let Some(action) = with_app(|a| a.click_count(x, y, clicks)) {
                     act(hwnd, action);
                 }
             }
@@ -2301,6 +2342,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             WM_SETFOCUS | WM_KILLFOCUS => {
                 if msg == WM_KILLFOCUS {
                     state(|s| {
+                        s.double_click = None;
                         s.composing = false;
                         s.surrogate = None;
                     });
@@ -2523,6 +2565,7 @@ pub fn run(launch: Launch) -> ExitCode {
         STATE.with(|s| {
             *s.borrow_mut() = Some(State {
                 app,
+                double_click: None,
                 frames: frames::Frames::new(),
                 repaint: repaint::Repaint::default(),
                 surrogate: None,
@@ -2751,6 +2794,24 @@ mod tests {
         for k in [VK_PROCESSKEY, VK_PACKET, VK_OEM_1, VK_A] {
             assert!(special_key(k, false).is_none());
         }
+    }
+
+    #[test]
+    fn third_click_obeys_time_and_distance_across_clock_wrap() {
+        let last = DoubleClick {
+            time: u32::MAX - 99,
+            x: 20,
+            y: 30,
+        };
+        let next = DoubleClick {
+            time: 400,
+            x: 18,
+            y: 33,
+        };
+        assert!(last.followed_by(next, 500, 4, 6));
+        assert!(!last.followed_by(next, 499, 4, 6));
+        assert!(!last.followed_by(next, 500, 2, 6));
+        assert!(!last.followed_by(next, 500, 4, 4));
     }
 
     #[test]

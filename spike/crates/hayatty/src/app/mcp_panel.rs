@@ -257,10 +257,7 @@ impl App {
         if i != self.workspace().active {
             self.select_tab(i);
         }
-        let selection = self
-            .range()
-            .filter(|(a, b)| a != b)
-            .map(|(a, b)| (self.tab().pos(a), self.tab().pos(b)));
+        let selection = self.text_range();
         self.present_mcp(selection, false);
     }
 
@@ -662,7 +659,7 @@ mod tests {
         );
         a.scroll(false, 1);
         assert_eq!(a.tab().history.rows.len(), 1);
-        a.selection = Some(((1, 0), (3, 6)));
+        a.selection = Some(crate::app::Selection::Drag((1, 0), (3, 6)));
         let expected = "one\ntwo\n12345";
         assert_eq!(a.copy(), expected);
         let tab = a.tab_mut();

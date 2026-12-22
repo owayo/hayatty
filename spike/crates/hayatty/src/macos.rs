@@ -1360,7 +1360,7 @@ define_class!(
                 }
                 return;
             }
-            let action=self.ivars().borrow_mut().click(x,y);
+            let action=self.ivars().borrow_mut().click_count(x,y,event.clickCount() as usize);
             self.act(action);
         }
         #[unsafe(method(rightMouseDown:))]
@@ -2456,7 +2456,7 @@ mod tests {
         a.marked.push('あ');
         assert!(band(&a).is_none());
         a.marked.clear();
-        a.selection = Some(((0, 0), (0, 1)));
+        a.selection = Some(crate::app::Selection::Drag((0, 0), (0, 1)));
         assert!(band(&a).is_none());
         a.selection = None;
         a.chrome_dirty = true;
@@ -2491,7 +2491,7 @@ mod tests {
                  \x1b[1;4;44mBold\x1b[0m日本語\x1b[9mstrike"
                     .as_bytes(),
             );
-            a.selection = Some(((0, 5), (1, 2)));
+            a.selection = Some(crate::app::Selection::Drag((0, 5), (1, 2)));
             let pixels = |immediate: bool| {
                 bitmap(a.width as usize, 256, 1, || {
                     let mut surface = AppKitSurface::with_fonts(&a.font, fonts.clone());
