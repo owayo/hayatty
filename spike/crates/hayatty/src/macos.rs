@@ -988,6 +988,23 @@ impl Canvas for AppKitSurface<'_> {
             .width
             .ceil() as i32
     }
+    fn braille_run(&mut self, cell: [i32; 4], ink: u32, text: &str) -> bool {
+        self.flush_ascii();
+        let Some(pass) = &self.pass else {
+            return false;
+        };
+        let mut rects = Vec::with_capacity(text.len() / 3 * 8);
+        paint::braille_dots(cell, text, |x, y, d| {
+            let top = if pass.matrix.is_some() { -y - d } else { y };
+            rects.push(rect(x, top, d, d));
+        });
+        if !rects.is_empty() {
+            self.colors.get(ink).setFill();
+            // SAFETY: 描画が終わるまでこの区間の矩形を保持する。
+            unsafe { CGContext::fill_rects(Some(&pass.context), rects.as_ptr(), rects.len()) };
+        }
+        true
+    }
     fn underline_pattern(
         &mut self,
         kind: hayatty_vt::style::Underline,
@@ -2833,6 +2850,35 @@ mod tests {
             for history in [false, true] {
                 let grouped = paint::rule_fixture(false, history);
                 let separate = paint::rule_fixture(true, history);
+                for scale in [1, 2] {
+                    let pixels = |a: &App| {
+                        bitmap(
+                            a.width as usize * scale,
+                            a.height as usize * scale,
+                            scale,
+                            || {
+                                let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                                c.rect(0, 0, a.width, a.height, 0, a.colors().base);
+                                paint::terminal_rows(a, &mut c, 0..5);
+                            },
+                        )
+                    };
+                    assert!(
+                        pixels(&grouped) == pixels(&separate),
+                        "scale {scale}, history {history}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn braille_runs_match_separate_cells_at_both_scales() {
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            for history in [false, true] {
+                let grouped = paint::braille_fixture(false, history);
+                let separate = paint::braille_fixture(true, history);
                 for scale in [1, 2] {
                     let pixels = |a: &App| {
                         bitmap(

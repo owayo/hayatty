@@ -128,6 +128,26 @@ pub(crate) fn underline_batches<T: Default + Copy>(
     }
 }
 
+// 単独描画とまとめ描画で丸めをそろえる。点字は左列が 1,2,3,7、右列が 4,5,6,8。
+pub(crate) fn braille_dots(
+    [left, y, w, h]: [i32; 4],
+    text: &str,
+    mut emit: impl FnMut(i32, i32, i32),
+) {
+    let dot = (w / 4).max(1);
+    for (col, ch) in text.chars().enumerate() {
+        let bits = ch as u32 - 0x2800;
+        let x = left + col as i32 * w;
+        for (i, bit) in [1, 8, 2, 16, 4, 32, 64, 128].into_iter().enumerate() {
+            if bits & bit != 0 {
+                let dx = ((i as i32 % 2 * 2 + 1) * w - 2 * dot) / 4;
+                let dy = ((i as i32 / 2 * 2 + 1) * h - 4 * dot) / 8;
+                emit(x + dx, y + dy, dot);
+            }
+        }
+    }
+}
+
 pub trait Canvas {
     // 個別描画よりも前後の文字と同じ経路で処理した方が速い場合に有効にする。
     const SINGLE_GLYPH_RUNS: bool = false;
@@ -177,6 +197,9 @@ pub trait Canvas {
     }
     fn text_width(&self, font: Font, text: &str) -> i32;
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32);
+    fn braille_run(&mut self, _cell: [i32; 4], _ink: u32, _text: &str) -> bool {
+        false
+    }
     fn underline_pattern(&mut self, kind: Underline, origin: i32, bounds: [i32; 4], ink: u32) {
         underline_segments(kind, origin, bounds, |x, y, w, h| {
             self.rect(x, y, w, h, 0, ink)
@@ -656,16 +679,7 @@ fn terminal_text(
             if !('\u{2800}'..='\u{28ff}').contains(&ch) || text.len() != 3 {
                 return c.text(x, y, font, ink, text);
             }
-            // Unicode 点字は左列の上から 1,2,3,7、右列が 4,5,6,8。
-            let bits = ch as u32 - 0x2800;
-            let dot = (w / 4).max(1);
-            for (i, bit) in [1, 8, 2, 16, 4, 32, 64, 128].into_iter().enumerate() {
-                if bits & bit != 0 {
-                    let dx = ((i as i32 % 2 * 2 + 1) * w - 2 * dot) / 4;
-                    let dy = ((i as i32 / 2 * 2 + 1) * h - 4 * dot) / 8;
-                    c.rect(x + dx, y + dy, dot, dot, 0, ink);
-                }
-            }
+            braille_dots([x, y, w, h], text, |x, y, d| c.rect(x, y, d, d, 0, ink));
         }
     }
 }
@@ -738,19 +752,27 @@ pub(crate) fn wide_glyph(ch: u32) -> bool {
     matches!(ch, 0x2e80..=0xd7ff | 0xf900..=0xffef)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunKind {
+    Text,
+    Wide,
+    Fill(char),
+    Braille,
+}
+
 struct CellRun {
     bytes: [u8; 3 * MAX_RUN],
     start: usize,
     len: usize,
-    wide: bool,
-    fill: Option<char>,
+    kind: RunKind,
+    braille: String,
     style: Style,
     selected: bool,
 }
 
 impl CellRun {
     fn cells(&self) -> usize {
-        self.len * if self.wide { 2 } else { 1 }
+        self.len * if self.kind == RunKind::Wide { 2 } else { 1 }
     }
 
     // 履歴と表示中の行で、まとめて描けるセルの条件をそろえる。
@@ -761,27 +783,27 @@ impl CellRun {
         style: Style,
         text: &str,
         selected: bool,
-        draw: &mut impl FnMut(usize, usize, Style, &str, bool),
+        draw: &mut impl FnMut(usize, usize, Style, &str, RunKind),
     ) {
-        let wide = cells == 2
-            && text.len() == 3
-            && text.chars().next().is_some_and(|ch| wide_glyph(ch as u32));
-        let fill = if cells == 1 && text.len() == 3 {
-            text.chars()
-                .next()
-                .filter(|ch| matches!(ch, '─' | '█' | '░'..='▓'))
-        } else {
-            None
+        let kind = match (cells, text.as_bytes()) {
+            (1, [b' '..=b'~']) => Some(RunKind::Text),
+            (1, [_, _, _]) => match text.chars().next() {
+                Some('\u{2800}'..='\u{28ff}') => Some(RunKind::Braille),
+                Some(ch @ ('─' | '█' | '░'..='▓')) => Some(RunKind::Fill(ch)),
+                _ => None,
+            },
+            (2, [_, _, _]) if text.chars().next().is_some_and(|ch| wide_glyph(ch as u32)) => {
+                Some(RunKind::Wide)
+            }
+            _ => None,
         };
-        if !(wide || fill.is_some() || (cells == 1 && matches!(text.as_bytes(), [b' '..=b'~']))) {
+        let Some(kind) = kind else {
             self.flush(draw);
-            draw(col, cells, style, text, false);
+            draw(col, cells, style, text, RunKind::Text);
             return;
-        }
-        // 横罫線は最初の 1 文字だけを格納するため、バッファの長さで分割しない。
-        if (self.len == MAX_RUN && self.fill != Some('─'))
-            || self.wide != wide
-            || self.fill != fill
+        };
+        if (self.len == MAX_RUN && !matches!(self.kind, RunKind::Fill('─') | RunKind::Braille))
+            || self.kind != kind
             || self.start + self.cells() != col
             || self.style != style
             || self.selected != selected
@@ -790,32 +812,40 @@ impl CellRun {
         }
         if self.len == 0 {
             self.start = col;
-            self.wide = wide;
-            self.fill = fill;
+            self.kind = kind;
             self.style = style;
             self.selected = selected;
         }
-        // Identical full cells only need one copy of the character.
-        if fill.is_some() && self.len > 0 {
-            self.len += 1;
-            return;
+        match kind {
+            // この描画中だけ最長の区間の容量を再利用する。
+            RunKind::Braille => self.braille.push_str(text),
+            RunKind::Fill(_) if self.len > 0 => {}
+            _ => {
+                let offset = self.len * text.len();
+                self.bytes[offset..offset + text.len()].copy_from_slice(text.as_bytes());
+            }
         }
-        let offset = self.len * text.len();
-        self.bytes[offset..offset + text.len()].copy_from_slice(text.as_bytes());
         self.len += 1;
     }
 
-    fn flush(&mut self, draw: &mut impl FnMut(usize, usize, Style, &str, bool)) {
-        if self.len > 0 {
-            let end = if self.fill.is_some() {
-                3
-            } else {
-                self.len * if self.wide { 3 } else { 1 }
-            };
-            let text = std::str::from_utf8(&self.bytes[..end]).expect("セル単位の UTF-8");
-            draw(self.start, self.cells(), self.style, text, self.wide);
-            self.len = 0;
+    fn flush(&mut self, draw: &mut impl FnMut(usize, usize, Style, &str, RunKind)) {
+        if self.len == 0 {
+            return;
         }
+        let end = match self.kind {
+            RunKind::Braille => {
+                draw(self.start, self.len, self.style, &self.braille, self.kind);
+                self.braille.clear();
+                self.len = 0;
+                return;
+            }
+            RunKind::Fill(_) => 3,
+            RunKind::Wide => self.len * 3,
+            RunKind::Text => self.len,
+        };
+        let text = std::str::from_utf8(&self.bytes[..end]).expect("セル単位の UTF-8");
+        draw(self.start, self.cells(), self.style, text, self.kind);
+        self.len = 0;
     }
 }
 
@@ -851,8 +881,8 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
         bytes: [0; 3 * MAX_RUN],
         start: 0,
         len: 0,
-        wide: false,
-        fill: None,
+        kind: RunKind::Text,
+        braille: String::new(),
         style: Style::default(),
         selected: false,
     };
@@ -927,7 +957,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
         // Rows without italics still take one pass.
         let mut paint_row = |replay: Option<usize>| {
             let mut deferred = None;
-            let mut draw = |col: usize, cells: usize, s: Style, text: &str, wide: bool| {
+            let mut draw = |col: usize, cells: usize, s: Style, text: &str, kind: RunKind| {
                 if replay.is_some_and(|start| col < start) {
                     return;
                 }
@@ -960,7 +990,12 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                 }
                 if !matches!(text, "" | " ") {
                     let font = Font::terminal(s.attrs);
-                    if wide {
+                    if kind == RunKind::Braille && cells > 1 {
+                        let cell = [x, y, cw, lh];
+                        if !c.braille_run(cell, fg, text) {
+                            braille_dots(cell, text, |x, y, d| c.rect(x, y, d, d, 0, fg));
+                        }
+                    } else if kind == RunKind::Wide {
                         if (!C::SINGLE_GLYPH_RUNS && cells == 2)
                             || !c.wide_run(x, y, font, fg, text)
                         {
@@ -2055,6 +2090,44 @@ fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn braille_fixture(separate: bool, history: bool) -> App {
+    let mut a = crate::app::tests::app();
+    a.resize(960, 240);
+    let t = &mut a.tab_mut().term;
+    t.resize(70, 5);
+    for bits in 0..256 {
+        if bits > 0 && bits % 64 == 0 {
+            t.feed(b"\r\n");
+        }
+        match bits {
+            32 => t.feed(b"\x1b[31m"),
+            64 => t.feed(b"\x1b[44m"),
+            128 => t.feed(b"\x1b[7m"),
+            192 => t.feed(b"\x1b[0;2;9m"),
+            _ => {}
+        }
+        // 下線色だけを交互に変え、下線のない点字を従来の単独描画に通す。
+        if separate {
+            t.feed(if bits % 2 == 0 {
+                b"\x1b[58;5;1m"
+            } else {
+                b"\x1b[58;5;2m"
+            });
+        }
+        let ch = char::from_u32(0x2800 + bits).unwrap();
+        t.feed(ch.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+    t.feed("\r\n\x1b[0;3mF⣿⣷⠁\u{301}⠂⠄".as_bytes());
+    if history {
+        t.feed(&b"\r\n".repeat(5));
+        a.scroll(false, 5);
+        assert_eq!(a.tab().history.rows.len(), 5);
+    }
+    a.selection = Some(crate::app::Selection::Drag((2, 7), (2, 49)));
+    a
+}
+
 // 下線のない罫線に異なる下線色を付けると、見た目を変えずにセルごとに区切れる。
 #[cfg(test)]
 pub(crate) fn rule_fixture(separate: bool, history: bool) -> App {
@@ -2169,6 +2242,7 @@ mod tests {
 
     #[derive(Default)]
     struct Grid {
+        braille: Vec<usize>,
         cw: i32,
         calls: usize,
         icons: Vec<(i32, i32, UiIcon)>,
@@ -2176,6 +2250,11 @@ mod tests {
         rects: Vec<(i32, i32, i32, i32, u32)>,
     }
     impl Canvas for Grid {
+        fn braille_run(&mut self, _: [i32; 4], _: u32, text: &str) -> bool {
+            self.braille.push(text.chars().count());
+            false
+        }
+
         fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, _: i32, color: u32) {
             self.rects.push((x, y, w, h, color));
         }
@@ -3191,6 +3270,25 @@ mod tests {
                 assert_eq!(row, &left[..w as usize]);
             }
         }
+    }
+
+    #[test]
+    fn braille_runs_end_at_style_selection_and_cluster_boundaries() {
+        for history in [false, true] {
+            let a = braille_fixture(false, history);
+            let mut grid = Grid::default();
+            terminal_rows(&a, &mut grid, 0..5);
+            assert_eq!(grid.braille, [32, 32, 64, 7, 42, 15, 64, 2, 2]);
+            assert!(grid.glyphs.iter().any(|g| g.4 == "⠁\u{301}"));
+        }
+        let mut a = crate::app::tests::app();
+        let t = &mut a.tab_mut().term;
+        t.resize(400, 3);
+        t.feed(vec!["⣿".repeat(400); 3].join("\r\n").as_bytes());
+        let mut grid = Grid::default();
+        terminal_rows(&a, &mut grid, 0..3);
+        assert_eq!(grid.braille, [400; 3]);
+        assert_eq!(grid.rects.len(), 400 * 8 * 3);
     }
 
     #[test]
