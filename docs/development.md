@@ -204,11 +204,13 @@ Each run writes a new `spike/target/hayatty-ui-<timestamp>-<pid>.json`. Set `CAR
 | `process_to_first_paint_ms` | OS process creation to the end of the first paint that includes the synthetic prompt. `launch_to_first_paint_ms` starts when the parent requests launch. |
 | `typing` | For 40 characters, `echo_ms` measures receipt to the paint containing the echo. The trial waits 35–65 ms after each echo paint before sending the next character. `paints_per_key` includes extra redraws. |
 | `rapid_typing` | Repeats the 40-character trial with an 8–14 ms pause to check for delays when echoes arrive within one refresh interval on a 60 Hz display. |
-| `output` | Paint rate during 400 lines of output paced at roughly 4 ms per line. Each phase's `events` gives the paint count and total duration, coalesced UI notifications and Git launches. |
+| `output` | Paint rate and median and p99 paint duration (`draw_ms`) during 400 lines of output paced at roughly 4 ms per line. Each phase's `events` gives the paint count and total duration, coalesced UI notifications and Git launches. |
 | `idle` | Process CPU time, wakes, paints and Git launches over 10 seconds after a 2-second settling period. Git is the only child the app launches in this scenario. Windows counts returns from `GetMessageW`. macOS counts process interrupt wakeups. |
 | `offscreen` | Prompt, ASCII, colored text, gauges, Japanese, grouped and mixed text, and command markers at 120 columns × 40 rows, 1120 × 710, 1920 × 1080 and 3840 × 2160. Each case reuses a 1× bitmap. After one warm-up, `draw_ms` gives the median and 99th percentile of 31 draws and `total_draw_ms` gives their sum. |
 
-On macOS, run `HAYATTY_MEASURE_LOG=1 make measure-ui` to measure typing below a fixed log. The trial uses Menlo 13, 120 columns × 40 rows and no sidebar. It fills 39 rows with blank, plain or three-color lines. After each screen is painted it waits 100 ms, then types 40 characters on the last row at the `rapid_typing` cadence. Results appear in `fixed_log`. With 40 samples, p99 is the maximum of each trial.
+On macOS, run `HAYATTY_MEASURE_LOG=1 make measure-ui` to measure typing below a fixed log and full redraws by color count. The trial uses Menlo 13, 120 columns × 40 rows and no sidebar. It fills 39 rows with blank, plain or 2–6 color lines. After each screen is painted it waits 100 ms, then types 40 characters on the last row at the `rapid_typing` cadence. Results appear in `fixed_log`. With 40 samples, p99 is the maximum of each trial.
+
+In this mode, `offscreen` measures ASCII in one to six colors. Each row contains 96 characters at 120 columns × 40 rows or 384 characters at 3840 × 2160. Multi-color rows change color every four characters.
 
 The `mixed` scene combines timestamps, log levels, IDs, results and counts. The `grouped` scene puts the same ASCII characters first and the same Japanese characters last. Both fill 96 cells per row at 120 columns, so you can compare the cost of switching between character widths.
 
