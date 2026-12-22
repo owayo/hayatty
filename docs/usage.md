@@ -54,6 +54,8 @@ Open **Settings → Fonts** to choose a UI font and size (default 14), separate 
 
 Windows prefers BIZ UDGothic for Japanese and Cascadia Mono for Latin letters and digits. The respective fallbacks are Yu Gothic and Consolas. On Mac, Japanese uses the system fallback. Latin text uses Fira Code Regular when installed and Menlo otherwise.
 
+When an editor requests italics (SGR 3), characters keep their cell widths. Italics can be combined with bold. SGR 23 turns off italics, SGR 22 clears bold and dim, and SGR 0 resets all formatting.
+
 **Reset** resets both terminal fonts and the terminal size while preserving the UI settings. To reset a single font, choose the first entry marked **Default** in its list.
 
 ## Configuration file

@@ -181,11 +181,48 @@ struct RenderResources {
     emoji: Option<Box<EmojiRenderer>>,
     fonts: Option<GdiFonts>,
 }
+// Latin and Japanese faces each have regular and bold variants. Create
+// only the requested italic counterpart and keep its glyph indices separate.
+type Italics = [std::cell::OnceCell<Option<Box<ItalicFace>>>; 4];
+struct ItalicFace {
+    handle: HFONT,
+    ascii: std::cell::OnceCell<[u16; 95]>,
+}
+impl ItalicFace {
+    fn new(base: HFONT) -> Option<Box<Self>> {
+        let mut desc = LOGFONTW::default();
+        let bytes = size_of::<LOGFONTW>() as i32;
+        // SAFETY: desc is writable and the base handle is alive for this call.
+        unsafe {
+            if GetObjectW(base, bytes, (&raw mut desc).cast()) != bytes {
+                return None;
+            }
+            desc.lfItalic = 1;
+            let handle = CreateFontIndirectW(&desc);
+            (!handle.is_null()).then(|| {
+                Box::new(Self {
+                    handle,
+                    ascii: Default::default(),
+                })
+            })
+        }
+    }
+}
+impl Drop for ItalicFace {
+    fn drop(&mut self) {
+        // SAFETY: GdiFonts outlives the frame and RestoreDC has deselected this face.
+        unsafe {
+            DeleteObject(self.handle);
+        }
+    }
+}
+
 struct GdiFonts {
     dpi: f32,
     sizes: [i32; 2],
     names: [String; 3],
     fonts: [HFONT; 10],
+    italics: Italics,
     symbol: Option<HFONT>,
     terminal_metrics: [Option<FontMetrics>; 4],
     ascii: [std::cell::OnceCell<[u16; 95]>; 2],
@@ -201,6 +238,7 @@ struct Surface<'a> {
     dc: HDC,
     dpi: f32,
     fonts: &'a mut [HFONT; 10],
+    italics: &'a Italics,
     symbol: &'a mut Option<HFONT>,
     cell: (i32, i32),
     terminal_metrics: &'a mut [Option<FontMetrics>; 4],
@@ -385,6 +423,26 @@ impl<'a> Surface<'a> {
             metrics.advance,
         )
     }
+    // Use the upright face's origin and advance even when the first run is italic.
+    fn select_face(&mut self, font: Font, index: usize, y: i32) -> bool {
+        let base = self.fonts[index];
+        // SAFETY: the font set owns all selected objects until after RestoreDC.
+        unsafe {
+            if font.italic() {
+                let slot = index - Font::Mono as usize;
+                if self.terminal_metrics[slot].is_none() {
+                    if SelectObject(self.dc, base).is_null() {
+                        return false;
+                    }
+                    self.text_origin(index, y);
+                }
+                if let Some(face) = self.italics[slot].get_or_init(|| ItalicFace::new(base)) {
+                    return !SelectObject(self.dc, face.handle).is_null();
+                }
+            }
+            !SelectObject(self.dc, base).is_null()
+        }
+    }
     #[cfg(test)]
     fn new(
         dc: HDC,
@@ -436,6 +494,7 @@ impl<'a> Surface<'a> {
             terminal_metrics: &mut set.terminal_metrics,
             ascii: &set.ascii,
             fonts: &mut set.fonts,
+            italics: &set.italics,
         }
     }
 }
@@ -474,6 +533,7 @@ impl GdiFonts {
             names: names.map(str::to_owned),
             symbol: None,
             terminal_metrics: [None; 4],
+            italics: Default::default(),
             ascii: Default::default(),
             fonts: [
                 font(size, 400, name),
@@ -665,9 +725,13 @@ impl InkRun {
 impl Surface<'_> {
     // 呼び出し元で対象フォントを選択してから、ASCII の字形を一度だけ調べる。
     fn ascii_glyphs(&self, index: usize) -> &[u16; 95] {
+        self.glyph_table(&self.ascii[index - Font::Mono as usize])
+    }
+
+    fn glyph_table<'b>(&self, slot: &'b std::cell::OnceCell<[u16; 95]>) -> &'b [u16; 95] {
         // SAFETY: 文字と出力の領域はいずれも印字可能な ASCII 全 95 文字分を持つ。
         unsafe {
-            self.ascii[index - Font::Mono as usize].get_or_init(|| {
+            slot.get_or_init(|| {
                 let chars: [u16; 95] = std::array::from_fn(|i| b' ' as u16 + i as u16);
                 let mut table = [0; 95];
                 if GetGlyphIndicesW(
@@ -856,7 +920,7 @@ impl Canvas for Surface<'_> {
         runs.iter().all(|run| run.draw(self.dc, top))
     }
     fn wide_run(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str) -> bool {
-        let index = font as usize + 2;
+        let index = font.upright() as usize + 2;
         let mut units = [0; paint::MAX_RUN];
         let mut glyphs = [0; paint::MAX_RUN];
         let mut dx = [0; paint::MAX_RUN];
@@ -867,7 +931,7 @@ impl Canvas for Surface<'_> {
         // SAFETY: 全角 1 文字につき UTF-16、字形、送りを 1 個ずつ用意する。
         // 字形がなければ TextOutW によるフォントリンクに任せる。
         unsafe {
-            if SelectObject(self.dc, self.fonts[index]).is_null()
+            if !self.select_face(font, index, y)
                 || GetGlyphIndicesW(
                     self.dc,
                     units.as_ptr(),
@@ -902,17 +966,24 @@ impl Canvas for Surface<'_> {
         }
     }
     fn ascii_run(&mut self, x: i32, y: i32, font: Font, color: u32, bytes: &[u8]) -> bool {
-        let index = font as usize;
+        let index = font.upright() as usize;
         let mut glyphs = [0; paint::MAX_RUN];
         let mut dx = [0; paint::MAX_RUN];
         let left = self.x(x);
         let mut previous = left;
         // SAFETY: ウィンドウが描画先と書体を保持し、字形と送りを同じ個数だけ渡す。
         unsafe {
-            if SelectObject(self.dc, self.fonts[index]).is_null() {
+            if !self.select_face(font, index, y) {
                 return false;
             }
-            let table = self.ascii_glyphs(index);
+            let slot = index - Font::Mono as usize;
+            let table = if font.italic()
+                && let Some(Some(face)) = self.italics[slot].get()
+            {
+                self.glyph_table(&face.ascii)
+            } else {
+                self.ascii_glyphs(index)
+            };
             for (i, &byte) in bytes.iter().enumerate() {
                 let glyph = table[usize::from(byte - b' ')];
                 if matches!(glyph, 0 | 0xffff) {
@@ -1052,7 +1123,7 @@ impl Canvas for Surface<'_> {
         let units: Vec<_> = text.encode_utf16().collect();
         let mut size = SIZE::default();
         unsafe {
-            SelectObject(self.dc, self.fonts[font as usize]);
+            SelectObject(self.dc, self.fonts[font.upright() as usize]);
             GetTextExtentPoint32W(self.dc, units.as_ptr(), units.len() as i32, &mut size);
         }
         (size.cx as f32 / self.dpi).ceil() as i32
@@ -1120,7 +1191,7 @@ impl Canvas for Surface<'_> {
         };
         // SAFETY: タイトルバーの描画先と書体は Surface が保持する。座標は物理ピクセルで丸める。
         unsafe {
-            SelectObject(self.dc, self.fonts[font as usize]);
+            SelectObject(self.dc, self.fonts[font.upright() as usize]);
             let metrics = font_metrics(self.dc, reference, self.px(size + 4));
             let top = (self.px(BAR) + 1 - metrics.center_y_twice).div_euclid(2);
             let units = wide(text);
@@ -1135,13 +1206,13 @@ impl Canvas for Surface<'_> {
         }
     }
     fn text(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str) {
-        let terminal = matches!(font, Font::Mono | Font::Bold);
+        let terminal = matches!(font.upright(), Font::Mono | Font::Bold);
         let first = text.chars().next();
         let japanese = terminal && first.is_some_and(|c| c as u32 >= 0x2e80);
         let index = if japanese {
-            font as usize + 2
+            font.upright() as usize + 2
         } else {
-            font as usize
+            font.upright() as usize
         };
         let mut units = [0u16; 2];
         let longer: Vec<u16>;
@@ -1153,7 +1224,19 @@ impl Canvas for Surface<'_> {
             }
         };
         unsafe {
-            SelectObject(self.dc, self.fonts[index]);
+            if !self.select_face(font, index, y) {
+                return;
+            }
+            if font.italic()
+                && let [unit] = text
+            {
+                let mut glyph = 0;
+                if GetGlyphIndicesW(self.dc, unit, 1, &mut glyph, GGI_MARK_NONEXISTING_GLYPHS) != 1
+                    || matches!(glyph, 0 | 0xffff)
+                {
+                    SelectObject(self.dc, self.fonts[index]);
+                }
+            }
             SetTextColor(self.dc, rgb(color));
             // 等幅フォントが持たない記号だけを Segoe UI Symbol で描く。
             // 文字送りはフォントに任せず、元の端末セルの中に収める。
@@ -2685,7 +2768,7 @@ pub fn usage() -> Option<(f64, u64)> {
 }
 
 #[cfg(feature = "measure-ui")]
-pub fn draw_samples(app: &App) -> Vec<Duration> {
+pub fn draw_samples(app: &App) -> (Duration, Vec<Duration>) {
     // SAFETY: the screen DC is only used to select a compatible pixel format.
     unsafe {
         let screen = GetDC(null_mut());
@@ -3016,6 +3099,41 @@ mod tests {
         let mut mixed = row;
         mixed[12] = Cell::narrow('é' as u32, 1);
         assert!(!can_group(&mixed, &styles, &widths));
+    }
+
+    #[test]
+    fn italic_fonts_are_lazy_and_reset_with_dpi_or_size() {
+        let mut fonts = crate::preferences::Fonts::defaults();
+        let mut renderer = RenderResources::default();
+        // SAFETY: restore the memory DC before replacing or dropping the font set.
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            assert!(!dc.is_null());
+            for (dpi, size) in [(1., 13), (1.5, 13), (1.5, 18)] {
+                fonts.terminal_size = size;
+                let saved = SaveDC(dc);
+                {
+                    let mut c = Surface::new(dc, dpi, &fonts, &mut renderer);
+                    assert!(c.italics.iter().all(|s| s.get().is_none()));
+                    for (font, offset) in [(Font::Italic, 0), (Font::BoldItalic, 1)] {
+                        let index = Font::Mono as usize + offset;
+                        assert!(c.select_face(font, index, 0));
+                        let face = GetCurrentObject(dc, OBJ_FONT as u32);
+                        assert_ne!(face, c.fonts[index]);
+                        let mut metrics = TEXTMETRICW::default();
+                        assert_ne!(GetTextMetricsW(dc, &mut metrics), 0);
+                        assert_ne!(metrics.tmItalic, 0);
+                        assert!(c.select_face(font.upright(), index, 0));
+                        assert_eq!(GetCurrentObject(dc, OBJ_FONT as u32), c.fonts[index]);
+                        assert!(c.select_face(font, index, 0));
+                        assert_eq!(GetCurrentObject(dc, OBJ_FONT as u32), face);
+                    }
+                    assert!(c.italics[2..].iter().all(|s| s.get().is_none()));
+                }
+                assert_ne!(RestoreDC(dc, saved), 0);
+            }
+            DeleteDC(dc);
+        }
     }
 
     #[test]

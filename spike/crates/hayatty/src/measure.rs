@@ -564,7 +564,7 @@ pub fn offscreen(app: &mut App) {
                 let mut term = hayatty_vt::Terminal::new(cols, rows, Default::default());
                 term.feed(vec![log_line(colors, width); rows].join("\r\n").as_bytes());
                 app.tab_mut().term = term;
-                let times = platform::draw_samples(app);
+                let (_, times) = platform::draw_samples(app);
                 cases.push(json!({"width": w, "height": h, "cols": cols, "rows": rows,
                     "colors": colors, "cells": width, "count": times.len(),
                     "draw_ms": distribution(times)}));
@@ -585,6 +585,9 @@ pub fn offscreen(app: &mut App) {
             "line",
             "cyrillic",
             "overline",
+            "italic",
+            "bold-italic",
+            "italic-japanese",
         ];
         let styles = env::var_os("HAYATTY_MEASURE_STYLES").is_some();
         for scene in [
@@ -601,6 +604,9 @@ pub fn offscreen(app: &mut App) {
             let line = match scene {
                 "prompt" => "$ ".to_owned(),
                 "bold" => "\x1b[1mabcd\x1b[22mefgh".repeat(width / 8),
+                "italic" => format!("\x1b[3m{}\x1b[0m", "a".repeat(width)),
+                "bold-italic" => format!("\x1b[1;3m{}\x1b[0m", "a".repeat(width)),
+                "italic-japanese" => format!("\x1b[3m{}\x1b[0m", "東京".repeat(width / 4)),
                 "overline" => format!("\x1b[53m{}\x1b[55m", "a".repeat(width)),
                 "background" => "\x1b[48;5;236;31mabcd\x1b[32mefgh".repeat(width / 8) + "\x1b[0m",
                 "theme" => format!("\x1b[48;5;236m{}\x1b[K\x1b[0m", "a".repeat(width)),
@@ -656,10 +662,11 @@ pub fn offscreen(app: &mut App) {
             app.tab_mut().term = term;
             let markers = app.visible_blocks().filter(Option::is_some).count();
             assert_eq!(markers, if scene == "markers" { rows } else { 0 });
-            let durations = platform::draw_samples(app);
+            let (first, durations) = platform::draw_samples(app);
             let total = durations.iter().sum::<Duration>();
             cases.push(json!({ "width": w, "height": h, "cols": cols, "rows": rows,
-                "scene": scene, "count": durations.len(), "total_draw_ms": total.as_secs_f64() * 1000.,
+                "scene": scene, "first_draw_ms": first.as_secs_f64() * 1000.,
+                "count": durations.len(), "total_draw_ms": total.as_secs_f64() * 1000.,
                 "draw_ms": distribution(durations) }));
         }
     }
@@ -668,15 +675,18 @@ pub fn offscreen(app: &mut App) {
     }
 }
 
-pub fn timed(mut draw: impl FnMut()) -> Vec<Duration> {
+pub fn timed(mut draw: impl FnMut()) -> (Duration, Vec<Duration>) {
+    let start = Instant::now();
     draw();
-    (0..31)
+    let first = start.elapsed();
+    let steady = (0..31)
         .map(|_| {
             let start = Instant::now();
             draw();
             start.elapsed()
         })
-        .collect()
+        .collect();
+    (first, steady)
 }
 
 #[cfg(test)]
