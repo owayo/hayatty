@@ -128,6 +128,7 @@ Windows uses PSReadLine with inline predictions. Older versions without predicti
 | Copy or paste | `Ctrl` + `Shift` + `C` / `Ctrl` + `Shift` + `V` | `⌘` + `C` / `⌘` + `V` |
 | Copy output | `Ctrl` + `Alt` + `Shift` + `C` | `⌥` + `⇧` + `⌘` + `C` |
 | Open the command menu | `Ctrl` + `Shift` + `O` | `⇧` + `⌘` + `O` |
+| Find in tab history | `Ctrl` + `Shift` + `F` | `⌘` + `F` |
 | Filter output | `Alt` + `Shift` + `F` | `⌥` + `⇧` + `F` |
 | Previous or next command | `Ctrl` + `Shift` + `↑` / `Ctrl` + `Shift` + `↓` | `⌘` + `↑` / `⌘` + `↓` |
 
@@ -150,6 +151,14 @@ Click **Mouse on** to pause reporting for the current tab and **Mouse off** to r
 By default, moving the pointer without pressing a button sends nothing. If an app responds when you hover over an item, enable **Send pointer motion without clicks** in **Input**. This also requires **Send mouse events to terminal apps** to be on.
 
 When an app requests pointer movement, the indicator changes to **All motion**. Each time the pointer enters a different terminal cell, Hayatty sends its row and column to the app. Over SSH, the remote host receives this information too. Click the indicator to pause all mouse reporting for the tab.
+
+## Find text in a tab
+
+Press `Ctrl` + `Shift` + `F` on Windows or `⌘` + `F` on Mac. On the primary screen, Hayatty searches the current tab from the newest output back through scrollback. Even with a command selected, you can find earlier output and logs without prompt markers.
+
+Press `↑` or `Shift` + `Enter` for the previous match, or `↓` or `Enter` for the next one. Copy preserves the original text of the highlighted match. Press `Esc` to close the search.
+
+Search works across soft wraps and ignores differences in case, full-width and half-width forms, and composed and decomposed characters. Click **Kana ≠** to switch to **Kana =** and match both hiragana and katakana. Queries can contain up to 512 UTF-8 bytes.
 
 ## Copy commands and filter output
 

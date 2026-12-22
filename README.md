@@ -225,6 +225,7 @@ PowerShell や zsh で `git st` と入力し、`git status --short` が候補に
 | 設定 | `Ctrl` + `Shift` + `,` | `⌘` + `,` |
 | コピー、貼り付け | `Ctrl` + `Shift` + `C` / `Ctrl` + `Shift` + `V` | `⌘` + `C` / `⌘` + `V` |
 | 出力をコピー | `Ctrl` + `Alt` + `Shift` + `C` | `⌥` + `⇧` + `⌘` + `C` |
+| タブの履歴を検索 | `Ctrl` + `Shift` + `F` | `⌘` + `F` |
 | 出力をフィルタ | `Alt` + `Shift` + `F` | `⌥` + `⇧` + `F` |
 | 前後のコマンド | `Ctrl` + `Shift` + `↑` / `Ctrl` + `Shift` + `↓` | `⌘` + `↑` / `⌘` + `↓` |
 

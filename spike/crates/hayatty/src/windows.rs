@@ -1937,11 +1937,18 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
         }
         return true;
     }
-    if k == VK_F && shift && (alt || ctrl) {
+    if k == VK_F && shift && ctrl && !alt {
+        with_app(App::toggle_history_search);
+        return true;
+    }
+    if k == VK_F && shift && alt {
         with_app(App::toggle_filter);
         return true;
     }
-    if ctrl && matches!(k, VK_C | VK_V) && (shift || with_app(|a| a.filtering()) == Some(true)) {
+    if ctrl
+        && matches!(k, VK_C | VK_V)
+        && (shift || with_app(|a| a.filtering() || a.searching()) == Some(true))
+    {
         clipboard(hwnd, k == VK_C, alt.then_some(Part::Output));
         return true;
     }

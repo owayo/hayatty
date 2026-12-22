@@ -56,6 +56,20 @@ impl<'a> Clusters<'a> {
         self.entries.is_empty()
     }
 
+    /// Resume after a byte prefix already consumed by the cell iterator.
+    pub fn cells_from<'t>(
+        self,
+        text: &'t str,
+        byte: usize,
+    ) -> impl Iterator<Item = (&'t str, u8)> + use<'a, 't> {
+        let suffix = if byte == 0 {
+            self
+        } else {
+            self.range(byte as u32, text.len() as u32)
+        };
+        suffix.cells(text.get(byte..).unwrap_or_default())
+    }
+
     /// Original cell text and width, in screen order.
     pub fn cells<'t>(
         mut self,

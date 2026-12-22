@@ -225,6 +225,7 @@ Press `Ctrl+C` or close the tab to cancel. The tab keeps the final output and sh
 | Settings | `Ctrl` + `Shift` + `,` | `⌘` + `,` |
 | Copy or paste | `Ctrl` + `Shift` + `C` / `Ctrl` + `Shift` + `V` | `⌘` + `C` / `⌘` + `V` |
 | Copy output | `Ctrl` + `Alt` + `Shift` + `C` | `⌥` + `⇧` + `⌘` + `C` |
+| Find in tab history | `Ctrl` + `Shift` + `F` | `⌘` + `F` |
 | Filter output | `Alt` + `Shift` + `F` | `⌥` + `⇧` + `F` |
 | Previous or next command | `Ctrl` + `Shift` + `↑` / `Ctrl` + `Shift` + `↓` | `⌘` + `↑` / `⌘` + `↓` |
 

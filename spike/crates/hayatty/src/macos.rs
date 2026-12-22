@@ -2070,7 +2070,7 @@ impl View {
                 }
                 "b" => a.toggle(),
                 "," => action = Action::Settings,
-                "f" => a.toggle_filter(),
+                "f" => a.toggle_history_search(),
                 "c" if option && shift => action = Action::Copy(Part::Output),
                 "c" => self.copy(a.copy()),
                 "v" => {

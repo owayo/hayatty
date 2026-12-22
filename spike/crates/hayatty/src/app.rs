@@ -9,6 +9,7 @@ mod mouse;
 mod path_drop;
 mod repaint;
 mod scrollback;
+mod search;
 mod selection;
 mod sync_output;
 pub use crate::{blocks::Part, preferences::confirm_close};
@@ -27,6 +28,7 @@ pub use mcp_panel::McpButton;
 pub use mouse::{MouseButton, MouseModifiers};
 pub(crate) use path_drop::{DroppedPaths, FileDropTarget};
 pub(crate) use repaint::OutputDamage;
+use search::{HistorySearch, SearchAction};
 pub(crate) use selection::Selection;
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -402,16 +404,20 @@ impl Tab {
         if self.term.alternate_screen() || (delta <= 0 && self.history.rows.is_empty()) {
             return;
         }
-        let width = self.term.cols() as u16;
-        let rows = self.term.rows();
-        let hist = self.term.history_mut();
-        let mut start = self.history.rows.first().map_or_else(
-            || hist.end_pos(),
+        let start = self.history.rows.first().map_or_else(
+            || self.term.history().end_pos(),
             |r| ViewPos {
                 line: r.line,
                 row: r.row,
             },
         );
+        self.scroll_from(start, delta);
+    }
+
+    fn scroll_from(&mut self, mut start: ViewPos, delta: i32) {
+        let width = self.term.cols() as u16;
+        let rows = self.term.rows();
+        let hist = self.term.history_mut();
         // 末尾からの距離を数え直さず、今読んでいる行から移動する。
         if delta > 0 {
             // 折り返し行は右端の詰め物を含めて表示時の幅になる。幅が同じで、
@@ -568,6 +574,7 @@ impl Tab {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Target {
+    Search(SearchAction),
     GridSize,
     Grid(grid_size::Control),
     Mcp(usize),
@@ -732,6 +739,7 @@ struct PinnedOutput {
 
 pub struct App {
     scrollback: preferences::Scrollback,
+    search: Option<Box<HistorySearch>>,
     pub grid_picker: Option<Box<grid_size::Picker>>,
     // The status font is measured by the native canvas. Only the drawn label is clickable.
     pub grid_button: std::cell::Cell<Option<(i32, i32)>>,
@@ -827,6 +835,7 @@ impl App {
             transient: false,
             directory_emojis: Default::default(),
             scrollback: preferences::scrollback(&config),
+            search: None,
             grid_picker: None,
             grid_button: std::cell::Cell::new(None),
             mcp_panel: None,
@@ -923,6 +932,9 @@ impl App {
             }
             let (x, y) = edit.origin(self.width, self.height);
             return edit.input_origin(x, y);
+        }
+        if let Some(cursor) = self.search_cursor() {
+            return cursor;
         }
         if let Some(f) = &self.tab().filter {
             return (
@@ -1110,6 +1122,7 @@ impl App {
         if i >= self.workspace().tabs.len() {
             return;
         }
+        self.close_search();
         self.start_restored_shell(self.current, i);
         let ws = &mut self.spaces[self.current];
         ws.active = i;
@@ -1171,6 +1184,7 @@ impl App {
             }
             if visible {
                 self.tab_mut().refresh_filter();
+                self.search_tick(true);
                 self.refresh_pinned();
             } else {
                 self.stop_mouse();
@@ -1344,6 +1358,7 @@ impl App {
         // current tab, cancel composition or start a Git refresh on every pixel.
         self.reveal_workspace();
         self.reveal_tab();
+        self.search_tick(true);
         self.refresh_pinned();
     }
     pub fn toggle(&mut self) {
@@ -1508,6 +1523,9 @@ impl App {
             self.refresh_pinned();
             self.refresh_link();
         }
+        if self.searching() {
+            repaint |= self.search_tick(foreground.received);
+        }
         if more {
             (self.wake)();
         }
@@ -1550,6 +1568,12 @@ impl App {
         }
         if self.settings || self.menu.is_some() {
             return false;
+        }
+        if self.searching() {
+            if let Ok(text) = std::str::from_utf8(data.as_ref()) {
+                self.search_input(text);
+            }
+            return true;
         }
         let tab = self.tab_mut();
         if let Some(f) = &mut tab.filter {
@@ -1595,6 +1619,7 @@ impl App {
     }
     fn terminal_input_active(&self) -> bool {
         !self.filtering()
+            && !self.searching()
             && !self.settings
             && self.editor.is_none()
             && self.font.menu.is_none()
@@ -1622,6 +1647,10 @@ impl App {
             return PasteResult::Done;
         }
         if self.settings || self.menu.is_some() {
+            return PasteResult::Done;
+        }
+        if self.searching() {
+            self.search_input(text);
             return PasteResult::Done;
         }
         let tab = self.tab_mut();
@@ -2037,6 +2066,9 @@ impl App {
             return Target::Caption;
         }
         if x >= self.left() {
+            if y < BAR + 42 && self.searching() {
+                return self.search_target(x);
+            }
             if y >= BAR + 42 {
                 let right = self.width - x;
                 if y >= self.height - BOTTOM {
@@ -2143,7 +2175,11 @@ impl App {
         if self.menu.is_some() {
             return self.finish_menu(target);
         }
+        if !matches!(target, Target::Search(_)) {
+            self.close_search();
+        }
         match target {
+            Target::Search(action) => self.search_action(action),
             Target::GridSize => self.open_grid_picker(),
             Target::Grid(control) => return self.grid_click(control),
             #[cfg(windows)]
@@ -2309,6 +2345,11 @@ impl App {
         if self.filtering() {
             return self.copy_part(Part::Output);
         }
+        if self.searching() {
+            return self
+                .search_hit()
+                .map_or_else(String::new, |(a, b)| self.tab_mut().term.extract_text(a, b));
+        }
         let Some((a, b)) = self.text_range() else {
             return self.copy_part(Part::Both);
         };
@@ -2341,6 +2382,7 @@ impl App {
         }
     }
     pub fn open_settings(&mut self) {
+        self.close_search();
         self.grid_picker = None;
         self.stop_mouse();
         self.selecting = false;
@@ -2616,6 +2658,7 @@ impl App {
         }
     }
     pub fn block_step(&mut self, previous: bool) {
+        self.close_search();
         self.release_frame();
         if self.tab().term.alternate_screen() {
             return;
@@ -2644,6 +2687,7 @@ impl App {
         self.selection = None;
     }
     pub fn toggle_filter(&mut self) {
+        self.close_search();
         self.stop_mouse();
         self.menu = None;
         if self.tab_mut().filter.take().is_some() {
@@ -2699,6 +2743,8 @@ impl App {
             self.settings = false;
         } else if self.menu.is_some() {
             self.finish_menu(Target::None);
+        } else if self.searching() {
+            self.close_search();
         } else if self.tab_mut().filter.take().is_some() {
             self.tab_mut().selected = None;
             self.hover = Target::None;

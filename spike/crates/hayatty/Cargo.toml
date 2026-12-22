@@ -19,6 +19,7 @@ hayatty-vt = { path = "../hayatty-vt" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml_edit = "0.25.21"
+unicode-normalization = "0.1.26"
 unicode-segmentation = "1.14.0"
 
 [target.'cfg(windows)'.dependencies]
