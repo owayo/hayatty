@@ -1268,6 +1268,7 @@ impl Terminal {
         self.commands = Default::default();
         self.pext.notification = None;
         self.pext.progress = None;
+        self.clear_directory_report();
         self.palette.reset();
         self.leave_alt_screen();
         self.off = None;

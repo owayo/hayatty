@@ -55,7 +55,7 @@ mod tests {
                 let mut t = Terminal::new(20, 3, Default::default());
                 for part in [&report[..i], &report[i..]] {
                     if !part.is_empty() {
-                        assert!(t.is_progress_run(part), "split {i}");
+                        assert!(t.is_tab_status_run(part), "split {i}");
                         t.feed(part);
                     }
                 }
@@ -103,7 +103,7 @@ mod tests {
             b"\x1b]9;Done\x07",
             b"\x1b]9;4;1;4\x18X",
         ] {
-            assert!(!t.is_progress_run(bytes));
+            assert!(!t.is_tab_status_run(bytes));
         }
     }
 }

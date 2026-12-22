@@ -197,8 +197,31 @@ impl Tab {
         self.term.progress()
     }
 
+    #[cfg(target_os = "macos")]
+    fn reported_directory(&self) -> Option<&hayatty_vt::DirectoryReport> {
+        self.term
+            .directory_report()
+            .filter(|_| self.shell.as_ref().is_some_and(|shell| !shell.is_log()))
+    }
+
+    pub(crate) fn display_folder(&self) -> &str {
+        #[cfg(target_os = "macos")]
+        if let Some(report) = self.reported_directory() {
+            return std::path::Path::new(report.path())
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(report.path());
+        }
+        &self.folder
+    }
+
     pub(crate) fn shell_launch(&self) -> Launch {
         let mut launch = Launch::shell();
+        #[cfg(target_os = "macos")]
+        if let Some(report) = self.reported_directory() {
+            launch.inherit_directory(report);
+            return launch;
+        }
         if self.dir.is_absolute() && self.dir.is_dir() {
             launch.dir.clone_from(&self.dir);
         }
@@ -275,7 +298,7 @@ impl Tab {
                         crate::measure::pipeline::consumed(bytes.len());
                         Instant::now()
                     });
-                    if self.term.is_bell_run(bytes) || self.term.is_progress_run(bytes) {
+                    if self.term.is_bell_run(bytes) || self.term.is_tab_status_run(bytes) {
                         // 表示行と未読印は変えず、バッチの最後にタブ表示の差分だけを反映する。
                         self.feed_output(bytes);
                     } else if let Some(screen) = &mut display {
@@ -311,6 +334,14 @@ impl Tab {
                     }
                     0
                 }
+                #[cfg(target_os = "macos")]
+                Output::Directory(path) => {
+                    self.folder = folder_name(&path);
+                    self.dir = path;
+                    update.directory_changed = true;
+                    update.repaint = true;
+                    0
+                }
                 Output::End(status) => {
                     #[cfg(feature = "measure-ui")]
                     if crate::measure::pipeline::active() {
@@ -334,6 +365,11 @@ impl Tab {
             }
         }
         update.received = received != 0;
+        #[cfg(target_os = "macos")]
+        if update.received && self.term.take_directory_change() {
+            update.directory_changed = true;
+            update.repaint = true;
+        }
         update.bell_changed = had_bell != self.term.has_bell();
         update.progress_changed = progress != self.progress();
         update.history_changed = installed || pushed != self.term.history().stats().pushed_rows;
@@ -1555,7 +1591,7 @@ impl App {
         let away = !self.focused || self.presentation.hidden;
         let notice = foreground.received && self.notices.collect(ws.id, tab, !away, away);
         let header = foreground.bell_changed || foreground.progress_changed || notice;
-        self.chrome_dirty |= header;
+        self.chrome_dirty |= header || foreground.directory_changed;
         let mut repaint = expired || foreground.repaint || header;
         let mut more = foreground.full_batch;
         let mut history_changed = foreground.history_changed;
@@ -2514,8 +2550,12 @@ impl App {
     }
 
     fn refresh_git(&mut self, force: bool) -> bool {
-        let dir = &self.spaces[self.current].tab().dir;
-        self.changes.switch(dir, self.show_git, force)
+        let tab = self.spaces[self.current].tab();
+        #[cfg(target_os = "macos")]
+        if tab.reported_directory().is_some() {
+            return self.changes.switch(std::path::Path::new(""), false, false);
+        }
+        self.changes.switch(&tab.dir, self.show_git, force)
     }
     fn select_font(&mut self, i: usize) {
         self.marked.clear();
@@ -3150,6 +3190,44 @@ pub(crate) mod tests {
         a.appearance = Appearance::decode("blue");
         a.refresh_terminal_colors();
         assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn osc7_keeps_the_display_path_separate_from_the_launch_directory() {
+        let mut a = app();
+        let dir = a.tab().dir.clone();
+        let tx = connect_output(a.tab_mut());
+        a.sync_output();
+        for i in 0..1000 {
+            tx.send(Output::from_bytes(b"\x1b]7;file://localhost/tmp\x07"))
+                .unwrap();
+            assert_eq!(a.drain_output(None), i == 0);
+        }
+        assert_eq!(a.tab().dir, dir);
+        assert_eq!(a.tab().display_folder(), "tmp");
+        assert_eq!(
+            a.tab().shell_launch().reported_dir.as_deref(),
+            Some(std::path::Path::new("/tmp"))
+        );
+        tx.send(Output::from_bytes(
+            b"\x1b]7;file://other.invalid/tmp/remote\x07",
+        ))
+        .unwrap();
+        a.sync_output();
+        assert_eq!(a.tab().display_folder(), "remote");
+        assert!(a.tab().shell_launch().reported_dir.is_none());
+        assert!(
+            Launch::directory(std::env::temp_dir())
+                .unwrap()
+                .reported_dir
+                .is_none()
+        );
+        tx.send(Output::from_bytes(b"\x1b]133;A;cwd=/tmp\x07"))
+            .unwrap();
+        a.sync_output();
+        assert_eq!(a.tab().dir, std::path::Path::new("/tmp"));
+        assert!(a.tab().shell_launch().reported_dir.is_none());
     }
 
     #[test]

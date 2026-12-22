@@ -147,6 +147,9 @@ pub(crate) struct ParserExt {
     pub(crate) clipboard: crate::clipboard::Clipboard,
     pub(crate) notification: Option<Box<crate::Notification>>,
     pub(crate) progress: Option<crate::Progress>,
+    pub(crate) directory: Option<Box<crate::DirectoryReport>>,
+    pub(crate) directory_changed: bool,
+    osc_control: bool,
     /// 中間バイトの、先頭の 2 つ。`Parser::ninterm` より後ろの値は、前のシーケンスの残りである。
     interm: [u8; 2],
     /// 上限を超えて中身を捨てたときに、先に読み取っておいた OSC の番号。
@@ -165,6 +168,9 @@ impl ParserExt {
             clipboard: Default::default(),
             notification: None,
             progress: None,
+            directory: None,
+            directory_changed: false,
+            osc_control: false,
             interm: [0; 2],
             osc_number: SeqKey::NO_NUMBER,
             string_kind: SeqKind::Dcs,
@@ -399,29 +405,33 @@ impl Terminal {
             && self.parser.utf8_need == 0 && rest.iter().all(|&b| b == 0x07))
     }
 
-    /// 進捗だけの受信では表示行を無効化しない。通常出力や別の制御列が
+    /// 進捗や作業場所だけの受信では表示行を無効化しない。通常出力や別の制御列が
     /// 続いたときは、受信全体を通常の描画経路へ戻す。
-    pub fn is_progress_run(&self, mut bytes: &[u8]) -> bool {
-        const HEAD: &[u8] = b"\x1b]9;4;";
+    pub fn is_tab_status_run(&self, bytes: &[u8]) -> bool {
+        self.is_osc_run(bytes, b"\x1b]9;4;")
+            || cfg!(any(target_os = "macos", test)) && self.is_osc_run(bytes, b"\x1b]7;")
+    }
+
+    fn is_osc_run(&self, mut bytes: &[u8], prefix: &[u8]) -> bool {
         let mut head = match self.parser.state {
-            State::Ground if bytes.first() == Some(&0x1b) && self.parser.utf8_need == 0 => HEAD,
-            State::Escape => &HEAD[1..],
+            State::Ground if bytes.first() == Some(&0x1b) && self.parser.utf8_need == 0 => prefix,
+            State::Escape => &prefix[1..],
             State::Osc if !self.parser.osc_overflow => {
                 let seen = &self.parser.osc;
-                if seen.starts_with(&HEAD[2..]) {
+                if seen.starts_with(&prefix[2..]) {
                     &[]
-                } else if HEAD[2..].starts_with(seen) {
-                    &HEAD[2 + seen.len()..]
+                } else if prefix[2..].starts_with(seen) {
+                    &prefix[2 + seen.len()..]
                 } else {
                     return false;
                 }
             }
-            State::OscEscape if self.parser.osc.starts_with(&HEAD[2..]) => {
+            State::OscEscape if self.parser.osc.starts_with(&prefix[2..]) => {
                 let Some(rest) = bytes.strip_prefix(b"\\") else {
                     return false;
                 };
                 bytes = rest;
-                HEAD
+                prefix
             }
             _ => return false,
         };
@@ -429,7 +439,7 @@ impl Terminal {
             let Some(body) = bytes.strip_prefix(head) else {
                 return head.starts_with(bytes);
             };
-            let Some(end) = body.iter().position(|b| !matches!(b, b'0'..=b'9' | b';')) else {
+            let Some(end) = body.iter().position(|&b| b < 0x20) else {
                 return true;
             };
             bytes = match &body[end..] {
@@ -437,7 +447,7 @@ impl Terminal {
                 [27] => return true,
                 _ => return false,
             };
-            head = HEAD;
+            head = prefix;
         }
         true
     }
@@ -675,6 +685,7 @@ impl Terminal {
                         }
                         b']' => {
                             self.pext.clipboard.begin();
+                            self.pext.osc_control = false;
                             self.parser.osc.clear();
                             self.parser.osc_overflow = false;
                             self.parser.state = State::Osc;
@@ -955,7 +966,10 @@ impl Terminal {
                     return i;
                 }
                 // 他の OSC は従来どおり C0 を無視する。Base64 の中では認めない。
-                _ => self.pext.clipboard.cancel(),
+                _ => {
+                    self.pext.osc_control = true;
+                    self.pext.clipboard.cancel();
+                }
             }
         }
         i
@@ -1155,6 +1169,13 @@ impl Terminal {
         let prefix = parts.next().unwrap_or_default();
         let rest = parts.next().unwrap_or_default();
         let outcome = match number {
+            7 if cfg!(any(target_os = "macos", test)) => {
+                if prefix == b"7" && !self.pext.osc_control {
+                    self.osc_directory(rest)
+                } else {
+                    Outcome::Malformed
+                }
+            }
             8 => self.osc_link(rest),
             9 if prefix == b"9" && rest.starts_with(b"4;") => self.osc_progress(&rest[2..]),
             9 | 777 if prefix.iter().all(u8::is_ascii_digit) => self.osc_notification(number, rest),
