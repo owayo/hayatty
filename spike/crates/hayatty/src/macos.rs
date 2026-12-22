@@ -97,8 +97,8 @@ define_class!(
         fn perform(&self) -> Option<Retained<NSObject>> {
             let result = VIEW.with(|slot| {
                 let slot = slot.borrow();
-                let view = slot.as_ref().ok_or("Hayatty is not ready.")?;
-                let event = self.appleEvent().ok_or("Missing Apple event.")?;
+                let view = slot.as_ref().ok_or(tr!("Hayatty の準備ができていません。", "Hayatty is not ready."))?;
+                let event = self.appleEvent().ok_or(tr!("Apple イベントがありません。", "Missing Apple event."))?;
                 apple_reply(view, &event)
             });
             match result {
@@ -131,7 +131,7 @@ fn apple_reply(view: &View, event: &Descriptor) -> Result<Retained<NSObject>, &'
     let mut app = view
         .ivars()
         .try_borrow_mut()
-        .map_err(|_| "Hayatty is busy.")?;
+        .map_err(|_| tr!("Hayatty は処理中です。", "Hayatty is busy."))?;
     let result = automation::execute(&mut app, &code, args)?;
     // Making the window key can synchronously call the focus delegate.
     drop(app);
@@ -961,8 +961,8 @@ fn prompt(mtm: MainThreadMarker, message: &str) -> bool {
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&NSString::from_str(message));
     // AppKit places the first button at the trailing edge.
-    let close = alert.addButtonWithTitle(ns_string!("閉じる"));
-    let cancel = alert.addButtonWithTitle(ns_string!("キャンセル"));
+    let close = alert.addButtonWithTitle(&NSString::from_str(tr!("閉じる", "Close")));
+    let cancel = alert.addButtonWithTitle(&NSString::from_str(tr!("キャンセル", "Cancel")));
     close.setKeyEquivalent(ns_string!("\r"));
     cancel.setKeyEquivalent(ns_string!("\u{1b}"));
     alert.window().setInitialFirstResponder(Some(&close));
@@ -1290,7 +1290,7 @@ define_class!(
         }
         #[unsafe(method(windowShouldClose:))]
         fn should_close(&self,_window:&NSWindow)->bool{
-            !confirm_close() || prompt(self.mtm(),"すべてのワークスペースと実行中のプロセスを終了しますか？")
+            !confirm_close() || prompt(self.mtm(),tr!("すべてのワークスペースと実行中のプロセスを終了しますか？", "Close all workspaces and end running processes?"))
         }
         #[unsafe(method(windowWillClose:))]
         fn will_close(&self,_note:&NSNotification){NSApplication::sharedApplication(self.mtm()).stop(None);}
@@ -1556,13 +1556,15 @@ impl View {
         (pos.x as i32, pos.y as i32)
     }
     fn resize_grid(&self, cols: i32, rows: i32) -> Result<(), &'static str> {
-        let window = self.window().ok_or("ウィンドウが見つかりません")?;
+        let window = self
+            .window()
+            .ok_or(tr!("ウィンドウが見つかりません", "Window not found"))?;
         if window.styleMask().contains(Mask::FullScreen) {
-            return Err("全画面を解除してください");
+            return Err(tr!("全画面を解除してください", "Exit full screen first"));
         }
         let area = window
             .screen()
-            .ok_or("画面が見つかりません")?
+            .ok_or(tr!("画面が見つかりません", "Screen not found"))?
             .visibleFrame();
         let mut frame = window.frame();
         let old_top = frame.origin.y + frame.size.height;
@@ -1593,17 +1595,23 @@ impl View {
     }
     fn open_link(&self, destination: Destination) {
         let Some(destination) = destination.checked() else {
-            error("実行ファイル、またはアクセスできないリンク先です。");
+            error(tr!(
+                "実行ファイル、またはアクセスできないリンク先です。",
+                "Executable or inaccessible link target."
+            ));
             return;
         };
         let url = match destination {
             Destination::Web(uri) => NSURL::URLWithString(&NSString::from_str(&uri)),
             Destination::File(path) => {
                 let alert = NSAlert::new(self.mtm());
-                alert.setMessageText(ns_string!("既定のアプリでファイルを開きますか？"));
+                alert.setMessageText(&NSString::from_str(tr!(
+                    "既定のアプリでファイルを開きますか？",
+                    "Open this file with the default app?"
+                )));
                 alert.setInformativeText(&NSString::from_str(&path));
-                alert.addButtonWithTitle(ns_string!("キャンセル"));
-                alert.addButtonWithTitle(ns_string!("開く"));
+                alert.addButtonWithTitle(&NSString::from_str(tr!("キャンセル", "Cancel")));
+                alert.addButtonWithTitle(&NSString::from_str(tr!("開く", "Open")));
                 if alert.runModal() != objc2_app_kit::NSAlertSecondButtonReturn {
                     return;
                 }
@@ -1611,7 +1619,10 @@ impl View {
             }
         };
         if !url.is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url)) {
-            error("リンク先を開けませんでした。");
+            error(tr!(
+                "リンク先を開けませんでした。",
+                "Could not open the link."
+            ));
         }
     }
     fn act(&self, action: Action) {
@@ -1849,9 +1860,10 @@ impl View {
                     {
                         drop(a);
                         let alert = NSAlert::new(self.mtm());
-                        alert.setMessageText(&NSString::from_str(PendingPaste::WARNING));
-                        let cancel = alert.addButtonWithTitle(ns_string!("キャンセル"));
-                        alert.addButtonWithTitle(ns_string!("貼り付け"));
+                        alert.setMessageText(&NSString::from_str(PendingPaste::WARNING.get()));
+                        let cancel = alert
+                            .addButtonWithTitle(&NSString::from_str(tr!("キャンセル", "Cancel")));
+                        alert.addButtonWithTitle(&NSString::from_str(tr!("貼り付け", "Paste")));
                         cancel.setKeyEquivalent(ns_string!("\r"));
                         alert.window().setInitialFirstResponder(Some(&cancel));
                         if alert.runModal() == objc2_app_kit::NSAlertSecondButtonReturn {
@@ -1971,10 +1983,18 @@ pub fn error(message: &str) {
 fn spawn_window(dir: std::path::PathBuf) -> std::io::Result<()> {
     use objc2_foundation::{NSTask, NSURL};
 
-    let exe = NSURL::from_file_path(std::env::current_exe()?)
-        .ok_or_else(|| std::io::Error::other("アプリのパスを取得できません。"))?;
-    let cwd = NSURL::from_directory_path(dir)
-        .ok_or_else(|| std::io::Error::other("作業フォルダを開けません。"))?;
+    let exe = NSURL::from_file_path(std::env::current_exe()?).ok_or_else(|| {
+        std::io::Error::other(tr!(
+            "アプリのパスを取得できません。",
+            "Cannot find application path."
+        ))
+    })?;
+    let cwd = NSURL::from_directory_path(dir).ok_or_else(|| {
+        std::io::Error::other(tr!(
+            "作業フォルダを開けません。",
+            "Cannot open the working directory."
+        ))
+    })?;
     let task = NSTask::new();
     task.setExecutableURL(Some(&exe));
     task.setCurrentDirectoryURL(Some(&cwd));
@@ -1984,6 +2004,18 @@ fn spawn_window(dir: std::path::PathBuf) -> std::io::Result<()> {
     ])));
     task.launchAndReturnError()
         .map_err(|err| std::io::Error::other(err.to_string()))
+}
+
+thread_local! {
+    static QUIT: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
+}
+
+pub fn update_quit_title() {
+    QUIT.with(|slot| {
+        if let Some(item) = slot.borrow().as_ref() {
+            item.setTitle(&NSString::from_str(tr!("Hayatty を終了", "Quit Hayatty")));
+        }
+    });
 }
 
 pub fn run(launch: Launch) -> ExitCode {
@@ -1999,7 +2031,11 @@ pub fn run(launch: Launch) -> ExitCode {
             Ok(Some(endpoint)) => Some(endpoint),
             Ok(None) => return ExitCode::SUCCESS,
             Err(err) => {
-                error(&format!("ウィンドウを開けません: {err}"));
+                crate::preferences::init_language();
+                error(&tr_format!(
+                    "ウィンドウを開けません: {err}",
+                    "Cannot open window: {err}"
+                ));
                 return ExitCode::FAILURE;
             }
         }
@@ -2011,13 +2047,18 @@ pub fn run(launch: Launch) -> ExitCode {
         let ns = NSApplication::sharedApplication(mtm);
 
         ns.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        let (width, height) = crate::session::window_size().unwrap_or((1080, 660));
+        let frame = rect(0, 0, width, height);
+        // 保存したサイズで端末を先に開き、ウィンドウの生成中にシェルを起動する。
+        let _mcp_window = crate::mcp::WindowGuard::register().ok();
+        let app = App::new(width, height, Arc::new(wake), launch);
         let menu = NSMenu::new(mtm);
         let item = NSMenuItem::new(mtm);
         let sub = NSMenu::new(mtm);
         let quit = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                ns_string!("Hayatty を終了"),
+                &NSString::from_str(tr!("Hayatty を終了", "Quit Hayatty")),
                 Some(sel!(performClose:)),
                 ns_string!("q"),
             )
@@ -2026,11 +2067,7 @@ pub fn run(launch: Launch) -> ExitCode {
         item.setSubmenu(Some(&sub));
         menu.addItem(&item);
         ns.setMainMenu(Some(&menu));
-        let (width, height) = crate::session::window_size().unwrap_or((1080, 660));
-        let frame = rect(0, 0, width, height);
-        // 保存したサイズで端末を先に開き、ウィンドウの生成中にシェルを起動する。
-        let _mcp_window = crate::mcp::WindowGuard::register().ok();
-        let app = App::new(width, height, Arc::new(wake), launch);
+        QUIT.with(|slot| *slot.borrow_mut() = Some(quit));
         // SAFETY: the view and window are main-thread objects retained throughout the run loop.
         let view = View::alloc(mtm).set_ivars(RefCell::new(app));
         let view: Retained<View> = unsafe { msg_send![super(view), initWithFrame:frame] };

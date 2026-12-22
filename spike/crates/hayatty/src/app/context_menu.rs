@@ -15,22 +15,49 @@ enum Item {
     CloseAll,
 }
 
-const TAB_ITEMS: &[(&str, Item)] = &[
-    ("タブ名を変更…", Item::Rename),
-    ("MCP接続…", Item::Mcp),
-    ("このタブを閉じる", Item::Close),
-    ("右のタブを閉じる", Item::CloseRight),
-    ("その他のタブを閉じる", Item::CloseOthers),
-    ("すべてのタブを閉じる", Item::CloseAll),
+const TAB_ITEMS: &[(crate::language::Label, Item)] = &[
+    (label!("タブ名を変更…", "Rename tab…"), Item::Rename),
+    (label!("MCP接続…", "MCP connection…"), Item::Mcp),
+    (label!("このタブを閉じる", "Close tab"), Item::Close),
+    (
+        label!("右のタブを閉じる", "Close tabs to the right"),
+        Item::CloseRight,
+    ),
+    (
+        label!("その他のタブを閉じる", "Close other tabs"),
+        Item::CloseOthers,
+    ),
+    (
+        label!("すべてのタブを閉じる", "Close all tabs"),
+        Item::CloseAll,
+    ),
 ];
-const OUTPUT_ITEMS: &[(&str, Item)] = &[
-    ("コマンドをコピー", Item::Copy(Part::Command)),
-    ("出力をコピー", Item::Copy(Part::Output)),
-    ("コマンドと出力をコピー", Item::Copy(Part::Both)),
-    ("プロンプトをコピー", Item::Copy(Part::Prompt)),
-    ("作業フォルダをコピー", Item::Copy(Part::Directory)),
-    ("出力をフィルタ", Item::Filter),
-    ("表示中の出力を MCP へ…", Item::Preview),
+const OUTPUT_ITEMS: &[(crate::language::Label, Item)] = &[
+    (
+        label!("コマンドをコピー", "Copy command"),
+        Item::Copy(Part::Command),
+    ),
+    (
+        label!("出力をコピー", "Copy output"),
+        Item::Copy(Part::Output),
+    ),
+    (
+        label!("コマンドと出力をコピー", "Copy command and output"),
+        Item::Copy(Part::Both),
+    ),
+    (
+        label!("プロンプトをコピー", "Copy prompt"),
+        Item::Copy(Part::Prompt),
+    ),
+    (
+        label!("作業フォルダをコピー", "Copy working folder"),
+        Item::Copy(Part::Directory),
+    ),
+    (label!("出力をフィルタ", "Filter output"), Item::Filter),
+    (
+        label!("表示中の出力を MCP へ…", "Share visible output via MCP…"),
+        Item::Preview,
+    ),
 ];
 const ROW: i32 = 32;
 const HEADER: i32 = 32;
@@ -60,7 +87,7 @@ impl ContextMenu {
         matches!(self.subject, Subject::Tab { index, .. } if index == i)
     }
 
-    fn items(&self) -> &'static [(&'static str, Item)] {
+    fn items(&self) -> &'static [(crate::language::Label, Item)] {
         match self.subject {
             Subject::Output { .. } => OUTPUT_ITEMS,
             Subject::Tab { .. } => TAB_ITEMS,
@@ -72,7 +99,8 @@ impl ContextMenu {
     }
 
     fn bounds(&self, app: &App) -> (i32, i32, i32) {
-        let width = (app.font.size * 12 + 32).max(228);
+        let columns = if crate::language::english() { 17 } else { 12 };
+        let width = (app.font.size * columns + 32).max(228);
         (
             self.x.min(app.width - width - 8).max(1),
             self.y.min(app.height - self.height() - 6).max(1),
@@ -142,7 +170,7 @@ impl ContextMenu {
                 y + 7,
                 Font::Small,
                 ui.warning,
-                "メニューを開き直してください",
+                tr!("メニューを開き直してください", "Reopen the menu"),
             );
         }
         for (i, &(label, item)) in self.items().iter().enumerate() {
@@ -166,7 +194,7 @@ impl ContextMenu {
                 top + (ROW - app.font.size - 4) / 2,
                 Font::Body,
                 color,
-                label,
+                label.get(),
             );
         }
     }
@@ -192,11 +220,21 @@ impl App {
                 .pinned_actions()
                 .find(|b| b.3 == Target::PinnedMenu)
                 .map_or(self.width, |b| b.0);
-            self.show_output_menu(x, BAR, pin.prompt, "画面上端のコマンド");
+            self.show_output_menu(
+                x,
+                BAR,
+                pin.prompt,
+                tr!("画面上端のコマンド", "Command at top"),
+            );
         } else {
             let prompt = self.visible_blocks().flatten().last().map(|b| b.prompt);
             if let Some(prompt) = prompt {
-                self.show_output_menu(self.width, BAR, prompt, "画面内の最後のコマンド");
+                self.show_output_menu(
+                    self.width,
+                    BAR,
+                    prompt,
+                    tr!("画面内の最後のコマンド", "Last visible command"),
+                );
             }
         }
     }
@@ -243,7 +281,7 @@ impl App {
         self.menu = Some(Box::new(ContextMenu {
             x,
             y,
-            title: "タブの操作",
+            title: tr!("タブの操作", "Tab actions"),
             subject: Subject::Tab {
                 workspace: ws.id,
                 index,
@@ -352,7 +390,10 @@ mod tests {
     fn choose(a: &mut App, label: &str) -> Action {
         let menu = a.menu.as_ref().unwrap();
         let (x, y, _) = menu.bounds(a);
-        let i = TAB_ITEMS.iter().position(|row| row.0 == label).unwrap();
+        let i = TAB_ITEMS
+            .iter()
+            .position(|row| row.0.get() == label)
+            .unwrap();
         let point = (x + 20, y + HEADER + ROW * i as i32 + ROW / 2);
         assert_eq!(a.hit(point.0, point.1), Target::Menu(i));
         a.click(point.0, point.1)

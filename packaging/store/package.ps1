@@ -67,6 +67,13 @@ try {
     if ($LASTEXITCODE) { throw 'MakeAppx pack failed.' }
     & $makeappx.FullName unpack /p $msix /d "$work\unpacked" /o
     if ($LASTEXITCODE) { throw 'MakeAppx unpack failed.' }
+    $manifest = New-Object System.Xml.XmlDocument
+    $manifest.XmlResolver = $null
+    $manifest.Load("$work\unpacked\AppxManifest.xml")
+    $languages = @($manifest.Package.Resources.Resource | ForEach-Object { $_.Language })
+    if ($languages.Count -ne 2 -or $languages -notcontains 'en-us' -or $languages -notcontains 'ja-jp') {
+        throw "Unexpected display languages in MSIX: $($languages -join ', ')"
+    }
     Assert-HayattyConPty "$work\unpacked\ConPTY"
     & "$work\explorer\check.exe" "$work\unpacked\Hayatty.Store.Explorer.dll"
     if ($LASTEXITCODE) { throw 'Packaged Store Explorer command failed its activation test.' }

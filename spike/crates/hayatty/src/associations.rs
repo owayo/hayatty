@@ -30,6 +30,42 @@ fn folder_owner(root: &RegKey, path: &str, cmd: &str) -> io::Result<Option<bool>
     }
 }
 
+// Refresh only verbs owned by this executable. Do not register anything or
+// change the user's default command when the display language changes.
+#[cfg(not(feature = "store"))]
+pub fn refresh_titles() -> io::Result<()> {
+    let root = classes()?;
+    let exe = std::env::current_exe()?;
+    let cmd = command()?;
+    let mut changed = false;
+    let mut update = |path: &str, title: &str| -> io::Result<()> {
+        let key = root.open_subkey_with_flags(path, KEY_READ | KEY_WRITE)?;
+        if key.get_value::<String, _>("").as_deref().ok() != Some(title) {
+            key.set_value("", &title)?;
+            changed = true;
+        }
+        Ok(())
+    };
+    for (path, arg) in FOLDERS {
+        if folder_owner(&root, path, &folder_command(&exe.to_string_lossy(), arg))? == Some(true) {
+            update(path, tr!("Hayatty で開く", "Open with Hayatty"))?;
+        }
+    }
+    for class in TYPES {
+        let shell = format!(r"{class}\shell");
+        if root.open_subkey(&shell).is_ok_and(|key| owns(&key, &cmd)) {
+            update(
+                &format!(r"{shell}\{VERB}"),
+                tr!("Hayatty で実行", "Run with Hayatty"),
+            )?;
+        }
+    }
+    if changed {
+        notify_explorer();
+    }
+    Ok(())
+}
+
 pub fn folder_menu_enabled() -> bool {
     let (Ok(root), Ok(exe)) = (classes(), std::env::current_exe()) else {
         return false;
@@ -54,20 +90,23 @@ fn folder_change(root: &RegKey, exe: &str, entry: (&str, &str), on: bool) -> io:
         (true, Some(true)) => {
             // Upgrade the previous label without touching a different installation's verb.
             root.open_subkey_with_flags(path, KEY_WRITE)?
-                .set_value("", &"Hayatty で開く")?;
+                .set_value("", &tr!("Hayatty で開く", "Open with Hayatty"))?;
             return Ok(false);
         }
         (true, Some(false)) => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "別の Hayatty のフォルダメニューが登録されています。",
+                tr!(
+                    "別の Hayatty のフォルダメニューが登録されています。",
+                    "Another copy of Hayatty owns the folder menu."
+                ),
             ));
         }
         (true, None) => {}
     }
     let key = root.create_subkey(path)?.0;
     let register = || -> io::Result<()> {
-        key.set_value("", &"Hayatty で開く")?;
+        key.set_value("", &tr!("Hayatty で開く", "Open with Hayatty"))?;
         key.set_value("Icon", &format!(r#""{exe}",0"#))?;
         key.create_subkey("command")?.0.set_value("", &cmd)
     };
@@ -119,9 +158,10 @@ pub fn enable_primary_menu() -> io::Result<()> {
     {
         Ok(())
     } else {
-        Err(io::Error::other(
+        Err(io::Error::other(tr!(
             "「その他のオプションを確認」から開けます。",
-        ))
+            "Available under “Show more options”."
+        )))
     }
 }
 
@@ -192,7 +232,10 @@ fn change(root: &RegKey, class: &str, cmd: &str, on: bool) -> io::Result<bool> {
     if shell.open_subkey(VERB).is_ok() || current.as_deref() == Some(VERB) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "別の Hayatty の設定が残っています。先にそのアプリで解除してください。",
+            tr!(
+                "別の Hayatty の設定が残っています。先にそのアプリで解除してください。",
+                "Remove the settings in the other copy of Hayatty first."
+            ),
         ));
     }
     let key = shell.create_subkey(VERB)?.0;
@@ -200,7 +243,7 @@ fn change(root: &RegKey, class: &str, cmd: &str, on: bool) -> io::Result<bool> {
         if let Some(old) = current {
             key.set_value("PreviousVerb", &old)?;
         }
-        key.set_value("", &"Hayatty で実行")?;
+        key.set_value("", &tr!("Hayatty で実行", "Run with Hayatty"))?;
         key.set_value(
             "Icon",
             &format!(r#""{}",0"#, std::env::current_exe()?.display()),

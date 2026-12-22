@@ -20,6 +20,7 @@
                        Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"/>
   </Dependencies>
   <Resources>
+    <Resource Language="en-us"/>
     <Resource Language="ja-jp"/>
   </Resources>
   <Applications>

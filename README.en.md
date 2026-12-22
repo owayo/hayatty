@@ -42,7 +42,7 @@ Hayatty combines **hayate** (疾風, a swift wind) with **tty**, a term for a te
 | Window size | Click the columns × rows display in the status bar to resize the window. Save frequently used sizes as presets. |
 | Copy and filter | Select commands or output. The controls stay at the top while you scroll through long output. Open **⋮** to preview the visible part of a command’s output before sharing it over MCP. Copying a wrapped line preserves the original text. |
 | Git status | The active tab’s repository and branch appear at the bottom and the number of added and deleted lines at the top. If Git fetches from `github.com` or `gitlab.com`, the host appears beside the repository name. |
-| [MCP sharing](docs/usage.md#share-a-tab-over-mcp) | Share a tab’s current screen or a fixed selection with an AI client. Copy the Codex or Claude Code configuration from **Settings → MCP**. Right-click a tab and choose **MCP接続…** to grant read access and optionally allow command input or `Enter` for that connection. |
+| [MCP sharing](docs/usage.md#share-a-tab-over-mcp) | Share a tab’s current screen or a fixed selection with an AI client. Copy the Codex or Claude Code configuration from **Settings → MCP**. Right-click a tab and choose **MCP connection…** to grant read access and optionally allow command input or `Enter` for that connection. |
 
 ## Performance compared with Ghostty on macOS
 
@@ -177,13 +177,13 @@ Open **System Settings** → [**Privacy & Security**](https://support.apple.com/
 
 ## Usage
 
-Choose **新規ワークスペース** in the sidebar, then use **＋** to add a shell. New tabs open in the selected tab’s working directory. Double-click a workspace or tab name to rename it. You can also give a workspace an emoji. Try searching for `うれしなき`, `いいね` or `deploy`.
+Choose **New workspace** in the sidebar, then use **＋** to add a shell. New tabs open in the selected tab’s working directory. Double-click a workspace or tab name to rename it. You can also give a workspace an emoji. Try searching for `うれしなき`, `いいね` or `deploy`.
 
-Hayatty remembers the emoji you save for the first tab’s working directory. Open a new workspace in that directory to see the emoji again, even after restarting Hayatty. If the workspace has no emoji, changing to that directory in the first tab also applies it. Choose **なし** and save to forget the emoji for that directory.
+Hayatty remembers the emoji you save for the first tab’s working directory. Open a new workspace in that directory to see the emoji again, even after restarting Hayatty. If the workspace has no emoji, changing to that directory in the first tab also applies it. Choose **None** and save to forget the emoji for that directory.
 
 Drag to select text and release to copy it. In PowerShell and zsh, right-click a result to copy the command, its output or both.
 
-When an app such as Vim captures the mouse, hold `Shift` and drag to copy text. Click **マウス送信中** in the bottom right to pause mouse reporting for that tab.
+When an app such as Vim captures the mouse, hold `Shift` and drag to copy text. Click **Mouse on** in the bottom right to pause mouse reporting for that tab.
 
 Hover over a link in the terminal to see a hand pointer and the destination in the status bar. Hold `⌘` on macOS or `Ctrl` on Windows and click to open it in the default app. Hayatty recognizes labeled links from AI agents (OSC 8), web URLs and paths such as `./README.md`. Hayatty asks for confirmation before opening a local file.
 
@@ -228,15 +228,17 @@ Press `Ctrl+C` or close the tab to cancel. The tab keeps the final output and sh
 | Filter output | `Alt` + `Shift` + `F` | `⌥` + `⇧` + `F` |
 | Previous or next command | `Ctrl` + `Shift` + `↑` / `Ctrl` + `Shift` + `↓` | `⌘` + `↑` / `⌘` + `↓` |
 
-Click the app icon on the left of the title bar to check which version of Hayatty is running. The same version appears at the top of Settings (設定).
+Click the app icon on the left of the title bar to check which version of Hayatty is running. The same version appears at the top of Settings.
 
-Open **設定** to change themes, fonts, automatic copying and session restoration. The [user guide](docs/usage.md) covers shortcuts, Windows Explorer integration and AppleScript on Mac.
+Switch between Japanese and English in **Settings → General → Display language**. The default, **Auto**, follows OS preferences and falls back to English.
 
-In the Microsoft Store edition, open **設定 → Windows 連携** to enable the desktop shortcut and Explorer menu independently. Both start off.
+Open **Settings** to change themes, fonts, automatic copying and session restoration. The [user guide](docs/usage.md) covers shortcuts, Windows Explorer integration and AppleScript on Mac.
+
+In the Microsoft Store edition, open **Settings → Windows** to enable the desktop shortcut and Explorer menu independently. Both start off.
 
 On Windows, turn on single-window mode to open folders from File Explorer in the existing Hayatty window that uses the same settings. After updating, close all Hayatty windows and start the app again.
 
-Hayatty uses inbox ConPTY by default. To try bundled ConPTY, turn on **同梱版の ConPTY を使う（試験中）** under **設定 → Windows 連携**. The setting applies to new shells.
+Hayatty uses inbox ConPTY by default. To try bundled ConPTY, turn on **Use bundled ConPTY (experimental)** under **Settings → Windows**. The setting applies to new shells.
 
 ## Privacy
 

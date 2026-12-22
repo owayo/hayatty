@@ -92,6 +92,14 @@ struct TabUpdate {
     received: bool,
 }
 
+fn action_width(text: &str, em: i32) -> i32 {
+    if text.is_ascii() {
+        (text.len() as i32 * em * 2 + 2) / 3
+    } else {
+        text.chars().count() as i32 * em
+    }
+}
+
 pub const SIDEBAR: i32 = 228;
 pub const PAD: i32 = 18;
 pub const BAR: i32 = 40;
@@ -574,6 +582,7 @@ pub enum Target {
     Caption,
     About,
     Page(Page),
+    Language(crate::language::Choice),
     Preference(usize),
     Theme(usize),
     CustomTheme,
@@ -659,7 +668,10 @@ pub struct PendingPaste {
 }
 
 impl PendingPaste {
-    pub const WARNING: &'static str = "貼り付け先で改行が Enter として扱われ、コマンドが実行される可能性があります。複数行を貼り付けますか？";
+    pub const WARNING: crate::language::Label = label!(
+        "貼り付け先で改行が Enter として扱われ、コマンドが実行される可能性があります。複数行を貼り付けますか？",
+        "Line breaks may act as Enter and run commands. Paste multiple lines?"
+    );
 
     pub fn accept(self, app: &mut App) {
         // 確認中も Apple イベントや端末の出力が届く。別のタブや入力欄には送らない。
@@ -689,7 +701,7 @@ impl Workspace {
     pub fn display_name(&self) -> Cow<'_, str> {
         match self.custom_name.as_deref() {
             Some(name) => name.into(),
-            None => format!("ワークスペース {}", self.id).into(),
+            None => tr_format!("ワークスペース {}", "Workspace {}", self.id).into(),
         }
     }
     pub fn tab(&self) -> &Tab {
@@ -732,6 +744,7 @@ pub struct App {
     pub maximized: bool,
     pub settings: bool,
     pub page: Page,
+    pub language: crate::language::Choice,
     pub rename: Option<crate::rename::Editor>,
     pub appearance: Appearance,
     pub editor: Option<Editor>,
@@ -790,6 +803,10 @@ impl App {
     }
     pub(crate) fn empty(width: i32, height: i32, wake: Wake) -> Self {
         let config = preferences::snapshot();
+        let language = crate::language::Choice::read(&config);
+        if !cfg!(test) {
+            language.apply();
+        }
         let wake_pending = Arc::new(AtomicBool::new(false));
         let pending = wake_pending.clone();
         let wake: Wake = Arc::new(move || {
@@ -820,6 +837,7 @@ impl App {
             maximized: false,
             settings: false,
             page: Page::General,
+            language,
             rename: None,
             appearance: preferences::load_theme(&config),
             editor: None,
@@ -1227,16 +1245,20 @@ impl App {
         let ws = &self.spaces[request.space];
         let (subject, count) = match request.scope {
             CloseScope::All => {
-                return format!(
+                return tr_format!(
                     "「{}」を閉じますか？\nこのワークスペースのタブ {} 個と実行中のプロセスを終了します。",
+                    "Close “{}”?\nThis closes all {} tabs in the workspace and ends their running processes.",
                     ws.display_name(),
                     request.count
                 );
             }
-            CloseScope::Right(i) => ("右のタブ", request.count - i - 1),
-            CloseScope::Others(_) => ("その他のタブ", request.count - 1),
+            CloseScope::Right(i) => (tr!("右のタブ", "tabs to the right"), request.count - i - 1),
+            CloseScope::Others(_) => (tr!("その他のタブ", "other tabs"), request.count - 1),
         };
-        format!("{subject} {count} 個を閉じますか？\n対象のタブで実行中のプロセスも終了します。")
+        tr_format!(
+            "{subject} {count} 個を閉じますか？\n対象のタブで実行中のプロセスも終了します。",
+            "Close {count} {subject}?\nRunning processes in these tabs will also end."
+        )
     }
     pub fn apply_close(&mut self, request: CloseRequest) -> bool {
         // 確認中に別の起動要求が届いてタブが増減したら、新しいタブを巻き込まない。
@@ -1750,7 +1772,7 @@ impl App {
             .split_whitespace()
             .next()
             .filter(|s| !s.contains('='))
-            .unwrap_or("表示中の出力")
+            .unwrap_or(tr!("表示中の出力", "Visible output"))
             .chars()
             .take(48)
             .collect();
@@ -1781,18 +1803,29 @@ impl App {
         let visible = self.pinned_name().is_some();
         // コマンド名が「…」だけにならないように、名前に全角 4 文字分を残す。
         let full = available >= 10 * em + 70 + 24 + 4 * em;
-        let copy = if full { "出力をコピー" } else { "出力" };
+        let copy = if full {
+            tr!("出力をコピー", "Copy output")
+        } else {
+            tr!("出力", "Output")
+        };
         [
             ("⋮", Target::PinnedMenu),
             (copy, Target::PinnedOutput),
-            (if full { "フィルタ" } else { "絞込" }, Target::PinnedFilter),
+            (
+                if full {
+                    tr!("フィルタ", "Filter")
+                } else {
+                    tr!("絞込", "Find")
+                },
+                Target::PinnedFilter,
+            ),
         ]
         .into_iter()
         .filter_map(move |(text, action)| {
             let width = if action == Target::PinnedMenu {
                 30
             } else {
-                text.chars().count() as i32 * em + 16
+                action_width(text, em) + 16
             };
             right -= width;
             let x = right;
@@ -1805,7 +1838,7 @@ impl App {
         let em = self.font.size;
         let mouse = self.mouse_status().map(|label| (label, Target::Mouse));
         let latest = (!self.filtering() && !self.tab().history.rows.is_empty())
-            .then_some(("最新へ", Target::Latest));
+            .then_some((tr!("最新へ", "Latest"), Target::Latest));
         let compact = self.width - self.left()
             < 18 * em
                 + 64
@@ -1813,29 +1846,38 @@ impl App {
                 + if latest.is_some() { 3 * em + 18 } else { 0 }
                 + if mouse.is_some() { 6 * em + 18 } else { 0 };
         let buttons: &[_] = if self.filtering() {
-            &[("結果をコピー", Target::Copy(Part::Output))]
+            &[(
+                label!("結果をコピー", "Copy results"),
+                Target::Copy(Part::Output),
+            )]
         } else if self.block().is_none() {
             &[]
         } else if compact {
             &[
-                ("絞込", Target::Filter),
-                ("出力", Target::Copy(Part::Output)),
-                ("コマンド", Target::Copy(Part::Command)),
+                (label!("絞込", "Find"), Target::Filter),
+                (label!("出力", "Output"), Target::Copy(Part::Output)),
+                (label!("コマンド", "Command"), Target::Copy(Part::Command)),
             ]
         } else {
             &[
-                ("フィルタ", Target::Filter),
-                ("出力をコピー", Target::Copy(Part::Output)),
-                ("コマンドをコピー", Target::Copy(Part::Command)),
+                (label!("フィルタ", "Filter"), Target::Filter),
+                (
+                    label!("出力をコピー", "Copy output"),
+                    Target::Copy(Part::Output),
+                ),
+                (
+                    label!("コマンドをコピー", "Copy command"),
+                    Target::Copy(Part::Command),
+                ),
             ]
         };
         let mut x = self.width - 6;
         latest
             .into_iter()
             .chain(mouse)
-            .chain(buttons.iter().copied())
+            .chain(buttons.iter().map(|(label, action)| (label.get(), *action)))
             .map(move |(text, target)| {
-                x -= text.chars().count() as i32 * em + 18;
+                x -= action_width(text, em) + 18;
                 (x, text, target)
             })
             .take_while(|(start, _, _)| *start >= self.left())
@@ -1941,6 +1983,16 @@ impl App {
                 let i = (slot / THEME_STEP) as usize;
                 if i < THEMES.len() && slot % THEME_STEP < THEME_BUTTON {
                     return Target::Theme(i);
+                }
+            }
+            if self.page == Page::General {
+                use crate::language::{BUTTONS, HEIGHT, TOP};
+                if (TOP..TOP + HEIGHT).contains(&(y - sy)) {
+                    for (left, width, choice, _) in BUTTONS {
+                        if (left..left + width).contains(&dx) {
+                            return Target::Language(choice);
+                        }
+                    }
                 }
             }
             let dy = y - sy - self.options_y();
@@ -2113,7 +2165,12 @@ impl App {
                 match target {
                     Target::PinnedOutput => return Action::Copy(Part::Output),
                     Target::PinnedFilter => self.toggle_filter(),
-                    _ => self.show_output_menu(x, BAR, prompt, "画面上端のコマンド"),
+                    _ => self.show_output_menu(
+                        x,
+                        BAR,
+                        prompt,
+                        tr!("画面上端のコマンド", "Command at top"),
+                    ),
                 }
             }
             Target::Copy(part) => return Action::Copy(part),
@@ -2127,6 +2184,21 @@ impl App {
                 #[cfg(all(windows, feature = "store"))]
                 self.store_integration(None);
             }
+            Target::Language(choice) => match preferences::save_language(choice) {
+                Ok(()) => {
+                    self.language = choice;
+                    choice.apply();
+                    self.message = None;
+                    self.chrome_dirty = true;
+                    #[cfg(target_os = "macos")]
+                    crate::platform::update_quit_title();
+                    #[cfg(windows)]
+                    if let Err(err) = crate::platform::sync_language(choice) {
+                        self.message = Some(err);
+                    }
+                }
+                Err(err) => self.message = Some(err.to_string()),
+            },
             Target::Preference(i) => return self.setting(i),
             Target::Theme(i) => self.apply_theme(THEMES[i]),
             Target::CustomTheme => {
@@ -2313,7 +2385,7 @@ impl App {
                 self.editor = None;
                 self.message = None;
             }
-            Err(_) => self.message = Some("テーマの保存に失敗".into()),
+            Err(_) => self.message = Some(tr!("テーマの保存に失敗", "Could not save theme").into()),
         }
     }
     pub fn next_color_field(&mut self, reverse: bool) {
@@ -2356,23 +2428,27 @@ impl App {
         if self.editor.is_some() {
             return palette::HEIGHT;
         }
-        350
+        370
     }
     pub fn page_settings(&self) -> impl Iterator<Item = (usize, &'static str)> {
         SETTINGS
             .iter()
             .enumerate()
-            .filter_map(|(i, (key, label))| (key.page() == self.page).then_some((i, *label)))
+            .filter_map(|(i, (key, label))| (key.page() == self.page).then_some((i, label.get())))
     }
     pub fn options_y(&self) -> i32 {
         if self.page == Page::Appearance {
             THEME_Y + 42
+        } else if self.page == Page::General {
+            130
         } else {
             99
         }
     }
     pub fn preference_height(&self) -> i32 {
-        if matches!(self.page, Page::Controls | Page::General) {
+        if self.page == Page::General {
+            41
+        } else if self.page == Page::Controls {
             43
         } else {
             45
@@ -2508,7 +2584,7 @@ impl App {
         }
         let row = self.point(x, y).0;
         if let Some(pos) = self.block_at(row).map(|b| b.prompt) {
-            self.show_output_menu(x, y, pos, "選んだコマンド");
+            self.show_output_menu(x, y, pos, tr!("選んだコマンド", "Selected command"));
         }
     }
     // Enter・空白の長押しでメニューが閉じても、同じ打鍵の続きをシェルへ渡さない。

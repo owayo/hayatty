@@ -259,6 +259,12 @@ For submission, set three environment variables from the reserved Hayatty produc
 | `STORE_PUBLISHER` | Package/Identity/Publisher (including `CN=`) |
 | `STORE_PUBLISHER_DISPLAY_NAME` | Package/Properties/PublisherDisplayName |
 
+The unpacked manifest check also verifies `ja-jp` and `en-us`. Prepare a listing for each language.
+
+1. For English, use “Hayatty is a lightweight terminal that groups tabs by workspace. Filter and copy command output and switch the interface between English and Japanese.” For Japanese, use “Hayatty は作業ごとにタブをまとめられる軽量ターミナルです。コマンドの出力を絞り込んでコピーでき、日本語と英語で操作できます。”
+2. Select **日本語** and **English** in the submission build. Capture workspaces, filtered output and General settings at the same window size and scale. Use sample names and synthetic output. Check for personal paths, accounts, connection details and notifications. Save each set outside the repository in a folder for that language.
+3. Pair each description with its matching screenshots in Partner Center. Check for clipped labels, restart to verify the saved choice and Explorer title, and verify that **Auto** selects English with only unsupported OS languages.
+
 The unsigned MSIX under `dist/store/` is for Partner Center. Configure the same GitHub Actions variables to save the submission file in the `store-msix` artifact on a production Release run. Dry runs and runs with all three variables absent only validate packaging. GitHub Releases continues to host the standalone installers and portable archives.
 
 ## App icons

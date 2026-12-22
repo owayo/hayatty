@@ -30,39 +30,120 @@ pub enum Setting {
     #[cfg(windows)]
     BundledConpty,
 }
-pub const SETTINGS: &[(Setting, &str)] = &[
-    (Setting::SingleWindow, "シングルウィンドウモード"),
-    (Setting::MatchFolder, "先頭タブと同じフォルダならタブで開く"),
-    (Setting::Restore, "起動時に前回のワークスペースを復元"),
-    (Setting::Confirm, "ワークスペースを閉じる前に確認"),
+pub const SETTINGS: &[(Setting, crate::language::Label)] = &[
+    (
+        Setting::SingleWindow,
+        label!("シングルウィンドウモード", "Single window mode"),
+    ),
+    (
+        Setting::MatchFolder,
+        label!(
+            "先頭タブと同じフォルダならタブで開く",
+            "Open as tab if first tab’s folder matches"
+        ),
+    ),
+    (
+        Setting::Restore,
+        label!(
+            "起動時に前回のワークスペースを復元",
+            "Restore workspaces on startup"
+        ),
+    ),
+    (
+        Setting::Confirm,
+        label!(
+            "ワークスペースを閉じる前に確認",
+            "Confirm before closing a workspace"
+        ),
+    ),
     (
         Setting::ClipboardWrite,
-        "端末からクリップボードへの書き込みを許可",
+        label!(
+            "端末からクリップボードへの書き込みを許可",
+            "Allow terminal clipboard writes"
+        ),
     ),
-    (Setting::Sidebar, "起動時にサイドバーを表示"),
-    (Setting::Git, "タイトルバーに Git の追加・削除行数を表示"),
-    (Setting::Case, "フィルタで大文字と小文字を区別"),
-    (Setting::CopyOnSelect, "選択した文字を自動でコピー"),
+    (
+        Setting::Sidebar,
+        label!("起動時にサイドバーを表示", "Show sidebar on startup"),
+    ),
+    (
+        Setting::Git,
+        label!(
+            "タイトルバーに Git の追加・削除行数を表示",
+            "Show Git line changes in title bar"
+        ),
+    ),
+    (
+        Setting::Case,
+        label!("フィルタで大文字と小文字を区別", "Case-sensitive filters"),
+    ),
+    (
+        Setting::CopyOnSelect,
+        label!("選択した文字を自動でコピー", "Copy on selection"),
+    ),
     (
         Setting::CopyPrompt,
-        "コマンドのコピー時にプロンプト記号を付ける",
+        label!(
+            "コマンドのコピー時にプロンプト記号を付ける",
+            "Include prompt when copying commands"
+        ),
     ),
-    (Setting::Mouse, "端末内のアプリにマウス操作を送る"),
+    (
+        Setting::Mouse,
+        label!(
+            "端末内のアプリにマウス操作を送る",
+            "Send mouse events to terminal apps"
+        ),
+    ),
     (
         Setting::MouseMotion,
-        "マウスを動かすだけでアプリに位置を送る",
+        label!(
+            "マウスを動かすだけでアプリに位置を送る",
+            "Send pointer motion without clicks"
+        ),
     ),
     // The NSIS installer owns the Explorer verbs and restores them on uninstall.
     #[cfg(all(windows, not(feature = "store")))]
-    (Setting::Batch, ".bat と .cmd を Hayatty で開く"),
+    (
+        Setting::Batch,
+        label!(
+            ".bat と .cmd を Hayatty で開く",
+            "Open .bat and .cmd in Hayatty"
+        ),
+    ),
     #[cfg(all(windows, not(feature = "store")))]
-    (Setting::FolderMenu, "右クリックに「Hayatty で開く」を追加"),
+    (
+        Setting::FolderMenu,
+        label!(
+            "右クリックに「Hayatty で開く」を追加",
+            "Add “Open with Hayatty” to folder menu"
+        ),
+    ),
     #[cfg(all(windows, feature = "store"))]
-    (Setting::StoreDesktop, "デスクトップにショートカットを作成"),
+    (
+        Setting::StoreDesktop,
+        label!(
+            "デスクトップにショートカットを作成",
+            "Create desktop shortcut"
+        ),
+    ),
     #[cfg(all(windows, feature = "store"))]
-    (Setting::StoreMenu, "右クリックに「Hayatty で開く」を追加"),
+    (
+        Setting::StoreMenu,
+        label!(
+            "右クリックに「Hayatty で開く」を追加",
+            "Add “Open with Hayatty” to folder menu"
+        ),
+    ),
     #[cfg(windows)]
-    (Setting::BundledConpty, "同梱版の ConPTY を使う（試験中）"),
+    (
+        Setting::BundledConpty,
+        label!(
+            "同梱版の ConPTY を使う（試験中）",
+            "Use bundled ConPTY (experimental)"
+        ),
+    ),
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum Page {
@@ -75,14 +156,14 @@ pub enum Page {
     #[cfg(windows)]
     Windows,
 }
-pub const PAGES: &[(Page, &str)] = &[
-    (Page::General, "一般"),
-    (Page::Appearance, "外観"),
-    (Page::Fonts, "フォント"),
-    (Page::Controls, "操作"),
-    (Page::Mcp, "MCP"),
+pub const PAGES: &[(Page, crate::language::Label)] = &[
+    (Page::General, label!("一般", "General")),
+    (Page::Appearance, label!("外観", "Theme")),
+    (Page::Fonts, label!("フォント", "Fonts")),
+    (Page::Controls, label!("操作", "Input")),
+    (Page::Mcp, label!("MCP", "MCP")),
     #[cfg(windows)]
-    (Page::Windows, "Windows 連携"),
+    (Page::Windows, label!("Windows 連携", "Windows")),
 ];
 impl Setting {
     pub fn page(self) -> Page {
@@ -111,7 +192,9 @@ fn legacy_dir() -> io::Result<PathBuf> {
     #[cfg(target_os = "macos")]
     let base = std::env::home_dir().map(|p| p.join("Library/Application Support"));
     Ok(base
-        .ok_or_else(|| io::Error::other("設定フォルダがありません"))?
+        .ok_or_else(|| {
+            io::Error::other(tr!("設定フォルダがありません", "Settings folder not found"))
+        })?
         .join("Hayatty"))
 }
 
@@ -120,7 +203,9 @@ pub fn settings_dir() -> io::Result<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::home_dir().map(|h| h.join(".config")))
-        .ok_or_else(|| io::Error::other("設定フォルダがありません"))?;
+        .ok_or_else(|| {
+            io::Error::other(tr!("設定フォルダがありません", "Settings folder not found"))
+        })?;
     Ok(base.join("hayatty"))
 }
 
@@ -206,9 +291,12 @@ fn config() -> io::Result<DocumentMut> {
     let dir = settings_dir()?;
     let file = dir.join("config.toml");
     match fs::read_to_string(&file) {
-        Ok(text) => text
-            .parse()
-            .map_err(|_| io::Error::other("config.toml の書式を確認してください。")),
+        Ok(text) => text.parse().map_err(|_| {
+            io::Error::other(tr!(
+                "config.toml の書式を確認してください。",
+                "Check the syntax of config.toml."
+            ))
+        }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let doc = migrate(&legacy_dir()?);
             if !cfg!(test) {
@@ -302,12 +390,12 @@ fn set_sizes(doc: &mut DocumentMut, sizes: &[(i32, i32)]) {
 }
 
 pub fn save_sizes(previous: &[(i32, i32)], sizes: &[(i32, i32)]) -> Result<(), &'static str> {
-    let mut doc = config().map_err(|_| "設定を読み込めません")?;
+    let mut doc = config().map_err(|_| tr!("設定を読み込めません", "Could not read settings"))?;
     if window_sizes(&doc).as_deref() != Some(previous) {
-        return Err("一覧を開き直してください");
+        return Err(tr!("一覧を開き直してください", "Reopen the list"));
     }
     set_sizes(&mut doc, sizes);
-    save_config(&doc).map_err(|_| "一覧を保存できません")
+    save_config(&doc).map_err(|_| tr!("一覧を保存できません", "Could not save list"))
 }
 pub fn load_theme(doc: &DocumentMut) -> Appearance {
     let text = |k: &str| doc.get(k).and_then(Item::as_str).unwrap_or("");
@@ -343,9 +431,24 @@ pub fn save(key: Setting, on: bool) -> io::Result<()> {
     if key == Setting::FolderMenu {
         return crate::associations::set_folder_menu(on);
     }
-    let name = key_name(key).ok_or_else(|| io::Error::other("Windows の設定です。"))?;
+    let name = key_name(key)
+        .ok_or_else(|| io::Error::other(tr!("Windows の設定です。", "Windows setting only.")))?;
     edit(|doc| doc[name] = value(on))
 }
+pub fn save_language(choice: crate::language::Choice) -> io::Result<()> {
+    edit(|doc| doc[crate::language::KEY] = value(choice.key()))
+}
+
+pub fn init_language() {
+    // Early diagnostics and --help should never create or migrate settings.
+    let config = settings_dir()
+        .ok()
+        .and_then(|dir| fs::read_to_string(dir.join("config.toml")).ok())
+        .and_then(|text| text.parse().ok())
+        .unwrap_or_default();
+    crate::language::Choice::read(&config).apply();
+}
+
 pub fn confirm_close() -> bool {
     read(Setting::Confirm)
 }
@@ -379,9 +482,9 @@ impl FontTarget {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Self::Ui => "UI 書体",
-            Self::Japanese => "日本語",
-            Self::Latin => "英数字",
+            Self::Ui => tr!("UI 書体", "UI font"),
+            Self::Japanese => tr!("日本語", "Japanese"),
+            Self::Latin => tr!("英数字", "Latin"),
         }
     }
 }

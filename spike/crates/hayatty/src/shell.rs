@@ -265,9 +265,15 @@ impl Launch {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
         {
+            if !cfg!(test) {
+                crate::preferences::init_language();
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Specify an executable. Use --batch for .bat or .cmd files.",
+                tr!(
+                    "実行ファイルを指定してください。.bat と .cmd は --batch を使います。",
+                    "Specify an executable. Use --batch for .bat or .cmd files."
+                ),
             ));
         }
         Ok(Self {
@@ -283,9 +289,15 @@ impl Launch {
     pub fn directory(path: PathBuf) -> io::Result<Self> {
         let dir = std::path::absolute(path)?;
         if !dir.is_dir() {
+            if !cfg!(test) {
+                crate::preferences::init_language();
+            }
             return Err(io::Error::new(
                 io::ErrorKind::NotADirectory,
-                "指定したフォルダを開けません。",
+                tr!(
+                    "指定したフォルダを開けません。",
+                    "Cannot open the specified folder."
+                ),
             ));
         }
         Ok(Self {
@@ -348,9 +360,15 @@ impl Launch {
                 ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd")
             })
         {
+            if !cfg!(test) {
+                crate::preferences::init_language();
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Specify an existing .bat or .cmd file.",
+                tr!(
+                    "既存の .bat または .cmd ファイルを指定してください。",
+                    "Specify an existing .bat or .cmd file."
+                ),
             ));
         }
         let path = std::path::absolute(path)?;

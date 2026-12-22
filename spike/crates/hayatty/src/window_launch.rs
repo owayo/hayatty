@@ -110,7 +110,10 @@ pub fn register_or_forward(
         let mut reply = [0];
         socket.read_exact(&mut reply)?;
         if reply[0] != 1 {
-            return Err(io::Error::other("既存のウィンドウでフォルダを開けません。"));
+            return Err(io::Error::other(tr!(
+                "既存のウィンドウでフォルダを開けません。",
+                "Cannot open folder in existing window."
+            )));
         }
         return Ok(None);
     }

@@ -8,17 +8,26 @@ use crate::paint::{Canvas, Font, UiIcon};
 impl Permission {
     fn label(self) -> &'static str {
         match self {
-            Self::ReadOnly => "読み取り専用",
-            Self::Write => "入力まで許可",
-            Self::WriteAndSend => "実行まで許可",
+            Self::ReadOnly => tr!("読み取り専用", "Read only"),
+            Self::Write => tr!("入力まで許可", "Allow typing"),
+            Self::WriteAndSend => tr!("実行まで許可", "Allow execution"),
         }
     }
 
     fn hint(self) -> &'static str {
         match self {
-            Self::ReadOnly => "AI は表示内容を読めます。端末への入力はできません。",
-            Self::Write => "AI がコマンドを入力し、あなたが Enter で実行します。",
-            Self::WriteAndSend => "AI がコマンドを入力し、Enter で実行できます。",
+            Self::ReadOnly => tr!(
+                "AI は表示内容を読めます。端末への入力はできません。",
+                "AI can read the screen but cannot type."
+            ),
+            Self::Write => tr!(
+                "AI がコマンドを入力し、あなたが Enter で実行します。",
+                "AI can type. You press Enter to run."
+            ),
+            Self::WriteAndSend => tr!(
+                "AI がコマンドを入力し、Enter で実行できます。",
+                "AI can type and press Enter to run commands."
+            ),
         }
     }
 }
@@ -38,7 +47,7 @@ impl Panel {
         use McpButton::*;
         add(428, 10, 36, Close, "×");
         if let Some(rows) = &self.shares {
-            add(306, 10, 112, Back, "戻る  Esc");
+            add(306, 10, 112, Back, tr!("戻る  Esc", "Back  Esc"));
             for i in 0..rows.len() {
                 add(20, 50 + i as i32 * 34, WIDTH - 40, Visit(i as u8), "");
             }
@@ -49,57 +58,123 @@ impl Panel {
             .iter()
             .any(|ws| ws.tabs.iter().any(|t| t.share.is_some()));
         if any_shares {
-            add(20, 280, 134, StopAll, "すべて停止");
+            add(20, 280, 134, StopAll, tr!("すべて停止", "Stop all"));
         }
         if app.tab().share.is_some() {
-            add(316, 280, 144, Stop, "このタブを停止");
+            add(
+                316,
+                280,
+                144,
+                Stop,
+                tr!("このタブを停止", "Stop sharing tab"),
+            );
         }
         if self.inspecting.is_some() {
-            add(240, 237, 220, Back, "接続情報に戻る");
+            add(
+                240,
+                237,
+                220,
+                Back,
+                tr!("接続情報に戻る", "Back to connection"),
+            );
             return;
         }
         if self.replacement.is_some() {
-            add(20, 237, 210, Keep, "変更しない");
+            add(20, 237, 210, Keep, tr!("変更しない", "Keep current"));
             if self.can_replace(app) {
-                add(240, 237, 220, Replace, "この範囲への更新を許可");
+                add(
+                    240,
+                    237,
+                    220,
+                    Replace,
+                    tr!("この範囲への更新を許可", "Share this selection"),
+                );
             }
             return;
         }
         if let Some(review) = review {
             // Offset this row so double-clicking Copy cannot immediately
             // overwrite the clipboard with the address in the main panel.
-            add(20, 237, 210, Dismiss, "受け取りを終了");
+            add(
+                20,
+                237,
+                210,
+                Dismiss,
+                tr!("受け取りを終了", "Stop receiving"),
+            );
             match review {
-                ReviewStatus::Waiting => add(130, 147, 220, Invite, "依頼をもう一度コピー"),
+                ReviewStatus::Waiting => add(
+                    130,
+                    147,
+                    220,
+                    Invite,
+                    tr!("依頼をもう一度コピー", "Copy request again"),
+                ),
                 ReviewStatus::Ready(_)
                     if self.command_drawn.get() == Some((app.width, app.height)) =>
                 {
-                    add(240, 237, 220, CopyCommand, "コマンドをコピー");
+                    add(
+                        240,
+                        237,
+                        220,
+                        CopyCommand,
+                        tr!("コマンドをコピー", "Copy command"),
+                    );
                 }
                 _ => {}
             }
             return;
         }
         if any_shares && self.selection.is_none() {
-            add(312, 10, 106, Shares, "共有一覧");
+            add(312, 10, 106, Shares, tr!("共有一覧", "Shared tabs"));
         }
         if let Some(phase) = phase {
             if phase != Phase::Closed && app.tab().share.as_ref().is_some_and(|s| !s.live()) {
-                add(300, 104, 160, Inspect, "共有内容を確認");
+                add(
+                    300,
+                    104,
+                    160,
+                    Inspect,
+                    tr!("共有内容を確認", "Review content"),
+                );
             }
             if phase == Phase::Waiting {
                 // Do not overlap Start or Approve when double-clicking.
-                add(240, 169, 220, Address, "宛先をコピー（任意）");
+                add(
+                    240,
+                    169,
+                    220,
+                    Address,
+                    tr!("宛先をコピー（任意）", "Copy address (optional)"),
+                );
             } else if matches!(phase, Phase::Connected | Phase::Paused) {
-                add(240, 203, 220, Address, "宛先をコピー（任意）");
+                add(
+                    240,
+                    203,
+                    220,
+                    Address,
+                    tr!("宛先をコピー（任意）", "Copy address (optional)"),
+                );
             }
             match phase {
-                Phase::Verify => add(20, 203, 210, Approve, "番号の一致を確認して許可"),
+                Phase::Verify => add(
+                    20,
+                    203,
+                    210,
+                    Approve,
+                    tr!("番号の一致を確認して許可", "Codes match, allow"),
+                ),
                 Phase::Connected => {
-                    add(20, 203, 210, Pause, "一時停止");
-                    add(162, 280, 146, Invite, "コマンド案を依頼");
+                    add(20, 203, 210, Pause, tr!("一時停止", "Pause"));
+                    add(
+                        162,
+                        280,
+                        146,
+                        Invite,
+                        tr!("コマンド案を依頼", "Request a command"),
+                    );
                 }
-                Phase::Paused => add(20, 203, 210, Resume, "共有を再開"),
+                Phase::Paused => add(20, 203, 210, Resume, tr!("共有を再開", "Resume sharing")),
                 _ => {}
             }
         } else if (self.live || self.selection.is_some()) && app.tab().status.is_none() {
@@ -110,7 +185,13 @@ impl Panel {
             ] {
                 add(x, 52, 140, Access(permission), permission.label());
             }
-            add(240, 203, 220, Start, "接続を受け付ける");
+            add(
+                240,
+                203,
+                220,
+                Start,
+                tr!("接続を受け付ける", "Accept connections"),
+            );
         }
     }
 
@@ -142,24 +223,36 @@ impl Panel {
                     y + 60,
                     Font::Strong,
                     ui.accent,
-                    "AI のコマンド案を 1 件だけ受け取ります",
+                    tr!(
+                        "AI のコマンド案を 1 件だけ受け取ります",
+                        "Receive one command suggestion from AI"
+                    ),
                 );
                 c.text(
                     x + 20,
                     y + 90,
                     Font::Small,
                     ui.fg,
-                    "依頼を AI に貼り付け、対象ホストと目的を伝えてください",
+                    tr!(
+                        "依頼を AI に貼り付け、対象ホストと目的を伝えてください",
+                        "Paste the request into AI chat. Specify host and goal."
+                    ),
                 );
                 c.text(
                     x + 20,
                     y + 113,
                     Font::Small,
                     ui.muted,
-                    "最長 2 分間有効です。画面を閉じると終了します",
+                    tr!(
+                        "最長 2 分間有効です。画面を閉じると終了します",
+                        "Valid for up to 2 min or until you close this panel."
+                    ),
                 );
                 if self.note.is_empty() {
-                    "依頼をコピーしました。AI の会話に貼り付けてください"
+                    tr!(
+                        "依頼をコピーしました。AI の会話に貼り付けてください",
+                        "Request copied. Paste it into AI chat."
+                    )
                 } else {
                     self.note
                 }
@@ -170,14 +263,17 @@ impl Panel {
                     y + 74,
                     Font::Strong,
                     ui.muted,
-                    "受け取りは終了しました",
+                    tr!("受け取りは終了しました", "Request ended"),
                 );
                 c.text(
                     x + 20,
                     y + 107,
                     Font::Small,
                     ui.fg,
-                    "期限と接続を確認し、必要なら再度依頼してください",
+                    tr!(
+                        "期限と接続を確認し、必要なら再度依頼してください",
+                        "Check the connection and expiry, then retry."
+                    ),
                 );
                 ""
             }
@@ -195,16 +291,25 @@ impl Panel {
                         y + 82,
                         Font::Strong,
                         ui.warning,
-                        "全文を表示できないためコピーできません",
+                        tr!(
+                            "全文を表示できないためコピーできません",
+                            "Cannot copy without showing the full command"
+                        ),
                     );
-                    return "画面を広げるか、短いコマンド案を依頼してください";
+                    return tr!(
+                        "画面を広げるか、短いコマンド案を依頼してください",
+                        "Enlarge the window or request a shorter command."
+                    );
                 };
                 c.text(
                     x + 20,
                     y + 47,
                     Font::Small,
                     ui.warning,
-                    "AI が想定したホスト（未確認）",
+                    tr!(
+                        "AI が想定したホスト（未確認）",
+                        "Host assumed by AI (unverified)"
+                    ),
                 );
                 c.text(x + 20, y + 69, Font::UiMono, ui.fg, &proposal.intended_host);
                 c.rect(x + 20, y + 96, WIDTH - 40, 92, 6, ui.side);
@@ -213,7 +318,10 @@ impl Panel {
                 }
                 self.command_drawn.set(Some((app.width, app.height)));
                 if self.note.is_empty() {
-                    "接続先と内容を確認してください。自動実行はしません"
+                    tr!(
+                        "接続先と内容を確認してください。自動実行はしません",
+                        "Check host and command. No automatic execution."
+                    )
                 } else {
                     self.note
                 }
@@ -258,8 +366,9 @@ impl Panel {
             y + status,
             Font::Small,
             ui.muted,
-            &format!(
+            &tr_format!(
                 "表示 {}–{} / {} 行  ·  {} B",
+                "Lines {}–{} of {}  ·  {} B",
                 self.offset + 1,
                 to,
                 self.preview.len(),
@@ -284,9 +393,9 @@ impl Panel {
             && current == revision
         {
             let state = match phase {
-                Some(Phase::Connected) => "共有中",
-                Some(Phase::Paused) => "一時停止中",
-                _ => "許可前の範囲",
+                Some(Phase::Connected) => tr!("共有中", "Sharing"),
+                Some(Phase::Paused) => tr!("一時停止中", "Paused"),
+                _ => tr!("許可前の範囲", "Pending"),
             };
             c.text(
                 x + 20,
@@ -300,7 +409,7 @@ impl Panel {
                 y + 55,
                 Font::Small,
                 ui.muted,
-                "↑ ↓ スクロール  ·  Tab 移動",
+                tr!("↑ ↓ スクロール  ·  Tab 移動", "↑ ↓ Scroll  ·  Tab Move"),
             );
             c.rect(x + 20, y + 84, WIDTH - 40, 1, 0, ui.line);
             self.draw_preview(app, c, &text);
@@ -310,7 +419,10 @@ impl Panel {
                 y + 112,
                 Font::Strong,
                 ui.muted,
-                "この共有内容はもう表示できません",
+                tr!(
+                    "この共有内容はもう表示できません",
+                    "Shared content is no longer available"
+                ),
             );
         }
     }
@@ -323,7 +435,13 @@ impl Panel {
         c.rect(x + 1, y + 1, WIDTH - 2, HEIGHT - 2, 11, ui.panel);
         c.ui_icon(x + 20, y + 18, UiIcon::Mcp, ui.light);
         if self.shares.is_some() {
-            c.text(x + 46, y + 15, Font::Strong, ui.fg, "MCP    タブの共有一覧");
+            c.text(
+                x + 46,
+                y + 15,
+                Font::Strong,
+                ui.fg,
+                tr!("MCP    タブの共有一覧", "MCP    Shared tabs"),
+            );
             self.draw_buttons(app, c, phase, None);
             return;
         }
@@ -344,9 +462,9 @@ impl Panel {
         {
             let permission = s.permission();
             let source = if s.live() {
-                "このタブの現在の画面"
+                tr!("このタブの現在の画面", "Live view of this tab")
             } else {
-                "選択範囲のみ"
+                tr!("選択範囲のみ", "Selection only")
             };
             c.text(
                 x + 20,
@@ -361,19 +479,43 @@ impl Panel {
             );
             let (state, hint) = match phase {
                 Phase::Waiting => (
-                    "接続待ち（5 分間）",
-                    "AI に受付中のタブを探して接続するよう伝えてください",
+                    tr!("接続待ち（5 分間）", "Listening for 5 minutes"),
+                    tr!(
+                        "AI に受付中のタブを探して接続するよう伝えてください",
+                        "Ask AI to find and connect to a listening tab."
+                    ),
                 ),
                 Phase::Verify => (
-                    "許可待ち・許可から 15 分間",
-                    "AI が表示した番号と違う場合は停止してください",
+                    tr!(
+                        "許可待ち・許可から 15 分間",
+                        "Pending approval · 15 min once approved"
+                    ),
+                    tr!(
+                        "AI が表示した番号と違う場合は停止してください",
+                        "Stop if the code shown by AI does not match."
+                    ),
                 ),
                 Phase::Connected => (
-                    "接続中",
-                    "権限を変更するには停止してから接続し直してください",
+                    tr!("接続中", "Connected"),
+                    tr!(
+                        "権限を変更するには停止してから接続し直してください",
+                        "Stop and reconnect to change permissions."
+                    ),
                 ),
-                Phase::Paused => ("一時停止中", "再開するまで AI は読み取りも入力もできません"),
-                Phase::Closed => ("共有終了", "もう一度接続するにはパネルを開き直してください"),
+                Phase::Paused => (
+                    tr!("一時停止中", "Paused"),
+                    tr!(
+                        "再開するまで AI は読み取りも入力もできません",
+                        "AI cannot read or type until you resume."
+                    ),
+                ),
+                Phase::Closed => (
+                    tr!("共有終了", "Ended"),
+                    tr!(
+                        "もう一度接続するにはパネルを開き直してください",
+                        "Reopen the panel to reconnect."
+                    ),
+                ),
             };
             c.text(x + 20, y + 111, Font::Strong, ui.accent, state);
             c.text(x + 20, y + 141, Font::Small, ui.fg, hint);
@@ -383,7 +525,7 @@ impl Panel {
                     y + 170,
                     Font::Strong,
                     ui.fg,
-                    &format!("照合番号    {}", s.code),
+                    &tr_format!("照合番号    {}", "Pairing code    {}", s.code),
                 );
             } else if phase == Phase::Connected {
                 c.text(
@@ -391,7 +533,7 @@ impl Panel {
                     y + 170,
                     Font::Small,
                     ui.muted,
-                    &format!("照合番号    {}", s.code),
+                    &tr_format!("照合番号    {}", "Pairing code    {}", s.code),
                 );
             }
         } else if let Some(text) = &self.selection {
@@ -403,7 +545,11 @@ impl Panel {
                         y + 45,
                         Font::Strong,
                         ui.accent,
-                        &format!("照合番号 {} の相手に新しい選択範囲を共有", share.code),
+                        &tr_format!(
+                            "照合番号 {} の相手に新しい選択範囲を共有",
+                            "Share new selection with peer {}",
+                            share.code
+                        ),
                     );
                     if app.width >= WIDTH && app.height >= HEIGHT {
                         self.preview_drawn.set(Some((app.width, app.height)));
@@ -412,8 +558,9 @@ impl Panel {
                             y + 72,
                             Font::Small,
                             ui.fg,
-                            &format!(
+                            &tr_format!(
                                 "共有 #{} を置き換えます。期限は変わりません",
+                                "Replaces share #{}. Expiry stays the same.",
                                 share.revision()
                             ),
                         );
@@ -423,7 +570,10 @@ impl Panel {
                             y + 72,
                             Font::Small,
                             ui.warning,
-                            "画面を広げて確認してください",
+                            tr!(
+                                "画面を広げて確認してください",
+                                "Enlarge the window to review"
+                            ),
                         );
                     }
                 } else {
@@ -432,7 +582,10 @@ impl Panel {
                         y + 57,
                         Font::Strong,
                         ui.warning,
-                        "接続状態が変わったため更新できません",
+                        tr!(
+                            "接続状態が変わったため更新できません",
+                            "Connection changed. Cannot update."
+                        ),
                     );
                 }
             }
@@ -442,43 +595,73 @@ impl Panel {
                 Font::Small,
                 ui.warning,
                 if self.visible_output {
-                    "メニューを開いた時の表示分です。秘密情報にご注意ください"
+                    tr!(
+                        "メニューを開いた時の表示分です。秘密情報にご注意ください",
+                        "Snapshot from menu open. Check for secrets."
+                    )
                 } else {
-                    "選択範囲のみ共有します。秘密情報がないか確認してください"
+                    tr!(
+                        "選択範囲のみ共有します。秘密情報がないか確認してください",
+                        "Only selected text is shared. Check for secrets."
+                    )
                 },
             );
             self.draw_preview(app, c, text);
         } else if self.live && phase.is_none() {
-            c.text(x + 20, y + 111, Font::Strong, ui.fg, "このタブの現在の画面");
+            c.text(
+                x + 20,
+                y + 111,
+                Font::Strong,
+                ui.fg,
+                tr!("このタブの現在の画面", "Live view of this tab"),
+            );
             c.text(
                 x + 20,
                 y + 143,
                 Font::Small,
                 ui.fg,
-                "AI が読み取るたびに、その時点の表示内容を渡します。",
+                tr!(
+                    "AI が読み取るたびに、その時点の表示内容を渡します。",
+                    "AI sees the current screen on each read."
+                ),
             );
             c.text(
                 x + 20,
                 y + 169,
                 Font::Small,
                 ui.muted,
-                "一部だけ共有するには、文字を選んでから開き直します。",
+                tr!(
+                    "一部だけ共有するには、文字を選んでから開き直します。",
+                    "For a subset, select text and reopen this panel."
+                ),
             );
         } else {
-            c.text(x + 20, y + 115, Font::Strong, ui.fg, "共有オフ");
+            c.text(
+                x + 20,
+                y + 115,
+                Font::Strong,
+                ui.fg,
+                tr!("共有オフ", "Sharing off"),
+            );
             c.text(
                 x + 20,
                 y + 148,
                 Font::Small,
                 ui.muted,
-                "初回の設定は「設定」→「MCP」からコピーできます",
+                tr!(
+                    "初回の設定は「設定」→「MCP」からコピーできます",
+                    "Copy setup from Settings → MCP."
+                ),
             );
             c.text(
                 x + 20,
                 y + 172,
                 Font::Small,
                 ui.muted,
-                "接続するには MCP パネルを開き直してください",
+                tr!(
+                    "接続するには MCP パネルを開き直してください",
+                    "Reopen the MCP panel to connect."
+                ),
             );
         }
         let note = match phase {
@@ -490,13 +673,19 @@ impl Panel {
             }
             _ if phase == self.note_phase && !self.note.is_empty() => self.note,
             None if self.live || self.selection.is_some() => self.permission.hint(),
-            None if self.note_phase.is_some() => "このタブの共有は終了しました",
+            None if self.note_phase.is_some() => tr!(
+                "このタブの共有は終了しました",
+                "This tab is no longer shared"
+            ),
             Some(Phase::Verify) => app
                 .tab()
                 .share
                 .as_ref()
                 .map_or("", |s| s.permission().hint()),
-            Some(Phase::Connected | Phase::Paused) => "Esc でパネルを閉じても共有は終了しません",
+            Some(Phase::Connected | Phase::Paused) => tr!(
+                "Esc でパネルを閉じても共有は終了しません",
+                "Sharing continues when you close with Esc."
+            ),
             _ => "",
         };
         c.text(x + 20, y + 247, Font::Small, ui.accent, note);
@@ -510,7 +699,10 @@ impl Panel {
                 y + 287,
                 Font::Small,
                 ui.muted,
-                "Tab 移動   Enter 決定   Esc 閉じる",
+                tr!(
+                    "Tab 移動   Enter 決定   Esc 閉じる",
+                    "Tab Move   Enter Select   Esc Close"
+                ),
             );
         }
         self.draw_buttons(app, c, phase, review.as_ref());
@@ -546,7 +738,10 @@ impl Panel {
                     y + 210,
                     Font::Small,
                     ui.warning,
-                    "画面を広げて確認してください",
+                    tr!(
+                        "画面を広げて確認してください",
+                        "Enlarge the window to review"
+                    ),
                 );
                 return;
             }

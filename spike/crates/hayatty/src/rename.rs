@@ -111,9 +111,9 @@ impl Editor {
             Font::Strong,
             ui.fg,
             if self.tab.is_some() {
-                "タブ名を変更"
+                tr!("タブ名を変更", "Rename tab")
             } else {
-                "ワークスペース名を変更"
+                tr!("ワークスペース名を変更", "Rename workspace")
             },
         );
         c.rect(
@@ -155,13 +155,22 @@ impl Editor {
             Font::Body,
             if shown.is_empty() { ui.muted } else { ui.fg },
             if shown.is_empty() {
-                "空欄で既定の名前に戻す"
+                tr!(
+                    "空欄で既定の名前に戻す",
+                    "Leave blank to restore default name"
+                )
             } else {
                 &shown
             },
         );
         if self.tab.is_none() {
-            c.text(x + 20, y + 104, Font::Small, ui.muted, "絵文字（任意）");
+            c.text(
+                x + 20,
+                y + 104,
+                Font::Small,
+                ui.muted,
+                tr!("絵文字（任意）", "Emoji (optional)"),
+            );
             c.rect(
                 x + 20,
                 y + 130,
@@ -181,7 +190,7 @@ impl Editor {
                 c.emoji(x + 28, y + 136, ui.fg, ui.side, &self.emoji);
             }
             c.rect(x + 70, y + 130, 148, 36, 6, ui.line);
-            let label = "絵文字を選択";
+            let label = tr!("絵文字を選択", "Select emoji");
             c.text(
                 x + 144 - c.text_width(Font::Body, label) / 2,
                 y + 137,
@@ -189,7 +198,7 @@ impl Editor {
                 ui.fg,
                 label,
             );
-            c.text(x + 379, y + 137, Font::Body, ui.accent, "なし");
+            c.text(x + 379, y + 137, Font::Body, ui.accent, tr!("なし", "None"));
         }
         if self.save_failed {
             c.text(
@@ -197,20 +206,32 @@ impl Editor {
                 bottom - 45,
                 Font::Small,
                 ui.negative,
-                "絵文字を保存できません",
+                tr!("絵文字を保存できません", "Could not save emoji"),
             );
         } else {
-            c.text(x + 20, bottom - 45, Font::Small, ui.muted, "Enter で保存");
+            c.text(
+                x + 20,
+                bottom - 45,
+                Font::Small,
+                ui.muted,
+                tr!("Enter で保存", "Enter to save"),
+            );
         }
         c.rect(x + 204, bottom - 54, 116, 36, 6, ui.line);
-        c.text(x + 214, bottom - 47, Font::Body, ui.fg, "キャンセル");
+        c.text(
+            x + 214,
+            bottom - 47,
+            Font::Body,
+            ui.fg,
+            tr!("キャンセル", "Cancel"),
+        );
         c.rect(x + 330, bottom - 54, 94, 36, 6, ui.accent);
         c.text(
-            x + 377 - c.text_width(Font::Strong, "保存") / 2,
+            x + 377 - c.text_width(Font::Strong, tr!("保存", "Save")) / 2,
             bottom - 47,
             Font::Strong,
             ui.base,
-            "保存",
+            tr!("保存", "Save"),
         );
     }
 }
