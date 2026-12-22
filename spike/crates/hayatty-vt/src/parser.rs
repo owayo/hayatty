@@ -145,6 +145,7 @@ enum StringPart {
 pub(crate) struct ParserExt {
     pub(crate) clipboard: crate::clipboard::Clipboard,
     pub(crate) notification: Option<Box<crate::Notification>>,
+    pub(crate) title: Option<Box<crate::title::Title>>,
     pub(crate) progress: Option<crate::Progress>,
     pub(crate) directory: Option<Box<crate::DirectoryReport>>,
     pub(crate) directory_changed: bool,
@@ -166,6 +167,7 @@ impl ParserExt {
         ParserExt {
             clipboard: Default::default(),
             notification: None,
+            title: None,
             progress: None,
             directory: None,
             directory_changed: false,
@@ -404,19 +406,26 @@ impl Terminal {
             && self.parser.utf8_need == 0 && rest.iter().all(|&b| b == 0x07))
     }
 
-    /// 進捗や作業場所だけの受信では表示行を無効化しない。通常出力や別の制御列が
+    /// タイトル、進捗、作業場所の受信では表示行を無効化しない。通常出力や別の制御列が
     /// 続いたときは、受信全体を通常の描画経路へ戻す。
-    pub fn is_tab_status_run(&self, bytes: &[u8]) -> bool {
-        self.is_osc_run(bytes, b"\x1b]9;4;")
-            || cfg!(any(target_os = "macos", test)) && self.is_osc_run(bytes, b"\x1b]7;")
-    }
-
-    fn is_osc_run(&self, mut bytes: &[u8], prefix: &[u8]) -> bool {
+    pub fn is_tab_status_run(&self, mut bytes: &[u8]) -> bool {
+        // タイトルと進捗が同じ受信に混在する場合も、各 OSC の先頭で見分ける。
+        fn status(tag: Option<&u8>) -> &'static [u8] {
+            match tag {
+                Some(b'2') => b"\x1b]2;",
+                Some(b'9') => b"\x1b]9;4;",
+                Some(b'7') if cfg!(any(target_os = "macos", test)) => b"\x1b]7;",
+                _ => b"\x1b]0;",
+            }
+        }
         let mut head = match self.parser.state {
-            State::Ground if bytes.first() == Some(&0x1b) && self.parser.utf8_need == 0 => prefix,
-            State::Escape => &prefix[1..],
+            State::Ground if bytes.first() == Some(&0x1b) && self.parser.utf8_need == 0 => {
+                status(bytes.get(2))
+            }
+            State::Escape => &status(bytes.get(1))[1..],
             State::Osc if !self.parser.osc_overflow => {
                 let seen = &self.parser.osc;
+                let prefix = status(seen.first().or(bytes.first()));
                 if seen.starts_with(&prefix[2..]) {
                     &[]
                 } else if prefix[2..].starts_with(seen) {
@@ -425,12 +434,17 @@ impl Terminal {
                     return false;
                 }
             }
-            State::OscEscape if self.parser.osc.starts_with(&prefix[2..]) => {
+            State::OscEscape
+                if self
+                    .parser
+                    .osc
+                    .starts_with(&status(self.parser.osc.first())[2..]) =>
+            {
                 let Some(rest) = bytes.strip_prefix(b"\\") else {
                     return false;
                 };
                 bytes = rest;
-                prefix
+                status(bytes.get(2))
             }
             _ => return false,
         };
@@ -446,7 +460,7 @@ impl Terminal {
                 [27] => return true,
                 _ => return false,
             };
-            head = prefix;
+            head = status(bytes.get(2));
         }
         true
     }
@@ -1230,6 +1244,10 @@ impl Terminal {
         let prefix = parts.next().unwrap_or_default();
         let rest = parts.next().unwrap_or_default();
         let outcome = match number {
+            0 | 2 if matches!(prefix, b"0" | b"2") && osc.len() > 1 && !self.pext.osc_control => {
+                self.osc_title(rest)
+            }
+            0 | 2 => Outcome::Malformed,
             7 if cfg!(any(target_os = "macos", test)) => {
                 if prefix == b"7" && !self.pext.osc_control {
                     self.osc_directory(rest)
@@ -1249,10 +1267,10 @@ impl Terminal {
                     Outcome::Malformed
                 }
             }
-            // タイトル、作業ディレクトリ、色の設定と初期化、クリップボードへの書き込み、プロンプトの印、
+            // アイコン名、作業ディレクトリ、色の設定と初期化、クリップボードへの書き込み、プロンプトの印、
             // エージェントの状態の通知（7501。Codex が、待機中・作業中・完了を知らせる）。
             // 画面の文字にも応答にも影響しない。クリップボードの読み出しには、決して答えない。
-            0..=2 | 7 | 13..=19 | 52 | 113..=119 | 133 | 633 | 7501 => Outcome::Ignored,
+            1 | 7 | 13..=19 | 52 | 113..=119 | 133 | 633 | 7501 => Outcome::Ignored,
             _ => Outcome::Unsupported,
         };
         self.parser.osc = osc;

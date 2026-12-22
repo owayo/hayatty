@@ -30,6 +30,7 @@ pub mod row;
 pub mod scan;
 pub mod style;
 mod term;
+mod title;
 pub mod width;
 pub mod wrap;
 
