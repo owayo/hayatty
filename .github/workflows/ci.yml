@@ -19,6 +19,22 @@ env:
   MISE_DISABLE_TOOLS: "cargo:owayo/depup"
 
 jobs:
+  linux:
+    name: Check and test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          minimum_release_age: 14d
+          cache: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: spike
+      - run: make ci-linux
+
   quality:
     name: Check and test (Apple silicon)
     runs-on: macos-latest
