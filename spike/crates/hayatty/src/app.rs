@@ -972,6 +972,8 @@ pub struct App {
     input_wakes_left: u8,
     presentation: Presentation,
     pub(crate) chrome_dirty: bool,
+    #[cfg(windows)]
+    pub(crate) reading_dirty: bool,
     pub(crate) headers: repaint::Headers,
     #[cfg(windows)]
     pub(crate) input_response: bool,
@@ -1074,6 +1076,8 @@ impl App {
             input_wakes_left: 0,
             presentation: Presentation::default(),
             chrome_dirty: true,
+            #[cfg(windows)]
+            reading_dirty: false,
             headers: repaint::Headers::default(),
             #[cfg(windows)]
             input_response: false,
@@ -1697,6 +1701,9 @@ impl App {
         };
         #[cfg(windows)]
         {
+            // Mixed history/live output can lose individual dirty flags
+            // on the next drain. Keep this request until WM_PAINT.
+            self.reading_dirty |= foreground.repaint && !tab.history.rows.is_empty();
             // 背面の未読表示だけでも再描画は起きる。入力直後の枠を消費する前に、
             // 今回の通知で前面のタブに表示できる出力が届いたかを区別する。
             let visible = slice.is_some()
@@ -2143,6 +2150,11 @@ impl App {
             end: finished,
             name: Some(name),
         });
+    }
+    #[cfg(windows)]
+    pub(crate) fn pinned_prompt(&self) -> Option<TextPos> {
+        self.pinned_name()?;
+        Some(self.pinned.as_ref()?.prompt)
     }
     pub fn pinned_name(&self) -> Option<&str> {
         let name = self.pinned.as_ref()?.name.as_deref()?;

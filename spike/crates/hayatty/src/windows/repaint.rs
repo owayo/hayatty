@@ -1,14 +1,106 @@
 //! Track changes since the last completed paint. The bitmap is scratch space,
 //! never a copy of the window that needs to survive an idle period.
 use super::*;
+use hayatty_vt::TextPos;
 use std::ops::Range;
 
 pub(super) const RELEASE: usize = SYNC_TIMER + 2;
 
 struct Band {
     rows: Range<usize>,
-    headers: Range<usize>,
+    part: Section,
     rect: RECT,
+}
+
+enum Section {
+    Rows,
+    Headers(Range<usize>),
+    Title,
+    Status,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Bars {
+    title: bool,
+    status: bool,
+}
+
+struct Pending {
+    band: Band,
+    bars: Bars,
+    shifted: bool,
+}
+
+#[derive(Default)]
+struct History {
+    top: Option<TextPos>,
+    pinned: Option<TextPos>,
+    positions: Vec<TextPos>,
+    link: bool,
+    count: usize,
+}
+
+impl History {
+    fn top(app: &App) -> Option<TextPos> {
+        app.tab().history.rows.first().map(|row| TextPos {
+            line: row.line,
+            cell: row.cell_start,
+        })
+    }
+
+    fn bars(&self, app: &App) -> Bars {
+        Bars {
+            title: self.pinned != app.pinned_prompt(),
+            status: self.top.is_some() != Self::top(app).is_some()
+                || self.link != app.hovered_link().is_some(),
+        }
+    }
+
+    fn presented(&mut self, app: &App) {
+        self.pinned = app.pinned_prompt();
+        self.top = Self::top(app);
+        self.link = app.hovered_link().is_some();
+        self.count = app.tab().history.rows.len();
+        if self.top.is_none() {
+            self.positions = Vec::new();
+        } else {
+            self.positions.clear();
+            self.positions.extend(app.tab().visible_rows());
+        }
+    }
+
+    fn slide(&self, app: &App, dpi: f32) -> Option<Slide> {
+        let rows = app.tab().term.rows();
+        let old = &self.positions;
+        if old.len() != rows || app.hovered_link().is_some() || matches!(app.hover, Target::More(_))
+        {
+            return None;
+        }
+        let first = Self::top(app)?;
+        let (source, dest) = if first > old[0] {
+            (old.binary_search(&first).ok()?, 0)
+        } else {
+            (0, app.tab().visible_rows().position(|pos| pos == old[0])?)
+        };
+        let shift = dest as isize - source as isize;
+        let length = rows - source.max(dest);
+        if shift == 0
+            || (shift as f32 * app.font.line_height() as f32 * dpi).fract() != 0.
+            || !app
+                .tab()
+                .visible_rows()
+                .skip(dest)
+                .take(length)
+                .eq(old[source..source + length].iter().copied())
+        {
+            return None;
+        }
+        Some(Slide {
+            area: 0..rows,
+            target: dest..dest + length,
+            shift,
+        })
+    }
 }
 
 // Physical row IDs are a permutation, so the surviving part of a single
@@ -117,7 +209,7 @@ impl Band {
         };
         Self {
             rows,
-            headers: 0..0,
+            part: Section::Rows,
             rect,
         }
     }
@@ -132,14 +224,46 @@ impl Band {
         };
         Self {
             rows: 0..0,
-            headers,
+            part: Section::Headers(headers),
             rect,
         }
     }
 
+    fn bar(app: &App, dpi: f32, title: bool) -> Self {
+        let px = |v: i32| (v as f32 * dpi).round() as i32;
+        let (left, top, bottom, part) = if title {
+            (0, 0, BAR, Section::Title)
+        } else {
+            (app.left(), app.height - BOTTOM, app.height, Section::Status)
+        };
+        let rect = RECT {
+            left: px(left),
+            top: px(top),
+            right: px(app.width),
+            bottom: px(bottom),
+        };
+        Self {
+            rect,
+            part,
+            rows: 0..0,
+        }
+    }
+
+    fn strips(app: &App, dpi: f32, bars: Bars) -> impl Iterator<Item = Self> {
+        bars.title
+            .then(|| Self::bar(app, dpi, true))
+            .into_iter()
+            .chain(
+                app.headers
+                    .ranges()
+                    .map(move |slots| Self::headers(app, dpi, slots)),
+            )
+            .chain(bars.status.then(|| Self::bar(app, dpi, false)))
+    }
+
     // Check the holes between strips too. The bounding rectangle alone
     // cannot distinguish an exposed area from a combined row/header paint.
-    fn covers(&self, dst: HDC, r: RECT, app: &App, dpi: f32) -> bool {
+    fn covers(&self, dst: HDC, mut r: RECT, app: &App, dpi: f32, bars: Bars) -> bool {
         let mut left = r.left;
         let mut top = self.rect.top;
         let mut bottom = self.rect.top;
@@ -158,6 +282,33 @@ impl Band {
                     ) != 0
                 }
         };
+        if bars.title {
+            let title = Self::bar(app, dpi, true).rect;
+            let next = app.headers.ranges().next().map_or(self.rect.top, |slots| {
+                Self::headers(app, dpi, slots).rect.top
+            });
+            if gap(r.left, title.bottom, self.rect.left, r.bottom)
+                || gap(self.rect.left, title.bottom, r.right, next)
+            {
+                return false;
+            }
+            r.top = r.top.max(next);
+            r.left = r.left.max(self.rect.left);
+            left = r.left;
+        }
+        if r.left < self.rect.left || r.right > self.rect.right {
+            return false;
+        }
+        if bars.status {
+            let status = Self::bar(app, dpi, false).rect;
+            if gap(r.left, self.rect.bottom, r.right, status.top) {
+                return false;
+            }
+            r.bottom = r.bottom.min(self.rect.bottom);
+        }
+        if r.top >= r.bottom {
+            return true;
+        }
         for slots in app.headers.ranges() {
             let h = Self::headers(app, dpi, slots).rect;
             if gap(left, h.top, h.left, h.bottom) {
@@ -167,9 +318,7 @@ impl Band {
             bottom = h.bottom;
             left = h.right;
         }
-        r.left >= self.rect.left
-            && r.top >= top
-            && r.right <= self.rect.right
+        r.top >= top
             && r.bottom <= self.rect.bottom
             && !gap(left, top, r.right, bottom)
             && !gap(r.left, bottom, r.right, self.rect.top)
@@ -221,18 +370,27 @@ impl Highlight {
 #[derive(Default)]
 pub(super) struct Repaint {
     damage: OutputDamage,
+    history: History,
     highlight: Option<Highlight>,
     previous: Vec<u16>,
-    pending: Option<Band>,
+    pending: Option<Pending>,
     buffer: Option<Buffer>,
 }
 
 impl Repaint {
+    pub(super) fn reading(&self) -> bool {
+        self.history.top.is_some()
+    }
+
     fn band(&self, app: &App, dpi: f32) -> Option<Band> {
         let rows = self.damage.rows(app, dpi)?;
         // A drag can change either end before WM_PAINT. The update region
         // below keeps the disjoint rows even if a second move reverses it.
-        let rows = if self.highlight.is_some() || app.selection.is_some() {
+        let rows = if self.highlight.is_some()
+            || app.selection.is_some()
+            || self.history.top.is_some()
+            || !app.tab().history.rows.is_empty()
+        {
             0..app.tab().term.rows()
         } else {
             rows
@@ -251,13 +409,55 @@ impl Repaint {
     ) -> Option<Slide> {
         let term = &app.tab().term;
         let mut old_cursor = self.damage.cursor;
-        if self.highlight.is_some() || app.selection.is_some() {
+        let history = app.tab().history.rows.len();
+        let moved = self.history.top != History::top(app) || self.history.count != history;
+        // Scrolling dismisses the link preview before invalidation. Its
+        // underline still belongs to the previously presented frame.
+        if self.history.link != app.hovered_link().is_some() {
+            visit(band.rows.clone());
+            return None;
+        }
+        // ScrollWindowEx already moved pixels. A second input can return
+        // to the original row before WM_PAINT records the first move.
+        if history != 0 && (app.reading_dirty || self.pending.as_ref().is_some_and(|p| p.shifted)) {
+            visit(band.rows.clone());
+            return None;
+        }
+        if moved {
+            // A history row is immutable at a fixed width. Require the
+            // entire overlap to match, including wrapped cell offsets.
+            let slide = (history != 0
+                && self.highlight.is_none()
+                && app.selection.is_none()
+                && !app.holding_frame()
+                && self.damage.scroll == Some(term.scroll_generation())
+                && !(0..term.rows()).any(|row| term.row_meta(row).is_dirty()))
+            .then(|| self.history.slide(app, dpi))
+            .flatten()
+            .filter(apply);
+            let Some(slide) = slide else {
+                visit(band.rows.clone());
+                return None;
+            };
+            if let Some(emoji) = emoji {
+                emoji.scroll_rows(
+                    logical_rows(app, &slide.area),
+                    slide.shift as i32 * app.font.line_height(),
+                );
+            }
+            runs(
+                band.rows.clone(),
+                |row| !slide.target.contains(&row) || row == slide.target.start,
+                &mut visit,
+            );
+            return Some(slide);
+        }
+        if history != 0 || self.highlight.is_some() || app.selection.is_some() {
             if self.damage.scroll != Some(term.scroll_generation()) || app.holding_frame() {
                 visit(band.rows.clone());
                 return None;
             }
             let current = Highlight::new(app);
-            let history = app.tab().history.rows.len();
             let moved = history == 0 && self.damage.cursor_moved(app);
             runs(
                 band.rows.clone(),
@@ -337,7 +537,7 @@ impl Repaint {
         };
         let mut ok = true;
         let mut changed = false;
-        self.changes(
+        let shift = self.changes(
             app,
             dpi,
             &band,
@@ -350,9 +550,14 @@ impl Repaint {
                 ok &= unsafe { InvalidateRect(hwnd, &rect, 0) != 0 };
             },
         );
-        for slots in app.headers.ranges() {
+        let mut bars = self.history.bars(app);
+        if let Some(pending) = &self.pending {
+            bars.status |= pending.bars.status;
+            bars.title |= pending.bars.title;
+        }
+        for strip in Band::strips(app, dpi, bars) {
             changed = true;
-            let rect = Band::headers(app, dpi, slots).rect;
+            let rect = strip.rect;
             ok &= unsafe { InvalidateRect(hwnd, &rect, 0) != 0 };
         }
         if !ok {
@@ -360,7 +565,11 @@ impl Repaint {
             return unsafe { InvalidateRect(hwnd, null(), 0) != 0 };
         }
         if changed {
-            self.pending = Some(band);
+            self.pending = Some(Pending {
+                band,
+                bars,
+                shifted: shift.is_some(),
+            });
         }
         changed
     }
@@ -371,6 +580,8 @@ impl Repaint {
         self.previous
             .extend((0..term.rows()).map(|r| term.row_id(r)));
         self.highlight = Highlight::new(app);
+        self.history.presented(app);
+        app.reading_dirty = false;
         self.damage.presented(app, dpi);
     }
 
@@ -403,6 +614,7 @@ impl Repaint {
 
     pub(super) fn release(&mut self, hwnd: HWND, resources: &mut RenderResources) {
         resources.marks = Vec::new();
+        self.history.positions = Vec::new();
         if let Some(emoji) = &mut resources.emoji {
             emoji.release_images();
         }
@@ -420,9 +632,11 @@ impl Repaint {
             let r = ps.rcPaint;
             let pending = self.pending.take();
             if !dst.is_null() && r.right > r.left && r.bottom > r.top {
-                if let Some(band) = pending.filter(|b| b.covers(dst, r, app, dpi)) {
-                    for slots in app.headers.ranges() {
-                        let strip = Band::headers(app, dpi, slots);
+                let band = pending.filter(|p| p.band.covers(dst, r, app, dpi, p.bars));
+                #[cfg(feature = "measure-ui")]
+                crate::measure::wheel::painting(hwnd, app, dpi, band.is_none());
+                if let Some(Pending { band, bars, .. }) = band {
+                    for strip in Band::strips(app, dpi, bars) {
                         self.copy(dst, resources, app, dpi, strip.rect, Some(&strip));
                     }
                     // Include any extra invalidation inside the bounds (e.g.
@@ -462,19 +676,23 @@ fn draw(dc: HDC, resources: &mut RenderResources, app: &App, dpi: f32, band: Opt
     unsafe {
         let saved = SaveDC(dc);
         SetBkMode(dc, TRANSPARENT as i32);
-        let updated = band.map(|b| {
-            if b.headers.is_empty() {
-                logical_rows(app, &b.rows)
-            } else {
-                BAR..BAR + 41
-            }
+        let updated = band.map(|b| match b.part {
+            Section::Rows => logical_rows(app, &b.rows),
+            Section::Headers(_) => BAR..BAR + 41,
+            Section::Title => 0..BAR,
+            Section::Status => app.height - BOTTOM..app.height,
         });
         let mut canvas = Surface::for_paint(dc, dpi, &app.font, resources, updated);
         if let Some(band) = band
-            && !band.headers.is_empty()
+            && !matches!(band.part, Section::Rows)
         {
             canvas.origin = (band.rect.left, band.rect.top);
-            paint::headers(app, &mut canvas, band.headers.clone());
+            match &band.part {
+                Section::Headers(slots) => paint::headers(app, &mut canvas, slots.clone()),
+                Section::Title => paint::titlebar(app, &mut canvas),
+                Section::Status => paint::status_bar(app, &mut canvas),
+                Section::Rows => unreachable!(),
+            }
         } else if let Some(band) = band {
             canvas.origin = (band.rect.left, band.rect.top);
             let height = app.font.line_height();
@@ -556,6 +774,41 @@ mod tests {
     use crate::shell::Output;
 
     #[test]
+    fn history_title_and_status_can_change_without_redrawing_the_sidebar_or_tabs() {
+        let a = app();
+        let bars = Bars {
+            title: true,
+            status: true,
+        };
+        let band = Band::new(&a, 1., 0..a.tab().term.rows());
+        let r = RECT {
+            left: 0,
+            top: 0,
+            right: a.width,
+            bottom: a.height,
+        };
+        // SAFETY: the memory DC and its private bitmap outlive this clip.
+        unsafe {
+            let reference = GetDC(null_mut());
+            let dst = Buffer::new(reference, a.width, a.height);
+            ReleaseDC(null_mut(), reference);
+            let dst = dst.unwrap();
+            assert!(!band.covers(dst.dc, r, &a, 1., bars));
+            ExcludeClipRect(dst.dc, 0, BAR, a.left(), a.height);
+            ExcludeClipRect(
+                dst.dc,
+                a.left(),
+                band.rect.bottom,
+                a.width,
+                a.height - BOTTOM,
+            );
+            assert!(!band.covers(dst.dc, r, &a, 1., bars));
+            ExcludeClipRect(dst.dc, a.left(), BAR, a.width, band.rect.top);
+            assert!(band.covers(dst.dc, r, &a, 1., bars));
+        }
+    }
+
+    #[test]
     fn scrolling_identical_links_repaints_the_pointer_and_the_moved_highlight() {
         let mut a = app();
         let _tx = connect_output(a.tab_mut());
@@ -612,7 +865,7 @@ mod tests {
             assert!(repaint.band(&a, dpi).is_none());
         }
         a.scroll(false, 1);
-        assert!(repaint.band(&a, 1.).is_none());
+        assert_eq!(repaint.band(&a, 1.).unwrap().rows, 0..a.tab().term.rows());
     }
 
     fn apply_updates(
@@ -646,6 +899,189 @@ mod tests {
             {
                 row[r.left as usize..].copy_from_slice(src);
             }
+        }
+    }
+
+    #[test]
+    fn pending_history_shift_cannot_be_undone_by_skipping_the_next_paint() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        tx.send(Output::from_bytes(&b"history\r\n".repeat(100)))
+            .unwrap();
+        assert!(a.handle_wake());
+        a.scroll(false, 6);
+        let mut repaint = Repaint::default();
+        repaint.presented(&mut a, 1.);
+        a.scroll(false, 3);
+        let band = repaint.band(&a, 1.).unwrap();
+        let slide = repaint
+            .changes(&a, 1., &band, None, |_| true, |_| {})
+            .unwrap();
+        assert_eq!(slide.shift, 3);
+        repaint.pending = Some(Pending {
+            band,
+            bars: Bars::default(),
+            shifted: true,
+        });
+        a.scroll(false, -3);
+        let band = repaint.band(&a, 1.).unwrap();
+        let mut parts = Vec::new();
+        assert!(
+            repaint
+                .changes(
+                    &a,
+                    1.,
+                    &band,
+                    None,
+                    |_| panic!("already moved"),
+                    |r| parts.push(r)
+                )
+                .is_none()
+        );
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0], 0..a.tab().term.rows());
+    }
+
+    #[test]
+    fn history_links_selections_and_live_output_do_not_move_stale_pixels() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        tx.send(Output::from_bytes(
+            &b"https://example.com text\r\n".repeat(90),
+        ))
+        .unwrap();
+        assert!(a.handle_wake());
+        let mut repaint = Repaint::default();
+        let assert_replay = |a: &App, repaint: &Repaint| {
+            let band = repaint.band(a, 1.).unwrap();
+            let mut parts = Vec::new();
+            assert!(
+                repaint
+                    .changes(
+                        a,
+                        1.,
+                        &band,
+                        None,
+                        |_| panic!("unexpected transfer"),
+                        |r| parts.push(r)
+                    )
+                    .is_none()
+            );
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0], 0..a.tab().term.rows());
+        };
+        a.scroll(false, 6);
+        let x = a.left() + PAD + 2;
+        let y = TOP + a.font.line_height() + 1;
+        a.update_hover(Target::Screen, x, y);
+        assert!(a.hovered_link().is_some());
+        repaint.presented(&mut a, 1.);
+        a.scroll(false, 3);
+        assert_replay(&a, &repaint);
+        a.update_hover(Target::None, 0, 0);
+        a.click(x, y);
+        a.drag(x + 12, TOP - 2);
+        repaint.presented(&mut a, 1.);
+        assert!(a.selection_scroll_tick());
+        assert_replay(&a, &repaint);
+        a.finish_selection();
+        a.scroll(false, -3);
+        repaint.presented(&mut a, 1.);
+        tx.send(Output::from_bytes(b"\x1b[2;3Hnew")).unwrap();
+        assert!(a.handle_wake());
+        tx.send(Output::from_bytes(b"\x1b[2;3H")).unwrap();
+        a.handle_wake();
+        assert_replay(&a, &repaint);
+        repaint.presented(&mut a, 1.);
+        assert!(!a.reading_dirty);
+        a.toggle_history_search();
+        assert!(a.searching());
+        assert!(repaint.band(&a, 1.).is_none());
+    }
+
+    #[test]
+    fn wheel_damage_matches_full_paint_across_both_history_edges() {
+        for dpi in [1., 1.25, 1.5, 2.] {
+            let mut a = app();
+            let tx = connect_output(a.tab_mut());
+            let mut text = String::new();
+            for code in [1, 0, 1] {
+                text.push_str("\x1b]133;A\x07$ \x1b]133;B\x07build\r\n\x1b]133;C\x07");
+                for line in 0..36 {
+                    text.push_str(&format!(
+                        "{code} {line:02} {}\x1b[32m東京\x1b[0m ✅\r\n",
+                        "abc".repeat(if line % 5 == 0 { 30 } else { 3 })
+                    ));
+                }
+                text.push_str(&format!("\x1b]133;D;{code}\x07"));
+            }
+            tx.send(Output::from_bytes(text.as_bytes())).unwrap();
+            a.handle_wake();
+            let mut repaint = Repaint::default();
+            let mut screen = pixels(&a, dpi, None);
+            repaint.presented(&mut a, dpi);
+            let mut slides = 0;
+            let mut titles = 0;
+            for lines in [
+                3,
+                3,
+                3,
+                6,
+                3,
+                3,
+                3,
+                1,
+                -1,
+                20,
+                3,
+                i32::MAX,
+                -3,
+                -20,
+                -3,
+                -1,
+                -2,
+                -i32::MAX,
+            ] {
+                a.scroll(false, lines);
+                let band = repaint.band(&a, dpi).unwrap();
+                let w = band.rect.right as usize;
+                let bars = repaint.history.bars(&a);
+                titles += usize::from(bars.title);
+                for strip in Band::strips(&a, dpi, bars) {
+                    let update = pixels(&a, dpi, Some(&strip));
+                    let r = strip.rect;
+                    for (row, src) in screen
+                        .chunks_exact_mut(w)
+                        .skip(r.top as usize)
+                        .zip(update.chunks_exact((r.right - r.left) as usize))
+                    {
+                        row[r.left as usize..r.right as usize].copy_from_slice(src);
+                    }
+                }
+                let mut parts = Vec::new();
+                let slide =
+                    repaint.changes(&a, dpi, &band, None, |_| true, |rows| parts.push(rows));
+                slides += usize::from(slide.is_some());
+                apply_updates(
+                    &a,
+                    dpi,
+                    &mut screen,
+                    &band,
+                    slide,
+                    parts,
+                    &mut RenderResources::default(),
+                );
+                let expected = pixels(&a, dpi, None);
+                if let Some(i) = screen.iter().zip(expected).position(|(a, b)| *a != b) {
+                    panic!("dpi {dpi}, lines {lines}, ({}, {})", i % w, i / w);
+                }
+                repaint.presented(&mut a, dpi);
+            }
+            assert!(titles >= 2);
+            if dpi == 1. {
+                assert!(slides >= 6);
+            }
+            assert!(repaint.history.positions.is_empty());
         }
     }
 

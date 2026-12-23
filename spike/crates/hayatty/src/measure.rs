@@ -20,6 +20,8 @@ use std::{
 pub mod drag;
 pub mod headers;
 pub mod pipeline;
+#[cfg(windows)]
+pub mod wheel;
 
 const KEYS: usize = 40;
 const BURST: usize = 400;
@@ -160,6 +162,8 @@ struct Samples {
     headers: headers::Trial,
     #[cfg(windows)]
     drag: drag::Timing,
+    #[cfg(windows)]
+    wheel: wheel::Trial,
     counts: Counts,
     prompt_received: bool,
     first_ns: Option<u128>,
@@ -254,6 +258,8 @@ pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
             continue;
         };
         match bytes.as_slice() {
+            #[cfg(windows)]
+            b"W" if wheel::enabled() => wheel::echo(&send),
             #[cfg(windows)]
             b"D" if drag::requested() => {
                 send(drag::log());
@@ -399,6 +405,8 @@ pub fn painted(begin: Instant, app: &App) {
         s.echoed = false;
     }
     s.end_painted = s.end_received;
+    #[cfg(windows)]
+    wheel::painted(&mut s.wheel, end);
     pipeline::painted(&mut s, end);
     CHANGED.notify_all();
 }
@@ -529,6 +537,10 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     if drag::requested() {
         return drag::session(post);
     }
+    #[cfg(windows)]
+    if wheel::enabled() {
+        return wheel::session(post);
+    }
     if row_trial() {
         return row_session(post);
     }
@@ -602,6 +614,10 @@ fn distribution(mut durations: Vec<Duration>) -> Value {
 }
 
 pub fn offscreen(app: &mut App) {
+    #[cfg(windows)]
+    if wheel::enabled() {
+        return;
+    }
     #[cfg(windows)]
     if drag::requested() {
         return;

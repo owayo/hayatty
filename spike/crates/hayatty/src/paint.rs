@@ -1479,7 +1479,7 @@ fn font_label(name: &str) -> &str {
     }
 }
 
-fn status_bar(app: &App, c: &mut impl Canvas) {
+pub(crate) fn status_bar(app: &App, c: &mut impl Canvas) {
     let ui = app.colors();
     let tab = app.tab();
     let left = app.left();
