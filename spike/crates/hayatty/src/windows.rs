@@ -2402,6 +2402,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     s.repaint.paint(hwnd, &mut s.app, &mut s.resources);
                     s.frames.painted(Instant::now());
                     #[cfg(feature = "measure-ui")]
+                    crate::measure::drag::painted(hwnd, &s.app);
+                    #[cfg(feature = "measure-ui")]
                     crate::measure::painted(begin, &s.app);
                 })
                 .is_some()
@@ -2517,6 +2519,19 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 if changed != Some(true) {
                     return 0;
                 }
+                if w & 1 != 0
+                    && GetCapture() == hwnd
+                    && state(|s| {
+                        if !s.app.selecting {
+                            return false;
+                        }
+                        s.repaint
+                            .invalidate(hwnd, &s.app, s.resources.emoji.as_deref_mut());
+                        true
+                    }) == Some(true)
+                {
+                    return 0;
+                }
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK
             | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
@@ -2619,13 +2634,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
                 if GetCapture() == hwnd {
                     // ReleaseCapture synchronously dispatches WM_CAPTURECHANGED.
-                    let copy = with_app(|a| {
+                    let (selecting, copy) = with_app(|a| {
+                        let selecting = a.selecting;
                         a.finish_reorder(x, y);
-                        a.finish_selection()
-                    }) == Some(true);
+                        (selecting, a.finish_selection())
+                    })
+                    .unwrap_or_default();
                     ReleaseCapture();
                     if copy {
                         clipboard(hwnd, true, None);
+                    }
+                    if selecting {
+                        return 0;
                     }
                 }
             }
@@ -2957,6 +2977,8 @@ pub fn run(launch: Launch) -> ExitCode {
         });
         let mut msg = MSG::default();
         while next_message(hwnd, &mut msg) {
+            #[cfg(feature = "measure-ui")]
+            crate::measure::drag::message(&msg);
             let mut repaint = true;
             if msg.hwnd == hwnd
                 && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)

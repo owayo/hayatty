@@ -16,6 +16,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(windows)]
+pub mod drag;
 pub mod headers;
 pub mod pipeline;
 
@@ -75,6 +77,10 @@ fn collect(root: &Path, requested: Option<[i32; 2]>) -> io::Result<Value> {
         settings.push_str(
             "show-sidebar = false\nterminal-font-size = 13\nterminal-font-latin = \"Menlo\"\n",
         );
+    }
+    #[cfg(windows)]
+    if drag::requested() {
+        settings.push_str("copy-on-select = false\n");
     }
     fs::write(config.join("config.toml"), settings)?;
     let mut git = Command::new("git");
@@ -152,6 +158,8 @@ struct Samples {
     grid: (usize, usize),
     window: pipeline::WindowTiming,
     headers: headers::Trial,
+    #[cfg(windows)]
+    drag: drag::Timing,
     counts: Counts,
     prompt_received: bool,
     first_ns: Option<u128>,
@@ -246,6 +254,10 @@ pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
             continue;
         };
         match bytes.as_slice() {
+            #[cfg(windows)]
+            b"D" if drag::requested() => {
+                send(drag::log());
+            }
             [0, index] if headers::enabled() => return headers::background(*index, send),
             b"H" if headers::enabled() => {
                 send(Output::from_bytes(b"\x1b[2J\x1b[H$ "));
@@ -513,6 +525,10 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     if initial.git == 0 {
         return None;
     }
+    #[cfg(windows)]
+    if drag::requested() {
+        return drag::session(post);
+    }
     if row_trial() {
         return row_session(post);
     }
@@ -586,6 +602,10 @@ fn distribution(mut durations: Vec<Duration>) -> Value {
 }
 
 pub fn offscreen(app: &mut App) {
+    #[cfg(windows)]
+    if drag::requested() {
+        return;
+    }
     if !active()
         || pipeline::active()
         || headers::enabled()

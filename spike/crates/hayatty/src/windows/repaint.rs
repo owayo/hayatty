@@ -176,9 +176,52 @@ impl Band {
     }
 }
 
+// Retain only the previous frame's two endpoints. A wide cell straddling
+// the left edge belongs to a rectangle but not to a linear selection.
+#[derive(Clone, Copy)]
+struct Highlight {
+    start: (usize, usize),
+    end: (usize, usize),
+    rectangle: bool,
+}
+
+impl Highlight {
+    fn new(app: &App) -> Option<Self> {
+        let (start, end) = app.range()?;
+        Some(Self {
+            start,
+            end,
+            rectangle: app.rectangle_columns().is_some(),
+        })
+    }
+
+    fn columns(selection: Option<Self>, row: usize) -> Option<(usize, usize, bool)> {
+        let Self {
+            start,
+            end,
+            rectangle,
+        } = selection?;
+        if row < start.0 || row > end.0 {
+            return None;
+        }
+        let left = if rectangle || row == start.0 {
+            start.1
+        } else {
+            0
+        };
+        let right = if rectangle || row == end.0 {
+            end.1
+        } else {
+            usize::MAX
+        };
+        (left < right).then_some((left, right, rectangle))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Repaint {
     damage: OutputDamage,
+    highlight: Option<Highlight>,
     previous: Vec<u16>,
     pending: Option<Band>,
     buffer: Option<Buffer>,
@@ -186,7 +229,15 @@ pub(super) struct Repaint {
 
 impl Repaint {
     fn band(&self, app: &App, dpi: f32) -> Option<Band> {
-        Some(Band::new(app, dpi, self.damage.rows(app, dpi)?))
+        let rows = self.damage.rows(app, dpi)?;
+        // A drag can change either end before WM_PAINT. The update region
+        // below keeps the disjoint rows even if a second move reverses it.
+        let rows = if self.highlight.is_some() || app.selection.is_some() {
+            0..app.tab().term.rows()
+        } else {
+            rows
+        };
+        Some(Band::new(app, dpi, rows))
     }
 
     fn changes(
@@ -200,6 +251,25 @@ impl Repaint {
     ) -> Option<Slide> {
         let term = &app.tab().term;
         let mut old_cursor = self.damage.cursor;
+        if self.highlight.is_some() || app.selection.is_some() {
+            if self.damage.scroll != Some(term.scroll_generation()) || app.holding_frame() {
+                visit(band.rows.clone());
+                return None;
+            }
+            let current = Highlight::new(app);
+            let history = app.tab().history.rows.len();
+            let moved = history == 0 && self.damage.cursor_moved(app);
+            runs(
+                band.rows.clone(),
+                |row| {
+                    Highlight::columns(self.highlight, row) != Highlight::columns(current, row)
+                        || (moved && (row == old_cursor || row == term.cursor().0))
+                        || (row >= history && term.row_meta(row - history).is_dirty())
+                },
+                &mut visit,
+            );
+            return None;
+        }
         let slide = if self.damage.scroll != Some(term.scroll_generation()) || app.holding_frame() {
             let Some(slide) = (self.damage.scroll.is_some() && !app.holding_frame())
                 .then(|| Slide::find(&self.previous, app, dpi))
@@ -266,6 +336,7 @@ impl Repaint {
             return unsafe { InvalidateRect(hwnd, null(), 0) != 0 };
         };
         let mut ok = true;
+        let mut changed = false;
         self.changes(
             app,
             dpi,
@@ -273,12 +344,14 @@ impl Repaint {
             emoji,
             |s| self.pending.is_none() && s.move_window(hwnd, app, dpi),
             |rows| {
+                changed = true;
                 let rect = Band::new(app, dpi, rows).rect;
                 // SAFETY: Windows copies the rectangle into its update region.
                 ok &= unsafe { InvalidateRect(hwnd, &rect, 0) != 0 };
             },
         );
         for slots in app.headers.ranges() {
+            changed = true;
             let rect = Band::headers(app, dpi, slots).rect;
             ok &= unsafe { InvalidateRect(hwnd, &rect, 0) != 0 };
         }
@@ -286,8 +359,10 @@ impl Repaint {
             self.pending = None;
             return unsafe { InvalidateRect(hwnd, null(), 0) != 0 };
         }
-        self.pending = Some(band);
-        ok
+        if changed {
+            self.pending = Some(band);
+        }
+        changed
     }
 
     fn presented(&mut self, app: &mut App, dpi: f32) {
@@ -295,6 +370,7 @@ impl Repaint {
         self.previous.clear();
         self.previous
             .extend((0..term.rows()).map(|r| term.row_id(r)));
+        self.highlight = Highlight::new(app);
         self.damage.presented(app, dpi);
     }
 
@@ -417,6 +493,8 @@ fn draw(dc: HDC, resources: &mut RenderResources, app: &App, dpi: f32, band: Opt
             paint::draw(app, &mut canvas);
             #[cfg(feature = "measure-ui")]
             crate::measure::headers::full_paint();
+            #[cfg(feature = "measure-ui")]
+            crate::measure::drag::full_paint();
         }
         RestoreDC(dc, saved);
     }
@@ -567,6 +645,125 @@ mod tests {
                 .zip(update.chunks_exact((r.right - r.left) as usize))
             {
                 row[r.left as usize..].copy_from_slice(src);
+            }
+        }
+    }
+
+    #[test]
+    fn word_line_and_cleared_highlights_match_full_paint() {
+        for dpi in [1., 1.25, 1.5] {
+            let mut a = app();
+            let _tx = connect_output(a.tab_mut());
+            a.tab_mut()
+                .term
+                .feed("hello 日本語\r\nsecond line\r\n".as_bytes());
+            let mut repaint = Repaint::default();
+            let mut screen = pixels(&a, dpi, None);
+            repaint.presented(&mut a, dpi);
+            for clicks in [2, 3, 1] {
+                a.click_count(a.left() + PAD + 2, TOP + 2, clicks);
+                a.finish_selection();
+                assert_eq!(a.selection.is_some(), clicks != 1);
+                let band = repaint.band(&a, dpi).unwrap();
+                let mut parts = Vec::new();
+                let slide = repaint.changes(&a, dpi, &band, None, |_| false, |r| parts.push(r));
+                assert!(!parts.is_empty());
+                apply_updates(
+                    &a,
+                    dpi,
+                    &mut screen,
+                    &band,
+                    slide,
+                    parts,
+                    &mut RenderResources::default(),
+                );
+                assert!(screen == pixels(&a, dpi, None), "{dpi}, {clicks} clicks");
+                repaint.presented(&mut a, dpi);
+            }
+        }
+    }
+
+    #[test]
+    fn selection_damage_matches_full_repaint() {
+        for dpi in [1., 1.25, 1.5] {
+            for (history, alt) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut a = app();
+                let tx = connect_output(a.tab_mut());
+                tx.send(Output::from_bytes(
+                    b"\x1b]133;A\x07$ test\x1b]133;C\x07\r\n",
+                ))
+                .unwrap();
+                tx.send(Output::from_bytes(
+                    &"0123456789 日本 ✅ https://example.com\r\n"
+                        .repeat(if history { 50 } else { 17 })
+                        .into_bytes(),
+                ))
+                .unwrap();
+                a.handle_wake();
+                if history {
+                    a.scroll(false, 24);
+                }
+                let x = a.left() + PAD;
+                let y = TOP + a.font.line_height() / 2;
+                let cw = a.font.cell_width();
+                let lh = a.font.line_height();
+                a.update_hover(Target::Screen, x + 20 * cw, y + 7 * lh);
+                a.local_click(
+                    x + 6 * cw,
+                    y + 5 * lh,
+                    1,
+                    MouseModifiers {
+                        alt,
+                        ..Default::default()
+                    },
+                );
+                let mut repaint = Repaint::default();
+                let mut screen = pixels(&a, dpi, None);
+                repaint.presented(&mut a, dpi);
+                for (step, (row, col)) in [(5, 9), (8, 9), (9, 9), (9, 24), (2, 4), (4, 8), (5, 6)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    assert!(a.drag(x + col * cw, y + row * lh));
+                    if step == 3 && !history {
+                        tx.send(Output::from_bytes(b"\x1b[16;1Hchanged")).unwrap();
+                        assert!(a.handle_wake());
+                    }
+                    let band = repaint.band(&a, dpi).unwrap();
+                    let mut parts = Vec::new();
+                    let slide =
+                        repaint.changes(&a, dpi, &band, None, |_| false, |rows| parts.push(rows));
+                    if step == 0 {
+                        assert_eq!(parts.len(), 1);
+                        assert_eq!(parts[0], 5..6);
+                    }
+                    if step == 2 {
+                        assert_eq!(parts.len(), 1);
+                        assert_eq!(parts[0], if alt { 9..10 } else { 8..10 });
+                    }
+                    if step == 3 && !history {
+                        assert!(parts.iter().any(|r| r.contains(&15)));
+                    }
+                    apply_updates(
+                        &a,
+                        dpi,
+                        &mut screen,
+                        &band,
+                        slide,
+                        parts,
+                        &mut RenderResources::default(),
+                    );
+                    let expected = pixels(&a, dpi, None);
+                    if let Some(i) = screen.iter().zip(expected).position(|(a, b)| *a != b) {
+                        let w = band.rect.right as usize;
+                        panic!(
+                            "{dpi}, step {step}, history {history}, alt {alt}, ({},{})",
+                            i % w,
+                            i / w
+                        );
+                    }
+                    repaint.presented(&mut a, dpi);
+                }
             }
         }
     }
@@ -886,7 +1083,7 @@ mod tests {
         assert_eq!(repaint.band(&a, 1.0).unwrap().rows, 0..20);
         assert!(repaint.band(&a, 1.25).is_none());
         a.selection = Some(crate::app::Selection::Drag((0, 0), (0, 1)));
-        assert!(repaint.band(&a, 1.0).is_none());
+        assert_eq!(repaint.band(&a, 1.0).unwrap().rows, 0..20);
         a.selection = None;
         a.marked = "変換".into();
         assert!(repaint.band(&a, 1.0).is_none());
