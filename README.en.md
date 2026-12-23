@@ -96,6 +96,7 @@ Open **System Settings** → [**Privacy & Security**](https://support.apple.com/
 | Copy and filter | Select commands or output. The controls stay at the top while you scroll through long output. Open **⋮** to preview the visible part of a command’s output before sharing it over MCP. Copying a wrapped line preserves the original text. |
 | Git status | The active tab’s repository and branch appear at the bottom and the number of added and deleted lines at the top. The host Git fetches from, such as `github.com`, appears beside the repository name. |
 | [MCP sharing](docs/usage.md#share-a-tab-over-mcp) | Share a tab’s current screen or a fixed selection with an AI client. Copy the Codex or Claude Code configuration from **Settings → MCP**. Right-click a tab and choose **MCP connection…** to grant read access and optionally allow command input or `Enter` for that connection. |
+| [LAN agent chat](docs/usage.md#connect-agents-over-a-lan) | Let Codex CLI and Claude Code on different PCs in the same LAN exchange direct or group messages. Approve each peer and share messages only. |
 
 ## Performance compared with Ghostty on macOS
 

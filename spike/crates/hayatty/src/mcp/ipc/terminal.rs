@@ -12,6 +12,7 @@ pub enum Permission {
     ReadOnly,
     Write,
     WriteAndSend,
+    Room,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -52,7 +53,10 @@ pub(super) fn request(
     wake: &Wake,
 ) -> Option<Outcome> {
     let mut state = shared.lock().unwrap();
-    if state.phase() != Phase::Connected || state.epoch != epoch {
+    if state.phase() != Phase::Connected
+        || state.epoch != epoch
+        || state.permission == Permission::Room
+    {
         return None;
     }
     let operation = if let Some(command) = command {

@@ -9,6 +9,7 @@
     <key>CFBundleIconFile</key><string>app.icns</string>
     <key>CFBundleVersion</key><string>@VERSION@</string>
     <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Connect to the computers you approve for LAN agent chat.</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSAppleScriptEnabled</key><true/>
     <key>OSAScriptingDefinition</key><string>Hayatty.sdef</string>

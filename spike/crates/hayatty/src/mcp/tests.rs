@@ -222,7 +222,22 @@ invalid
     assert_eq!(replies.len(), 5);
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(replies[0]["id"], "a");
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 6);
+    let names: Vec<_> = replies[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        &names[6..],
+        [
+            "room_open",
+            "room_status",
+            "room_send",
+            "room_wait",
+            "room_ack"
+        ]
+    );
     assert_eq!(
         replies[1]["result"]["tools"][4]["name"],
         "list_pending_tabs"
@@ -459,7 +474,7 @@ impl crate::paint::Canvas for PanelScreen {
     fn ui_icon(&mut self, _: i32, _: i32, _: crate::paint::UiIcon, _: bool) {}
 }
 
-fn panel_rows(app: &crate::app::App) -> Vec<String> {
+pub(super) fn panel_rows(app: &crate::app::App) -> Vec<String> {
     let mut screen = PanelScreen::default();
     app.mcp_panel.as_ref().unwrap().draw(app, &mut screen);
     screen.0
@@ -1000,4 +1015,73 @@ fn live_resize_syncs_only_when_an_approved_mcp_request_reaches_the_tab() {
     assert!(matches!(keys.try_recv(), Ok(Input::Write(bytes)) if bytes.as_slice()==b"echo test"));
     a.end_live_resize();
     assert!(keys.try_recv().is_err());
+}
+
+#[test]
+fn room_selection_allows_no_screen_input_or_proposal() {
+    use crate::app::tests::app;
+    let mut a = app();
+    let (x, y) = ((a.width - 480) / 2, (a.height - 328) / 2);
+    a.open_mcp();
+    panel_rows(&a);
+    a.click(x + 60, y + 210);
+    panel_rows(&a);
+    a.click(x + 320, y + 210);
+    let share = a.tab().share.as_ref().unwrap();
+    assert_eq!(share.permission(), Permission::Room);
+    let target = share.target.clone();
+    let mut agent = Bridge::default();
+    agent.access(&target, false).unwrap();
+    let open = json!({"target_id":target,"name":"Demo","local_ip":"127.0.0.1"});
+    assert_eq!(
+        call(&mut agent, "room_open", open.clone())["result"]["isError"],
+        true
+    );
+    panel_rows(&a);
+    a.click(x + 50, y + 210);
+    let share = a.tab().share.as_ref().unwrap();
+    assert!(share.invite().is_none());
+    assert!(agent.access(&target, true).is_err());
+    assert_eq!(agent.access(&target, false).unwrap()["source"], "room");
+    assert_eq!(
+        call(
+            &mut agent,
+            "send_command",
+            json!({"target_id":target,"command":"echo test","enter":true})
+        )["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        call(&mut agent, "room_open", open)["result"]["isError"],
+        false
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while share.room_view().unwrap().prompt.is_none() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(share.room_view().unwrap().address.is_none());
+    panel_rows(&a);
+    a.click(x + 340, y + 200);
+    let share = a.tab().share.as_ref().unwrap();
+    while share.room_view().unwrap().address.is_none() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    panel_rows(&a);
+    a.click(x + 365, y + 295);
+    assert!(a.tab().share.is_none());
+    assert!(agent.access(&target, false).is_err());
+    let ordinary = Share::start(2, 3, "private".into(), Arc::new(|| {})).unwrap();
+    agent.access(&ordinary.target, false).unwrap();
+    ordinary.transition(Phase::Connected);
+    assert_eq!(
+        call(
+            &mut agent,
+            "room_open",
+            json!({"target_id":ordinary.target,"name":"demo"})
+        )["result"]["isError"],
+        true
+    );
+    assert!(ordinary.room_view().is_none());
 }

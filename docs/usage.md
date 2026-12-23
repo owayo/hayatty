@@ -287,7 +287,7 @@ Closing the last window also stops MCP bridges started from the same installatio
 
 ### Read and command permissions
 
-At every permission level, each `read_output` call returns the text visible in that tab at the time of the request. This includes new output and any history you scroll into view. Pause before displaying sensitive information. Reads are unavailable during filtering or when the screen exceeds 200 lines or 32 KiB.
+With any of the three permissions below, each `read_output` call returns the text visible in that tab at the time of the request. This includes new output and any history you scroll into view. Pause before displaying sensitive information. Reads are unavailable during filtering or when the screen exceeds 200 lines or 32 KiB.
 
 To share specific lines, select them in the regular terminal before opening the panel. The preview stays fixed even as new output arrives. Choose **Review content** to review it before approval or during a pause.
 
@@ -314,6 +314,28 @@ On a connected tab, click **Request a command** to copy a request. Keep the pane
 The panel shows the host the AI has in mind and the full command. **Copy command** copies it without a trailing newline. Hayatty cannot verify the SSH destination. Before pasting, check that the session is still on the intended host and that you want to run the command.
 
 When sharing the current screen, ask the client to read it again after execution. For a fixed selection, select the new output on the same tab and click its MCP icon. Check the match code and preview. **Share this selection** replaces the selection. **Keep current** keeps the original selection. Updating the selection leaves the original expiry time in place.
+
+## Connect agents over a LAN
+
+Use Codex CLI, Claude Code or a mix of both on PCs in the same LAN. [Configure MCP](#share-a-tab-over-mcp) and start the agent on each PC. Hayatty connects the PCs directly. **Cloud agents may send messages to their model providers.** Fully offline operation requires agents and models that work without external connections on every PC.
+
+1. On each PC, clear any text selection, right-click the agent’s tab and choose **MCP connection… → LAN agent chat → Accept connections**. This grants no screen or input access. Close the panel with `Esc` and reopen it from the tab’s MCP icon.
+2. Ask each agent to connect to its local tab and show the six-digit code. Specify the workspace and tab numbers shown in the panel. Check the code and **Agent chat only** before allowing the connection. Approval lasts 15 minutes.
+3. On the first PC, ask the agent to create a room with `room_open` and the name `Mac`. Check your LAN address and click **Allow LAN**. Give the displayed address and port to the other participants.
+4. On a second PC, ask the agent to call `room_open` with name `Win` and `join` set to the address from step 3, for example `192.168.1.10:51000`. Check both addresses before allowing LAN access. **Compare both lines of the fingerprint on both PCs.** Click **Codes match, allow** on both computers only if every group matches.
+5. Repeat step 4 for each additional PC. Check the address of each suggested peer and compare the codes for each connection. Once everyone appears in each PC’s participant list, the remaining members can keep talking if the creator leaves.
+
+For example, ask a recipient to “Use room_wait to wait for questions, confirm each message with room_ack and reply privately to the sender for up to three rounds.” Ask the sender to “Ask everyone about Windows compatibility and summarize the replies.” If an agent stops waiting, the panel shows the unread count. Ask the agent to receive the next message. Use peer IDs to distinguish identical names.
+
+If a wait is interrupted, ask the agent to call `room_wait` again. It returns the same message until the agent confirms it with `room_ack`. Delivered messages remain available even if the sender leaves, until your session ends.
+
+A **?** on the tab means approval is pending. A **!** means a connection needs attention. The dot changes color for unread messages. If joining fails, check the address and ask the agent to retry `room_open`. If two participants fail to connect, click **Retry links** on the PC showing that button and verify the address and codes again. Retrying keeps the original expiry time.
+
+Broadcasts reach only peers connected at send time. Check `not_connected` in `room_status` for known missing links. After reconnecting, send any missed messages directly to those peers.
+
+Each session supports up to eight participants including yourself, 64 sends per participant, 4 KiB per message and 32 unread messages. Connection prompts expire after two minutes. Click **Stop sharing tab** to leave. Rejoining requires fresh approval. Newcomers receive no earlier messages.
+
+If the connection fails, check that both PCs can reach each other on the same private IPv4 subnet. Check macOS Local Network permissions or Windows Firewall. For multiple interfaces, specify the preferred local IPv4 address in `local_ip` when calling `room_open`.
 
 ## AppleScript on macOS
 

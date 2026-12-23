@@ -3,11 +3,13 @@ use super::{
     App, Button, HEIGHT, McpButton, Panel, Permission, Phase, Review, ReviewStatus, Target, WIDTH,
     command_preview,
 };
+use crate::mcp::room::{Confirmation, View};
 use crate::paint::{Canvas, Font, UiIcon};
 
 impl Permission {
     fn label(self) -> &'static str {
         match self {
+            Self::Room => tr!("AI 会話のみ", "Agent chat only"),
             Self::ReadOnly => tr!("読み取り専用", "Read only"),
             Self::Write => tr!("入力まで許可", "Allow typing"),
             Self::WriteAndSend => tr!("実行まで許可", "Allow execution"),
@@ -16,6 +18,10 @@ impl Permission {
 
     fn hint(self) -> &'static str {
         match self {
+            Self::Room => tr!(
+                "クラウド AI は会話を提供元に送る場合があります",
+                "Cloud agents may share messages with their provider."
+            ),
             Self::ReadOnly => tr!(
                 "AI は表示内容を読めます。端末への入力はできません。",
                 "AI can read the screen but cannot type."
@@ -42,6 +48,7 @@ impl Panel {
         app: &App,
         phase: Option<Phase>,
         review: Option<&ReviewStatus>,
+        room: Option<&View>,
         mut add: impl FnMut(i32, i32, i32, McpButton, &'static str),
     ) {
         use McpButton::*;
@@ -128,6 +135,34 @@ impl Panel {
         if any_shares && self.selection.is_none() {
             add(312, 10, 106, Shares, tr!("共有一覧", "Shared tabs"));
         }
+        if phase == Some(Phase::Connected)
+            && app
+                .tab()
+                .share
+                .as_ref()
+                .is_some_and(|s| s.permission() == Permission::Room)
+        {
+            if let Some((token, check)) = room.and_then(|v| v.prompt) {
+                let caption = match check {
+                    Confirmation::Start { .. } => tr!("LAN 接続を許可", "Allow LAN"),
+                    Confirmation::Dial(_) => tr!("接続先を確認して進む", "Connect to peer"),
+                    Confirmation::Match { .. } => tr!("照合して許可", "Codes match, allow"),
+                };
+                // Alternate locations so a double click cannot allow the next peer.
+                let row = if token % 2 == 0 { 230 } else { 188 };
+                add(
+                    20,
+                    row,
+                    200,
+                    RoomDecision(token, false),
+                    tr!("拒否", "Decline"),
+                );
+                add(240, row, 220, RoomDecision(token, true), caption);
+            } else if room.is_some_and(|v| v.retry) {
+                add(162, 280, 146, RetryRoom, tr!("接続を再試行", "Retry links"));
+            }
+            return;
+        }
         if let Some(phase) = phase {
             if phase != Phase::Closed && app.tab().share.as_ref().is_some_and(|s| !s.live()) {
                 add(
@@ -184,6 +219,15 @@ impl Panel {
                 (320, Permission::WriteAndSend),
             ] {
                 add(x, 52, 140, Access(permission), permission.label());
+            }
+            if self.live {
+                add(
+                    20,
+                    203,
+                    210,
+                    Access(Permission::Room),
+                    tr!("LAN で AI 会話", "LAN agent chat"),
+                );
             }
             add(
                 240,
@@ -442,10 +486,19 @@ impl Panel {
                 ui.fg,
                 tr!("MCP    タブの共有一覧", "MCP    Shared tabs"),
             );
-            self.draw_buttons(app, c, phase, None);
+            self.draw_buttons(app, c, phase, None, None);
             return;
         }
         c.text(x + 46, y + 15, Font::Strong, ui.fg, &self.title);
+        if phase == Some(Phase::Connected)
+            && let Some(share) = &app.tab().share
+            && share.permission() == Permission::Room
+        {
+            let view = share.room_view();
+            self.draw_room(app, c, view.as_ref());
+            self.draw_buttons(app, c, phase, None, view.as_ref());
+            return;
+        }
         if self.review.is_none() && self.inspecting.is_none() {
             c.rect(x + 20, y + 97, WIDTH - 40, 1, 0, ui.line);
         }
@@ -461,7 +514,9 @@ impl Panel {
             && self.replacement.is_none()
         {
             let permission = s.permission();
-            let source = if s.live() {
+            let source = if permission == Permission::Room {
+                tr!("画面・入力は共有しません", "No screen or input access")
+            } else if s.live() {
                 tr!("このタブの現在の画面", "Live view of this tab")
             } else {
                 tr!("選択範囲のみ", "Selection only")
@@ -607,6 +662,34 @@ impl Panel {
                 },
             );
             self.draw_preview(app, c, text);
+        } else if self.live && phase.is_none() && self.permission == Permission::Room {
+            c.text(
+                x + 20,
+                y + 110,
+                Font::Strong,
+                ui.fg,
+                tr!("AI エージェント同士の会話", "Agent-to-agent chat"),
+            );
+            c.text(
+                x + 20,
+                y + 142,
+                Font::Small,
+                ui.fg,
+                tr!(
+                    "画面や入力は共有せず、送信した文章だけを渡します。",
+                    "Share messages only. No screen or terminal input."
+                ),
+            );
+            c.text(
+                x + 20,
+                y + 168,
+                Font::Small,
+                ui.muted,
+                tr!(
+                    "接続後、AI にルームの作成か参加を依頼します。",
+                    "Once paired, ask the agent to create or join a room."
+                ),
+            );
         } else if self.live && phase.is_none() {
             c.text(
                 x + 20,
@@ -705,7 +788,182 @@ impl Panel {
                 ),
             );
         }
-        self.draw_buttons(app, c, phase, review.as_ref());
+        self.draw_buttons(app, c, phase, review.as_ref(), None);
+    }
+
+    fn draw_room(&self, app: &App, c: &mut impl Canvas, view: Option<&View>) {
+        let ui = app.colors();
+        let (x, y) = Self::origin(app);
+        let mut line = |row, text: &str, color| c.text(x + 20, y + row, Font::Small, color, text);
+        let Some(view) = view else {
+            line(
+                64,
+                tr!(
+                    "AI 会話のみ · 画面や入力は共有しません",
+                    "Chat only · No screen or input access"
+                ),
+                ui.accent,
+            );
+            line(
+                101,
+                tr!(
+                    "AI に room_open での作成か参加を頼んでください",
+                    "Ask the agent to create or join with room_open."
+                ),
+                ui.fg,
+            );
+            line(
+                136,
+                tr!(
+                    "参加には相手の IPv4 アドレスとポートが必要です",
+                    "To join, specify the peer’s IPv4 address and port."
+                ),
+                ui.muted,
+            );
+            return;
+        };
+        if let Some((_, check)) = view.prompt {
+            match check {
+                Confirmation::Start { local, join } => {
+                    line(57, &format!("{}   ·   {local}", view.name), ui.accent);
+                    if let Some(peer) = join {
+                        line(88, &tr_format!("参加先   {peer}", "Join   {peer}"), ui.fg);
+                    } else {
+                        line(
+                            88,
+                            tr!("この LAN でルームを作成", "Create a room on this LAN"),
+                            ui.fg,
+                        );
+                    }
+                    line(
+                        120,
+                        tr!(
+                            "相手と照合した後に会話と接続先を共有します",
+                            "After pairing, share messages and peer addresses."
+                        ),
+                        ui.muted,
+                    );
+                    line(148, Permission::Room.hint(), ui.warning);
+                }
+                Confirmation::Dial(addr) => {
+                    line(
+                        63,
+                        tr!("参加者から紹介された接続先", "A member suggested this peer"),
+                        ui.fg,
+                    );
+                    line(98, &addr.to_string(), ui.accent);
+                    line(
+                        132,
+                        tr!(
+                            "相手の画面にあるアドレスと照合してください",
+                            "Check the address on the other screen."
+                        ),
+                        ui.warning,
+                    );
+                }
+                Confirmation::Match { peer, code } => {
+                    line(55, &tr_format!("相手   {peer}", "Peer   {peer}"), ui.fg);
+                    line(
+                        84,
+                        tr!(
+                            "両方の PC で次の 2 行が一致することを確認",
+                            "Compare both lines on the two PCs."
+                        ),
+                        ui.warning,
+                    );
+                    for (i, group) in [code >> 64, code & u64::MAX as u128].iter().enumerate() {
+                        let hex = format!("{group:016X}");
+                        line(
+                            116 + i as i32 * 25,
+                            &format!(
+                                "{}   {}   {}   {}",
+                                &hex[..4],
+                                &hex[4..8],
+                                &hex[8..12],
+                                &hex[12..]
+                            ),
+                            ui.accent,
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        if view.ended {
+            line(
+                72,
+                tr!("LAN 接続が終了しました", "LAN connection ended"),
+                ui.warning,
+            );
+            line(
+                114,
+                tr!(
+                    "接続先と LAN の許可を確認してください",
+                    "Check LAN access and the peer address."
+                ),
+                ui.fg,
+            );
+            line(
+                150,
+                if view.can_reopen {
+                    tr!(
+                        "AI に room_open で再試行を依頼できます",
+                        "Ask the agent to retry with room_open."
+                    )
+                } else {
+                    tr!(
+                        "このタブの共有を停止し、接続し直してください",
+                        "Stop sharing this tab and reconnect."
+                    )
+                },
+                ui.muted,
+            );
+            return;
+        }
+        let address = view.address.map(|a| a.to_string()).unwrap_or_default();
+        line(49, &format!("{}   ·   {address}", view.name), ui.accent);
+        let count = view.members.len();
+        let unread = view.unread;
+        let missing = view.missing;
+        line(
+            76,
+            &tr_format!(
+                "接続中 {count}   ·   未接続 {missing}   ·   未読 {unread}",
+                "Connected {count}   ·   Missing {missing}   ·   Unread {unread}"
+            ),
+            ui.fg,
+        );
+        for (index, member) in view.members.iter().enumerate() {
+            line(101 + index as i32 * 21, member, ui.fg);
+        }
+        if view.retry {
+            line(
+                251,
+                tr!(
+                    "未接続の相手がいます。再試行には確認が必要です",
+                    "Retry missing links and verify the addresses."
+                ),
+                ui.warning,
+            );
+        } else if missing > 0 {
+            line(
+                251,
+                tr!(
+                    "全員宛ての送信は接続中の相手だけに届きます",
+                    "Broadcasts reach connected peers only."
+                ),
+                ui.warning,
+            );
+        } else {
+            line(
+                251,
+                tr!(
+                    "終了するにはこのタブの共有を停止します",
+                    "Stop sharing this tab to leave the room."
+                ),
+                ui.muted,
+            );
+        }
     }
 
     fn draw_buttons(
@@ -714,6 +972,7 @@ impl Panel {
         c: &mut impl Canvas,
         phase: Option<Phase>,
         review: Option<&ReviewStatus>,
+        room: Option<&View>,
     ) {
         let (x, y) = Self::origin(app);
         let ui = app.colors();
@@ -726,11 +985,14 @@ impl Panel {
         frame.size = size;
         frame.focused = None;
         frame.buttons.clear();
-        self.buttons(app, phase, review, |bx, by, w, button, label| {
+        self.buttons(app, phase, review, room, |bx, by, w, button, label| {
             if (app.width < WIDTH || app.height < HEIGHT)
                 && matches!(
                     button,
-                    McpButton::Approve | McpButton::Start | McpButton::Resume
+                    McpButton::Approve
+                        | McpButton::Start
+                        | McpButton::Resume
+                        | McpButton::RoomDecision(_, true)
                 )
             {
                 c.text(
@@ -773,7 +1035,8 @@ impl Panel {
             }
             let ink = match button {
                 McpButton::Stop | McpButton::StopAll => ui.negative,
-                McpButton::Start
+                McpButton::RoomDecision(_, true)
+                | McpButton::Start
                 | McpButton::Approve
                 | McpButton::Replace
                 | McpButton::Address
