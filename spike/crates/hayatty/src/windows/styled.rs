@@ -163,15 +163,9 @@ impl Surface<'_> {
         if cyrillic && (rules || cells.iter().any(|c| c.style() != cells[0].style())) {
             return None;
         }
-        if background != Color::DEFAULT {
-            self.rect(
-                x,
-                y,
-                cells.len() as i32 * cw,
-                lh,
-                0,
-                colors.palette.resolve(background, 0),
-            );
+        let bg = colors.palette.resolve(background, colors.base);
+        if bg != colors.base {
+            self.rect(x, y, cells.len() as i32 * cw, lh, 0, bg);
         }
         if rules {
             let mut col = 0;

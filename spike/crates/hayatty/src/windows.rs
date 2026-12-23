@@ -179,6 +179,8 @@ use color_emoji::EmojiRenderer;
 
 #[derive(Default)]
 struct RenderResources {
+    #[cfg(test)]
+    sequential: bool,
     marks: Vec<CommandMark>,
     graphics: std::cell::OnceCell<Option<GdiPlus>>,
     emoji: Option<Box<EmojiRenderer>>,
@@ -232,6 +234,8 @@ struct GdiFonts {
 }
 
 struct Surface<'a> {
+    #[cfg(test)]
+    sequential: bool,
     graphics: &'a std::cell::OnceCell<Option<GdiPlus>>,
     marks: &'a mut Vec<CommandMark>,
     origin: (i32, i32),
@@ -486,6 +490,8 @@ impl<'a> Surface<'a> {
         Self {
             dc,
             dpi,
+            #[cfg(test)]
+            sequential: resources.sequential,
             graphics: &resources.graphics,
             marks: &mut resources.marks,
             emoji_renderer: &mut resources.emoji,
@@ -894,6 +900,10 @@ impl Canvas for Surface<'_> {
         styles: &[hayatty_vt::Style],
         colors: paint::RowInk<'_>,
     ) -> bool {
+        #[cfg(test)]
+        if self.sequential {
+            return false;
+        }
         if cells.len() < 16 {
             return false;
         }
@@ -3242,6 +3252,7 @@ mod tests {
         term.feed(b"\x1b]4;1;#123456\x07");
         let colors = paint::RowInk {
             fg: 0,
+            base: 0,
             palette: term.palette(),
         };
         let runs = InkRun::group(
