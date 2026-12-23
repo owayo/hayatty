@@ -190,16 +190,21 @@ On Windows you can use another tab while Hayatty checks the input mode. Keys typ
 
 ## See images you paste into Claude Code
 
-On Mac, a smaller version of each image you paste into Claude Code appears in the conversation and scrolls with it. This needs Claude Code 2.1.346 or later in [fullscreen rendering](https://code.claude.com/docs/en/fullscreen). If you start `claude` from zsh, there is nothing to set up.
+In Claude Code 2.1.346 or later with [fullscreen rendering](https://code.claude.com/docs/en/fullscreen), thumbnails of pasted images scroll with the conversation.
 
-With only an image on the clipboard, press `⌘` + `V` to paste it into Claude Code. Claude Code reads the image from the clipboard itself, so this does not work when Claude Code runs on a remote host over SSH.
+- On Mac, start `claude` from zsh.
+- On Windows, enable bundled ConPTY under **Settings → Windows**. Open a new tab and run `claude` directly in PowerShell. The system version of ConPTY drops the image data.
+
+Click a thumbnail to request the larger image from Claude Code. Hayatty shows each pixel it receives as one physical screen pixel. If the image exceeds its frame, Hayatty shrinks it proportionally. Claude Code may downsize a large image before sending it. Click again to return to the thumbnail.
+
+With only an image on the clipboard, press `⌘` + `V` on Mac or `Ctrl` + `Shift` + `V` on Windows to paste it into Claude Code. Claude Code reads the image from the clipboard itself, so this does not work when Claude Code runs on a remote host over SSH.
 
 Images do not appear automatically when you start Claude Code in these ways:
 
-- From a shell other than zsh or on a remote host over SSH
-- From a function or script whose name does not start with `claude`
+- From other shells or on a remote host over SSH
+- Through another command or script
 
-In those cases, tell Claude Code that the terminal can show images:
+In those cases, set the image options when you start Claude Code. The following example uses a POSIX shell.
 
 ```sh
 CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1 CLAUDE_CODE_IMAGE_THUMBNAILS=1 claude

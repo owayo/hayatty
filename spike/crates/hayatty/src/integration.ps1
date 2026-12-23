@@ -1,9 +1,42 @@
 # The wrappers exist only in the child PowerShell process. Keep the user's prompt and editor.
 $global:HayattyPrompt = $function:prompt
 $global:HayattyReadLine = $function:PSConsoleHostReadLine
+$global:HayattyImageVariables = @()
+function global:Enable-HayattyImagePreview([string]$line) {
+    # Only offer image support to a direct invocation. Do not export it to a
+    # pipeline, a nested command, a second statement or another terminal.
+    if ($env:TMUX -or $env:STY -or $line -notmatch '^\s*claude(?:\.exe|\.cmd|\.ps1)?(?:\s|$)') { return }
+    $tokens = $errors = $null
+    $tree = [System.Management.Automation.Language.Parser]::ParseInput($line, [ref]$tokens, [ref]$errors)
+    $statements = $tree.EndBlock.Statements
+    if ($errors.Count -or $statements.Count -ne 1 -or
+        $statements[0] -isnot [System.Management.Automation.Language.PipelineAst] -or
+        $statements[0].PipelineElements.Count -ne 1) { return }
+    $command = $statements[0].PipelineElements[0]
+    if ($command -isnot [System.Management.Automation.Language.CommandAst] -or
+        $command.GetCommandName() -notmatch '^claude(?:\.exe|\.cmd|\.ps1)?$') { return }
+    foreach ($token in $tokens) {
+        if ($token.Kind -in 'DollarParen', 'AtParen', 'LCurly', 'Ampersand' -or
+            ($token -is [System.Management.Automation.Language.StringExpandableToken] -and $token.NestedTokens)) { return }
+    }
+    foreach ($name in 'CLAUDE_CODE_FORCE_TERMINAL_IMAGES', 'CLAUDE_CODE_IMAGE_THUMBNAILS') {
+        if (!(Test-Path -LiteralPath "Env:$name")) {
+            [Environment]::SetEnvironmentVariable($name, '1')
+            $global:HayattyImageVariables += $name
+        }
+    }
+}
 function global:prompt {
     $ok = $?
     $code = if ($ok) { 0 } elseif ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }
+    if ($global:HayattyImageVariables.Count) {
+        foreach ($name in $global:HayattyImageVariables) {
+            if ([Environment]::GetEnvironmentVariable($name) -eq '1') {
+                Remove-Item -LiteralPath "Env:$name"
+            }
+        }
+        $global:HayattyImageVariables = @()
+    }
     $esc = [char]27
     $bel = [char]7
     # Keep the OSC payload ASCII across ConPTY, including for non-ASCII folder names.
@@ -16,6 +49,9 @@ if ($global:HayattyReadLine) {
     function global:PSConsoleHostReadLine {
         $line = & $global:HayattyReadLine
         if (![string]::IsNullOrWhiteSpace($line)) {
+            if ($line -like '*claude*' -and $global:HayattyKittyGraphics) {
+                Enable-HayattyImagePreview $line
+            }
             [Console]::Write("$([char]27)]133;C$([char]7)")
         }
         $line

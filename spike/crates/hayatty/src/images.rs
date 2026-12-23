@@ -62,6 +62,71 @@ pub struct Bitmap {
     pub pixels: Box<[u8]>,
 }
 
+/// マウス報告を受けたアプリがサムネイルを大きな画像に置き換えるまで追跡する。
+#[derive(Debug)]
+pub(crate) struct ImageClick {
+    image: u32,
+    placement: u32,
+    thumbnail: Placement,
+    version: u64,
+    state: PreviewState,
+}
+
+#[derive(Debug)]
+enum PreviewState {
+    Waiting(std::time::Instant),
+    Open(u64),
+}
+
+impl ImageClick {
+    pub(crate) fn new(image: u32, placement: u32, thumbnail: Placement, version: u64) -> Self {
+        Self {
+            image,
+            placement,
+            thumbnail,
+            version,
+            state: PreviewState::Waiting(std::time::Instant::now()),
+        }
+    }
+
+    pub(crate) fn showing(&self, other: &Self) -> bool {
+        self.image == other.image
+            && self.placement == other.placement
+            && matches!(self.state, PreviewState::Open(_))
+    }
+
+    /// 拡大要求を出した後でアプリが同じ番号の枠を広げたときだけ、等倍で表示する。
+    /// 解除のためのタイマーは使わず、次にデータが来た時点で古いクリックを捨てる。
+    pub(crate) fn update(&mut self, term: &Terminal) -> bool {
+        if let PreviewState::Waiting(at) = self.state
+            && at.elapsed() > std::time::Duration::from_secs(3)
+        {
+            return false;
+        }
+        let Some(images) = term.images() else {
+            return false;
+        };
+        if self.version == images.version() {
+            return true;
+        }
+        self.version = images.version();
+        let Some((image, place)) = images.find(self.image, self.placement) else {
+            return false;
+        };
+        if place.columns <= self.thumbnail.columns && place.rows <= self.thumbnail.rows {
+            return matches!(self.state, PreviewState::Waiting(_)) && place == self.thumbnail;
+        }
+        self.state = PreviewState::Open(image.serial());
+        true
+    }
+
+    pub(crate) fn native(&self, image: &Image, placement: u32, place: Placement) -> bool {
+        self.placement == placement
+            && place != self.thumbnail
+            && matches!(self.state, PreviewState::Open(serial) if serial == image.serial())
+    }
+}
+
 /// 枠の中で画像を描く場所。どちらも画素で数える。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fit {
@@ -72,7 +137,7 @@ pub struct Fit {
 
 impl Fit {
     /// 縦横比を保って枠に収め、中央に置く。枠の桁数や行数がなければ、画像の大きさから決める。
-    pub fn new(image: &Image, place: Placement, cell: (f64, f64)) -> Self {
+    pub fn new(image: &Image, place: Placement, cell: (f64, f64), native: bool) -> Self {
         let (w, h) = (f64::from(image.width), f64::from(image.height));
         // 倍率の丸め誤差で 1 セル増やさない。
         let cells = |length: f64, cell: f64| (length / cell - 1e-3).ceil().max(1.);
@@ -84,6 +149,7 @@ impl Fit {
         };
         let (width, height) = ((columns * cell.0).round(), (rows * cell.1).round());
         let scale = (width / w).min(height / h);
+        let scale = if native { scale.min(1.) } else { scale };
         let size = |length: f64| (length * scale).round().max(1.);
         let (w, h) = (size(w), size(h));
         let margin = |frame: f64, size: f64| ((frame - size) / 2.).floor() as i32;
@@ -578,9 +644,11 @@ pub(crate) mod tests {
     use hayatty_vt::Placeholder;
     use std::{fmt::Write as _, sync::mpsc, time::Duration};
 
-    /// プレースホルダーの行と列に使う結合文字の、先頭の 8 個。
-    const MARKS: [char; 8] = [
+    /// プレースホルダーの行と列に使う結合文字の、先頭の 20 個。
+    const MARKS: [char; 20] = [
         '\u{305}', '\u{30d}', '\u{30e}', '\u{310}', '\u{312}', '\u{33d}', '\u{33e}', '\u{33f}',
+        '\u{346}', '\u{34a}', '\u{34b}', '\u{34c}', '\u{350}', '\u{351}', '\u{352}', '\u{357}',
+        '\u{35b}', '\u{363}', '\u{364}', '\u{365}',
     ];
 
     fn base64(data: &[u8]) -> String {
@@ -610,9 +678,14 @@ pub(crate) mod tests {
     pub(crate) fn placeholders(id: u8, cols: usize, rows: usize) -> String {
         let mut out = format!("\x1b[38;5;{id}m");
         for row in &MARKS[..rows] {
-            for col in &MARKS[..cols] {
+            for col in MARKS.iter().take(cols) {
                 out.extend([Placeholder::CHAR, *row, *col]);
             }
+            // 残りの列は左隣からの補完も試す。
+            out.extend(std::iter::repeat_n(
+                Placeholder::CHAR,
+                cols.saturating_sub(MARKS.len()),
+            ));
             let _ = write!(out, "\x1b[{cols}D\x1b[B");
         }
         out + "\x1b[39m"
@@ -727,7 +800,7 @@ pub(crate) mod tests {
             let mut term = Terminal::new(20, 5, Default::default());
             term.feed(&transmit(&format!("i=1,{keys}"), &data));
             let (image, place) = term.images().unwrap().find(1, 0).unwrap();
-            let fit = Fit::new(image, place, cell);
+            let fit = Fit::new(image, place, cell, false);
             (fit.size, fit.offset)
         };
         // Claude Code が送る大きさ。横に 3 画素余る。
