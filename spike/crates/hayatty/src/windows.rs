@@ -1472,6 +1472,29 @@ impl Canvas for Surface<'_> {
             }
         }
     }
+    // Place the strokes in device pixels, so that both lines of a double rule have
+    // the same weight at fractional scales.
+    fn box_drawing(&mut self, ch: char, cell: [i32; 4], cells: usize, ink: u32) -> bool {
+        let ([x, y, w, h], dpi, origin, dc) = (cell, self.dpi, self.origin, self.dc);
+        let px = |n: i32| (n as f32 * dpi).round() as i32;
+        let axes = |i| {
+            [
+                paint::box_drawing::Axis::new(x + i as i32 * w, w, w, |n| px(n) - origin.0),
+                paint::box_drawing::Axis::new(y, h, w, |n| px(n) - origin.1),
+            ]
+        };
+        // SAFETY: the surface owns the DC. Rectangles are clipped by GDI.
+        unsafe { SetDCBrushColor(dc, rgb(ink)) };
+        paint::box_drawing::draw(ch, cells, axes, |left, top, w, h| {
+            let rect = RECT {
+                left,
+                top,
+                right: left + w,
+                bottom: top + h,
+            };
+            unsafe { FillRect(dc, &rect, GetStockObject(DC_BRUSH)) };
+        })
+    }
     fn mark(&mut self, area: [i32; 3], color: u32, mark: char) -> Option<i32> {
         self.draw_mark(area, color, mark)
     }
