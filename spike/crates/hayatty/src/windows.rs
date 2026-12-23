@@ -102,6 +102,8 @@ fn forward_folder(class: &[u16], dir: &std::path::Path) -> bool {
     }
 }
 
+#[path = "windows/font_warmup.rs"]
+mod font_warmup;
 #[path = "windows/frames.rs"]
 mod frames;
 #[path = "windows/mixed.rs"]
@@ -512,10 +514,9 @@ impl<'a> Surface<'a> {
     }
 }
 impl GdiFonts {
-    fn new(dpi: f32, names: [&str; 3], sizes: [i32; 2]) -> Self {
-        let [name, terminal, japanese] = names;
-        let [size, terminal_size] = sizes;
-        let make_font = |size: i32, weight, name: &str, quality| unsafe {
+    fn make_font(dpi: f32, size: i32, weight: i32, name: &str, quality: u32) -> HFONT {
+        // SAFETY: the face name is NUL-terminated and lives through CreateFontW.
+        unsafe {
             CreateFontW(
                 -(size as f32 * dpi).round() as i32,
                 0,
@@ -532,9 +533,19 @@ impl GdiFonts {
                 0,
                 wide(name).as_ptr(),
             )
+        }
+    }
+
+    fn body(dpi: f32, name: &str, size: i32) -> HFONT {
+        Self::make_font(dpi, size, 400, name, CLEARTYPE_QUALITY as u32)
+    }
+
+    fn new(dpi: f32, names: [&str; 3], sizes: [i32; 2]) -> Self {
+        let [name, terminal, japanese] = names;
+        let [size, terminal_size] = sizes;
+        let font = |size, weight, face: &str| {
+            Self::make_font(dpi, size, weight, face, CLEARTYPE_QUALITY as u32)
         };
-        let font =
-            |size, weight, face: &str| make_font(size, weight, face, CLEARTYPE_QUALITY as u32);
         let status_face = if name == crate::preferences::DEFAULT_FONT {
             "Segoe UI"
         } else {
@@ -549,10 +560,10 @@ impl GdiFonts {
             italics: Default::default(),
             ascii: Default::default(),
             fonts: [
-                font(size, 400, name),
+                Self::body(dpi, name, size),
                 font(size + 2, 700, name),
                 font((size - 2).max(11), 400, name),
-                make_font(size, 400, status_face, CLEARTYPE_NATURAL_QUALITY),
+                Self::make_font(dpi, size, 400, status_face, CLEARTYPE_NATURAL_QUALITY),
                 font(20, 400, "Segoe UI Emoji"),
                 font(17, 400, "Consolas"),
                 font(terminal_size, 400, terminal),
@@ -1451,6 +1462,7 @@ struct State {
     double_click: Option<DoubleClick>,
     frames: frames::Frames,
     repaint: repaint::Repaint,
+    font_warmup: Option<std::sync::mpsc::SyncSender<()>>,
     resources: RenderResources,
     surrogate: Option<u16>,
     composing: bool,
@@ -2415,6 +2427,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     let begin = Instant::now();
                     s.frames.painting(hwnd);
                     s.repaint.paint(hwnd, &mut s.app, &mut s.resources);
+                    if s.font_warmup.is_some() && s.resources.fonts.is_some() {
+                        s.font_warmup = None;
+                    }
                     s.frames.painted(Instant::now());
                     #[cfg(feature = "measure-ui")]
                     crate::measure::drag::painted(hwnd, &s.app);
@@ -2883,8 +2898,11 @@ pub fn sync_language(_: crate::language::Choice) -> Result<(), String> {
 
 pub fn run(launch: Launch) -> ExitCode {
     // Read first so migration can create the settings directory before lookup.
-    let single =
-        !launch.transient() && crate::preferences::read(crate::preferences::Setting::SingleWindow);
+    // Batch and log windows skip this lookup. Don't add a settings read for them.
+    let config = (!launch.transient()).then(crate::preferences::snapshot);
+    let single = config.as_ref().is_some_and(|doc| {
+        crate::preferences::read_from(doc, crate::preferences::Setting::SingleWindow)
+    });
     let name = if launch.transient() {
         "Hayatty.Batch".to_owned()
     } else {
@@ -2900,6 +2918,8 @@ pub fn run(launch: Launch) -> ExitCode {
     // SAFETY: register a process-local class and keep its message loop alive until WM_DESTROY.
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let dpi = GetDpiForSystem() as f32 / 96.0;
+        let font_warmup = config.and_then(|doc| font_warmup::start(&doc, dpi));
         let instance = GetModuleHandleW(null());
         let class = WNDCLASSEXW {
             style: CS_DBLCLKS,
@@ -2916,7 +2936,6 @@ pub fn run(launch: Launch) -> ExitCode {
             error(&std::io::Error::last_os_error().to_string());
             return ExitCode::FAILURE;
         }
-        let dpi = GetDpiForSystem() as f32 / 96.0;
         let (width, height) = crate::session::window_size().unwrap_or((1120, 710));
         let hwnd = CreateWindowExW(
             WS_EX_ACCEPTFILES,
@@ -2973,6 +2992,7 @@ pub fn run(launch: Launch) -> ExitCode {
                 double_click: None,
                 frames: frames::Frames::new(),
                 repaint: repaint::Repaint::default(),
+                font_warmup,
                 surrogate: None,
                 composing: false,
                 resources: RenderResources::default(),

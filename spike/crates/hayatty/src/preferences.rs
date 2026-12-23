@@ -609,13 +609,17 @@ impl Fonts {
         }
         fonts
     }
-    fn from_config(doc: &DocumentMut) -> Self {
+    pub fn ui_font(doc: &DocumentMut) -> (String, i32) {
         let family = font_from_config(doc, FontTarget::Ui).unwrap_or_else(|| DEFAULT_FONT.into());
         let size = doc
             .get("ui-font-size")
             .and_then(Item::as_integer)
             .unwrap_or(DEFAULT_UI_SIZE)
             .clamp(*UI_RANGE.start(), *UI_RANGE.end()) as i32;
+        (family, size)
+    }
+    fn from_config(doc: &DocumentMut) -> Self {
+        let (family, size) = Self::ui_font(doc);
         let terminal_size =
             doc.get("terminal-font-size")
                 .and_then(Item::as_integer)
