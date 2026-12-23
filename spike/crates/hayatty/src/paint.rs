@@ -1112,7 +1112,8 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                     ui.block,
                 );
             }
-            c.command_mark([left + 6, y, 2, lh], ink, row_bg);
+            // 行の境目に隙間ができないよう、左の線は角を丸めずに描く。
+            c.rect(left + 6, y, 2, lh, 0, ink);
             if matches!(app.hover,Target::More(r) if r==row) || previous != Some(b.prompt) {
                 for d in [-4, 0, 4] {
                     c.command_mark([w - 12, y + (lh - 3) / 2 + d, 3, 3], ui.muted, row_bg);
@@ -2344,6 +2345,34 @@ fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
             (ui.fg, ui.base),
             line,
         );
+    }
+}
+
+// 部分描画と全面描画の両方で同じ欠けが生じても、行の中央の色と比べれば分かる。
+#[cfg(all(test, any(target_os = "macos", windows)))]
+pub(crate) fn assert_solid_command_lines(app: &App, pixels: &[impl PartialEq], scale: f32) {
+    let px = |n: i32| (n as f32 * scale).round() as usize;
+    let width = px(app.width);
+    let line = px(app.left() + 6)..px(app.left() + 8);
+    let height = app.font.line_height();
+    for (row, block) in app.visible_blocks().enumerate() {
+        if block.is_none() {
+            continue;
+        }
+        let top = TOP + row as i32 * height;
+        let center = px(top + height / 2) * width + line.start;
+        let ink = &pixels[center];
+        assert!(
+            ink != &pixels[center - 1],
+            "missing line at row {row}, scale {scale}"
+        );
+        for y in px(top)..px(top + height) {
+            let span = &pixels[y * width + line.start..y * width + line.end];
+            assert!(
+                span.iter().all(|pixel| pixel == ink),
+                "row {row}, y {y}, scale {scale}"
+            );
+        }
     }
 }
 

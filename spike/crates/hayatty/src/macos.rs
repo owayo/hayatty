@@ -3045,21 +3045,27 @@ mod tests {
         autoreleasepool(|_| {
             let fonts = test_fonts();
             crate::app::tests::check_command_views(|a| {
-                let pixels = |partial| {
-                    bitmap(a.width as usize, a.height as usize, 1, || {
-                        let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
-                        c.rect(0, 0, a.width, a.height, 0, a.colors().base);
-                        let rows = 0..a.tab().term.rows();
-                        if partial {
-                            for row in rows {
-                                paint::terminal_rows(a, &mut c, row..row + 1);
+                for scale in [1, 2] {
+                    let w = a.width as usize * scale;
+                    let h = a.height as usize * scale;
+                    let pixels = |partial| {
+                        bitmap(w, h, scale, || {
+                            let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                            c.rect(0, 0, a.width, a.height, 0, a.colors().base);
+                            let rows = 0..a.tab().term.rows();
+                            if partial {
+                                for row in rows {
+                                    paint::terminal_rows(a, &mut c, row..row + 1);
+                                }
+                            } else {
+                                paint::terminal_rows(a, &mut c, rows);
                             }
-                        } else {
-                            paint::terminal_rows(a, &mut c, rows);
-                        }
-                    })
-                };
-                assert!(pixels(true) == pixels(false));
+                        })
+                    };
+                    let full = pixels(false);
+                    paint::assert_solid_command_lines(a, &full, scale as f32);
+                    assert!(pixels(true) == full, "scale {scale}");
+                }
             });
         });
     }
