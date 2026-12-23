@@ -1833,7 +1833,7 @@ impl App {
             repaint |= self.clear_expired_drag();
         }
         let git_changed = self.refresh_git(foreground.prompt);
-        self.chrome_dirty |= git_changed || foreground.prompt;
+        self.chrome_dirty |= git_changed || (!cfg!(windows) && foreground.prompt);
         repaint |= git_changed;
         if self.presentation.held() && self.selection.is_some() {
             repaint |= self.release_frame();

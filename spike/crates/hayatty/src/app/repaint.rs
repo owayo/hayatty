@@ -32,7 +32,7 @@ impl Headers {
 type CommandState = (TextPos, Option<TextPos>, Option<i32>);
 
 impl Tab {
-    fn command_state(&self) -> Option<CommandState> {
+    pub(crate) fn command_state(&self) -> Option<CommandState> {
         self.term
             .commands()
             .back()
@@ -125,6 +125,7 @@ struct View {
     palette_generation: u64,
     running: bool,
     mouse: Option<&'static str>,
+    #[cfg(not(windows))]
     command: Option<CommandState>,
     #[cfg(not(windows))]
     pinned: bool,
@@ -160,6 +161,7 @@ impl View {
             palette_generation: app.display_palette().generation(),
             running: tab.shell.is_some(),
             mouse: app.mouse_status(),
+            #[cfg(not(windows))]
             command: tab.command_state(),
             #[cfg(not(windows))]
             pinned: app.pinned_name().is_some(),
