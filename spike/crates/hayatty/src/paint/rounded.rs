@@ -128,6 +128,19 @@ pub(crate) mod tests {
         preferences::Fonts,
     };
 
+    /// 全方向・全半径の角。曲線だけを試すので、直線を求めるためのセルは使わない。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn corners() -> impl Iterator<Item = super::Corner> {
+        (0..4 * super::MAX_RADIUS).map(|i| super::Corner {
+            cell: [0; 4],
+            x: 2,
+            y: 3,
+            size: 1 + i as i32 / 4,
+            left: i & 1 != 0,
+            up: i & 2 != 0,
+        })
+    }
+
     pub(crate) fn draw(a: &App, c: &mut impl Canvas, separate: bool) {
         c.rect(0, 0, a.width, a.height, 0, a.colors().base);
         if separate {

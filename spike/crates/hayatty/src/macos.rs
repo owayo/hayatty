@@ -1025,7 +1025,7 @@ impl Canvas for AppKitSurface<'_> {
             return false;
         }
         for [x, y, w, h] in corner.arms() {
-            self.rect(x, y, w, h, 0, ink);
+            pass.fill_rect(x, y, w, h);
         }
         true
     }
@@ -3790,6 +3790,38 @@ mod tests {
                     },
                 )
             });
+        });
+    }
+
+    #[test]
+    fn corner_masks_blend_the_sampled_coverage_in_every_direction() {
+        autoreleasepool(|_| {
+            // 半径や倍率が変わったら、前の濃淡を使い回さない。
+            let mut masks = corners::Masks::default();
+            for scale in [1, 2] {
+                for corner in paint::rounded::tests::corners() {
+                    // 黒地に白で描くと、画素の値が濃淡と等しくなる。
+                    let side = 12 * scale;
+                    let actual = bitmap(side, side, scale, || {
+                        let mut pass = GlyphPass::current().unwrap();
+                        rgb(0).setFill();
+                        pass.fill_rect(0, 0, 12, 12);
+                        rgb(0xffffff).setFill();
+                        assert!(masks.draw(&mut pass, corner));
+                    });
+                    let mut expected = vec![[0; 3]; side * side];
+                    corner.samples(scale, |x, y, alpha| {
+                        let x = corner.x as usize * scale + x;
+                        let y = corner.y as usize * scale + y;
+                        expected[y * side + x] = [alpha; 3];
+                    });
+                    let (size, index) = (corner.size, corner.index());
+                    assert!(
+                        actual == expected,
+                        "radius {size}, direction {index}, {scale}x"
+                    );
+                }
+            }
         });
     }
 
