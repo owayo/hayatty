@@ -1566,6 +1566,7 @@ impl App {
             self.wake_pending.swap(false, Ordering::Acquire);
         }
         let expired = self.presentation.held() && self.expire_frame(Instant::now());
+        let filter_rows = self.filtering().then(|| self.filter_rows());
         let ws = &mut self.spaces[self.current];
         let tab = &mut ws.tabs[ws.active];
         let previous = tab.term.mouse_mode();
@@ -1575,12 +1576,19 @@ impl App {
                 && !self.presentation.hidden
                 && tab.shell.as_ref().is_some_and(|shell| !shell.is_log()),
         );
-        let foreground = tab.update(
-            Some(&mut self.presentation),
-            OutputBudget::EVENTS,
-            &mut OutputBudget::new(slice),
-            None,
-        );
+        let mut budget = OutputBudget::new(slice);
+        let foreground = if !self.presentation.hidden
+            && (filter_rows.is_some() || !tab.history.rows.is_empty())
+        {
+            tab.update_reading(&mut self.presentation, &mut budget, filter_rows)
+        } else {
+            tab.update(
+                Some(&mut self.presentation),
+                OutputBudget::EVENTS,
+                &mut budget,
+                None,
+            )
+        };
         #[cfg(windows)]
         {
             // 背面の未読表示だけでも再描画は起きる。入力直後の枠を消費する前に、

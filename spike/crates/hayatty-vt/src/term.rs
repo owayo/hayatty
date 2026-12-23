@@ -346,6 +346,8 @@ pub struct Terminal {
     pub(crate) parser: Parser,
     pub(crate) hist: History,
     hist_on: bool,
+    // 履歴へ移した行に未描画の変更や折り返しがあれば、移動前の画素を使えない。
+    changed_scroll: bool,
     /// 画面の行の並びが変わった回数。描画側は、これが変わったら全体を描き直す。
     pub(crate) scrolled: u64,
     pub(crate) counters: Counters,
@@ -417,6 +419,7 @@ impl Terminal {
             saved: SavedCursor::default(),
             parser: Parser::new(),
             hist_on: hist.enabled(),
+            changed_scroll: false,
             hist,
             scrolled: 0,
             counters: Counters::default(),
@@ -611,6 +614,12 @@ impl Terminal {
         self.scrolled
     }
 
+    /// 変更の印を消してから、履歴と表示行の境目で再描画が必要な移動があったか。
+    /// 履歴へ送った行数とスクロール世代の変化も呼び出し側で照合する。
+    pub fn changed_scroll(&self) -> bool {
+        self.changed_scroll
+    }
+
     /// 画面（セル、行の情報、スタイルの表）のために確保しているバイト数。
     pub fn screen_allocated_bytes(&self) -> usize {
         self.cells.capacity() * std::mem::size_of::<Cell>()
@@ -691,6 +700,7 @@ impl Terminal {
 
     /// 描画側が行の印を直接調べた場合は、行番号の配列を作らずに印を消す。
     pub fn clear_dirty_rows(&mut self) {
+        self.changed_scroll = false;
         for meta in &mut self.meta {
             meta.flags &= !row_flag::DIRTY;
         }
@@ -698,6 +708,7 @@ impl Terminal {
 
     /// 変更の印が付いた行の一覧を返し、印を消す。
     pub fn take_dirty_rows(&mut self) -> Vec<usize> {
+        self.changed_scroll = false;
         let mut out = Vec::new();
         for r in 0..self.rows {
             let p = self.phys(r);
@@ -1464,6 +1475,7 @@ impl Terminal {
         let cols = self.cols;
         let p = usize::from(self.map[self.top]);
         if self.hist_on {
+            self.changed_scroll |= self.meta[p].flags & (row_flag::DIRTY | row_flag::WRAPPED) != 0;
             let extra = if self.meta[p].flags & row_flag::HAS_EXTRA != 0 {
                 self.extras[p].as_deref()
             } else {
@@ -1514,6 +1526,7 @@ impl Terminal {
         let cols = self.cols;
         let full = top == 0 && bot == self.rows - 1;
         if !full {
+            self.changed_scroll = true;
             if top > 0 {
                 self.cut_wrap_below(top - 1);
             }
@@ -1524,6 +1537,8 @@ impl Terminal {
         for _ in 0..n {
             let p = self.phys(top);
             if top == 0 && self.hist_on {
+                self.changed_scroll |=
+                    self.meta[p].flags & (row_flag::DIRTY | row_flag::WRAPPED) != 0;
                 self.hist.push_row(
                     &self.cells[p * cols..(p + 1) * cols],
                     self.meta[p],

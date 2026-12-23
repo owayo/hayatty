@@ -375,6 +375,15 @@ impl Filter {
         let mut read = self.output.reader();
         self.visible_ranges().take(count).map(move |r| read(&r))
     }
+    // CR で同じ行の文字だけ変わることがある。画面外の履歴は読み出さない。
+    pub(crate) fn visible_key(&self, count: usize) -> (usize, usize, u64) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        for row in self.visible_rows(count) {
+            row.hash(&mut hash);
+        }
+        (self.total, self.matched(), hash.finish())
+    }
     pub fn result(&self) -> String {
         let size =
             self.lines.iter().map(Range::len).sum::<usize>() + self.lines.len().saturating_sub(1);
