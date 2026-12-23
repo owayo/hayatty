@@ -177,6 +177,8 @@ enum StringPart {
     CursorHead,
     Cursor,
     Termcap(Termcap),
+    /// 画像。中身は `Terminal::graphics` が受け取る。
+    Graphics,
     Skip,
 }
 
@@ -905,6 +907,10 @@ impl Terminal {
                         if p.string_kind != SeqKind::Dcs {
                             p.string_head[0] = h;
                             p.string_part = StringPart::Skip;
+                            if p.string_kind == SeqKind::Apc && h == b'G' {
+                                p.string_part = StringPart::Graphics;
+                                self.graphics_begin();
+                            }
                         } else {
                             match h {
                                 0x20..=0x2F => {
@@ -937,6 +943,10 @@ impl Terminal {
                             (StringPart::Termcap(mut names), bytes) => {
                                 names.push(bytes);
                                 StringPart::Termcap(names)
+                            }
+                            (StringPart::Graphics, bytes) => {
+                                self.graphics_push(bytes);
+                                StringPart::Graphics
                             }
                             _ => StringPart::Skip,
                         };
@@ -1199,7 +1209,7 @@ impl Terminal {
     }
 
     /// 応答を足す。ためておける量を超えたら捨てる。
-    fn reply(&mut self, bytes: &[u8]) -> Outcome {
+    pub(crate) fn reply(&mut self, bytes: &[u8]) -> Outcome {
         if self.replies.len() + bytes.len() > REPLY_BUFFER_MAX {
             self.counters.replies_dropped += 1;
             return Outcome::Dropped;
@@ -1457,13 +1467,15 @@ impl Terminal {
     fn string_end(&mut self, complete: bool) {
         let p = &self.pext;
         let (kind, head, final_byte) = (p.string_kind, p.string_head, p.string_final);
-        let outcome = if !complete {
+        let outcome = if (kind, head) == (SeqKind::Apc, [b'G', 0]) {
+            self.graphics_end(complete)
+        } else if !complete {
             Outcome::Malformed
         } else {
             match (kind, head, final_byte) {
                 (SeqKind::Dcs, [b'$', 0], b'q') => self.reply_setting(),
                 (SeqKind::Dcs, [b'+', 0], b'q') => self.reply_termcap(),
-                // そのほかの DCS（Sixel など）と APC（画像の表示など）は、対応していない。
+                // そのほかの DCS（Sixel など）と APC は、対応していない。
                 (SeqKind::Dcs | SeqKind::Apc, _, _) => Outcome::Unsupported,
                 // SOS と PM には、決まった使い道が無い。
                 _ => Outcome::Ignored,
@@ -2002,18 +2014,22 @@ impl Terminal {
             //   戻ってから、カーソルを復元する
             47 => {
                 if on {
+                    self.cancel_image_transfer();
                     self.enter_alt_screen();
                 } else {
+                    self.discard_alternate_images();
                     self.leave_alt_screen();
                 }
             }
             1047 => {
                 if on {
+                    self.cancel_image_transfer();
                     self.enter_alt_screen();
                 } else {
                     if self.alternate_screen() {
                         self.erase_display(2);
                     }
+                    self.discard_alternate_images();
                     self.leave_alt_screen();
                 }
             }
@@ -2027,9 +2043,11 @@ impl Terminal {
             1049 => {
                 if on {
                     self.save_cursor();
+                    self.cancel_image_transfer();
                     self.enter_alt_screen();
                     self.erase_display(2);
                 } else {
+                    self.discard_alternate_images();
                     self.leave_alt_screen();
                     self.restore_cursor();
                 }

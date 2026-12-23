@@ -1,5 +1,5 @@
 //! Copy a range of display columns, preserving each physical row boundary.
-use super::{Clusters, Terminal, TextPos, wrap};
+use super::{Clusters, Placeholder, Terminal, TextPos, wrap};
 use std::ops::Range;
 
 impl Terminal {
@@ -25,13 +25,14 @@ impl Terminal {
                 return None;
             }
             let part = wrap::slice_with_clusters(text, ascii, columns.start, columns.end, clusters);
+            let part = Placeholder::blank(part);
             if part.len() + usize::from(count != 0) > max_bytes - output.len() {
                 return None;
             }
             if count != 0 {
                 output.push('\n');
             }
-            output.push_str(part);
+            output.push_str(&part);
             count += 1;
             last = Some(pos);
             Some(())
