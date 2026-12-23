@@ -80,6 +80,7 @@ pub(crate) struct PointerDamage {
 
 impl PointerDamage {
     /// The rows to repaint where nothing scrolled.
+    #[cfg(any(windows, test))]
     pub(crate) fn span(&self) -> Range<usize> {
         let [old, new] = &self.rows;
         match (old.is_empty(), new.is_empty()) {
@@ -91,11 +92,41 @@ impl PointerDamage {
     }
 
     /// Whether the pixels from `source`, now at `row`, have the wrong highlight.
-    #[cfg(windows)]
     pub(crate) fn row_changed(&self, source: usize, row: usize) -> bool {
         (self.changed || source != row)
             && (self.rows[0].contains(&source) || self.rows[1].contains(&row))
     }
+}
+
+// paint::terminal_rows と同じ条件。失敗色の線でも選択背景は独立して変わる。
+const LINE: u8 = 1;
+const FAILED: u8 = 2;
+const SELECTED: u8 = 4;
+const DOTS: u8 = 8;
+
+/// 表示している行ごとの、コマンドの印の見た目。
+pub(crate) fn marks(app: &App) -> impl Iterator<Item = u8> {
+    let selected = app.tab().selected;
+    let mut previous = None;
+    app.visible_blocks().enumerate().map(move |(row, block)| {
+        let Some(block) = block else {
+            previous = None;
+            return 0;
+        };
+        let mut mark = LINE;
+        if block.status.is_some_and(|s| s != 0) {
+            mark |= FAILED;
+        }
+        if selected == Some(block.prompt) {
+            mark |= SELECTED;
+        }
+        if previous.replace(block.prompt) != Some(block.prompt)
+            || matches!(app.hover, Target::More(r) if r == row)
+        {
+            mark |= DOTS;
+        }
+        mark
+    })
 }
 
 impl App {
@@ -263,6 +294,26 @@ fn version(images: Option<&Arc<Images>>) -> u64 {
     images.map_or(0, |images| images.version())
 }
 
+/// 条件に合う行を、続いたまとまりごとに上から渡す。
+pub(crate) fn runs(
+    rows: Range<usize>,
+    mut includes: impl FnMut(usize) -> bool,
+    mut visit: impl FnMut(Range<usize>),
+) {
+    let mut start = None;
+    let end = rows.end;
+    for row in rows {
+        if includes(row) {
+            start.get_or_insert(row);
+        } else if let Some(first) = start.take() {
+            visit(first..row);
+        }
+    }
+    if let Some(first) = start {
+        visit(first..end);
+    }
+}
+
 #[derive(PartialEq)]
 struct View {
     tab: (usize, usize),
@@ -276,15 +327,18 @@ struct View {
     // Whether an open search field has a caret.
     search: Option<bool>,
     mouse: Option<&'static str>,
-    #[cfg(not(windows))]
-    command: Option<CommandState>,
-    #[cfg(not(windows))]
-    pinned: bool,
-    // Windows compares the highlighted rows itself, even after a scroll.
-    #[cfg(not(windows))]
-    highlight: Option<super::Highlight>,
-    #[cfg(windows)]
     selected: Option<TextPos>,
+    #[cfg(not(windows))]
+    bars: Bars,
+}
+
+/// 行の外に出る表示。Windows は変わった帯だけを描き、macOS は全体を描き直す。
+#[cfg(not(windows))]
+#[derive(PartialEq)]
+struct Bars {
+    command: Option<CommandState>,
+    actions: bool,
+    reading: bool,
 }
 
 impl View {
@@ -297,7 +351,6 @@ impl View {
             || app.mcp_panel.is_some()
             || app.grid_picker.is_some()
             || tab.filter.is_some()
-            || (!cfg!(windows) && !tab.history.rows.is_empty())
             || !app.marked.is_empty()
         {
             return None;
@@ -313,14 +366,13 @@ impl View {
             running: tab.shell.is_some(),
             search: app.searching().then_some(app.focused),
             mouse: app.mouse_status(),
-            #[cfg(not(windows))]
-            command: app.display_commands().1,
-            #[cfg(not(windows))]
-            pinned: app.pinned_name().is_some(),
-            #[cfg(not(windows))]
-            highlight: super::Highlight::new(app),
-            #[cfg(windows)]
             selected: tab.selected,
+            #[cfg(not(windows))]
+            bars: Bars {
+                command: app.display_commands().1,
+                actions: app.block().is_some(),
+                reading: !tab.history.rows.is_empty(),
+            },
         })
     }
 }
@@ -334,19 +386,21 @@ pub(crate) struct OutputDamage {
 }
 
 impl OutputDamage {
-    #[cfg(windows)]
     pub(crate) fn cursor_moved(&self, app: &App) -> bool {
         self.cursor != app.display_cursor().0.0 || self.cursor_state != cursor_state(app)
     }
 
-    pub(crate) fn rows(&self, app: &App, dpi: f32) -> Option<Range<usize>> {
+    /// What the pointer highlights, unless the whole window needs a paint.
+    pub(crate) fn pointer(&self, app: &App, dpi: f32) -> Option<PointerDamage> {
         if app.chrome_dirty || self.view.as_ref()? != &View::current(app, dpi)? {
             return None;
         }
-        let pointer = app.pointer_damage();
-        if pointer.window {
-            return None;
-        }
+        Some(app.pointer_damage()).filter(|pointer| !pointer.window)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn rows(&self, app: &App, dpi: f32) -> Option<Range<usize>> {
+        let pointer = self.pointer(app, dpi)?;
         let term = &app.tab().term;
         let cursor = app.display_cursor().0.0;
         let mut rows = self.cursor.min(cursor)..self.cursor.max(cursor) + 1;

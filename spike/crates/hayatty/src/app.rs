@@ -34,9 +34,9 @@ pub(crate) use links::Destination;
 pub use mcp_panel::McpButton;
 pub use mouse::{MouseButton, MouseModifiers};
 pub(crate) use path_drop::{DroppedPaths, FileDropTarget};
-pub(crate) use repaint::OutputDamage;
 #[cfg(target_os = "macos")]
 pub(crate) use repaint::PointerDamage;
+pub(crate) use repaint::{OutputDamage, marks, runs};
 #[cfg(any(windows, test))]
 pub(crate) use row_grid::RowGrid;
 use search::{HistorySearch, SearchAction};
@@ -1015,7 +1015,6 @@ pub struct App {
     // 描くときに復号する。端末が画像を持たなければ空のまま。
     pub(crate) images: std::cell::RefCell<crate::images::Cache>,
     pub(crate) chrome_dirty: bool,
-    #[cfg(windows)]
     pub(crate) reading_dirty: bool,
     pub(crate) headers: repaint::Headers,
     /// What the last paint highlighted under the pointer.
@@ -1123,7 +1122,6 @@ impl App {
             presentation: Presentation::default(),
             images: Default::default(),
             chrome_dirty: true,
-            #[cfg(windows)]
             reading_dirty: false,
             headers: repaint::Headers::default(),
             pointed: repaint::Pointed::default(),
@@ -1763,12 +1761,9 @@ impl App {
                 None,
             )
         };
-        #[cfg(windows)]
-        {
-            // Mixed history/live output can lose individual dirty flags
-            // on the next drain. Keep this request until WM_PAINT.
-            self.reading_dirty |= foreground.repaint && !tab.history.rows.is_empty();
-        }
+        // Mixed history/live output can lose individual dirty flags
+        // on the next drain. Keep this request until the next paint.
+        self.reading_dirty |= foreground.repaint && !tab.history.rows.is_empty();
         // 背面の未読表示、タイトルや進捗だけの更新、同期出力の保留は、入力への応答とみなさない。
         // 前面のタブに見える変化が届くまで、入力直後の枠を残す。
         let answered = slice.is_some()

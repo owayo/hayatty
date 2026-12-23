@@ -1,6 +1,5 @@
 //! Track only the visible endpoints. Copy still uses the original text positions.
 use super::{App, Point};
-#[cfg(any(windows, test))]
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,10 +19,7 @@ impl Highlight {
             rectangle: app.rectangle_columns().is_some(),
         })
     }
-}
 
-#[cfg(any(windows, test))]
-impl Highlight {
     // A wide cell straddling the left edge belongs to a rectangle but not
     // to a linear selection, even when the two column ranges are identical.
     fn columns(self, row: usize) -> Option<(usize, usize, bool)> {

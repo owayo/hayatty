@@ -167,25 +167,6 @@ impl Slide {
     }
 }
 
-fn runs(
-    rows: Range<usize>,
-    mut includes: impl FnMut(usize) -> bool,
-    mut visit: impl FnMut(Range<usize>),
-) {
-    let mut start = None;
-    let end = rows.end;
-    for row in rows {
-        if includes(row) {
-            start.get_or_insert(row);
-        } else if let Some(first) = start.take() {
-            visit(first..row);
-        }
-    }
-    if let Some(first) = start {
-        visit(first..end);
-    }
-}
-
 // 絵文字の位置は DPI の倍率を掛ける前の行の上端で記録する。
 fn logical_rows(app: &App, rows: &Range<usize>) -> Range<i32> {
     let top = |row: usize| TOP + row as i32 * app.font.line_height();
