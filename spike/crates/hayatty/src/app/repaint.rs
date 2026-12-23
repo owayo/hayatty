@@ -2,6 +2,33 @@
 use super::{App, OutputBudget, Presentation, Tab, TabUpdate, TextPos};
 use std::ops::Range;
 
+// 表示位置だけを記録する。並びや表示範囲の変更は全体を描き直す。
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Headers(u64);
+
+impl Headers {
+    #[must_use]
+    pub(super) fn mark(&mut self, slot: usize) -> bool {
+        if slot >= u64::BITS as usize {
+            return false;
+        }
+        self.0 |= 1 << slot;
+        true
+    }
+
+    pub(crate) fn ranges(mut self) -> impl Iterator<Item = Range<usize>> {
+        std::iter::from_fn(move || {
+            if self.0 == 0 {
+                return None;
+            }
+            let start = self.0.trailing_zeros();
+            let end = start + (self.0 >> start).trailing_ones();
+            self.0 &= u64::MAX.checked_shl(end).unwrap_or(0);
+            Some(start as usize..end as usize)
+        })
+    }
+}
+
 type CommandState = (TextPos, Option<TextPos>, Option<i32>);
 
 impl Tab {
@@ -91,6 +118,7 @@ impl ReadingView {
 #[derive(PartialEq)]
 struct View {
     tab: (usize, usize),
+    tabs: (usize, usize),
     size: (i32, i32),
     dpi: f32,
     alternate: bool,
@@ -107,6 +135,7 @@ impl View {
         if app.settings
             || app.searching()
             || app.rename.is_some()
+            || app.insertion_line().is_some()
             || app.menu.is_some()
             || app.mcp_panel.is_some()
             || app.grid_picker.is_some()
@@ -122,6 +151,7 @@ impl View {
         }
         Some(Self {
             tab: (app.workspace().id, tab.id),
+            tabs: (app.workspace().first, app.workspace().tabs.len()),
             size: (app.width, app.height),
             dpi,
             alternate: tab.term.alternate_screen(),
@@ -138,6 +168,7 @@ impl View {
 pub(crate) struct OutputDamage {
     view: Option<View>,
     pub(crate) cursor: usize,
+    cursor_state: (usize, Option<hayatty_vt::CursorShape>),
     pub(crate) scroll: Option<u64>,
 }
 
@@ -154,10 +185,18 @@ impl OutputDamage {
         if app.holding_frame() || self.scroll != Some(term.scroll_generation()) {
             rows = 0..term.rows();
         } else {
+            let mut dirty = false;
             for row in 0..term.rows() {
                 if term.row_meta(row).is_dirty() {
+                    dirty = true;
                     rows.start = rows.start.min(row);
                     rows.end = rows.end.max(row + 1);
+                }
+            }
+            if app.headers.0 != 0 && !dirty && self.cursor == cursor {
+                let ((_, col), shape) = app.display_cursor();
+                if self.cursor_state == (col, shape) {
+                    return Some(0..0);
                 }
             }
         }
@@ -167,6 +206,9 @@ impl OutputDamage {
     pub(crate) fn presented(&mut self, app: &mut App, dpi: f32) {
         self.view = View::current(app, dpi);
         self.cursor = app.tab().term.cursor().0;
+        let ((_, col), shape) = app.display_cursor();
+        self.cursor_state = (col, shape);
+        app.headers = Headers::default();
         self.scroll = (!app.holding_frame()).then(|| app.tab().term.scroll_generation());
         app.chrome_dirty = false;
         app.tab_mut().term.clear_dirty_rows();
@@ -178,6 +220,16 @@ mod tests {
     use super::*;
     use crate::app::tests::{app, connect_output};
     use crate::shell::Output;
+
+    #[test]
+    fn headers_group_neighbours_without_losing_the_last_slot() {
+        let mut h = Headers::default();
+        for i in [63, 1, 2, 1, 4] {
+            assert!(h.mark(i));
+        }
+        assert!(!h.mark(64));
+        assert_eq!(h.ranges().collect::<Vec<_>>(), [1..3, 4..5, 63..64]);
+    }
 
     #[test]
     fn reading_stays_still_as_live_rows_move_into_history() {

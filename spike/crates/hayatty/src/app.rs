@@ -972,6 +972,7 @@ pub struct App {
     input_wakes_left: u8,
     presentation: Presentation,
     pub(crate) chrome_dirty: bool,
+    pub(crate) headers: repaint::Headers,
     #[cfg(windows)]
     pub(crate) input_response: bool,
     #[cfg(windows)]
@@ -999,6 +1000,8 @@ impl App {
             return app;
         }
         app.new_space(launch);
+        #[cfg(feature = "measure-ui")]
+        crate::measure::headers::setup(&mut app);
         app
     }
     pub(crate) fn empty(width: i32, height: i32, wake: Wake) -> Self {
@@ -1071,6 +1074,7 @@ impl App {
             input_wakes_left: 0,
             presentation: Presentation::default(),
             chrome_dirty: true,
+            headers: repaint::Headers::default(),
             #[cfg(windows)]
             input_response: false,
             #[cfg(windows)]
@@ -1164,6 +1168,9 @@ impl App {
             self.left() + PAD + c as i32 * self.font.cell_width(),
             TOP + r as i32 * self.font.line_height(),
         )
+    }
+    pub(crate) fn header_x(&self, slot: usize) -> i32 {
+        self.left() + 4 + self.tab_width() * slot as i32
     }
     pub fn tab_width(&self) -> i32 {
         ((self.width - self.left() - 50) / self.workspace().tabs.len().max(1) as i32)
@@ -1718,9 +1725,17 @@ impl App {
         }
         let away = !self.focused || self.presentation.hidden;
         let notice = foreground.received && self.notices.collect(ws.id, tab, !away, away);
+        let sender = self
+            .notices
+            .latest()
+            .is_some_and(|n| n.source == (ws.id, tab.id));
         let title = foreground.title_changed && tab.title_repaint(!self.presentation.hidden, true);
         let header = foreground.bell_changed || foreground.progress_changed || title || notice;
-        self.chrome_dirty |= header || foreground.directory_changed;
+        self.chrome_dirty |=
+            foreground.bell_changed || notice || foreground.directory_changed || (sender && title);
+        if title || foreground.progress_changed {
+            self.chrome_dirty |= !self.headers.mark(ws.active.saturating_sub(ws.first));
+        }
         let mut repaint = expired || foreground.repaint || header;
         let mut more = foreground.full_batch;
         let mut history_changed = foreground.history_changed;
@@ -1784,18 +1799,22 @@ impl App {
                     self.directory_emojis.apply(emoji, &t.dir);
                 }
                 let notice = background.received && self.notices.collect(space, t, false, away);
+                let visible = visible_tabs.contains(&index);
+                let sender = background.title_changed
+                    && self
+                        .notices
+                        .latest()
+                        .is_some_and(|n| n.source == (space, t.id));
                 let title = background.title_changed
-                    && t.title_repaint(
-                        !self.presentation.hidden && visible_tabs.contains(&index),
-                        false,
-                    );
-                let changed = background.repaint
-                    || background.bell_changed
-                    || title
-                    || notice
-                    || (background.progress_changed && visible_tabs.contains(&index));
+                    && t.title_repaint(!self.presentation.hidden && (visible || sender), false);
+                let changed =
+                    background.repaint || background.bell_changed || notice || (title && sender);
                 self.chrome_dirty |= changed;
-                repaint |= changed;
+                let header = visible && (title || background.progress_changed);
+                if header {
+                    self.chrome_dirty |= !self.headers.mark(index - visible_tabs.start);
+                }
+                repaint |= changed || header;
                 history_changed |= background.history_changed;
                 more |= background.full_batch;
             }

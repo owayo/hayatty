@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub mod headers;
 pub mod pipeline;
 
 const KEYS: usize = 40;
@@ -57,16 +58,19 @@ pub fn run(target: &Path) -> ExitCode {
     }
 }
 
-fn launch(root: &Path, report: &Path) -> io::Result<()> {
+fn collect(root: &Path, requested: Option<[i32; 2]>) -> io::Result<Value> {
     let config = root.join("hayatty");
     fs::create_dir(&config)?;
-    let mut settings = String::from(
-        "single-window = false\nconfirm-workspace-close = false\nshow-git-diff = true\n",
+    let mut settings = format!(
+        "single-window = false\nconfirm-workspace-close = false\nshow-git-diff = {}\n",
+        requested.is_none()
     );
-    if row_trial() {
+    if let Some(size) = requested {
+        fs::write(config.join("window-size.json"), serde_json::to_vec(&size)?)?;
+    } else if row_trial() {
         fs::write(config.join("window-size.json"), "[2510,1370]")?;
     }
-    if fixed_log() {
+    if requested.is_none() && fixed_log() {
         fs::write(config.join("window-size.json"), "[996,765]")?;
         settings.push_str(
             "show-sidebar = false\nterminal-font-size = 13\nterminal-font-latin = \"Menlo\"\n",
@@ -82,7 +86,9 @@ fn launch(root: &Path, report: &Path) -> io::Result<()> {
             .env_remove("GIT_INDEX_FILE")
             .env_remove("GIT_COMMON_DIR");
     }
-    if !git
+    if requested.is_some() {
+        fs::create_dir(root.join("repo"))?;
+    } else if !git
         .args(["init", "--quiet", "--template=", "repo"])
         .status()?
         .success()
@@ -95,7 +101,16 @@ fn launch(root: &Path, report: &Path) -> io::Result<()> {
             "trial did not complete; keep the window visible and untouched",
         ));
     }
-    let mut data: Value = serde_json::from_slice(&fs::read(root.join("report.json"))?)?;
+    let report = fs::read(root.join("report.json"))?;
+    Ok(serde_json::from_slice(&report)?)
+}
+
+fn launch(root: &Path, report: &Path) -> io::Result<()> {
+    let mut data = if headers::enabled() {
+        headers::suite(root)?
+    } else {
+        collect(root, None)?
+    };
     if let Ok(head) = Command::new("git")
         .args(["rev-parse", "--short=12", "HEAD"])
         .output()
@@ -112,16 +127,23 @@ struct Counts {
     paint_time: Duration,
     notifications: u64,
     git: u64,
+    full_paints: u64,
+    header_updates: u64,
 }
 
 impl Counts {
     fn delta(self, before: Self) -> Value {
-        json!({
+        let mut events = json!({
             "paints": self.paints - before.paints,
             "paint_ms": (self.paint_time - before.paint_time).as_secs_f64() * 1000.,
             "output_notifications": self.notifications - before.notifications,
             "git_children": self.git - before.git,
-        })
+        });
+        if headers::active() {
+            events["full_paints"] = json!(self.full_paints - before.full_paints);
+            events["header_updates"] = json!(self.header_updates - before.header_updates);
+        }
+        events
     }
 }
 
@@ -129,6 +151,7 @@ impl Counts {
 struct Samples {
     grid: (usize, usize),
     window: pipeline::WindowTiming,
+    headers: headers::Trial,
     counts: Counts,
     prompt_received: bool,
     first_ns: Option<u128>,
@@ -213,8 +236,8 @@ fn log_line(colors: u8, width: usize) -> String {
 }
 
 pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
-    let emoji = env::var_os("HAYATTY_MEASURE_EMOJI").is_some();
-    let split = env::var_os("HAYATTY_MEASURE_SPLIT").is_some();
+    let emoji = !headers::enabled() && env::var_os("HAYATTY_MEASURE_EMOJI").is_some();
+    let split = !headers::enabled() && env::var_os("HAYATTY_MEASURE_SPLIT").is_some();
     let mut next_line = false;
     let mut pair = false;
     send(Output::from_bytes(PROMPT));
@@ -223,6 +246,10 @@ pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
             continue;
         };
         match bytes.as_slice() {
+            [0, index] if headers::enabled() => return headers::background(*index, send),
+            b"H" if headers::enabled() => {
+                send(Output::from_bytes(b"\x1b[2J\x1b[H$ "));
+            }
             b"@" => {
                 let fill = format!("\x1b[H{}\x1b[H", ("a".repeat(80) + "\r\n").repeat(80));
                 send(Output::from_bytes(fill.as_bytes()));
@@ -307,7 +334,7 @@ pub fn notification() {
 }
 
 pub fn key() {
-    if active() {
+    if active() && !headers::enabled() {
         samples().pending = Some(Instant::now());
     }
 }
@@ -315,6 +342,9 @@ pub fn key() {
 pub fn received(bytes: &[u8]) {
     if active() && !pipeline::active() {
         let mut s = samples();
+        if headers::enabled() && bytes.starts_with(b"\x1b]") {
+            s.counts.header_updates += 1;
+        }
         s.prompt_received |= bytes == PROMPT;
         s.echoed |= bytes == b"x" || bytes.ends_with(b"\x1b8x");
         s.end_received |= bytes == END || bytes.ends_with(b"\r\n$ ");
@@ -338,6 +368,7 @@ pub fn painted(begin: Instant, app: &App) {
     if s.prompt_received {
         s.first_ns.get_or_insert_with(now_ns);
     }
+    let echo_row = headers::painted(&mut s, app);
     // Only the fixed-log trial sends keys after its setup marker.
     if s.echoed
         && s.end_received
@@ -349,6 +380,7 @@ pub fn painted(begin: Instant, app: &App) {
         s.pending = None;
     }
     if s.echoed
+        && echo_row
         && let Some(key) = s.pending.take()
     {
         s.keys.push(end.duration_since(key));
@@ -387,6 +419,10 @@ pub fn drive(post: impl Fn(Option<u8>) + Send + 'static) {
 fn typing_trial(post: &impl Fn(Option<u8>), pause_ms: impl Fn(usize) -> u64) -> Option<Value> {
     let start = samples().counts;
     for i in 1..=KEYS {
+        if headers::enabled() {
+            // Include any time spent waiting behind a background tab's paint.
+            samples().pending = Some(Instant::now());
+        }
         post(Some(b'x'));
         wait(|s| s.keys.len() >= i)?;
         thread::sleep(Duration::from_millis(pause_ms(i)));
@@ -467,6 +503,9 @@ fn row_session(post: &impl Fn(Option<u8>)) -> Option<Value> {
 
 fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     wait(|s| s.first_ns.is_some())?;
+    if headers::enabled() {
+        return headers::session(post);
+    }
     let first = samples().first_ns?;
     let process = platform::process_start_ns()?;
     thread::sleep(Duration::from_secs(2));
@@ -547,7 +586,12 @@ fn distribution(mut durations: Vec<Duration>) -> Value {
 }
 
 pub fn offscreen(app: &mut App) {
-    if !active() || pipeline::active() || row_trial() || samples().report.is_none() {
+    if !active()
+        || pipeline::active()
+        || headers::enabled()
+        || row_trial()
+        || samples().report.is_none()
+    {
         return;
     }
     let mut cases = Vec::new();
@@ -746,6 +790,7 @@ mod tests {
             git: 3,
             notifications: 2,
             paint_time: Duration::from_millis(10),
+            ..Counts::default()
         };
         let idle = Counts {
             paints: 2,

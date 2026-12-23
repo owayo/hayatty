@@ -57,20 +57,21 @@ impl App {
                 if !r.pending {
                     continue;
                 }
-                if self.presentation.hidden
-                    || i != self.current
-                    || !(ws.first..ws.first + capacity).contains(&j)
-                    || t.custom_name.is_some()
-                {
+                let visible = i == self.current && (ws.first..ws.first + capacity).contains(&j);
+                let sender = self
+                    .notices
+                    .latest()
+                    .is_some_and(|n| n.source == (ws.id, t.id));
+                if self.presentation.hidden || (!visible && !sender) || t.custom_name.is_some() {
                     r.pending = false;
                 } else if force || now >= r.next {
                     r.pending = false;
                     r.next = now + if j == ws.active { HOLD } else { HOLD * 2 };
+                    self.chrome_dirty |= sender || !self.headers.mark(j.saturating_sub(ws.first));
                     changed = true;
                 }
             }
         }
-        self.chrome_dirty |= changed;
         changed
     }
 }
@@ -114,6 +115,24 @@ mod tests {
         a.sync_output();
         assert_eq!(a.tab().display_name(), original);
         assert!(a.tab().term.title().is_none());
+    }
+
+    #[test]
+    fn notification_sender_title_changes_even_outside_visible_workspace() {
+        let mut a = app();
+        let tx = connect_output(&mut a.spaces[1].tabs[0]);
+        tx.send(Output::from_bytes(b"\x1b]9;Done\x07")).unwrap();
+        assert!(a.drain_output(None));
+        for title in [b"A", b"B"] {
+            a.chrome_dirty = false;
+            tx.send(Output::from_bytes(
+                &[b"\x1b]2;".as_slice(), title, b"\x07"].concat(),
+            ))
+            .unwrap();
+            let repaint = a.drain_output(None);
+            assert!(repaint || a.flush_titles(Instant::now(), true));
+            assert!(a.chrome_dirty);
+        }
     }
 
     #[test]

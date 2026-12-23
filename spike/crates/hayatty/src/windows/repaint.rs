@@ -7,6 +7,7 @@ pub(super) const RELEASE: usize = SYNC_TIMER + 2;
 
 struct Band {
     rows: Range<usize>,
+    headers: Range<usize>,
     rect: RECT,
 }
 
@@ -114,7 +115,64 @@ impl Band {
             right: px(app.width),
             bottom: px(y.end),
         };
-        Self { rows, rect }
+        Self {
+            rows,
+            headers: 0..0,
+            rect,
+        }
+    }
+
+    fn headers(app: &App, dpi: f32, headers: Range<usize>) -> Self {
+        let px = |n: i32| (n as f32 * dpi).round() as i32;
+        let rect = RECT {
+            left: px(app.header_x(headers.start)),
+            top: px(BAR),
+            right: px(app.header_x(headers.end)),
+            bottom: px(BAR + 41),
+        };
+        Self {
+            rows: 0..0,
+            headers,
+            rect,
+        }
+    }
+
+    // Check the holes between strips too. The bounding rectangle alone
+    // cannot distinguish an exposed area from a combined row/header paint.
+    fn covers(&self, dst: HDC, r: RECT, app: &App, dpi: f32) -> bool {
+        let mut left = r.left;
+        let mut top = self.rect.top;
+        let mut bottom = self.rect.top;
+        let gap = |left, top, right, bottom| {
+            left < right
+                && top < bottom
+                && unsafe {
+                    RectVisible(
+                        dst,
+                        &RECT {
+                            left,
+                            top,
+                            right,
+                            bottom,
+                        },
+                    ) != 0
+                }
+        };
+        for slots in app.headers.ranges() {
+            let h = Self::headers(app, dpi, slots).rect;
+            if gap(left, h.top, h.left, h.bottom) {
+                return false;
+            }
+            top = h.top;
+            bottom = h.bottom;
+            left = h.right;
+        }
+        r.left >= self.rect.left
+            && r.top >= top
+            && r.right <= self.rect.right
+            && r.bottom <= self.rect.bottom
+            && !gap(left, top, r.right, bottom)
+            && !gap(r.left, bottom, r.right, self.rect.top)
     }
 }
 
@@ -220,8 +278,13 @@ impl Repaint {
                 ok &= unsafe { InvalidateRect(hwnd, &rect, 0) != 0 };
             },
         );
+        for slots in app.headers.ranges() {
+            let rect = Band::headers(app, dpi, slots).rect;
+            ok &= unsafe { InvalidateRect(hwnd, &rect, 0) != 0 };
+        }
         if !ok {
-            ok = unsafe { InvalidateRect(hwnd, &band.rect, 0) != 0 };
+            self.pending = None;
+            return unsafe { InvalidateRect(hwnd, null(), 0) != 0 };
         }
         self.pending = Some(band);
         ok
@@ -279,14 +342,13 @@ impl Repaint {
             let mut ps = PAINTSTRUCT::default();
             let dst = BeginPaint(hwnd, &mut ps);
             let r = ps.rcPaint;
-            let band = self.pending.take().filter(|b| {
-                r.left >= b.rect.left
-                    && r.top >= b.rect.top
-                    && r.right <= b.rect.right
-                    && r.bottom <= b.rect.bottom
-            });
+            let pending = self.pending.take();
             if !dst.is_null() && r.right > r.left && r.bottom > r.top {
-                if let Some(band) = band {
+                if let Some(band) = pending.filter(|b| b.covers(dst, r, app, dpi)) {
+                    for slots in app.headers.ranges() {
+                        let strip = Band::headers(app, dpi, slots);
+                        self.copy(dst, resources, app, dpi, strip.rect, Some(&strip));
+                    }
                     // Include any extra invalidation inside the bounds (e.g.
                     // an uncovered part of a scroll), preserving gaps between rows.
                     runs(
@@ -324,9 +386,20 @@ fn draw(dc: HDC, resources: &mut RenderResources, app: &App, dpi: f32, band: Opt
     unsafe {
         let saved = SaveDC(dc);
         SetBkMode(dc, TRANSPARENT as i32);
-        let updated = band.map(|b| logical_rows(app, &b.rows));
+        let updated = band.map(|b| {
+            if b.headers.is_empty() {
+                logical_rows(app, &b.rows)
+            } else {
+                BAR..BAR + 41
+            }
+        });
         let mut canvas = Surface::for_paint(dc, dpi, &app.font, resources, updated);
-        if let Some(band) = band {
+        if let Some(band) = band
+            && !band.headers.is_empty()
+        {
+            canvas.origin = (band.rect.left, band.rect.top);
+            paint::headers(app, &mut canvas, band.headers.clone());
+        } else if let Some(band) = band {
             canvas.origin = (band.rect.left, band.rect.top);
             let height = app.font.line_height();
             canvas.rect(
@@ -338,8 +411,12 @@ fn draw(dc: HDC, resources: &mut RenderResources, app: &App, dpi: f32, band: Opt
                 app.terminal_background(),
             );
             paint::terminal_rows(app, &mut canvas, band.rows.clone());
+            #[cfg(feature = "measure-ui")]
+            crate::measure::headers::rows_painted(app, &band.rows);
         } else {
             paint::draw(app, &mut canvas);
+            #[cfg(feature = "measure-ui")]
+            crate::measure::headers::full_paint();
         }
         RestoreDC(dc, saved);
     }
@@ -490,6 +567,66 @@ mod tests {
                 .zip(update.chunks_exact((r.right - r.left) as usize))
             {
                 row[r.left as usize..].copy_from_slice(src);
+            }
+        }
+    }
+
+    #[test]
+    fn tab_headers_match_full_paint_alone_and_with_input() {
+        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut a = app();
+            let fg = connect_output(a.tab_mut());
+            let bg = connect_output(&mut a.spaces[0].tabs[0]);
+            a.hover = Target::Close(0);
+            let mut repaint = Repaint::default();
+            let mut screen = pixels(&a, dpi, None);
+            repaint.presented(&mut a, dpi);
+            for (update, input) in [
+                ("\x1b]9;4;1;100\x07", ""),
+                ("\x1b]9;4;1;5\x07", "\x1b[3;1Hx"),
+                ("\x1b]9;4;0\x07", "\x1b]9;4;3\x07"),
+                ("\x1b]2;日本語の長い見出し\x07", "\x1b[6;1Hy"),
+            ] {
+                bg.send(Output::from_bytes(update.as_bytes())).unwrap();
+                assert!(a.handle_wake());
+                if !input.is_empty() {
+                    fg.send(Output::from_bytes(input.as_bytes())).unwrap();
+                    assert!(a.handle_wake());
+                }
+                let band = repaint.band(&a, dpi).unwrap();
+                let w = band.rect.right as usize;
+                assert_eq!(band.rows.is_empty(), !input.starts_with("\x1b["));
+                assert_eq!(a.headers.ranges().next().unwrap().start, 0);
+                for slots in a.headers.ranges() {
+                    let strip = Band::headers(&a, dpi, slots);
+                    let r = strip.rect;
+                    let update = pixels(&a, dpi, Some(&strip));
+                    for (row, src) in screen
+                        .chunks_exact_mut(w)
+                        .skip(r.top as usize)
+                        .zip(update.chunks_exact((r.right - r.left) as usize))
+                    {
+                        row[r.left as usize..r.right as usize].copy_from_slice(src);
+                    }
+                }
+                let mut parts = Vec::new();
+                let slide =
+                    repaint.changes(&a, dpi, &band, None, |_| false, |rows| parts.push(rows));
+                apply_updates(
+                    &a,
+                    dpi,
+                    &mut screen,
+                    &band,
+                    slide,
+                    parts,
+                    &mut RenderResources::default(),
+                );
+                let expected = pixels(&a, dpi, None);
+                if let Some(i) = screen.iter().zip(expected).position(|(a, b)| *a != b) {
+                    panic!("{dpi}, {update:?}, ({},{})", i % w, i / w);
+                }
+                repaint.presented(&mut a, dpi);
+                assert!(a.headers.ranges().next().is_none());
             }
         }
     }

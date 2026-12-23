@@ -1411,6 +1411,12 @@ impl OutputBand {
         if rows.len() >= count || !Self::eligible(app) {
             return None;
         }
+        if rows.is_empty() {
+            return Some(Self {
+                area: rect(0, 0, 0, 0),
+                rows,
+            });
+        }
         // Include ink outside the cell on both the old and the new frame.
         // The faces share a baseline. Round outwards for antialiasing.
         let height = app.font.line_height();
@@ -1473,7 +1479,33 @@ impl OutputBand {
         })
     }
 
+    fn regions(&self, app: &App) -> impl Iterator<Item = NSRect> {
+        app.headers
+            .ranges()
+            .map(|slots| {
+                let x = app.header_x(slots.start);
+                rect(x, BAR, app.header_x(slots.end) - x, 41)
+            })
+            .chain((!self.rows.is_empty()).then_some(self.area))
+    }
+
+    fn bounds(&self, app: &App) -> Option<NSRect> {
+        self.regions(app).reduce(|a, b| {
+            let x = a.origin.x.min(b.origin.x);
+            let y = a.origin.y.min(b.origin.y);
+            let right = (a.origin.x + a.size.width).max(b.origin.x + b.size.width);
+            let bottom = (a.origin.y + a.size.height).max(b.origin.y + b.size.height);
+            rect(x as i32, y as i32, (right - x) as i32, (bottom - y) as i32)
+        })
+    }
+
     fn draw(&self, app: &App, canvas: &mut impl Canvas) {
+        for slots in app.headers.ranges() {
+            paint::headers(app, canvas, slots);
+        }
+        if self.rows.is_empty() {
+            return;
+        }
         let area = self.area;
         canvas.rect(
             app.left(),
@@ -1547,10 +1579,16 @@ fn request_output_frame(view: &View, request: FrameRequest) {
                 )
             })
         });
-        if let Some(band) = band {
-            let area = band.area;
+        if let Some(band) = band
+            && !view.needsDisplay()
+        {
+            {
+                let app = view.ivars().borrow();
+                for area in band.regions(&app) {
+                    view.setNeedsDisplayInRect(area);
+                }
+            }
             OUTPUT_BAND.set(Some(band));
-            view.setNeedsDisplayInRect(area);
             view.displayIfNeeded();
             if OUTPUT_BAND.take().is_some() {
                 view.setNeedsDisplay(true);
@@ -1807,15 +1845,19 @@ define_class!(
             let (w,h)=(size.width as i32,size.height as i32);
             let resized = (w,h)!=(app.width,app.height);
             if resized {app.resize(w,h);}
-            let band = OUTPUT_BAND.take().filter(|b| !resized && dirty == b.area);
+            let band = OUTPUT_BAND.take().filter(|b| !resized && Some(dirty) == b.bounds(&app));
             let complete = full || band.is_some();
             FRAMES.with_borrow_mut(|frames|frames.painting(begin,interval,complete));
             let measured = {
                 let mut canvas = AppKitSurface::new(&app.font);
                 if let Some(band) = band {
                     band.draw(&app,&mut canvas);
+                    #[cfg(feature = "measure-ui")]
+                    crate::measure::headers::rows_painted(&app, &band.rows);
                 } else {
                     paint::draw(&app,&mut canvas);
+                    #[cfg(feature = "measure-ui")]
+                    crate::measure::headers::full_paint();
                 }
                 canvas.overhang
             };
@@ -3099,6 +3141,64 @@ mod tests {
             a.tab_mut().term.feed(b"\x1b[40;1H\r\n");
             assert!(OutputBand::new(&a, &damage, scale, &fonts).is_none());
         }
+    }
+
+    #[test]
+    fn tab_headers_and_echo_match_full_paint() {
+        use crate::{
+            app::tests::{app, connect_output},
+            shell::Output,
+        };
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            for scale in [1, 2] {
+                let mut a = app();
+                let fg = connect_output(a.tab_mut());
+                let bg = connect_output(&mut a.spaces[0].tabs[0]);
+                a.hover = Target::Close(0);
+                let mut damage = MacDamage::default();
+                let (w, h) = (a.width as usize * scale, a.height as usize * scale);
+                let pixels = |a: &App, band: Option<&OutputBand>| {
+                    bitmap(w, h, scale, || {
+                        let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                        if let Some(band) = band {
+                            band.draw(a, &mut c);
+                        } else {
+                            paint::draw(a, &mut c);
+                        }
+                    })
+                };
+                let mut screen = pixels(&a, None);
+                for (text, input) in [
+                    ("\x1b]9;4;1;100\x07", false),
+                    ("\x1b]9;4;1;5\x07", true),
+                    ("\x1b]9;4;0\x07", false),
+                    ("\x1b]2;東京\x07", true),
+                ] {
+                    damage.presented(&mut a, scale as f32, true, Some(0));
+                    bg.send(Output::from_bytes(text.as_bytes())).unwrap();
+                    assert!(a.handle_wake());
+                    if input {
+                        fg.send(Output::from_bytes(b"x")).unwrap();
+                        assert!(a.handle_wake());
+                    }
+                    let band = OutputBand::new(&a, &damage, scale as f32, &fonts).unwrap();
+                    assert_eq!(band.rows.is_empty(), !input);
+                    assert_eq!(band.regions(&a).count(), 1 + usize::from(input));
+                    let strip = pixels(&a, Some(&band));
+                    for r in band.regions(&a) {
+                        let x = r.origin.x as usize * scale;
+                        let y = r.origin.y as usize * scale;
+                        for row in y..y + r.size.height as usize * scale {
+                            let start = row * w + x;
+                            let range = start..start + r.size.width as usize * scale;
+                            screen[range.clone()].copy_from_slice(&strip[range]);
+                        }
+                    }
+                    assert!(screen == pixels(&a, None), "scale {scale}, {text:?}");
+                }
+            }
+        });
     }
 
     #[test]
