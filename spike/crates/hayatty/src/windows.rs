@@ -1249,19 +1249,28 @@ impl Canvas for Surface<'_> {
             }
         };
         let size = self.px(kind.size());
+        let (left, top) = (self.x(x), self.y(y));
         // LoadImageW returns a shared handle owned by Windows.
-        unsafe {
-            DrawIconEx(
-                self.dc,
-                self.x(x),
-                self.y(y),
-                icon(id, size),
-                size,
-                size,
-                0,
-                null_mut(),
-                DI_NORMAL,
-            );
+        let icon = icon(id, size);
+        // DrawIconEx can fail once with valid arguments and no error code. A hole
+        // would stay in the window until something else repaints this area.
+        for _ in 0..3 {
+            let drawn = unsafe {
+                DrawIconEx(
+                    self.dc,
+                    left,
+                    top,
+                    icon,
+                    size,
+                    size,
+                    0,
+                    null_mut(),
+                    DI_NORMAL,
+                )
+            };
+            if drawn != 0 {
+                break;
+            }
         }
     }
     fn emoji_at_size(
