@@ -1,4 +1,4 @@
-//! 右クリックしたタブやコマンドを記録する。出力本文は操作が決まるまで読まない。
+//! 右クリックしたワークスペース、タブ、コマンドを記録する。出力本文は操作が決まるまで読まない。
 use super::{Action, App, BAR, CloseScope, OverlayKey, Part, Target, TextPos};
 use crate::paint::{Canvas, Font};
 
@@ -11,10 +11,29 @@ enum Item {
     Mcp,
     Close,
     CloseRight,
+    CloseBelow,
     CloseOthers,
     CloseAll,
 }
 
+const WORKSPACE_ITEMS: &[(crate::language::Label, Item)] = &[
+    (
+        label!("ワークスペース名を変更…", "Rename workspace…"),
+        Item::Rename,
+    ),
+    (
+        label!("このワークスペースを閉じる", "Close workspace"),
+        Item::Close,
+    ),
+    (
+        label!("下のワークスペースを閉じる", "Close workspaces below"),
+        Item::CloseBelow,
+    ),
+    (
+        label!("その他のワークスペースを閉じる", "Close other workspaces"),
+        Item::CloseOthers,
+    ),
+];
 const TAB_ITEMS: &[(crate::language::Label, Item)] = &[
     (label!("タブ名を変更…", "Rename tab…"), Item::Rename),
     (label!("MCP接続…", "MCP connection…"), Item::Mcp),
@@ -63,6 +82,10 @@ const ROW: i32 = 32;
 const HEADER: i32 = 32;
 
 enum Subject {
+    Workspace {
+        index: usize,
+        id: usize,
+    },
     Output {
         prompt: TextPos,
         generation: u64,
@@ -83,6 +106,10 @@ pub struct ContextMenu {
 }
 
 impl ContextMenu {
+    pub(crate) fn targets_workspace(&self, i: usize, workspace: usize) -> bool {
+        matches!(self.subject, Subject::Workspace { index, id } if index == i && id == workspace)
+    }
+
     pub(crate) fn targets_tab(&self, i: usize) -> bool {
         matches!(self.subject, Subject::Tab { index, .. } if index == i)
     }
@@ -91,6 +118,7 @@ impl ContextMenu {
         match self.subject {
             Subject::Output { .. } => OUTPUT_ITEMS,
             Subject::Tab { .. } => TAB_ITEMS,
+            Subject::Workspace { .. } => WORKSPACE_ITEMS,
         }
     }
 
@@ -99,7 +127,13 @@ impl ContextMenu {
     }
 
     fn bounds(&self, app: &App) -> (i32, i32, i32) {
-        let columns = if crate::language::english() { 17 } else { 12 };
+        let columns = if crate::language::english() {
+            17
+        } else if matches!(self.subject, Subject::Workspace { .. }) {
+            15 // その他のワークスペースを閉じる
+        } else {
+            12
+        };
         let width = (app.font.size * columns + 32).max(228);
         (
             self.x.min(app.width - width - 8).max(1),
@@ -110,6 +144,7 @@ impl ContextMenu {
 
     fn current(&self, app: &App) -> bool {
         match self.subject {
+            Subject::Workspace { index, id } => app.spaces.get(index).is_some_and(|w| w.id == id),
             Subject::Tab {
                 workspace,
                 index,
@@ -135,7 +170,9 @@ impl ContextMenu {
             (Subject::Tab { index, .. }, Item::CloseRight) => {
                 index + 1 < app.workspace().tabs.len()
             }
-            (_, Item::CloseOthers) => app.workspace().tabs.len() > 1,
+            (Subject::Tab { .. }, Item::CloseOthers) => app.workspace().tabs.len() > 1,
+            (Subject::Workspace { index, .. }, Item::CloseBelow) => index + 1 < app.spaces.len(),
+            (Subject::Workspace { .. }, Item::CloseOthers) => app.spaces.len() > 1,
             _ => true,
         }
     }
@@ -276,6 +313,20 @@ impl App {
         self.hover = Target::None;
     }
 
+    pub(super) fn show_workspace_menu(&mut self, y: i32, index: usize) {
+        self.menu = Some(Box::new(ContextMenu {
+            // Keep the target row visible even when the click was on its icon.
+            x: self.left(),
+            y,
+            title: tr!("ワークスペースの操作", "Workspace actions"),
+            subject: Subject::Workspace {
+                index,
+                id: self.spaces[index].id,
+            },
+        }));
+        self.hover = Target::None;
+    }
+
     pub(super) fn show_tab_menu(&mut self, x: i32, y: i32, index: usize) {
         let ws = self.workspace();
         self.menu = Some(Box::new(ContextMenu {
@@ -305,6 +356,24 @@ impl App {
                 (Subject::Output { .. }, Item::Copy(part)) => return Action::Copy(part),
                 (Subject::Output { .. }, Item::Filter) => self.toggle_filter(),
                 (Subject::Output { visible, .. }, Item::Preview) => self.preview_output(visible),
+                (Subject::Workspace { index, .. }, Item::Rename) => {
+                    self.begin_rename(Target::Workspace(index));
+                }
+                (Subject::Workspace { index, .. }, Item::Close) => {
+                    return self.close_workspace(index);
+                }
+                (Subject::Workspace { index, .. }, Item::CloseBelow) => {
+                    return self.request_close(
+                        index,
+                        CloseScope::WorkspacesBelow(self.workspace_layout()),
+                    );
+                }
+                (Subject::Workspace { index, .. }, Item::CloseOthers) => {
+                    return self.request_close(
+                        index,
+                        CloseScope::OtherWorkspaces(self.workspace_layout()),
+                    );
+                }
                 (Subject::Tab { index, .. }, Item::Rename) => {
                     self.begin_rename(Target::Tab(index));
                 }
@@ -362,7 +431,12 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{MouseButton, MouseModifiers, OverlayKey::*, TOP, tests::app};
+    use crate::app::{
+        ITEM, LIST, MouseButton, MouseModifiers,
+        OverlayKey::*,
+        PAD, SIDEBAR, TOP,
+        tests::{app, connect_output},
+    };
     use crate::shell::Shell;
     use std::sync::mpsc;
 
@@ -390,13 +464,250 @@ mod tests {
     fn choose(a: &mut App, label: &str) -> Action {
         let menu = a.menu.as_ref().unwrap();
         let (x, y, _) = menu.bounds(a);
-        let i = TAB_ITEMS
+        let i = menu
+            .items()
             .iter()
             .position(|row| row.0.get() == label)
             .unwrap();
         let point = (x + 20, y + HEADER + ROW * i as i32 + ROW / 2);
         assert_eq!(a.hit(point.0, point.1), Target::Menu(i));
         a.click(point.0, point.1)
+    }
+
+    fn four_workspaces() -> App {
+        let mut a = app();
+        for mut space in app().spaces {
+            space.id = a.next_id;
+            a.next_id += 1;
+            a.spaces.push(space);
+        }
+        a
+    }
+
+    fn workspace_menu(a: &mut App, index: usize, on_close: bool) {
+        let x = if on_close { SIDEBAR - 20 } else { 50 };
+        let y = LIST + ITEM * (index - a.first) as i32 + 20;
+        let expected = if on_close {
+            Target::CloseWorkspace(index)
+        } else {
+            Target::Workspace(index)
+        };
+        assert_eq!(a.hit(x, y), expected);
+        let id = a.workspace().id;
+        assert!(!a.mouse_down(x, y, MouseButton::Right, MouseModifiers::default()));
+        a.context(x, y);
+        assert!(!a.mouse_up(x, y, MouseButton::Right));
+        assert_eq!(a.workspace().id, id);
+        assert!(
+            a.menu
+                .as_ref()
+                .unwrap()
+                .targets_workspace(index, a.spaces[index].id)
+        );
+    }
+
+    #[test]
+    fn workspace_menu_renames_the_clicked_row_and_respects_editors() {
+        let mut a = app();
+        workspace_menu(&mut a, 1, true);
+        a.overlay_key(Scroll(-1), false);
+        assert_eq!(a.hover, Target::Menu(0));
+        assert_eq!(a.overlay_key(Activate, false), Action::None);
+        assert!(a.rename.is_some());
+        a.context(50, LIST + 20);
+        assert!(a.menu.is_none());
+        a.write("new");
+        a.finish_rename(true);
+        assert_eq!(a.spaces[1].display_name(), "new");
+        assert_eq!(a.current, 0);
+        a.open_settings();
+        a.context(50, LIST + 20);
+        assert!(a.menu.is_none());
+    }
+
+    #[test]
+    fn workspace_menu_disables_empty_groups_and_fits_both_languages() {
+        use crate::language::Choice;
+        let mut a = app();
+        a.resize(520, 368);
+        a.select(1); // One tab, but two workspaces.
+        for language in [Choice::Japanese, Choice::English] {
+            language.apply();
+            for size in [12, 18] {
+                a.font.size = size;
+                workspace_menu(&mut a, 1, true);
+                let menu = a.menu.as_ref().unwrap();
+                let (x, y, w) = menu.bounds(&a);
+                assert!(x > 0 && x + w < a.width && y > 0 && y + menu.height() < a.height);
+                assert_eq!(menu.items().len(), 4);
+                for (label, _) in menu.items() {
+                    assert!(crate::app::action_width(label.get(), size) + 30 <= w);
+                }
+                assert_eq!(a.hit(x + 20, y + HEADER + 2 * ROW), Target::None);
+                a.overlay_key(Scroll(1), false);
+                assert_eq!(a.hover, Target::Menu(3));
+                a.overlay_key(Scroll(1), false);
+                assert_eq!(a.hover, Target::Menu(1));
+                assert!(a.escape());
+            }
+        }
+        workspace_menu(&mut a, 0, false);
+        let Action::ConfirmClose(request) = choose(&mut a, "Close workspaces below") else {
+            panic!()
+        };
+        assert!(
+            a.question(request)
+                .starts_with("Close 1 workspace below?\nThis closes 1 tab ")
+        );
+        Choice::Japanese.apply();
+        assert!(!a.remove_space(1));
+        workspace_menu(&mut a, 0, false);
+        a.overlay_key(End, false);
+        assert_eq!(a.hover, Target::Menu(1)); // Two tabs, but only one workspace.
+        assert!(a.escape());
+    }
+
+    #[test]
+    fn bulk_close_includes_hidden_workspaces_and_preserves_the_surviving_selection() {
+        let mut a = four_workspaces();
+        a.resize(520, 368);
+        assert!(a.visible() < a.spaces.len());
+        a.tab_mut().term.feed(b"keep");
+        let x = a.left() + PAD;
+        a.click(x, TOP + 2);
+        a.drag(x + 4 * a.font.cell_width(), TOP + 2);
+        a.finish_selection();
+        workspace_menu(&mut a, 1, false);
+        let Action::ConfirmClose(request) = choose(&mut a, "下のワークスペースを閉じる")
+        else {
+            panic!()
+        };
+        assert_eq!(
+            a.question(request),
+            "下のワークスペース 2 個を閉じますか？\n中のタブ 3 個と実行中のプロセスも終了します。"
+        );
+        assert_eq!(a.spaces.len(), 4);
+        assert!(!a.apply_close(request));
+        assert_eq!((a.spaces.len(), a.spaces[1].id), (2, 2));
+        assert_eq!(a.workspace().id, 1);
+        assert_eq!(a.copy(), "keep");
+        workspace_menu(&mut a, 1, true);
+        let close = choose(&mut a, "このワークスペースを閉じる");
+        assert_eq!(close, a.click(SIDEBAR - 20, LIST + ITEM + 20));
+        let Action::ConfirmClose(request) = close else {
+            panic!()
+        };
+        assert!(!a.apply_close(request));
+        assert_eq!(a.copy(), "keep");
+    }
+
+    #[test]
+    fn closing_other_workspaces_keeps_the_clicked_row_and_only_its_live_tabs() {
+        use crate::{mcp::Share, shell::Output};
+        use std::sync::Arc;
+        let mut a = four_workspaces();
+        a.select(3);
+        a.set_focused(false);
+        let share = |id| {
+            let share = Share::start(id, 1, "sample".into(), Arc::new(|| {})).unwrap();
+            let (_, snapshot) = share.local_snapshot().unwrap();
+            (share, Arc::downgrade(&snapshot))
+        };
+        let (keep_share, kept_snapshot) = share(2);
+        let (remove_share, removed_snapshot) = share(3);
+        a.spaces[1].tabs[0].share = Some(keep_share);
+        a.spaces[2].tabs[0].share = Some(remove_share);
+        let keep = connect_output(&mut a.spaces[1].tabs[0]);
+        let removed = connect_output(&mut a.spaces[2].tabs[0]);
+        for tx in [&keep, &removed] {
+            tx.send(Output::from_bytes(b"\x1b]9;Done\x07")).unwrap();
+        }
+        a.sync_output();
+        assert!(a.notices.unread((2, 1)) && a.notices.unread((3, 1)));
+        workspace_menu(&mut a, 1, false);
+        let Action::ConfirmClose(request) = choose(&mut a, "その他のワークスペースを閉じる")
+        else {
+            panic!()
+        };
+        assert!(a.question(request).contains("その他のワークスペース 3 個"));
+        assert!(a.question(request).contains("タブ 5 個"));
+        // Cancelling the first confirmation leaves all four workspaces untouched.
+        assert_eq!((a.spaces.len(), a.workspace().id), (4, 4));
+        workspace_menu(&mut a, 1, false);
+        a.overlay_key(End, false);
+        assert_eq!(
+            a.overlay_key(Activate, false),
+            Action::ConfirmClose(request)
+        );
+        assert!(!a.apply_close(request));
+        assert_eq!((a.spaces.len(), a.current, a.workspace().id), (1, 0, 2));
+        assert!(!a.notices.unread((3, 1)));
+        assert!(a.notices.unread((2, 1)));
+        assert!(removed_snapshot.upgrade().is_none());
+        assert!(kept_snapshot.upgrade().is_some());
+        assert!(removed.send(Output::from_bytes(b"closed")).is_err());
+        assert!(keep.send(Output::from_bytes(b"open")).is_ok());
+    }
+
+    #[test]
+    fn bulk_close_never_selects_an_intermediate_workspace() {
+        let mut a = four_workspaces();
+        a.select(3);
+        a.set_focused(true);
+        let (input, keys) = mpsc::channel();
+        let (_tx, output) = mpsc::channel();
+        let middle = &mut a.spaces[2].tabs[1];
+        middle.shell = Some(Shell::mock(input, output));
+        middle.term.feed(b"\x1b[?1004h");
+        a.spaces[0].tabs[1].deferred = true;
+        workspace_menu(&mut a, 1, false);
+        let Action::ConfirmClose(request) = choose(&mut a, "下のワークスペースを閉じる")
+        else {
+            panic!()
+        };
+        assert!(!a.apply_close(request));
+        assert_eq!(a.workspace().id, 2);
+        assert!(a.spaces[0].tab().deferred);
+        assert!(matches!(
+            keys.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn a_stale_workspace_menu_or_confirmation_cannot_close_replacements() {
+        let mut a = four_workspaces();
+        workspace_menu(&mut a, 1, false);
+        a.overlay_key(End, false);
+        a.spaces.swap(0, 1);
+        assert!(!a.menu.as_ref().unwrap().current(&a));
+        assert_eq!(a.overlay_key(Activate, false), Action::None);
+        for change in 0..5 {
+            let mut a = four_workspaces();
+            workspace_menu(&mut a, 1, false);
+            let Action::ConfirmClose(request) = choose(&mut a, "下のワークスペースを閉じる")
+            else {
+                panic!()
+            };
+            match change {
+                0 => a.spaces.swap(2, 3),
+                1 => a.spaces[2].tabs.swap(0, 1),
+                2 => a.spaces[0].tabs[0].id = 7,
+                3 => {
+                    a.spaces[2].active = 0;
+                    a.spaces[2].tabs.pop();
+                }
+                _ => {
+                    let mut extra = app().spaces.remove(0);
+                    extra.id = a.next_id;
+                    a.next_id += 1;
+                    a.spaces.push(extra);
+                }
+            }
+            let count = a.spaces.len();
+            assert!(!a.apply_close(request));
+            assert_eq!(a.spaces.len(), count);
+        }
     }
 
     #[test]

@@ -16,6 +16,8 @@ New tabs open in the working directory of the selected tab in that workspace. Af
 
 On Mac, the sidebar can also show the folder name from shells that send only OSC 7. When you open a tab, Hayatty checks that the directory exists on this Mac. A different host, a network share or a deleted directory sends the new shell to your home directory. Hayatty keeps the reported path out of Git lookups. An explicit folder in AppleScript takes precedence.
 
+Right-click a workspace or its × in the sidebar to edit its name and emoji or close it. Opening the menu keeps the current workspace in view. **Close workspaces below** closes every row below the one you clicked. **Close other workspaces** keeps only the row you clicked. Both actions include rows outside the visible area.
+
 Right-click a tab to rename or close it. Choose MCP connection… to switch to that tab and open the [MCP panel](#share-a-tab-over-mcp). Sharing requires approval in the panel.
 
 Until you name a tab, it shows the title the app sends with OSC 0 or 2. An empty title or a shell exit restores the original label. Only names you set yourself are saved for the next launch.
