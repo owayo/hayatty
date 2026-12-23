@@ -170,11 +170,11 @@ When updating on Mac, save your work and quit Hayatty before replacing the app.
 
 On Windows, [updating from source](docs/development.md) with `install.bat` stops Hayatty and its MCP bridges at the destination. Save your work first and run the script from another terminal.
 
-### Recommended font for Mac
+### Fonts on Mac
 
-We recommend installing [Fira Code](https://github.com/tonsky/FiraCode/releases/latest) on Mac. By default, Hayatty uses Fira Code Regular for Latin letters and digits in the terminal. If Fira Code is unavailable, Hayatty uses Menlo.
+The Mac app includes [Fira Code](https://github.com/tonsky/FiraCode/releases/latest) Regular and Bold for Latin text and [Symbols Nerd Font Mono](https://github.com/ryanoasis/nerd-fonts/tree/master/patched-fonts/NerdFontsSymbolsOnly) for prompt icons. Both work without a separate installation.
 
-If you use Homebrew, run `brew install --cask font-fira-code`. If Hayatty is running, quit and reopen it after installation.
+Your font choices and fonts installed on your Mac take priority. The default for Latin text is Fira Code. To keep using Menlo, select it in **Settings** → **Fonts**.
 
 ### macOS permissions
 

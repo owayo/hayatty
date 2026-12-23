@@ -159,21 +159,18 @@ fn rgb(col: u32) -> Retained<NSColor> {
     let ch = |shift: u32| ((col >> shift) & 255) as f64 / 255.0;
     NSColor::colorWithSRGBRed_green_blue_alpha(ch(16), ch(8), ch(0), 1.0)
 }
-pub fn terminal_faces() -> (&'static str, &'static str) {
-    static LATIN: std::sync::LazyLock<&str> = std::sync::LazyLock::new(|| {
-        if installed("FiraCode-Regular") {
-            "FiraCode-Regular"
-        } else {
-            "Menlo"
-        }
-    });
-    (*LATIN, crate::preferences::DEFAULT_FONT)
-}
+
+#[path = "macos/bundled_fonts.rs"]
+pub(crate) mod bundled_fonts;
+
 pub fn installed(name: &str) -> bool {
     NSFont::fontWithName_size(&NSString::from_str(name), 13.0).is_some()
 }
 pub fn terminal_cell_width(name: &str, size: i32) -> Option<i32> {
-    let face = NSFont::fontWithName_size(&NSString::from_str(name), f64::from(size))?;
+    let size = f64::from(size);
+    let face = bundled_fonts::latin(name, size)
+        .map(|[regular, _]| regular)
+        .or_else(|| NSFont::fontWithName_size(&NSString::from_str(name), size))?;
     // SAFETY: the font attribute holds an NSFont.
     let width = unsafe {
         let attrs =
@@ -601,7 +598,9 @@ impl FontSet {
             let bold = manager.convertFont_toHaveTrait(&normal, NSFontTraitMask::BoldFontMask);
             [normal, bold]
         };
-        let latin = terminal(ui.name(FontTarget::Latin));
+        let latin = ui.name(FontTarget::Latin);
+        let latin = bundled_fonts::latin(latin, f64::from(ui.terminal_size))
+            .unwrap_or_else(|| terminal(latin));
         let japanese = ui.name(FontTarget::Japanese);
         let japanese = (japanese != crate::preferences::DEFAULT_FONT).then(|| terminal(japanese));
         let jp = japanese.as_ref().unwrap_or(&latin);

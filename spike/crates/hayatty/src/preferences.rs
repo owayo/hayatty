@@ -476,8 +476,14 @@ impl FontTarget {
     pub fn default_name(self) -> &'static str {
         match self {
             Self::Ui => DEFAULT_FONT,
+            #[cfg(windows)]
             Self::Japanese => crate::platform::terminal_faces().1,
+            #[cfg(windows)]
             Self::Latin => crate::platform::terminal_faces().0,
+            #[cfg(target_os = "macos")]
+            Self::Japanese => DEFAULT_FONT,
+            #[cfg(target_os = "macos")]
+            Self::Latin => crate::platform::bundled_fonts::default_latin(),
         }
     }
     pub fn label(self) -> &'static str {

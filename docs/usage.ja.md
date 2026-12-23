@@ -56,7 +56,7 @@ Windows では、Hayatty のアイコンの横に閉じる対象と実行中の�
 
 「設定」→「フォント」で、UI の書体とサイズ（初期値 14）、端末の日本語と英数字の書体、端末のサイズ（初期値 13）を変更できます。書体名を入力して候補を絞り込み、クリックまたは上下キーと Enter で選びます。画面下の見本と端末にすぐ反映されます。
 
-Windows では日本語に BIZ UDゴシック、英数字に Cascadia Mono を優先します。見つからない場合はそれぞれ游ゴシック、Consolas を使います。Mac では日本語にシステム標準、英数字に Fira Code Regular を使います。Fira Code が未インストールの場合は Menlo を使います。
+Windows では日本語に BIZ UDゴシック、英数字に Cascadia Mono を優先します。見つからない場合はそれぞれ游ゴシック、Consolas を使います。Mac では日本語にシステム標準、英数字に Fira Code Regular を使います。Fira Code は Mac にインストールした版を優先し、なければ同梱版を使います。どちらも使えない場合は Menlo になります。
 
 エディターなどが斜体（SGR 3）を指定すると、文字の幅を保ったまま斜体で表示します。太字と併用できます。SGR 23 で斜体だけを、SGR 22 で太字と淡色を解除し、SGR 0 ですべての書式を戻します。
 
@@ -82,7 +82,7 @@ copy-on-select = true
 clipboard-write = true
 ```
 
-Mac では、プロンプトの Apple やフォルダのアイコンなど、英数字の書体にない私用領域の記号を `terminal-symbol-fonts` に並べた順に探します。既定ではインストール済みの Symbols Nerd Font Mono、MesloLGS NF を使います。特定の文字を専用の書体で描く場合は、次のように単一のコードポイントまたは両端を含む範囲を指定します。書体名はこの Mac にインストールしたものに合わせ、編集後にアプリを開き直してください。
+Mac では、プロンプトの Apple やフォルダのアイコンなど、英数字の書体にない私用領域の記号を `terminal-symbol-fonts` に並べた順に探します。既定ではインストール済みの Symbols Nerd Font Mono、MesloLGS NF を使います。見つからない記号だけ同梱の Symbols Nerd Font Mono で補います。特定の文字を専用の書体で描く場合は、次のように単一のコードポイントまたは両端を含む範囲を指定します。書体名はこの Mac にインストールしたものに合わせ、編集後にアプリを開き直してください。
 
 ```toml
 terminal-symbol-fonts = ["MesloLGS NF", "Symbols Nerd Font Mono"]
