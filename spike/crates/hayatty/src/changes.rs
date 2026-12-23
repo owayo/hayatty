@@ -186,11 +186,39 @@ fn git(path: &Path, args: &[&str]) -> Option<String> {
     ok.then_some(value)
 }
 
+type Stamp = (std::time::SystemTime, u64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let metadata = path.metadata().ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
 #[derive(PartialEq)]
 struct RemoteKey {
     config: PathBuf,
-    modified: Option<(std::time::SystemTime, u64)>,
+    modified: Option<Stamp>,
+    // extensions.worktreeConfig lets each worktree override the shared file.
+    worktree: Option<Stamp>,
     branch: String,
+}
+
+// The `.git` file of a linked worktree names its directory in the common repository.
+// Moving or repairing a worktree changes either the root or this text.
+struct Link {
+    root: PathBuf,
+    text: String,
+    common: PathBuf,
+}
+
+impl Link {
+    fn read(root: &Path) -> Option<String> {
+        std::fs::read_to_string(root.join(".git")).ok()
+    }
+
+    // Git resolves a relative path against the folder that holds the file.
+    fn directory(root: &Path, text: &str) -> Option<PathBuf> {
+        Some(root.join(text.strip_prefix("gitdir:")?.trim()))
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -205,6 +233,7 @@ struct Monitor {
     roots: Vec<PathBuf>,
     watches: Vec<watch::Watch>,
     common_known: bool,
+    link: Option<Link>,
     remote: Option<(RemoteKey, Option<String>)>,
 }
 
@@ -226,6 +255,28 @@ impl Monitor {
                 .all(|root| *root == request.path || root.is_dir())
     }
 
+    /// The common repository of a linked worktree. Ask Git only when the link changed.
+    fn common_dir(&mut self, root: &Path, text: &str, path: &Path) -> Option<PathBuf> {
+        if let Some(link) = &self.link
+            && link.root == root
+            && link.text == text
+        {
+            return Some(link.common.clone());
+        }
+        let common = git(
+            path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .map(PathBuf::from)
+        .filter(|p| local_path(p))?;
+        self.link = Some(Link {
+            root: root.to_owned(),
+            text: text.to_owned(),
+            common: common.clone(),
+        });
+        Some(common)
+    }
+
     fn inspect(
         &mut self,
         request: &Arc<Request>,
@@ -240,20 +291,15 @@ impl Monitor {
             let dot = root.join(".git");
             // A linked worktree stores HEAD and index in the common repo's
             // worktrees directory. Ask Git for the location only in that case.
-            let metadata = dot.metadata().ok();
-            let linked = metadata.as_ref().is_some_and(|m| m.is_file());
-            let common = if linked {
-                let common = git(
-                    &request.path,
-                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                )
-                .map(PathBuf::from)
-                .filter(|p| local_path(p));
+            let (own, common) = if dot.is_file() {
+                let text = Link::read(root).unwrap_or_default();
+                let common = self.common_dir(root, &text, &request.path);
                 self.common_known = common.is_some();
-                common.unwrap_or(dot)
+                let own = Link::directory(root, &text).unwrap_or_else(|| dot.clone());
+                (own, common.unwrap_or(dot))
             } else {
-                self.common_known = metadata.is_some_and(|m| m.is_dir());
-                dot
+                self.common_known = dot.is_dir();
+                (dot.clone(), dot)
             };
             let mut roots = vec![root.to_owned()];
             if !common.starts_with(root) {
@@ -276,17 +322,13 @@ impl Monitor {
                 );
             }
             let config = common.join("config");
-            let modified = config
-                .metadata()
-                .ok()
-                .and_then(|m| Some((m.modified().ok()?, m.len())));
             let key = RemoteKey {
+                modified: stamp(&config),
                 config,
-                modified,
+                worktree: stamp(&own.join("config.worktree")),
                 branch: branch.to_owned(),
             };
-            if !linked
-                && key.modified.is_some()
+            if key.modified.is_some()
                 && let Some((previous, host)) = &self.remote
                 && previous == &key
             {
@@ -363,6 +405,9 @@ fn read_status(
                 "--no-relative",
                 "--no-ext-diff",
                 "--no-textconv",
+                // Edits inside a submodule never add to the counts. Looking for them
+                // starts one more Git process per submodule. A new commit still counts.
+                "--ignore-submodules=dirty",
                 "--numstat",
                 "-z",
                 "HEAD",
@@ -900,7 +945,106 @@ mod tests {
         assert_eq!(linked.name, "Work");
         assert_eq!(linked.host.as_deref(), Some("github.com"));
         assert_eq!(linked.changes, Some(Changes::default()));
+        check_linked_worktree_reuse(&repo, &request.path, &root.join("Moved"));
+        request.path = root.join("Moved");
+        let linked = read(&request).unwrap();
         check_linked_worktree_prompts(request, linked);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // The expected number of processes is rev-parse and diff, plus the lookups that ran.
+    fn check_linked_worktree_reuse(repo: &Path, other: &Path, moved: &Path) {
+        let tracker = Tracker::new(Arc::new(|| {}));
+        let mut monitor = Monitor::default();
+        let mut check = |path: &Path, processes: usize| {
+            let request = Arc::new(Request {
+                path: path.into(),
+                diff: true,
+            });
+            let starts = GIT_STARTS.get();
+            let Inspection::Read(Some(value)) =
+                monitor.inspect(&request, &tracker.shared, Trigger::Refresh)
+            else {
+                panic!("{path:?}");
+            };
+            assert_eq!(GIT_STARTS.get() - starts, processes, "{value:?}");
+            // Windows cannot rename a folder that is being watched.
+            monitor.watches.clear();
+            (value.branch, value.host.unwrap())
+        };
+        let expected = |branch: &str, host: &str| (branch.to_owned(), host.to_owned());
+        let other_branch = "feature/other";
+        assert_eq!(check(other, 4), expected(other_branch, "github.com"));
+        for _ in 0..3 {
+            assert_eq!(check(other, 2), expected(other_branch, "github.com"));
+        }
+        let url = "https://gitlab.example.org/team/project";
+        git(repo, &["remote", "set-url", "origin", url]).unwrap();
+        assert_eq!(
+            check(other, 3),
+            expected(other_branch, "gitlab.example.org")
+        );
+        git(repo, &["config", "extensions.worktreeConfig", "true"]).unwrap();
+        check(other, 3);
+        let own = ["config", "--worktree", "branch.feature/other.remote"];
+        git(other, &[own.as_slice(), &["source"]].concat()).unwrap();
+        assert_eq!(check(other, 3), expected(other_branch, "gitlab.com"));
+        check(other, 2);
+        let next = ["-c", "core.hooksPath=.disabled", "checkout", "-b", "next"];
+        git(other, &next).unwrap();
+        assert_eq!(check(other, 3), expected("next", "gitlab.example.org"));
+        check(other, 2);
+        let paths = [other.to_str().unwrap(), moved.to_str().unwrap()];
+        git(repo, &["worktree", "move", paths[0], paths[1]]).unwrap();
+        assert_eq!(check(moved, 3), expected("next", "gitlab.example.org"));
+        check(moved, 2);
+    }
+
+    #[test]
+    fn submodule_edits_change_the_counts_only_after_a_new_commit() {
+        let root = std::env::temp_dir().join(format!("hayatty-submodule-{}", std::process::id()));
+        let (source, repo) = (root.join("source"), root.join("project"));
+        for path in [&source, &repo] {
+            std::fs::create_dir_all(path).unwrap();
+            git(path, &["init", "-b", "main"]).unwrap();
+        }
+        let run = |path: &Path, args: &[&str]| {
+            let config = [
+                "-c",
+                "core.hooksPath=.disabled",
+                "-c",
+                "protocol.file.allow=always",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ];
+            git(path, &[&config, args].concat()).unwrap();
+        };
+        let commit = ["commit", "--no-gpg-sign", "--allow-empty", "-m", "change"];
+        std::fs::write(source.join("file.txt"), "one\n").unwrap();
+        run(&source, &["add", "-f", "file.txt"]);
+        run(&source, &commit);
+        for name in ["edited", "advanced"] {
+            run(&repo, &["submodule", "add", source.to_str().unwrap(), name]);
+        }
+        run(&repo, &commit);
+        let request = Request {
+            path: repo.clone(),
+            diff: true,
+        };
+        let counts = || read(&request).unwrap().changes.unwrap();
+        assert_eq!(counts(), Changes::default());
+        std::fs::write(repo.join("edited/file.txt"), "one\ntwo\n").unwrap();
+        assert_eq!(counts(), Changes::default());
+        run(&repo.join("advanced"), &commit);
+        assert_eq!(
+            counts(),
+            Changes {
+                added: 1,
+                removed: 1
+            }
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
