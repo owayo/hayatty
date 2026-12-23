@@ -1,7 +1,9 @@
 //! 同期出力中は、画面を読み出す側だけを止める。
 //! 端末への問い合わせ、キーのモード変更、履歴への書き込みはそのまま進める。
-use super::{App, Tab};
-use hayatty_vt::{Cell, CommandBlock, CursorShape, Images, Palette, Style, TextPos, row::RowExtra};
+use super::{App, Tab, repaint::CommandState};
+use hayatty_vt::{
+    Cell, CommandBlock, CursorShape, Images, Palette, Style, Terminal, TextPos, row::RowExtra,
+};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,6 +30,9 @@ struct Row {
     cells: std::ops::Range<usize>,
     extra: Option<Box<RowExtra>>,
     guide: Option<Guide>,
+    // Changed before the hold and not painted yet.
+    dirty: bool,
+    id: u16,
 }
 
 struct Frame {
@@ -36,6 +41,8 @@ struct Frame {
     cursor_shape: Option<CursorShape>,
     cursor_blinks: bool,
     last_prompt: Option<TextPos>,
+    commands: (Option<TextPos>, Option<CommandState>),
+    scroll: u64,
     cells: Vec<Cell>,
     rows: Vec<Row>,
     styles: Vec<Style>,
@@ -76,6 +83,8 @@ impl Frame {
                 cells: start..cells.len(),
                 extra: t.row_extra(row).map(|e| Box::new(e.clone())),
                 guide,
+                dirty: t.row_meta(row).is_dirty(),
+                id: t.row_id(row),
             });
         }
         Some(Box::new(Self {
@@ -88,12 +97,40 @@ impl Frame {
                 .back()
                 .filter(|_| !t.alternate_screen())
                 .map(|b| b.prompt),
+            commands: tab.command_range(),
+            scroll: t.scroll_generation(),
             cells,
             rows,
             styles: styles.to_vec(),
             palette: t.palette().clone(),
             images: t.images().cloned(),
         }))
+    }
+
+    // Applications often erase and rewrite every line to change one of them.
+    // The window still shows this frame, so rows that match it stay as they are.
+    // Rows are paired by their number in the grid, as the renderer moves pixels.
+    fn settle(&self, term: &mut Terminal) {
+        if self.rows.len() != term.rows() {
+            return;
+        }
+        // Compacting the table renumbers the styles in the cells.
+        let comparable = term.styles().entries().starts_with(&self.styles);
+        for row in 0..term.rows() {
+            let id = term.row_id(row);
+            let mut candidates = std::iter::once(&self.rows[row]).chain(&self.rows);
+            let Some(shown) = candidates.find(|shown| shown.id == id) else {
+                continue;
+            };
+            if shown.dirty {
+                term.set_row_dirty(row, true);
+            } else if comparable && term.row_meta(row).is_dirty() {
+                let used = usize::from(term.row_meta(row).hw).min(term.cols());
+                let same = self.cells[shown.cells.clone()] == term.row_cells(row)[..used]
+                    && shown.extra.as_deref() == term.row_extra(row);
+                term.set_row_dirty(row, !same);
+            }
+        }
     }
 }
 
@@ -109,8 +146,18 @@ impl Presentation {
         self.frame.is_some()
     }
 
+    /// Drop the held frame before the whole window is painted again.
     pub(super) fn clear(&mut self) {
         self.frame = None;
+    }
+
+    /// End a hold, leaving marks only on the rows whose text differs from the window.
+    fn finish(&mut self, tab: &mut Tab) -> bool {
+        let Some(frame) = self.frame.take() else {
+            return false;
+        };
+        frame.settle(&mut tab.term);
+        true
     }
 
     pub(super) fn last_prompt(&self) -> Option<TextPos> {
@@ -128,8 +175,7 @@ impl Presentation {
         }
         if !tab.history.rows.is_empty() || tab.filter.is_some() {
             // 読んでいる行への影響は履歴位置とフィルタを更新した後、バッチごとに調べる。
-            let held = self.held();
-            self.clear();
+            let held = self.finish(tab);
             tab.feed_output(bytes);
             return held;
         }
@@ -141,7 +187,7 @@ impl Presentation {
             if tab.term.modes().sync_output {
                 return !self.held();
             }
-            self.clear();
+            self.finish(tab);
             repaint = true;
             bytes = &bytes[n..];
         }
@@ -157,9 +203,13 @@ impl Presentation {
         // 一つの受信データに開始と解除が何回現れても、画面の複製は 1 回まで。
         // 途中まで出力された次のフレームと一緒に描くのを避ける。
         self.frame = Frame::capture(tab, MAX_FRAME_BYTES);
+        if self.held() {
+            // The frame keeps these marks. New ones belong to the hidden output.
+            tab.term.clear_dirty_rows();
+        }
         tab.feed_output(&bytes[n..]);
         if !tab.term.modes().sync_output {
-            self.clear();
+            self.finish(tab);
             return true;
         } else if !self.held() {
             tab.term.cancel_sync_output();
@@ -228,6 +278,45 @@ impl App {
         }
     }
 
+    /// Whether the displayed row changed since the last paint.
+    pub(crate) fn display_dirty(&self, row: usize) -> bool {
+        match &self.presentation.frame {
+            Some(frame) => frame.rows[row].dirty,
+            None => self.tab().term.row_meta(row).is_dirty(),
+        }
+    }
+
+    /// The number of the displayed row in the grid, which it keeps while scrolling.
+    #[cfg(windows)]
+    pub(crate) fn display_row_id(&self, row: usize) -> u16 {
+        match &self.presentation.frame {
+            Some(frame) => frame.rows[row].id,
+            None => self.tab().term.row_id(row),
+        }
+    }
+
+    pub(crate) fn display_scroll(&self) -> u64 {
+        match &self.presentation.frame {
+            Some(frame) => frame.scroll,
+            None => self.tab().term.scroll_generation(),
+        }
+    }
+
+    /// The first command and the state of the last one, as displayed.
+    pub(crate) fn display_commands(&self) -> (Option<TextPos>, Option<CommandState>) {
+        match &self.presentation.frame {
+            Some(frame) => frame.commands,
+            None => self.tab().command_range(),
+        }
+    }
+
+    pub(super) fn clear_displayed_marks(&mut self) {
+        match &mut self.presentation.frame {
+            Some(frame) => frame.rows.iter_mut().for_each(|row| row.dirty = false),
+            None => self.tab_mut().term.clear_dirty_rows(),
+        }
+    }
+
     pub(crate) fn display_palette(&self) -> &Palette {
         match &self.presentation.frame {
             Some(frame) => &frame.palette,
@@ -274,11 +363,21 @@ impl App {
         }
     }
 
+    /// 画素を比べている間に、保留の期限が切れないようにする。
+    #[cfg(all(test, windows))]
+    pub(crate) fn extend_held_frame(&mut self) {
+        if let Some(frame) = &mut self.presentation.frame {
+            frame.deadline += Duration::from_secs(60);
+        }
+    }
+
     pub(super) fn release_frame(&mut self) -> bool {
-        if self.presentation.frame.take().is_none() {
+        let ws = &mut self.spaces[self.current];
+        let tab = &mut ws.tabs[ws.active];
+        if !self.presentation.finish(tab) {
             return false;
         }
-        self.tab_mut().term.cancel_sync_output();
+        tab.term.cancel_sync_output();
         self.refresh_pinned();
         true
     }

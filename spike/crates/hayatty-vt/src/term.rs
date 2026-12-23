@@ -728,6 +728,17 @@ impl Terminal {
         }
     }
 
+    /// 1 行の印を付け直す。描画側が、表示中の内容と行の中身を比べたときに使う。
+    pub fn set_row_dirty(&mut self, row: usize, dirty: bool) {
+        let phys = self.phys(row);
+        let flags = &mut self.meta[phys].flags;
+        if dirty {
+            *flags |= row_flag::DIRTY;
+        } else {
+            *flags &= !row_flag::DIRTY;
+        }
+    }
+
     /// 変更の印が付いた行の一覧を返し、印を消す。
     pub fn take_dirty_rows(&mut self) -> Vec<usize> {
         self.changed_scroll = false;

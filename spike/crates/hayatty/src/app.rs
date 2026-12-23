@@ -1696,6 +1696,7 @@ impl App {
     pub fn take_clipboard_write(&mut self) -> Option<String> {
         self.tab_mut().term.take_clipboard_write()
     }
+    #[cfg(any(windows, test))]
     pub(crate) fn holding_frame(&self) -> bool {
         self.presentation.held()
     }

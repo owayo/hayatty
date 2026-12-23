@@ -158,7 +158,7 @@ impl App {
     }
 }
 
-type CommandState = (TextPos, Option<TextPos>, Option<i32>);
+pub(crate) type CommandState = (TextPos, Option<TextPos>, Option<i32>);
 // 桁、形、点滅。どれかが変われば、文字が同じでもカーソルの行を描き直す。
 type CursorState = (usize, Option<hayatty_vt::CursorShape>, bool);
 
@@ -173,6 +173,11 @@ impl Tab {
             .commands()
             .back()
             .map(|b| (b.prompt, b.end, b.status))
+    }
+
+    pub(super) fn command_range(&self) -> (Option<TextPos>, Option<CommandState>) {
+        let first = self.term.commands().front().map(|c| c.prompt);
+        (first, self.command_state())
     }
 
     // この経路は履歴か絞り込みを表示している前面タブだけで使う。終了、作業フォルダ、
@@ -294,8 +299,6 @@ impl View {
             || tab.filter.is_some()
             || (!cfg!(windows) && !tab.history.rows.is_empty())
             || !app.marked.is_empty()
-            // 通常画面では保留中のプロンプトがステータスバーの操作にも影響する。
-            || (app.holding_frame() && !tab.term.alternate_screen())
         {
             return None;
         }
@@ -311,7 +314,7 @@ impl View {
             search: app.searching().then_some(app.focused),
             mouse: app.mouse_status(),
             #[cfg(not(windows))]
-            command: tab.command_state(),
+            command: app.display_commands().1,
             #[cfg(not(windows))]
             pinned: app.pinned_name().is_some(),
             #[cfg(not(windows))]
@@ -345,16 +348,14 @@ impl OutputDamage {
             return None;
         }
         let term = &app.tab().term;
-        let cursor = term.cursor().0;
+        let cursor = app.display_cursor().0.0;
         let mut rows = self.cursor.min(cursor)..self.cursor.max(cursor) + 1;
-        // 保留中は受信中の端末と表示する画面が異なる。前回か今回が
-        // 保留画面なら、変更行とカーソルの位置だけでは更新範囲を絞れない。
-        if app.holding_frame() || self.scroll != Some(term.scroll_generation()) {
+        if self.scroll != Some(app.display_scroll()) {
             rows = 0..term.rows();
         } else {
             let mut dirty = false;
             for row in 0..term.rows() {
-                if term.row_meta(row).is_dirty() {
+                if app.display_dirty(row) {
                     dirty = true;
                     rows.start = rows.start.min(row);
                     rows.end = rows.end.max(row + 1);
@@ -377,13 +378,13 @@ impl OutputDamage {
 
     pub(crate) fn presented(&mut self, app: &mut App, dpi: f32) {
         self.view = View::current(app, dpi);
-        self.cursor = app.tab().term.cursor().0;
+        self.cursor = app.display_cursor().0.0;
         self.cursor_state = cursor_state(app);
         app.headers = Headers::default();
         app.pointed = Pointed::new(app);
-        self.scroll = (!app.holding_frame()).then(|| app.tab().term.scroll_generation());
+        self.scroll = Some(app.display_scroll());
         app.chrome_dirty = false;
-        app.tab_mut().term.clear_dirty_rows();
+        app.clear_displayed_marks();
     }
 }
 

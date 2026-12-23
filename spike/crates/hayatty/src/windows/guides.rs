@@ -39,7 +39,7 @@ pub(super) struct Guides {
 impl Guides {
     pub(super) fn presented(&mut self, app: &App) {
         let tab = app.tab();
-        if !tab.shows_command_guides() || !tab.history.rows.is_empty() || app.holding_frame() {
+        if !tab.shows_command_guides() || !tab.history.rows.is_empty() {
             self.rows = Vec::new();
             return;
         }

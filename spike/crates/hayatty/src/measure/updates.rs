@@ -31,16 +31,19 @@ enum Scene {
     Search,
     /// No output. The pointer crosses rows of links.
     Hover,
+    /// Every line is rewritten to change one, split between two reads.
+    Sync,
 }
 
 impl Scene {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Log,
         Self::Shared,
         Self::Selection,
         Self::Region,
         Self::Search,
         Self::Hover,
+        Self::Sync,
     ];
 
     fn name(self) -> &'static str {
@@ -51,6 +54,7 @@ impl Scene {
             Self::Region => "region",
             Self::Search => "search",
             Self::Hover => "hover",
+            Self::Sync => "sync",
         }
     }
 
@@ -93,6 +97,11 @@ impl Scene {
                     term.feed(link.as_bytes());
                 }
             }
+            Self::Sync => {
+                for part in sync_frame(0) {
+                    app.tab_mut().term.feed(part.as_bytes());
+                }
+            }
         }
     }
 
@@ -115,6 +124,11 @@ impl Scene {
 
     fn output(self, step: usize, rows: usize) -> String {
         match self {
+            // The cursor hides before the frame starts, as many applications do.
+            Self::Sync => {
+                let [first, last] = sync_frame(step / 2);
+                if step.is_multiple_of(2) { first } else { last }
+            }
             Self::Region => {
                 let (bottom, spinner) = (rows - 8, rows - 6);
                 let text = line(step);
@@ -124,6 +138,19 @@ impl Scene {
             _ => line(step),
         }
     }
+}
+
+/// Lines of which only the spinner changes, in two halves that arrive apart.
+fn sync_frame(frame: usize) -> [String; 2] {
+    const LINES: usize = 25;
+    let first = "\x1b[?25l\x1b[?2026h".to_owned() + &"\x1b[2K\x1b[1A".repeat(LINES);
+    let mut last = "\x1b[2K\x1b[G".to_owned();
+    for row in 0..LINES {
+        let mark = ["|", "/", "-", "\\"][frame % 4];
+        let mark = if row == LINES - 2 { mark } else { " " };
+        last += &format!("{mark} \x1b[32m{row:02}\x1b[0m 更新 \x1b[36mmodule\x1b[0m done\r\n");
+    }
+    [first, last + "\x1b[?2026l\x1b[?25h"]
 }
 
 fn line(step: usize) -> String {
