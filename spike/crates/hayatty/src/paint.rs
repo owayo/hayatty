@@ -1353,7 +1353,9 @@ impl Cursor {
         } else {
             cw
         };
-        let color = app.display_palette().cursor(app.colors().accent);
+        let color = app
+            .display_palette()
+            .cursor(app.cursor_color(app.colors().accent));
         if shape == CursorShape::Underline {
             return Some(Self {
                 area: [x, y + lh - 2, width, 2],
@@ -1385,7 +1387,7 @@ impl Cursor {
         };
         Self {
             area,
-            color: app.display_palette().cursor(color),
+            color: app.display_palette().cursor(app.cursor_color(color)),
             glyph: None,
         }
     }
@@ -1397,11 +1399,7 @@ impl Cursor {
         let Some((text, font)) = &self.glyph else {
             return;
         };
-        let ink = if crate::theme::brightness(self.color) < 128 {
-            0xffffff
-        } else {
-            0
-        };
+        let ink = cursor_ink(self.color);
         c.clipped(self.area, |c| {
             terminal_text(app, c, x, y, *font, (ink, self.color), text);
         });
@@ -1816,6 +1814,41 @@ pub(crate) fn titlebar(app: &App, c: &mut impl Canvas) {
         }
     }
 }
+
+/// ブロックのカーソルに重ねる文字は、白と黒のうち見分けやすい方で描く。
+fn cursor_ink(color: u32) -> u32 {
+    if crate::theme::brightness(color) < 128 {
+        0xffffff
+    } else {
+        0
+    }
+}
+
+// 設定画面が端末を覆う大きさのウィンドウでも、選んでいる色の見え方を確かめられるようにする。
+fn cursor_samples(app: &App, c: &mut impl Canvas, color: u32) {
+    let (x, y) = app.settings_origin();
+    let [left, top, width, height] = palette::SAMPLE;
+    let (left, top, ui) = (x + left, y + top, app.colors());
+    let (cw, lh) = (app.font.cell_width(), app.font.line_height());
+    c.rect(left, top, width, height, 6, 0x718094);
+    c.rect(left + 1, top + 1, width - 2, height - 2, 5, ui.base);
+    let y = top + (height - lh) / 2;
+    let shapes = [CursorShape::Bar, CursorShape::Underline, CursorShape::Block];
+    for (i, shape) in shapes.into_iter().enumerate() {
+        let start = left + (width * (2 * i as i32 + 1) / 3 - 3 * cw) / 2;
+        terminal_line(app, c, start, y, (ui.fg, ui.base), "abc");
+        let x = start + cw;
+        match shape {
+            CursorShape::Bar => c.rect(x, y + 1, 2, lh - 2, 0, color),
+            CursorShape::Underline => c.rect(x, y + lh - 2, cw, 2, 0, color),
+            CursorShape::Block => {
+                c.rect(x, y, cw, lh, 0, color);
+                terminal_text(app, c, x, y, Font::Mono, (cursor_ink(color), color), "b");
+            }
+        }
+    }
+}
+
 fn overlays(app: &App, c: &mut impl Canvas) {
     let mut names = NameBuffer::default();
     let ui = app.colors();
@@ -1842,6 +1875,9 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 _ => None,
             };
             palette::draw(c, x, y, editor, hover, app.message.as_deref());
+            if let Some(color) = editor.cursor_color() {
+                cursor_samples(app, c, color);
+            }
             return;
         }
         let h = app.settings_height();
@@ -2074,6 +2110,45 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 ui.fg,
                 tr!("カスタム", "Custom"),
             );
+            let top = y + CURSOR_Y;
+            c.text(
+                x + 22,
+                top + text_y,
+                Font::Body,
+                ui.fg,
+                tr!("カーソルの色", "Cursor color"),
+            );
+            for (target, left, width) in CURSOR_BUTTONS {
+                let (color, selected, label) = if target == Target::AccentCursor {
+                    (
+                        Some(ui.accent),
+                        app.appearance.cursor.is_none(),
+                        tr!("アクセント色に合わせる", "Match accent color"),
+                    )
+                } else {
+                    (
+                        app.appearance.cursor,
+                        app.appearance.cursor.is_some(),
+                        tr!("カスタム", "Custom"),
+                    )
+                };
+                let frame = if selected {
+                    ui.accent
+                } else if app.hover == target {
+                    ui.muted
+                } else {
+                    ui.border
+                };
+                // 端末の背景色に置き、選んだ色の見え方をそのまま示す。
+                let left = x + left;
+                c.theme_button(left, top, width, frame, ui.base);
+                let offset = (width - c.text_width(Font::Body, label)) / 2;
+                let text_top = top + if color.is_some() { 5 } else { 8 };
+                c.text(left + offset, text_top, Font::Body, ui.fg, label);
+                if let Some(color) = color {
+                    c.rect(left + 14, top + 29, width - 28, 2, 0, color);
+                }
+            }
         }
         if app.page == Page::General {
             use crate::language::{BUTTONS, HEIGHT, TOP};
@@ -3129,6 +3204,134 @@ mod tests {
         a.tab_mut().term.feed(b"\x1b[?25h\x1b[6 q");
         assert_eq!(rect(&a), bar);
         assert_eq!(a.tab().term.row_text(0), "語");
+    }
+
+    #[test]
+    fn cursor_color_applies_to_every_shape_until_the_terminal_overrides_it() {
+        let mut a = crate::app::tests::app();
+        let _tx = crate::app::tests::connect_output(a.tab_mut());
+        a.tab_mut().term.feed(b"x\r");
+        // 最後に描いた矩形がカーソル、最後の文字がその位置の文字。
+        let paint = |a: &mut App, shape: &str| {
+            let shape = format!("\x1b[{shape} q");
+            a.tab_mut().term.feed(shape.as_bytes());
+            let mut grid = Grid::default();
+            terminal_rows(a, &mut grid, 0..1);
+            (grid.rects.last().unwrap().4, grid.glyphs.last().unwrap().3)
+        };
+        let ui = *a.colors();
+        for (cursor, ink) in [(None, 0), (Some(0x2040ff), 0xffffff), (Some(0xffe000), 0)] {
+            a.appearance.cursor = cursor;
+            let color = cursor.unwrap_or(ui.accent);
+            for shape in ["2", "4", "6"] {
+                a.focused = false;
+                let unfocused = cursor.unwrap_or(ui.muted);
+                assert_eq!(paint(&mut a, shape), (unfocused, ui.fg));
+                a.focused = true;
+                let over = if shape == "2" { ink } else { ui.fg };
+                assert_eq!(paint(&mut a, shape), (color, over));
+            }
+            a.marked = "変換".into();
+            assert_eq!(paint(&mut a, "2").0, color);
+            a.marked.clear();
+            a.tab_mut().term.feed(b"\x1b]12;#010203\x07");
+            assert_eq!(paint(&mut a, "2"), (0x010203, 0xffffff));
+            a.tab_mut().term.feed(b"\x1b]112\x07");
+            assert_eq!(paint(&mut a, "2"), (color, ink));
+        }
+    }
+
+    #[test]
+    fn cursor_color_buttons_fit_the_smallest_window_in_both_languages() {
+        use crate::language::Choice;
+
+        let mut a = crate::app::tests::app();
+        a.font = crate::preferences::Fonts::defaults();
+        a.resize(580, 370);
+        a.open_settings();
+        a.page = Page::Appearance;
+        let (x, y) = a.settings_origin();
+        let top = y + CURSOR_Y;
+        let accent = a.colors().accent;
+        for language in [Choice::Japanese, Choice::English] {
+            language.apply();
+            for (size, cursor) in [(12, None), (18, None), (18, Some(0xff8000))] {
+                a.font.size = size;
+                a.appearance.cursor = cursor;
+                let mut grid = Grid::default();
+                overlays(&a, &mut grid);
+                let row = top..top + 36;
+                let span = |label: &str| {
+                    let found = |g: &&(i32, i32, usize, u32, String)| {
+                        g.4 == label && row.contains(&g.1) && g.1 + size + 4 <= row.end
+                    };
+                    let left = grid.glyphs.iter().find(found).unwrap().0;
+                    (left, left + grid.text_width(Font::Body, label))
+                };
+                let (left, mut previous) = span(tr!("カーソルの色", "Cursor color"));
+                assert_eq!(left, x + 22);
+                for (target, left, width) in CURSOR_BUTTONS {
+                    let (label, color, selected) = if target == Target::AccentCursor {
+                        let label = tr!("アクセント色に合わせる", "Match accent color");
+                        (label, Some(accent), cursor.is_none())
+                    } else {
+                        (tr!("カスタム", "Custom"), cursor, cursor.is_some())
+                    };
+                    let left = x + left;
+                    let (start, end) = span(label);
+                    assert!(previous < left && left < start && end < left + width);
+                    let line = |r: &&(i32, i32, i32, i32, u32)| {
+                        (r.0, r.2, r.3) == (left + 14, width - 28, 2) && row.contains(&r.1)
+                    };
+                    assert_eq!(grid.rects.iter().find(line).map(|r| r.4), color);
+                    let frame = (left, top, width, 36, accent);
+                    assert_eq!(grid.rects.contains(&frame), selected);
+                    previous = left + width;
+                }
+                assert!(previous <= x + 480);
+                assert!(CURSOR_Y + 36 < a.options_y());
+            }
+        }
+        Choice::Japanese.apply();
+    }
+
+    #[test]
+    fn cursor_editor_shows_every_shape_on_the_theme_background() {
+        let mut a = crate::app::tests::app();
+        a.font = crate::preferences::Fonts::defaults();
+        a.resize(580, 370);
+        a.appearance.selected = THEMES[3];
+        a.open_settings();
+        a.page = Page::Appearance;
+        let (x, y) = a.settings_origin();
+        a.click(x + 440, y + CURSOR_Y + 18);
+        a.paste("#2040FF");
+        let (x, y) = a.settings_origin();
+        let [left, top, width, height] = palette::SAMPLE;
+        let (left, top) = (x + left + 1, y + top + 1);
+        let (right, bottom) = (left + width - 2, top + height - 2);
+        for size in [10, 24] {
+            a.font.terminal_size = size;
+            let (cw, lh) = (a.font.cell_width(), a.font.line_height());
+            let mut grid = Grid::default();
+            overlays(&a, &mut grid);
+            let ground = (left, top, right - left, bottom - top, THEMES[3].base);
+            assert!(grid.rects.contains(&ground));
+            let shapes: Vec<_> = { grid.rects.iter() }
+                .filter(|r| r.4 == 0x2040ff && r.1 < bottom)
+                .collect();
+            let sizes: Vec<_> = shapes.iter().map(|r| (r.2, r.3)).collect();
+            assert_eq!(sizes, [(2, lh - 2), (cw, 2), (cw, lh)]);
+            for r in shapes {
+                assert!(left <= r.0 && r.0 + r.2 <= right);
+                assert!(top <= r.1 && r.1 + r.3 <= bottom);
+            }
+            let has = |label: &str| grid.glyphs.iter().any(|g| g.4 == label);
+            assert!(grid.glyphs.iter().any(|g| g.4 == "b" && g.3 == 0xffffff));
+            assert!(has("カーソルの色") && !has("リセット") && !has("背景色"));
+        }
+        assert!(a.escape());
+        assert_eq!(a.colors(), &THEMES[3]);
     }
 
     #[test]

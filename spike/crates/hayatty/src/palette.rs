@@ -11,6 +11,8 @@ const SWATCH_Y: i32 = 96;
 const SLIDER_X: i32 = 52;
 const SLIDER_Y: i32 = 215;
 const STEPS: i32 = 384;
+/// カーソルの見本を描く位置と大きさ。カスタムテーマでは、同じ場所で選ぶ色を切り替える。
+pub const SAMPLE: [i32; 4] = [SWATCH_X, 51, TILE * 24, 38];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Control {
@@ -23,9 +25,15 @@ pub enum Control {
     Apply,
 }
 
+pub enum Subject {
+    /// field は背景色・文字色・アクセントの順。
+    Theme { preview: Theme, field: usize },
+    /// テーマはそのままで、端末のカーソルの色だけを選ぶ。
+    Cursor(u32),
+}
+
 pub struct Editor {
-    pub preview: Theme,
-    pub field: usize,
+    pub subject: Subject,
     pub code: String,
     pub replace: bool,
     pub drag: Option<Control>,
@@ -56,7 +64,7 @@ fn with_channel(rgb: u32, channel: usize, value: u32) -> u32 {
     (rgb & !(255 << shift)) | (value << shift)
 }
 
-pub fn hit(x: i32, y: i32) -> Option<Control> {
+fn hit(x: i32, y: i32) -> Option<Control> {
     let relative = x - SWATCH_X;
     match y {
         12..=47 if (350..480).contains(&x) => Some(Control::Hex),
@@ -84,23 +92,57 @@ pub fn hit(x: i32, y: i32) -> Option<Control> {
 }
 
 impl Editor {
-    pub fn new(theme: Theme) -> Self {
-        Self {
-            preview: Theme::custom(theme.components()),
-            field: 0,
-            code: format!("{:06X}", theme.base),
+    fn open(subject: Subject) -> Self {
+        let mut editor = Self {
+            subject,
+            code: String::new(),
             replace: true,
             drag: None,
+        };
+        editor.select_code();
+        editor
+    }
+    pub fn new(theme: Theme) -> Self {
+        Self::open(Subject::Theme {
+            preview: Theme::custom(theme.components()),
+            field: 0,
+        })
+    }
+    pub fn for_cursor(color: u32) -> Self {
+        Self::open(Subject::Cursor(color))
+    }
+
+    pub fn hit(&self, x: i32, y: i32) -> Option<Control> {
+        // カーソルの色には切り替える欄がなく、既定には「外観」のボタンで戻す。
+        hit(x, y).filter(|control| {
+            matches!(self.subject, Subject::Theme { .. })
+                || !matches!(control, Control::Field(_) | Control::Reset)
+        })
+    }
+
+    /// カーソルの色を選んでいるときの下書き。
+    pub fn cursor_color(&self) -> Option<u32> {
+        match self.subject {
+            Subject::Cursor(color) => Some(color),
+            Subject::Theme { .. } => None,
         }
     }
 
     fn color(&self) -> u32 {
-        self.preview.components()[self.field]
+        match &self.subject {
+            Subject::Theme { preview, field } => preview.components()[*field],
+            Subject::Cursor(color) => *color,
+        }
     }
     fn update(&mut self, color: u32) {
-        let mut colors = self.preview.components();
-        colors[self.field] = color;
-        self.preview = Theme::custom(colors);
+        match &mut self.subject {
+            Subject::Theme { preview, field } => {
+                let mut colors = preview.components();
+                colors[*field] = color;
+                *preview = Theme::custom(colors);
+            }
+            Subject::Cursor(current) => *current = color,
+        }
     }
     fn select_code(&mut self) {
         self.code = format!("{:06X}", self.color());
@@ -134,7 +176,11 @@ impl Editor {
     pub fn press(&mut self, control: Control, x: i32) {
         self.drag = None;
         match control {
-            Control::Field(field) => self.field = field,
+            Control::Field(next) => {
+                if let Subject::Theme { field, .. } = &mut self.subject {
+                    *field = next;
+                }
+            }
             Control::Swatch(index) => {
                 self.drag = Some(control);
                 self.update(swatch(index));
@@ -176,13 +222,15 @@ pub fn draw(
     let (fg, muted, accent, panel, surface) = (0xe8edf6, 0xa9b7cc, 0x63e6cb, 0x1b212a, 0x2b3543);
     c.rect(x - 1, y - 1, 504, HEIGHT + 2, 12, 0x556478);
     c.rect(x, y, 502, HEIGHT, 11, panel);
-    c.text(
-        x + 22,
-        y + 17,
-        Font::Strong,
-        fg,
-        tr!("カスタムテーマ", "Custom theme"),
-    );
+    let (title, components, field) = match &editor.subject {
+        Subject::Theme { preview, field } => (
+            tr!("カスタムテーマ", "Custom theme"),
+            Some(preview.components()),
+            *field,
+        ),
+        Subject::Cursor(_) => (tr!("カーソルの色", "Cursor color"), None, 0),
+    };
+    c.text(x + 22, y + 17, Font::Strong, fg, title);
     let valid = parse_rgb(&editor.code).is_some();
     c.text(x + 295, y + 19, Font::Small, muted, "HEX");
     c.rect(
@@ -214,16 +262,17 @@ pub fn draw(
             accent,
         );
     }
-    for (i, label) in [
+    for (i, (label, value)) in [
         tr!("背景色", "Background"),
         tr!("文字色", "Text"),
         tr!("アクセント", "Accent"),
     ]
     .iter()
+    .zip(components.iter().flatten())
     .enumerate()
     {
         let left = x + SWATCH_X + i as i32 * 154;
-        let current = editor.field == i;
+        let current = field == i;
         let color = if current {
             accent
         } else if hover == Some(Control::Field(i)) {
@@ -241,7 +290,7 @@ pub fn draw(
             if current { 0x263d43 } else { surface },
         );
         c.rect(left + 12, y + 61, 18, 18, 3, 0x718094);
-        c.rect(left + 13, y + 62, 16, 16, 2, editor.preview.components()[i]);
+        c.rect(left + 13, y + 62, 16, 16, 2, *value);
         c.text(
             left + 40,
             y + 59,
@@ -286,6 +335,9 @@ pub fn draw(
         (269, 111, Control::Cancel, tr!("キャンセル", "Cancel")),
         (390, 90, Control::Apply, tr!("適用", "Apply")),
     ] {
+        if control == Control::Reset && components.is_none() {
+            continue;
+        }
         let primary = control == Control::Apply && valid;
         let fill = if primary {
             accent
@@ -307,6 +359,7 @@ pub fn draw(
     if let Some(message) =
         error.or((!valid).then_some(tr!("6桁の16進数で入力", "Enter 6 hex digits")))
     {
-        c.text(x + 118, y + 312, Font::Small, 0xff929c, message);
+        let left = if components.is_some() { 118 } else { 22 };
+        c.text(x + left, y + 312, Font::Small, 0xff929c, message);
     }
 }

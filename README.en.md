@@ -249,7 +249,7 @@ Click the app icon on the left of the title bar to check which version of Hayatt
 
 Switch between Japanese and English in **Settings → General → Display language**. The default, **Auto**, follows OS preferences and falls back to English.
 
-Open **Settings** to change themes, fonts, automatic copying and session restoration. The [user guide](docs/usage.md) covers shortcuts, Windows Explorer integration and AppleScript on Mac.
+Open **Settings** to change themes, the cursor color, fonts, automatic copying and session restoration. The [user guide](docs/usage.md) covers shortcuts, Windows Explorer integration and AppleScript on Mac.
 
 In the Microsoft Store edition, open **Settings → Windows** to enable the desktop shortcut and Explorer menu independently. Both start off.
 

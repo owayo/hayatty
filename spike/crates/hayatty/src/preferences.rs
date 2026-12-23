@@ -1,4 +1,4 @@
-use crate::theme::Appearance;
+use crate::theme::{Appearance, parse_rgb};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -261,6 +261,14 @@ fn write_theme(doc: &mut DocumentMut, theme: Appearance) {
         }
     }
 }
+const CURSOR_COLOR: &str = "cursor-color";
+fn write_cursor_color(doc: &mut DocumentMut, color: Option<u32>) {
+    if let Some(color) = color {
+        doc[CURSOR_COLOR] = value(format!("#{color:06X}"));
+    } else {
+        doc.remove(CURSOR_COLOR);
+    }
+}
 const DEFAULT_UI_SIZE: i64 = 14;
 const DEFAULT_TERMINAL_SIZE: i64 = 13;
 const UI_RANGE: std::ops::RangeInclusive<i64> = 12..=18;
@@ -405,16 +413,22 @@ pub fn save_sizes(previous: &[(i32, i32)], sizes: &[(i32, i32)]) -> Result<(), &
 }
 pub fn load_theme(doc: &DocumentMut) -> Appearance {
     let text = |k: &str| doc.get(k).and_then(Item::as_str).unwrap_or("");
-    Appearance::decode(&format!(
-        "{} {} {} {}",
-        text("theme"),
-        text(COLORS[0]),
-        text(COLORS[1]),
-        text(COLORS[2])
-    ))
+    Appearance {
+        cursor: parse_rgb(text(CURSOR_COLOR)),
+        ..Appearance::decode(&format!(
+            "{} {} {} {}",
+            text("theme"),
+            text(COLORS[0]),
+            text(COLORS[1]),
+            text(COLORS[2])
+        ))
+    }
 }
 pub fn save_theme(theme: Appearance) -> io::Result<()> {
     edit(|doc| write_theme(doc, theme))
+}
+pub fn save_cursor_color(color: Option<u32>) -> io::Result<()> {
+    edit(|doc| write_cursor_color(doc, color))
 }
 pub fn read(key: Setting) -> bool {
     read_from(&snapshot(), key)
@@ -765,6 +779,44 @@ mod tests {
             let doc = format!("window-sizes = {invalid}").parse().unwrap();
             assert!(window_sizes(&doc).is_none());
         }
+    }
+
+    #[test]
+    fn cursor_color_is_optional_and_independent_of_the_theme() {
+        let plum = crate::theme::by_id("plum");
+        for (stored, color) in [
+            ("", None),
+            ("cursor-color = '#ff8000'", Some(0xff8000)),
+            ("cursor-color = '00AAFF'", Some(0x00aaff)),
+            ("cursor-color = '#000000'", Some(0)),
+            ("cursor-color = ''", None),
+            ("cursor-color = 'orange'", None),
+            ("cursor-color = '#ff80'", None),
+            ("cursor-color = 16744448", None),
+            ("cursor-color = { light = '#ff8000' }", None),
+        ] {
+            let doc = format!("theme = 'plum'\n{stored}\n").parse().unwrap();
+            let appearance = load_theme(&doc);
+            assert_eq!(appearance.cursor, color, "{stored}");
+            assert_eq!(appearance.cursor_color(), color.unwrap_or(plum.accent));
+            assert_eq!(appearance.selected, *plum);
+        }
+
+        let original = "# colors\ntheme = \"light\"\n\n[scrollback]\nlimit-total = \"64 MiB\"\n";
+        let mut doc: DocumentMut = original.parse().unwrap();
+        write_cursor_color(&mut doc, Some(0x00aaff));
+        write_theme(&mut doc, Appearance::decode("plum"));
+        doc = doc.to_string().parse().unwrap();
+        assert_eq!(load_theme(&doc).cursor, Some(0x00aaff));
+        assert_eq!(load_theme(&doc).selected, *plum);
+        write_theme(&mut doc, Appearance::decode("light"));
+        write_cursor_color(&mut doc, None);
+        assert_eq!(doc.to_string(), original);
+
+        // テーマを選び直しても、手で書いた値には触らない。
+        doc[CURSOR_COLOR] = value("orange");
+        write_theme(&mut doc, Appearance::decode("blue"));
+        assert_eq!(doc[CURSOR_COLOR].as_str(), Some("orange"));
     }
 
     #[test]
