@@ -159,7 +159,6 @@ impl View {
             || app.menu.is_some()
             || app.mcp_panel.is_some()
             || app.grid_picker.is_some()
-            || tab.share.is_some()
             || tab.filter.is_some()
             || (!cfg!(windows) && (!tab.history.rows.is_empty() || app.selection.is_some()))
             || !app.marked.is_empty()
@@ -244,6 +243,8 @@ impl OutputDamage {
     }
 }
 
+#[cfg(test)]
+mod sharing;
 #[cfg(test)]
 mod tests {
     use super::*;

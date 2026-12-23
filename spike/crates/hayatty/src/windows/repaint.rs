@@ -1467,6 +1467,96 @@ mod tests {
         }
     }
 
+    // Paint only the changed headers and rows, and compare the window with a full paint.
+    fn update_headers(
+        a: &mut App,
+        dpi: f32,
+        repaint: &mut Repaint,
+        screen: &mut [u32],
+        label: &str,
+    ) -> Range<usize> {
+        let band = repaint.band(a, dpi).unwrap();
+        let w = band.rect.right as usize;
+        for slots in a.headers.ranges() {
+            let strip = Band::headers(a, dpi, slots);
+            let r = strip.rect;
+            let update = pixels(a, dpi, Some(&strip));
+            for (row, src) in screen
+                .chunks_exact_mut(w)
+                .skip(r.top as usize)
+                .zip(update.chunks_exact((r.right - r.left) as usize))
+            {
+                row[r.left as usize..r.right as usize].copy_from_slice(src);
+            }
+        }
+        let mut parts = Vec::new();
+        let slide = repaint.changes(a, dpi, &band, None, |_| false, |rows| parts.push(rows));
+        let mut resources = RenderResources::default();
+        apply_updates(a, dpi, screen, &band, slide, parts, &mut resources);
+        let expected = pixels(a, dpi, None);
+        if let Some(i) = screen.iter().zip(expected).position(|(a, b)| *a != b) {
+            panic!("{label}, ({},{})", i % w, i / w);
+        }
+        repaint.presented(a, dpi);
+        assert!(a.headers.ranges().next().is_none());
+        band.rows
+    }
+
+    #[test]
+    fn a_shared_tab_repaints_its_header_and_the_changed_rows() {
+        use crate::mcp::{Permission, Phase, Share, TestConnection};
+        for (dpi, index) in [1., 1.25, 1.5, 1.75, 2.]
+            .into_iter()
+            .flat_map(|dpi| [(dpi, 0), (dpi, 1)])
+        {
+            let mut a = app();
+            let fg = connect_output(a.tab_mut());
+            let (tx, woken) = std::sync::mpsc::channel();
+            let wake = std::sync::Arc::new(move || {
+                let _ = tx.send(());
+            });
+            let tab = &mut a.spaces[0].tabs[index];
+            tab.share = Some(Share::prepare(1, tab.id, None, Permission::ReadOnly, wake).unwrap());
+            let mut repaint = Repaint::default();
+            let mut screen = pixels(&a, dpi, None);
+            repaint.presented(&mut a, dpi);
+            let wait = || {
+                woken
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap()
+            };
+            let share = a.spaces[0].tabs[index].share.as_ref();
+            let client = TestConnection::open(&share.unwrap().target).unwrap();
+            wait();
+            // The connection alone changes the mark. Typed text then only repaints its row.
+            for (phase, input) in [
+                (None, ""),
+                (Some(Phase::Connected), "\x1b[3;1Hx"),
+                (None, "y"),
+                (Some(Phase::Paused), ""),
+                (Some(Phase::Connected), "z"),
+            ] {
+                if let Some(phase) = phase {
+                    let share = a.spaces[0].tabs[index].share.as_ref();
+                    share.unwrap().transition(phase);
+                }
+                if !input.is_empty() {
+                    fg.send(Output::from_bytes(input.as_bytes())).unwrap();
+                }
+                assert!(a.handle_wake());
+                assert_eq!(a.headers.ranges().next().is_some(), input != "y");
+                let label = format!("{dpi}, tab {index}, {phase:?}, {input:?}");
+                let rows = update_headers(&mut a, dpi, &mut repaint, &mut screen, &label);
+                assert_eq!(rows.is_empty(), input.is_empty(), "{label}");
+            }
+            drop(client);
+            wait();
+            assert!(a.handle_wake());
+            assert!(a.spaces[0].tabs[index].share.is_none());
+            let label = format!("{dpi}, tab {index}, closed");
+            assert!(update_headers(&mut a, dpi, &mut repaint, &mut screen, &label).is_empty());
+        }
+    }
     #[test]
     fn tab_headers_match_full_paint_alone_and_with_input() {
         // Without the monospaced font Windows substitutes one, and the marks still match.
@@ -1500,40 +1590,10 @@ mod tests {
                     fg.send(Output::from_bytes(input.as_bytes())).unwrap();
                     assert!(a.handle_wake());
                 }
-                let band = repaint.band(&a, dpi).unwrap();
-                let w = band.rect.right as usize;
-                assert_eq!(band.rows.is_empty(), !input.starts_with("\x1b["));
                 assert_eq!(a.headers.ranges().next().unwrap().start, 0);
-                for slots in a.headers.ranges() {
-                    let strip = Band::headers(&a, dpi, slots);
-                    let r = strip.rect;
-                    let update = pixels(&a, dpi, Some(&strip));
-                    for (row, src) in screen
-                        .chunks_exact_mut(w)
-                        .skip(r.top as usize)
-                        .zip(update.chunks_exact((r.right - r.left) as usize))
-                    {
-                        row[r.left as usize..r.right as usize].copy_from_slice(src);
-                    }
-                }
-                let mut parts = Vec::new();
-                let slide =
-                    repaint.changes(&a, dpi, &band, None, |_| false, |rows| parts.push(rows));
-                apply_updates(
-                    &a,
-                    dpi,
-                    &mut screen,
-                    &band,
-                    slide,
-                    parts,
-                    &mut RenderResources::default(),
-                );
-                let expected = pixels(&a, dpi, None);
-                if let Some(i) = screen.iter().zip(expected).position(|(a, b)| *a != b) {
-                    panic!("{dpi}, {update:?}, ({},{})", i % w, i / w);
-                }
-                repaint.presented(&mut a, dpi);
-                assert!(a.headers.ranges().next().is_none());
+                let label = format!("{dpi}, {update:?}");
+                let rows = update_headers(&mut a, dpi, &mut repaint, &mut screen, &label);
+                assert_eq!(rows.is_empty(), !input.starts_with("\x1b["));
             }
         }
     }
