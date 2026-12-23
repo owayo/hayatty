@@ -1524,12 +1524,84 @@ fn fit_label<'a>(c: &impl Canvas, text: &'a str, budget: i32) -> std::borrow::Co
     short(low).into()
 }
 
-fn font_label(name: &str) -> &str {
-    if cfg!(target_os = "macos") && name == crate::preferences::DEFAULT_FONT {
-        tr!("システム標準", "System default")
+fn font_label(name: &str, bundled: bool) -> std::borrow::Cow<'_, str> {
+    if bundled {
+        format!("{name}{}", tr!("（同梱版）", " (bundled)")).into()
+    } else if cfg!(target_os = "macos") && name == crate::preferences::DEFAULT_FONT {
+        tr!("システム標準", "System default").into()
     } else {
-        name
+        name.into()
     }
+}
+
+// 左の書体名は、右のスイッチの対象と、OS に入れる版の配布先を兼ねて示す。
+#[cfg(target_os = "macos")]
+fn font_source(app: &App, c: &mut impl Canvas, names: &mut NameBuffer, x: i32, y: i32) {
+    let ui = app.colors();
+    let top = y + FONT_SOURCE_ROW.start;
+    let height = FONT_SOURCE_ROW.end - FONT_SOURCE_ROW.start;
+    let text_y = top + (height - app.font.size - 2) / 2;
+    let on = app.font.prefer_bundled;
+    for link in &FONT_LINKS {
+        let left = x + link.left;
+        if app.hover == Target::FontLink(link) {
+            c.rect(left, top, link.width, height, 4, ui.hover);
+        }
+        let label = names.fit_prefix(link.label, |s| {
+            c.text_width(Font::Small, s) <= link.width - 12
+        });
+        let ink = if on { ui.muted } else { ui.accent };
+        c.text(left + 6, text_y, Font::Small, ink, label);
+        if !on {
+            let width = c.text_width(Font::Small, label);
+            c.rect(left + 6, text_y + app.font.size + 2, width, 1, 0, ink);
+        }
+    }
+    let background = if app.hover == Target::PreferBundled {
+        let width = PREFER_BUNDLED_X.end - PREFER_BUNDLED_X.start;
+        c.rect(x + PREFER_BUNDLED_X.start, top, width, height, 4, ui.hover);
+        ui.hover
+    } else {
+        ui.panel
+    };
+    let right = 430;
+    let label = names.fit_prefix(tr!("同梱版を優先", "Prefer bundled"), |s| {
+        c.text_width(Font::Small, s) <= right - PREFER_BUNDLED_X.start - 6
+    });
+    let left = x + right - c.text_width(Font::Small, label);
+    c.text(left, text_y, Font::Small, ui.fg, label);
+    c.setting_switch(
+        x + right + 8,
+        top + (height - SWITCH_HEIGHT) / 2,
+        on,
+        ui.switch_colors(on, background),
+    );
+}
+
+fn settings_hint(app: &App) -> &str {
+    if let Some(message) = &app.message {
+        return message;
+    }
+    #[cfg(target_os = "macos")]
+    match app.hover {
+        Target::FontLink(_) => {
+            return tr!(
+                "配布ページをブラウザで開く",
+                "Open the download page in your browser"
+            );
+        }
+        Target::PreferBundled => {
+            return tr!(
+                "オフのときは、インストールした版を先に使います",
+                "When off, installed fonts are used first."
+            );
+        }
+        _ => {}
+    }
+    tr!(
+        "変更は自動で保存されます。Esc で閉じる",
+        "Saved automatically   Esc Close"
+    )
 }
 
 pub(crate) fn status_bar(app: &App, c: &mut impl Canvas) {
@@ -1991,12 +2063,13 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                     if hover { ui.active } else { ui.line },
                 );
                 let name = app.font.name(target);
+                let label = font_label(name, app.font.bundled(target, name));
                 c.text(
                     x + 111,
                     top + text_y,
                     Font::Body,
                     ui.fg,
-                    names.fit_name(c, font_label(name), width - 47),
+                    names.fit_name(c, &label, width - 47),
                 );
                 c.text(
                     x + 100 + width - 26,
@@ -2046,30 +2119,7 @@ fn overlays(app: &App, c: &mut impl Canvas) {
             let top = y + 279 + (38 - app.font.line_height()) / 2;
             terminal_line(app, c, x + 34, top, (ui.fg, ui.base), preview);
             #[cfg(target_os = "macos")]
-            {
-                let top = y + FONT_LINK_ROW.start;
-                let height = FONT_LINK_ROW.end - FONT_LINK_ROW.start;
-                let text_y = top + (height - app.font.size - 2) / 2;
-                c.text(
-                    x + 22,
-                    text_y,
-                    Font::Small,
-                    ui.muted,
-                    tr!("配布先", "Downloads"),
-                );
-                for link in &FONT_LINKS {
-                    let left = x + link.left;
-                    if app.hover == Target::FontLink(link) {
-                        c.rect(left, top, link.width, height, 4, ui.hover);
-                    }
-                    let label = names
-                        .fit_prefix(link.label, |s| c.text_width(Font::Small, s) <= link.width);
-                    let width = c.text_width(Font::Small, label);
-                    let start = left + (link.width - width) / 2;
-                    c.text(start, text_y, Font::Small, ui.accent, label);
-                    c.rect(start, text_y + app.font.size + 2, width, 1, 0, ui.accent);
-                }
-            }
+            font_source(app, c, &mut names, x, y);
         }
         if app.page == Page::Appearance {
             c.text(
@@ -2306,10 +2356,7 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                     .as_deref()
                     .unwrap_or(tr!("Esc で閉じる", "Esc Close"))
             } else {
-                app.message.as_deref().unwrap_or(tr!(
-                    "変更は自動で保存されます。Esc で閉じる",
-                    "Saved automatically   Esc Close"
-                ))
+                settings_hint(app)
             },
         );
         if let Some(menu) = &app.font.menu {
@@ -2355,6 +2402,7 @@ fn overlays(app: &App, c: &mut impl Canvas) {
             }
             for (j, &index) in menu.results.iter().enumerate().skip(first).take(FONT_ROWS) {
                 let family = &menu.list[index];
+                let label = font_label(family, app.font.bundled(menu.target, family));
                 let row = top + FONT_MENU_ROW * (j - first) as i32;
                 if j == menu.active || app.hover == Target::Family(index) {
                     c.rect(
@@ -2388,7 +2436,7 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                     } else {
                         ui.fg
                     },
-                    names.fit_name(c, font_label(family), if index == 0 { 360 } else { 430 }),
+                    names.fit_name(c, &label, if index == 0 { 360 } else { 430 }),
                 );
             }
             if menu.results.len() > FONT_ROWS {
@@ -2724,8 +2772,10 @@ mod tests {
         assert_eq!(a.copy(), "漢\n4");
     }
 
+    type Measure = Box<dyn Fn(Font, &str) -> i32>;
     #[derive(Default)]
     struct Grid {
+        measure: Option<Measure>,
         narrow: Vec<String>,
         braille: Vec<usize>,
         cw: i32,
@@ -2750,7 +2800,10 @@ mod tests {
         fn ui_icon(&mut self, x: i32, y: i32, icon: UiIcon, _: bool) {
             self.icons.push((x, y, icon));
         }
-        fn text_width(&self, _: Font, text: &str) -> i32 {
+        fn text_width(&self, font: Font, text: &str) -> i32 {
+            if let Some(measure) = &self.measure {
+                return measure(font, text);
+            }
             text.chars()
                 .map(|ch| if ch.is_ascii() { 9 } else { 18 })
                 .sum()
@@ -2795,67 +2848,136 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn font_downloads_fit_the_smallest_window_and_open_the_matching_page() {
+    fn font_sources_fit_the_smallest_window_and_link_only_when_installed_fonts_win() {
         use crate::language::Choice;
 
+        let links = [
+            (
+                "Fira Code",
+                "https://github.com/tonsky/FiraCode/releases/latest",
+            ),
+            (
+                "Symbols Nerd Font Mono",
+                "https://github.com/ryanoasis/nerd-fonts/tree/master/patched-fonts/NerdFontsSymbolsOnly",
+            ),
+        ];
         let mut a = crate::app::tests::app();
         a.font = crate::preferences::Fonts::defaults();
         a.resize(580, 370);
         a.open_settings();
         a.page = Page::Fonts;
         let (x, y) = a.settings_origin();
-        for language in [Choice::Japanese, Choice::English] {
+        let row = y + (FONT_SOURCE_ROW.start + FONT_SOURCE_ROW.end) / 2;
+        for (language, size, bundled) in [
+            (Choice::Japanese, 12, false),
+            (Choice::Japanese, 18, true),
+            (Choice::Japanese, 18, false),
+            (Choice::English, 12, true),
+            (Choice::English, 18, true),
+            (Choice::English, 18, false),
+        ] {
             language.apply();
-            for size in [12, 18] {
-                a.font.size = size;
-                let mut grid = Grid::default();
-                overlays(&a, &mut grid);
-                let preview = grid
+            a.font.size = size;
+            a.font.prefer_bundled = bundled;
+            let render = |a: &App| {
+                let mut grid = Grid {
+                    measure: Some(Box::new(move |font, text| {
+                        crate::platform::test_text_width(size, font, text)
+                    })),
+                    ..Default::default()
+                };
+                overlays(a, &mut grid);
+                grid
+            };
+            a.hover = Target::None;
+            a.message = None;
+            let grid = render(&a);
+            let place = |label: &str| {
+                let glyph = |g: &&(i32, i32, usize, u32, String)| {
+                    g.2 == Font::Small as usize && g.4 == label
+                };
+                let g = grid.glyphs.iter().find(glyph).expect(label);
+                (g.0, g.1, grid.text_width(Font::Small, label), g.3)
+            };
+            let preview = grid
+                .rects
+                .iter()
+                .find(|r| r.4 == a.colors().base && r.2 == 454)
+                .unwrap();
+            let mut right = x + 22;
+            for label in [
+                links[0].0,
+                links[1].0,
+                tr!("同梱版を優先", "Prefer bundled"),
+            ] {
+                let (left, top, width, _) = place(label);
+                assert!(left >= right && top > preview.1 + preview.3, "{label}");
+                assert_eq!(a.hit(left, preview.1 + preview.3), Target::None);
+                right = left + width + 6;
+            }
+            let switch = grid.rects.iter().find(|r| r.2 == SWITCH_WIDTH).unwrap();
+            assert!(right <= switch.0 && switch.0 + switch.2 == preview.0 + preview.2);
+            for dx in [PREFER_BUNDLED_X.start, 459, PREFER_BUNDLED_X.end - 1] {
+                assert_eq!(a.hit(x + dx, row), Target::PreferBundled);
+            }
+            for (i, (label, url)) in links.into_iter().enumerate() {
+                let (left, top, width, ink) = place(label);
+                let underlined = grid
                     .rects
                     .iter()
-                    .find(|r| r.4 == a.colors().base && r.2 == 454)
-                    .unwrap();
-                let caption = tr!("配布先", "Downloads");
-                let heading = grid.glyphs.iter().find(|g| g.4 == caption).unwrap();
-                let mut right = heading.0 + grid.text_width(Font::Small, caption);
-                for (label, url) in [
+                    .any(|r| (r.0, r.2, r.3) == (left, width, 1) && r.1 > top);
+                assert_eq!(underlined, !bundled);
+                if bundled {
+                    assert_eq!(ink, a.colors().muted);
+                    assert_eq!(a.hit(left + width / 2, row), Target::None);
+                    continue;
+                }
+                assert_eq!(ink, a.colors().accent);
+                a.message = None;
+                assert_eq!(a.click(left + width / 2, row), Action::OpenFontPage(url));
+                let installed = tr!(
+                    "インストールしたら Hayatty を開き直してください",
+                    "Reopen Hayatty after installing the font."
+                );
+                let hint = tr!(
+                    "配布ページをブラウザで開く",
+                    "Open the download page in your browser"
+                );
+                for (message, hover, text) in [
+                    (a.message.take(), Target::None, installed),
+                    (None, Target::FontLink(&FONT_LINKS[i]), hint),
                     (
-                        "Fira Code",
-                        "https://github.com/tonsky/FiraCode/releases/latest",
-                    ),
-                    (
-                        "Symbols Nerd Font Mono",
-                        "https://github.com/ryanoasis/nerd-fonts/tree/master/patched-fonts/NerdFontsSymbolsOnly",
+                        None,
+                        Target::PreferBundled,
+                        tr!(
+                            "オフのときは、インストールした版を先に使います",
+                            "When off, installed fonts are used first."
+                        ),
                     ),
                 ] {
-                    let &(left, top, ..) = grid
-                        .glyphs
-                        .iter()
-                        .find(|g| g.2 == Font::Small as usize && g.4 == label)
-                        .unwrap();
-                    let width = grid.text_width(Font::Small, label);
-                    assert!(left >= right && top > preview.1 + preview.3);
-                    assert_eq!(top, heading.1);
-                    assert_eq!(a.hit(left, preview.1 + preview.3), Target::None);
-                    right = left + width;
-                    assert!(right <= x + 476);
-                    a.message = None;
-                    assert_eq!(
-                        a.click(left + width / 2, top + size / 2),
-                        Action::OpenFontPage(url)
-                    );
-                    let mut clicked = Grid::default();
-                    overlays(&a, &mut clicked);
-                    let hint = tr!(
-                        "インストールしたら Hayatty を開き直してください",
-                        "Reopen Hayatty after installing the font."
-                    );
-                    let footer = clicked.glyphs.iter().find(|g| g.4 == hint).unwrap();
+                    (a.message, a.hover) = (message, hover);
+                    let hinted = render(&a);
+                    let footer = hinted.glyphs.iter().find(|g| g.4 == text).expect(text);
                     assert!(top + size + 2 <= footer.1 && footer.1 + size + 2 <= y + 370);
-                    assert!(footer.0 + clicked.text_width(Font::Small, hint) <= x + 476);
+                    assert!(footer.0 + hinted.text_width(Font::Small, text) <= x + 476);
                     assert_eq!(a.hit(left, footer.1), Target::None);
                 }
+                (a.message, a.hover) = (None, Target::None);
             }
+        }
+    }
+
+    #[test]
+    fn bundled_fonts_are_marked_without_changing_the_name() {
+        use crate::language::Choice;
+
+        for (language, marked) in [
+            (Choice::Japanese, "FiraCode-Regular（同梱版）"),
+            (Choice::English, "FiraCode-Regular (bundled)"),
+        ] {
+            language.apply();
+            assert_eq!(font_label("FiraCode-Regular", true), marked);
+            assert_eq!(font_label("FiraCode-Regular", false), "FiraCode-Regular");
         }
     }
 

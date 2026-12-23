@@ -62,13 +62,15 @@ The log tab is read-only. Standard input returns EOF. Standard output and standa
 
 Open **Settings → Fonts** to choose a UI font and size (default 14), separate Japanese and Latin terminal fonts, and a shared terminal size (default 13). Type part of a font name and click a result or use the arrow keys and Enter. The preview and the terminal update immediately.
 
-On Mac, the **Downloads** links below the preview open the Fira Code and Symbols Nerd Font Mono pages in your default browser. Reopen Hayatty after installing a new version.
+The Mac app includes Fira Code and Symbols Nerd Font Mono. If the same fonts are also installed on your Mac, Hayatty uses the installed copies first. Turn on **Prefer bundled** below the preview to switch to the bundled copies without reopening the app. The Latin font name shows **(bundled)** while the bundled copy is in use.
 
-Windows prefers BIZ UDGothic for Japanese and Cascadia Mono for Latin letters and digits. The respective fallbacks are Yu Gothic and Consolas. On Mac, Japanese uses the system fallback. Latin text uses the installed copy of Fira Code first, then the bundled copy, with Menlo as a fallback.
+To use a newer release than the bundled one, turn off **Prefer bundled** and click an underlined font name to open its download page. Reopen Hayatty after installing the font.
+
+Windows prefers BIZ UDGothic for Japanese and Cascadia Mono for Latin letters and digits. The respective fallbacks are Yu Gothic and Consolas. On Mac, Japanese uses the system fallback. Latin text uses Fira Code, with Menlo as a fallback when neither the installed nor the bundled copy is available.
 
 When an editor requests italics (SGR 3), characters keep their cell widths. Italics can be combined with bold. SGR 23 turns off italics, SGR 22 clears bold and dim, and SGR 0 resets all formatting.
 
-**Reset** resets both terminal fonts and the terminal size while preserving the UI settings. To reset a single font, choose the first entry marked **Default** in its list.
+**Reset** resets both terminal fonts and the terminal size while preserving the UI settings. On Mac, it also turns off **Prefer bundled**. To reset a single font, choose the first entry marked **Default** in its list.
 
 Emoji sequences such as 👩‍💻 occupy two cells by default. Terminal applications can send `CSI ? 2027 l` to count individual character widths and `CSI ? 2027 h` to restore grapheme mode. The system version of ConPTY on Windows may reposition text or intercept queries for mode and cursor position.
 
@@ -82,6 +84,7 @@ terminal-font-size = 13
 # Optional overrides. Omit these to use the defaults for each OS.
 # terminal-font-japanese = "BIZ UDGothic"
 # terminal-font-latin = "Cascadia Mono"
+prefer-bundled-fonts = false # Mac
 single-window = true
 match-first-tab-folder = false
 restore-workspaces = false
@@ -91,7 +94,7 @@ clipboard-write = true
 cursor-blink = true
 ```
 
-On Mac, Hayatty looks up missing private-use symbols, such as the Apple and folder icons in shell prompts, in the order set by `terminal-symbol-fonts`. The defaults are Symbols Nerd Font Mono and MesloLGS NF when installed. Hayatty loads the bundled Symbols Nerd Font Mono only for missing symbols. To draw specific characters with a dedicated font, map a single code point or an inclusive range as shown below. Use fonts installed on your Mac and reopen the app after editing.
+On Mac, Hayatty looks up missing private-use symbols, such as the Apple and folder icons in shell prompts, in the order set by `terminal-symbol-fonts`. The defaults are Symbols Nerd Font Mono and MesloLGS NF when installed. Hayatty loads the bundled Symbols Nerd Font Mono only for missing symbols. With **Prefer bundled** (`prefer-bundled-fonts = true`), it checks the bundled copy first wherever Symbols Nerd Font Mono appears in that order. To draw specific characters with a dedicated font, map a single code point or an inclusive range as shown below. Use fonts installed on your Mac and reopen the app after editing.
 
 ```toml
 terminal-symbol-fonts = ["MesloLGS NF", "Symbols Nerd Font Mono"]
