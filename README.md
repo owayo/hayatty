@@ -75,7 +75,7 @@ Windows で[ソースから更新](docs/development.ja.md)する場合、`instal
 
 Mac 版には [Fira Code](https://github.com/tonsky/FiraCode/releases/latest) の通常体と太字、プロンプトのアイコンに使う [Symbols Nerd Font Mono](https://github.com/ryanoasis/nerd-fonts/tree/master/patched-fonts/NerdFontsSymbolsOnly) が入っています。どちらも追加のインストールは不要です。
 
-設定で選んだ書体や Mac にインストールした書体が優先されます。英数字の既定は Fira Code です。以前の表示に戻したい場合は「設定」→「フォント」で Menlo を選べます。
+同じ書体を Mac にインストールしている場合は、インストールした版を先に使います。「設定」→「フォント」の「同梱版を優先」をオンにすると、同梱版に切り替わります。英数字の既定は Fira Code です。Menlo などほかの書体も同じ画面で選べます。
 
 ### macOS のアクセス権
 

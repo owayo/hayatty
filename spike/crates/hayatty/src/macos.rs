@@ -490,6 +490,7 @@ struct ItalicFace {
 struct FontSet {
     names: [String; 3],
     sizes: [i32; 2],
+    bundled: bool,
     fonts: [Retained<NSFont>; 8],
     japanese: Option<[Retained<NSFont>; 2]>,
     terminal_offsets: [f64; 4],
@@ -598,19 +599,27 @@ impl FontSet {
             ui.name(FontTarget::Japanese),
         ];
         let sizes = [ui.size, ui.terminal_size];
+        // 同梱版と OS の版は同じ名前なので、どちらを使うかも比べる。
+        let bundled = bundled_fonts::in_use(names[1]);
         CURRENT.with(|slot| {
             if let Some(set) = slot.borrow().as_ref()
                 && set.sizes == sizes
                 && set.names == names
+                && set.bundled == bundled
             {
                 return set.clone();
             }
-            let next = Rc::new(Self::new(ui, names.map(str::to_owned), sizes));
+            let next = Rc::new(Self::new(ui, names.map(str::to_owned), sizes, bundled));
             slot.replace(Some(next.clone()));
             next
         })
     }
-    fn new(ui: &crate::preferences::Fonts, names: [String; 3], sizes: [i32; 2]) -> Self {
+    fn new(
+        ui: &crate::preferences::Fonts,
+        names: [String; 3],
+        sizes: [i32; 2],
+        bundled: bool,
+    ) -> Self {
         let name = &ui.family;
         let size = ui.size as f64;
         let make = |name: &str, size| {
@@ -644,6 +653,7 @@ impl FontSet {
         Self {
             names,
             sizes,
+            bundled,
             measures: Default::default(),
             japanese,
             terminal_offsets,
@@ -663,6 +673,24 @@ impl FontSet {
             ],
         }
     }
+}
+/// The width of a label in the system UI font. FontSet needs the main thread.
+#[cfg(test)]
+pub(crate) fn test_text_width(size: i32, font: Font, text: &str) -> i32 {
+    let size = f64::from(size);
+    let font = NSFont::systemFontOfSize(match font {
+        Font::Small => (size - 2.0).max(11.0),
+        Font::Strong => size + 2.0,
+        _ => size,
+    });
+    // SAFETY: NSFontAttributeName is paired with an NSFont.
+    unsafe {
+        let attrs =
+            NSDictionary::<NSString, AnyObject>::from_slices(&[NSFontAttributeName], &[&font]);
+        NSString::from_str(text).sizeWithAttributes(Some(&attrs))
+    }
+    .width
+    .ceil() as i32
 }
 // One row and face share a baseline. Store only x and materialize the
 // Core Text points for one ink at a time, within the old two-ink budget.
@@ -3054,6 +3082,7 @@ mod tests {
         Rc::new(FontSet {
             names: Default::default(),
             sizes: [13; 2],
+            bundled: false,
             fonts: std::array::from_fn(|i| {
                 if i == Font::Bold as usize {
                     bold.clone()

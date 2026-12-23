@@ -5,7 +5,7 @@ use objc2_app_kit::NSFont;
 use objc2_core_text::{CTFont, CTFontDescriptor, CTFontManagerCreateFontDescriptorsFromURL};
 use objc2_foundation::NSURL;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
 };
 
@@ -41,12 +41,17 @@ fn load(path: &Path, expected: &str, size: f64) -> Option<Retained<NSFont>> {
 
 enum Latin {
     System(&'static str),
-    Bundled(RefCell<[Retained<NSFont>; 2]>),
+    Bundled([Retained<NSFont>; 2]),
 }
 
 impl Latin {
-    fn resolve(installed: bool, folder: impl FnOnce() -> Option<PathBuf>) -> Self {
-        if installed {
+    // Looking up an installed face opens it. Ask only when the answer matters.
+    fn resolve(
+        prefer_bundled: bool,
+        installed: impl Fn() -> bool,
+        folder: impl FnOnce() -> Option<PathBuf>,
+    ) -> Self {
+        if !prefer_bundled && installed() {
             return Self::System(FIRA);
         }
         // Use both files or neither. NSFontManager cannot make a directly
@@ -55,9 +60,13 @@ impl Latin {
             && let Some(regular) = load(&dir.join("FiraCode-Regular.ttf"), FIRA, 13.0)
             && let Some(bold) = load(&dir.join("FiraCode-Bold.ttf"), BOLD, 13.0)
         {
-            return Self::Bundled(RefCell::new([regular, bold]));
+            return Self::Bundled([regular, bold]);
         }
-        Self::System("Menlo")
+        Self::System(if prefer_bundled && installed() {
+            FIRA
+        } else {
+            "Menlo"
+        })
     }
 
     fn name(&self) -> &'static str {
@@ -67,12 +76,11 @@ impl Latin {
         }
     }
 
-    fn pair(&self, size: f64) -> Option<[Retained<NSFont>; 2]> {
+    fn pair(&mut self, size: f64) -> Option<[Retained<NSFont>; 2]> {
         let Self::Bundled(faces) = self else {
             return None;
         };
         // Keep only the current size. Cell measurement and drawing share the pair.
-        let mut faces = faces.borrow_mut();
         if faces[0].pointSize() != size {
             for face in faces.iter_mut() {
                 let font: &CTFont = (**face).as_ref();
@@ -87,18 +95,43 @@ impl Latin {
 }
 
 thread_local! {
-    static LATIN: Latin = Latin::resolve(super::installed(FIRA), directory);
+    static PREFERRED: Cell<bool> = const { Cell::new(false) };
+    static LATIN: RefCell<Option<Latin>> = const { RefCell::new(None) };
+}
+
+/// Choose between the files in the app bundle and installed fonts of the same name.
+/// The next lookup resolves the face again, so fonts installed meanwhile are found.
+pub(crate) fn prefer(bundled: bool) {
+    PREFERRED.set(bundled);
+    LATIN.take();
+}
+
+fn with_latin<T>(read: impl FnOnce(&mut Latin) -> T) -> T {
+    LATIN.with_borrow_mut(|slot| {
+        read(slot.get_or_insert_with(|| {
+            Latin::resolve(PREFERRED.get(), || super::installed(FIRA), directory)
+        }))
+    })
 }
 
 pub(crate) fn default_latin() -> &'static str {
-    LATIN.with(Latin::name)
+    with_latin(|latin| latin.name())
+}
+
+/// The bundled and installed copies share one name. Tell which one is in use.
+pub(crate) fn in_use(name: &str) -> bool {
+    name == FIRA && with_latin(|latin| matches!(latin, Latin::Bundled(_)))
 }
 
 pub(super) fn latin(name: &str, size: f64) -> Option<[Retained<NSFont>; 2]> {
     if name != FIRA {
         return None;
     }
-    LATIN.with(|latin| latin.pair(size))
+    with_latin(|latin| latin.pair(size))
+}
+
+pub(crate) fn is_symbols(name: &str) -> bool {
+    matches!(name, "Symbols Nerd Font Mono" | SYMBOLS)
 }
 
 pub(crate) fn symbols(size: f64) -> Option<Retained<NSFont>> {
@@ -139,7 +172,7 @@ mod tests {
 
     #[test]
     fn installed_fira_and_explicit_menlo_skip_the_bundle() {
-        let installed = Latin::resolve(true, || panic!("opened the bundle"));
+        let mut installed = Latin::resolve(false, || true, || panic!("opened the bundle"));
         assert_eq!(installed.name(), FIRA);
         assert!(installed.pair(13.0).is_none());
         assert!(latin("Menlo", 13.0).is_none());
@@ -147,7 +180,7 @@ mod tests {
 
     #[test]
     fn bundled_latin_uses_both_real_weights_at_the_terminal_size() {
-        let latin = Latin::resolve(false, || Some(assets()));
+        let mut latin = Latin::resolve(false, || false, || Some(assets()));
         assert_eq!(latin.name(), FIRA);
         for size in [13.0, 19.0] {
             let [regular, bold] = latin.pair(size).unwrap();
@@ -161,13 +194,42 @@ mod tests {
     }
 
     #[test]
+    fn preferring_the_bundle_does_not_look_for_an_installed_face() {
+        let mut latin = Latin::resolve(true, || panic!("looked it up"), || Some(assets()));
+        assert_eq!(latin.name(), FIRA);
+        assert!(latin.pair(13.0).is_some());
+        assert!(is_symbols("Symbols Nerd Font Mono") && is_symbols("SymbolsNFM"));
+        assert!(!is_symbols("Symbols Nerd Font") && !is_symbols(FIRA));
+    }
+
+    #[test]
+    fn changing_the_preference_resolves_the_latin_face_again() {
+        for bundled in [true, false] {
+            LATIN.replace(Some(Latin::Bundled([
+                load(&assets().join("FiraCode-Regular.ttf"), FIRA, 13.0).unwrap(),
+                load(&assets().join("FiraCode-Bold.ttf"), BOLD, 13.0).unwrap(),
+            ])));
+            assert!(in_use(FIRA) && !in_use("Menlo"));
+            prefer(bundled);
+            // A bare test executable has no bundle, so only an installed face remains.
+            assert!(!in_use(FIRA));
+            let expected = if super::super::installed(FIRA) {
+                FIRA
+            } else {
+                "Menlo"
+            };
+            assert_eq!(default_latin(), expected);
+        }
+    }
+
+    #[test]
     fn a_missing_bold_face_also_disables_the_bundled_regular_face() {
         use std::fs;
         let dir = std::env::temp_dir().join(format!("hayatty-fonts-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let regular = dir.join("FiraCode-Regular.ttf");
         fs::copy(assets().join("FiraCode-Regular.ttf"), &regular).unwrap();
-        let source = Latin::resolve(false, || Some(dir.clone()));
+        let mut source = Latin::resolve(false, || false, || Some(dir.clone()));
         fs::remove_file(regular).unwrap();
         fs::remove_dir(dir).unwrap();
         assert_eq!(source.name(), "Menlo");
@@ -176,9 +238,19 @@ mod tests {
 
     #[test]
     fn missing_invalid_or_wrong_weight_files_use_the_system_fallback() {
-        let missing = Latin::resolve(false, || Some(assets().join("missing")));
-        assert_eq!(missing.name(), "Menlo");
-        assert!(missing.pair(13.0).is_none());
+        for (prefer_bundled, installed, name) in [
+            (false, false, "Menlo"),
+            (true, false, "Menlo"),
+            (true, true, FIRA),
+        ] {
+            let mut missing = Latin::resolve(
+                prefer_bundled,
+                || installed,
+                || Some(assets().join("missing")),
+            );
+            assert_eq!(missing.name(), name);
+            assert!(missing.pair(13.0).is_none());
+        }
         assert!(load(&assets().join("../../LICENSE"), FIRA, 13.0).is_none());
         assert!(load(&assets().join("FiraCode-Regular.ttf"), BOLD, 13.0).is_none());
     }

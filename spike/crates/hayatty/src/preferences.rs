@@ -592,15 +592,37 @@ fn font_from_config(doc: &DocumentMut, target: FontTarget) -> Option<String> {
         .map(str::to_owned)
 }
 
+#[cfg(target_os = "macos")]
+const PREFER_BUNDLED: &str = "prefer-bundled-fonts";
+#[cfg(target_os = "macos")]
+pub fn prefer_bundled_fonts(doc: &DocumentMut) -> bool {
+    doc.get(PREFER_BUNDLED)
+        .and_then(Item::as_bool)
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn write_prefer_bundled(doc: &mut DocumentMut, on: bool) {
+    if on {
+        doc[PREFER_BUNDLED] = value(true);
+    } else {
+        doc.remove(PREFER_BUNDLED);
+    }
+}
+
 fn reset_terminal_fonts(doc: &mut DocumentMut) {
     doc.remove(FontTarget::Japanese.key());
     doc.remove(FontTarget::Latin.key());
+    #[cfg(target_os = "macos")]
+    write_prefer_bundled(doc, false);
     doc["terminal-font-size"] = value(DEFAULT_TERMINAL_SIZE);
 }
 
 pub struct Fonts {
     #[cfg(target_os = "macos")]
     pub symbols: crate::symbol_fonts::SymbolFonts,
+    #[cfg(target_os = "macos")]
+    pub prefer_bundled: bool,
     #[cfg(target_os = "macos")]
     measured_width: std::cell::Cell<Option<(i32, i32)>>,
     pub family: String,
@@ -618,6 +640,8 @@ impl Fonts {
 
     pub fn load(doc: &DocumentMut) -> Self {
         let mut fonts = Self::from_config(doc);
+        #[cfg(target_os = "macos")]
+        crate::platform::bundled_fonts::prefer(fonts.prefer_bundled);
         // 他の OS で保存した名前も設定ファイルに残し、この起動時だけ既定に戻す。
         for name in [&mut fonts.japanese, &mut fonts.latin] {
             if name
@@ -648,6 +672,8 @@ impl Fonts {
         Self {
             #[cfg(target_os = "macos")]
             symbols: crate::symbol_fonts::SymbolFonts::from_config(doc),
+            #[cfg(target_os = "macos")]
+            prefer_bundled: prefer_bundled_fonts(doc),
             #[cfg(target_os = "macos")]
             measured_width: std::cell::Cell::new(None),
             family,
@@ -704,6 +730,18 @@ impl Fonts {
                 .unwrap_or_else(|| target.default_name()),
         }
     }
+    /// この名前を同梱版で描いているか。OS の版と名前が同じなので、画面では印を付けて区別する。
+    pub fn bundled(&self, target: FontTarget, name: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            target == FontTarget::Latin && crate::platform::bundled_fonts::in_use(name)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (target, name);
+            false
+        }
+    }
     pub fn open(&mut self, target: FontTarget) {
         self.menu = Some(Box::new(FontMenu::new(
             target,
@@ -743,8 +781,22 @@ impl Fonts {
         self.latin = None;
         self.terminal_size = DEFAULT_TERMINAL_SIZE as i32;
         #[cfg(target_os = "macos")]
-        self.measured_width.set(None);
+        self.use_bundled(false);
         Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    pub fn set_prefer_bundled(&mut self, on: bool) -> io::Result<()> {
+        edit(|doc| write_prefer_bundled(doc, on))?;
+        self.use_bundled(on);
+        Ok(())
+    }
+    // 名前と大きさが同じでも、版が変われば字形とセル幅が変わり得る。
+    #[cfg(target_os = "macos")]
+    fn use_bundled(&mut self, on: bool) {
+        self.prefer_bundled = on;
+        self.symbols.prefer_bundled(on);
+        crate::platform::bundled_fonts::prefer(on);
+        self.measured_width.set(None);
     }
     pub fn change_ui_size(&mut self, delta: i32) -> io::Result<()> {
         let size = i64::from(self.size + delta).clamp(*UI_RANGE.start(), *UI_RANGE.end());
@@ -779,6 +831,46 @@ mod tests {
             let doc = format!("window-sizes = {invalid}").parse().unwrap();
             assert!(window_sizes(&doc).is_none());
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn preferring_bundled_fonts_is_optional_and_part_of_the_terminal_reset() {
+        for (stored, on) in [
+            ("", false),
+            ("prefer-bundled-fonts = false", false),
+            ("prefer-bundled-fonts = true", true),
+            ("prefer-bundled-fonts = 'true'", false),
+        ] {
+            let fonts = Fonts::from_config(&stored.parse().unwrap());
+            assert_eq!(fonts.prefer_bundled, on, "{stored}");
+        }
+        let original = "# fonts\ntheme = \"blue\"\n\n[scrollback]\nlimit-total = \"64 MiB\"\n";
+        let mut doc: DocumentMut = original.parse().unwrap();
+        write_prefer_bundled(&mut doc, true);
+        doc = doc.to_string().parse().unwrap();
+        assert!(prefer_bundled_fonts(&doc));
+        write_prefer_bundled(&mut doc, false);
+        assert_eq!(doc.to_string(), original);
+        write_prefer_bundled(&mut doc, true);
+        reset_terminal_fonts(&mut doc);
+        assert!(!prefer_bundled_fonts(&doc));
+        assert_eq!(doc["theme"].as_str(), Some("blue"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn changing_the_font_source_measures_the_cell_again() {
+        let mut fonts = Fonts::defaults();
+        let width = fonts.cell_width();
+        fonts.measured_width.set(Some((fonts.terminal_size, 99)));
+        assert_eq!(fonts.cell_width(), 99);
+        for on in [true, false] {
+            fonts.use_bundled(on);
+            assert_eq!((fonts.prefer_bundled, fonts.cell_width()), (on, width));
+        }
+        assert!(!fonts.bundled(FontTarget::Ui, "FiraCode-Regular"));
+        assert!(!fonts.bundled(FontTarget::Latin, "Menlo"));
     }
 
     #[test]

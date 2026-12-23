@@ -134,8 +134,11 @@ pub const FONT_FIELDS: [(FontTarget, i32, i32); 3] = [
     (FontTarget::Japanese, TERMINAL_FONT_Y + 42, 376),
     (FontTarget::Latin, TERMINAL_FONT_Y + 84, 376),
 ];
+// 左に同梱している書体の名前、右にどちらの版を優先するかのスイッチを並べる。
 #[cfg(target_os = "macos")]
-pub const FONT_LINK_ROW: std::ops::Range<i32> = 319..341;
+pub const FONT_SOURCE_ROW: std::ops::Range<i32> = 319..341;
+#[cfg(target_os = "macos")]
+pub const PREFER_BUNDLED_X: std::ops::Range<i32> = 310..482;
 #[cfg(target_os = "macos")]
 #[derive(Debug, PartialEq)]
 pub struct FontLink {
@@ -147,14 +150,14 @@ pub struct FontLink {
 #[cfg(target_os = "macos")]
 pub static FONT_LINKS: [FontLink; 2] = [
     FontLink {
-        left: 118,
-        width: 114,
+        left: 16,
+        width: 84,
         label: "Fira Code",
         url: "https://github.com/tonsky/FiraCode/releases/latest",
     },
     FontLink {
-        left: 240,
-        width: 236,
+        left: 106,
+        width: 198,
         label: "Symbols Nerd Font Mono",
         url: "https://github.com/ryanoasis/nerd-fonts/tree/master/patched-fonts/NerdFontsSymbolsOnly",
     },
@@ -764,6 +767,8 @@ pub enum Target {
     Fonts(FontTarget),
     #[cfg(target_os = "macos")]
     FontLink(&'static FontLink),
+    #[cfg(target_os = "macos")]
+    PreferBundled,
     CloseFonts,
     ResetTerminalFonts,
     Family(usize),
@@ -2349,7 +2354,14 @@ impl App {
             }
             if self.page == Page::Fonts {
                 #[cfg(target_os = "macos")]
-                if FONT_LINK_ROW.contains(&(y - sy)) {
+                if FONT_SOURCE_ROW.contains(&(y - sy)) {
+                    if PREFER_BUNDLED_X.contains(&dx) {
+                        return Target::PreferBundled;
+                    }
+                    // インストールする書体を使わない間は、配布先も要らない。
+                    if self.font.prefer_bundled {
+                        return Target::None;
+                    }
                     return FONT_LINKS
                         .iter()
                         .find(|link| (link.left..link.left + link.width).contains(&dx))
@@ -2661,6 +2673,15 @@ impl App {
                     .into(),
                 );
                 return Action::OpenFontPage(link.url);
+            }
+            #[cfg(target_os = "macos")]
+            Target::PreferBundled => {
+                let previous = self.font.cell_width();
+                let result = self.font.set_prefer_bundled(!self.font.prefer_bundled);
+                self.message = result.err().map(|e| e.to_string());
+                if previous != self.font.cell_width() {
+                    self.resize(self.width, self.height);
+                }
             }
             Target::CloseFonts => {
                 self.marked.clear();

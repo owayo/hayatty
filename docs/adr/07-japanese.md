@@ -255,7 +255,7 @@ Windows には制約がある。ConPTY には、曖昧幅を広く数えさせ�
 
 | OS | 欧文 | 和文 |
 |---|---|---|
-| macOS | Fira Code Regular（インストール済み、同梱版、Menlo の順） | OS のフォールバック |
+| macOS | Fira Code Regular（インストール済み、同梱版、Menlo の順。「同梱版を優先」では同梱版が先） | OS のフォールバック |
 | Windows | Cascadia Mono（無ければ Consolas） | BIZ UDGothic（無ければ游ゴシック） |
 
 欧文フォントにない端末記号は Segoe UI Symbol で補い、全角の絵文字は Segoe UI Emoji でカラー表示する。ブロック文字、点字、基本的な罫線は両 OS ともセルの寸法に合わせて描く。文字列をコピーするときは元の Unicode 文字を取り出す。

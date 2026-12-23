@@ -62,13 +62,15 @@ Windows では、Hayatty のアイコンの横に閉じる対象と実行中の�
 
 「設定」→「フォント」で、UI の書体とサイズ（初期値 14）、端末の日本語と英数字の書体、端末のサイズ（初期値 13）を変更できます。書体名を入力して候補を絞り込み、クリックまたは上下キーと Enter で選びます。画面下の見本と端末にすぐ反映されます。
 
-Mac では見本の下の「配布先」から Fira Code と Symbols Nerd Font Mono の配布ページを既定のブラウザで開けます。新しい版をインストールしたら Hayatty を開き直してください。
+Mac 版は Fira Code と Symbols Nerd Font Mono を同梱しています。同じ書体を Mac にもインストールしている場合は、インストールした版を先に使います。見本の下の「同梱版を優先」をオンにすると、開き直さずに同梱版へ切り替わります。英数字を同梱版で表示しているときは、書体名に「（同梱版）」が付きます。
 
-Windows では日本語に BIZ UDゴシック、英数字に Cascadia Mono を優先します。見つからない場合はそれぞれ游ゴシック、Consolas を使います。Mac では日本語にシステム標準、英数字に Fira Code Regular を使います。Fira Code は Mac にインストールした版を優先し、なければ同梱版を使います。どちらも使えない場合は Menlo になります。
+同梱版より新しい版を使いたい場合は、「同梱版を優先」をオフにし、下線の付いた書体名を押して配布ページを開きます。インストールしたら Hayatty を開き直してください。
+
+Windows では日本語に BIZ UDゴシック、英数字に Cascadia Mono を優先します。見つからない場合はそれぞれ游ゴシック、Consolas を使います。Mac では日本語にシステム標準、英数字に Fira Code Regular を使います。インストールした版も同梱版も使えない場合は Menlo になります。
 
 エディターなどが斜体（SGR 3）を指定すると、文字の幅を保ったまま斜体で表示します。太字と併用できます。SGR 23 で斜体だけを、SGR 22 で太字と淡色を解除し、SGR 0 ですべての書式を戻します。
 
-「既定に戻す」を押すと、端末の両方の書体とサイズが初期値に戻ります。UI の設定は維持されます。片方の書体だけ戻す場合は、候補の先頭にある「既定」を選んでください。
+「既定に戻す」を押すと、端末の両方の書体とサイズが初期値に戻ります。Mac では「同梱版を優先」もオフになります。UI の設定は維持されます。片方の書体だけ戻す場合は、候補の先頭にある「既定」を選んでください。
 
 「👩‍💻」のように複数の文字がつながった絵文字は、既定で 2 セルに表示します。端末内のアプリは `CSI ? 2027 l` で文字ごとの幅に切り替え、`CSI ? 2027 h` で元に戻せます。Windows 標準の ConPTY では表示位置が変わったり、モードやカーソル位置の照会が届かなかったりすることがあります。
 
@@ -82,6 +84,7 @@ terminal-font-size = 13
 # 書体を固定する場合の例。省略すると OS ごとの既定を使います。
 # terminal-font-japanese = "BIZ UDGothic"
 # terminal-font-latin = "Cascadia Mono"
+prefer-bundled-fonts = false # Mac
 single-window = true
 match-first-tab-folder = false
 restore-workspaces = false
@@ -91,7 +94,7 @@ clipboard-write = true
 cursor-blink = true
 ```
 
-Mac では、プロンプトの Apple やフォルダのアイコンなど、英数字の書体にない私用領域の記号を `terminal-symbol-fonts` に並べた順に探します。既定ではインストール済みの Symbols Nerd Font Mono、MesloLGS NF を使います。見つからない記号だけ同梱の Symbols Nerd Font Mono で補います。特定の文字を専用の書体で描く場合は、次のように単一のコードポイントまたは両端を含む範囲を指定します。書体名はこの Mac にインストールしたものに合わせ、編集後にアプリを開き直してください。
+Mac では、プロンプトの Apple やフォルダのアイコンなど、英数字の書体にない私用領域の記号を `terminal-symbol-fonts` に並べた順に探します。既定ではインストール済みの Symbols Nerd Font Mono、MesloLGS NF を使います。見つからない記号だけ同梱の Symbols Nerd Font Mono で補います。「同梱版を優先」（`prefer-bundled-fonts = true`）では、並びの中の Symbols Nerd Font Mono の位置で同梱版を先に調べます。特定の文字を専用の書体で描く場合は、次のように単一のコードポイントまたは両端を含む範囲を指定します。書体名はこの Mac にインストールしたものに合わせ、編集後にアプリを開き直してください。
 
 ```toml
 terminal-symbol-fonts = ["MesloLGS NF", "Symbols Nerd Font Mono"]

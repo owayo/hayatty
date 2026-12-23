@@ -75,7 +75,7 @@ On Windows, [updating from source](docs/development.md) with `install.bat` stops
 
 The Mac app includes [Fira Code](https://github.com/tonsky/FiraCode/releases/latest) Regular and Bold for Latin text and [Symbols Nerd Font Mono](https://github.com/ryanoasis/nerd-fonts/tree/master/patched-fonts/NerdFontsSymbolsOnly) for prompt icons. Both work without a separate installation.
 
-Your font choices and fonts installed on your Mac take priority. The default for Latin text is Fira Code. To keep using Menlo, select it in **Settings** → **Fonts**.
+If the same fonts are installed on your Mac, Hayatty uses the installed copies first. Turn on **Prefer bundled** in **Settings** → **Fonts** to switch to the bundled copies. The default for Latin text is Fira Code. You can select Menlo or another font on the same page.
 
 ### macOS permissions
 

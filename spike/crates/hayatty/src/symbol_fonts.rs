@@ -66,6 +66,7 @@ pub struct SymbolFonts {
     mappings: Vec<(RangeInclusive<char>, NamedFont)>,
     fallbacks: Vec<NamedFont>,
     bundled: CachedFace,
+    prefer_bundled: bool,
 }
 
 impl SymbolFonts {
@@ -98,13 +99,40 @@ impl SymbolFonts {
             mappings,
             fallbacks,
             bundled: OnceCell::new(),
+            prefer_bundled: crate::preferences::prefer_bundled_fonts(doc),
         }
+    }
+
+    pub fn prefer_bundled(&mut self, on: bool) {
+        self.prefer_bundled = on;
+        // Release the faces and look for fonts installed since the last lookup.
+        let mapped = self.mappings.iter_mut().map(|(_, font)| font);
+        for font in mapped.chain(&mut self.fallbacks) {
+            font.face.take();
+        }
+        self.bundled.take();
+    }
+
+    fn bundled(&self, ch: char) -> Option<&NSFont> {
+        covering(&self.bundled, ch, crate::platform::bundled_fonts::symbols)
+    }
+
+    // The configured order stays. Only the source of the shipped face changes, and an
+    // installed copy can still supply glyphs that the bundled one lacks.
+    fn named<'a>(&'a self, font: &'a NamedFont, ch: char) -> Option<&'a NSFont> {
+        if self.prefer_bundled
+            && crate::platform::bundled_fonts::is_symbols(&font.name)
+            && let Some(face) = self.bundled(ch)
+        {
+            return Some(face);
+        }
+        font.covering(ch)
     }
 
     pub fn for_char(&self, ch: char, primary: &NSFont, has_builtin: bool) -> Option<&NSFont> {
         for (range, face) in self.mappings.iter().rev() {
             if range.contains(&ch)
-                && let Some(font) = face.covering(ch)
+                && let Some(font) = self.named(face, ch)
             {
                 return Some(font);
             }
@@ -119,8 +147,8 @@ impl SymbolFonts {
         }
         self.fallbacks
             .iter()
-            .find_map(|face| face.covering(ch))
-            .or_else(|| covering(&self.bundled, ch, crate::platform::bundled_fonts::symbols))
+            .find_map(|face| self.named(face, ch))
+            .or_else(|| self.bundled(ch))
     }
 }
 
