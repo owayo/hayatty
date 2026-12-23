@@ -35,7 +35,7 @@ pub use mouse::{MouseButton, MouseModifiers};
 pub(crate) use path_drop::{DroppedPaths, FileDropTarget};
 pub(crate) use repaint::OutputDamage;
 use search::{HistorySearch, SearchAction};
-pub(crate) use selection::Selection;
+pub(crate) use selection::{Selection, damage::Highlight};
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::{

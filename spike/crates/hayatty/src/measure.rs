@@ -22,6 +22,7 @@ pub mod commands;
 pub mod drag;
 pub mod headers;
 pub mod pipeline;
+mod updates;
 #[cfg(windows)]
 pub mod wheel;
 
@@ -849,8 +850,11 @@ pub fn offscreen(app: &mut App) {
                 "draw_ms": distribution(durations) }));
         }
     }
+    // Receiving output takes the same lock, so finish every case first.
+    let updates = updates::run(app);
     if let Some(report) = samples().report.as_mut() {
         report["offscreen"] = Value::Array(cases);
+        report["updates"] = Value::Array(updates);
     }
 }
 

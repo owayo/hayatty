@@ -1,0 +1,132 @@
+//! Replay small updates into a bitmap and count the rows that each one paints.
+//! A scene that falls back to a full paint shows up on any machine, however fast.
+use super::distribution;
+use crate::{
+    app::{App, PAD, TOP},
+    mcp::{Permission, Share},
+    platform,
+    shell::{Output, Shell},
+};
+use hayatty_vt::{HistoryConfig, Terminal};
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, mpsc},
+    time::Instant,
+};
+
+const SIZES: [(i32, i32); 2] = [(1120, 710), (2510, 1370)];
+const UPDATES: usize = 31;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Scene {
+    /// A colored log that scrolls by one line.
+    Log,
+    /// The same log in a tab shared over MCP.
+    Shared,
+    /// The same log with a word left selected.
+    Selection,
+}
+
+impl Scene {
+    const ALL: [Self; 3] = [Self::Log, Self::Shared, Self::Selection];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Log => "log",
+            Self::Shared => "shared",
+            Self::Selection => "selection",
+        }
+    }
+
+    fn prepare(self, app: &mut App) {
+        match self {
+            Self::Log => {}
+            Self::Shared => {
+                let (workspace, tab) = (app.workspace().id, app.tab().id);
+                let wake = Arc::new(|| {});
+                let share = Share::prepare(workspace, tab, None, Permission::ReadOnly, wake);
+                app.tab_mut().share = Some(share.expect("synthetic share"));
+            }
+            Self::Selection => {
+                let (cell, line) = (app.font.cell_width(), app.font.line_height());
+                let x = app.left() + PAD + 2 * cell;
+                app.local_click(x, TOP + 3 * line + line / 2, 2, Default::default());
+                app.finish_selection();
+                assert!(app.range().is_some());
+            }
+        }
+    }
+}
+
+fn line(step: usize) -> String {
+    format!("\r\n\x1b[32m{step:06}\x1b[0m 更新 \x1b[36mmodule\x1b[0m done")
+}
+
+pub(super) fn run(app: &mut App) -> Vec<Value> {
+    // The window may already be hidden by the time the event loop exits.
+    app.change_visibility(true);
+    app.show_git = false;
+    app.focused = true;
+    app.omit_cursor = false;
+    let mut cases = Vec::new();
+    for (width, height) in SIZES {
+        app.resize(width, height);
+        for scene in Scene::ALL {
+            cases.push(platform::draw_updates(app, |app, paint| {
+                sample(app, scene, paint)
+            }));
+            app.selection = None;
+            app.tab_mut().share = None;
+        }
+    }
+    cases
+}
+
+/// `paint` returns the number of rows it drew, or `None` after painting everything.
+fn sample(app: &mut App, scene: Scene, paint: &mut dyn FnMut(&mut App) -> Option<usize>) -> Value {
+    let (cols, rows) = (app.tab().term.cols(), app.tab().term.rows());
+    let (input, _keys) = mpsc::channel();
+    let (tx, output) = mpsc::channel();
+    let tab = app.tab_mut();
+    tab.shell = Some(Shell::mock(input, output));
+    tab.term = Terminal::new(cols, rows, HistoryConfig::default());
+    for step in 0..2 * rows {
+        tab.term.feed(line(step).as_bytes());
+    }
+    scene.prepare(app);
+    paint(app);
+    let (mut receive, mut draw) = (Vec::new(), Vec::new());
+    let (mut full, mut painted) = (0, 0);
+    for step in 0..UPDATES {
+        let bytes = line(2 * rows + step);
+        tx.send(Output::from_bytes(bytes.as_bytes())).unwrap();
+        let start = Instant::now();
+        assert!(app.handle_wake());
+        receive.push(start.elapsed());
+        let start = Instant::now();
+        let count = paint(app);
+        draw.push(start.elapsed());
+        full += usize::from(count.is_none());
+        painted += count.unwrap_or(rows);
+    }
+    json!({
+        "scene": scene.name(), "width": app.width, "height": app.height,
+        "cols": cols, "rows": rows, "updates": UPDATES, "full_paints": full,
+        "rows_per_update": painted as f64 / UPDATES as f64,
+        "receive_ms": distribution(receive), "draw_ms": distribution(draw)
+    })
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scrolling_line_never_repaints_the_window() {
+        let mut app = crate::app::tests::app();
+        for case in run(&mut app) {
+            assert_eq!(case["full_paints"], 0, "{case}");
+            assert!(case["rows_per_update"].as_f64().unwrap() <= 5., "{case}");
+        }
+    }
+}

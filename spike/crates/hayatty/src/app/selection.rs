@@ -2,6 +2,8 @@
 use super::{App, Point, Tab, TextPos};
 use hayatty_vt::clusters::Clusters;
 
+pub(crate) mod damage;
+
 #[derive(Clone, Copy)]
 pub(crate) enum Selection {
     // Alternate screen drags stay on the current grid.

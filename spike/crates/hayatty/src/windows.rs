@@ -3367,6 +3367,30 @@ pub fn draw_samples(app: &App) -> (Duration, Vec<Duration>) {
     }
 }
 
+/// Paint updates into a bitmap that stands for the window.
+#[cfg(feature = "measure-ui")]
+pub fn draw_updates<R>(
+    app: &mut App,
+    run: impl FnOnce(&mut App, &mut dyn FnMut(&mut App) -> Option<usize>) -> R,
+) -> R {
+    // SAFETY: the screen DC is only used to select a compatible pixel format.
+    let window = unsafe {
+        let screen = GetDC(null_mut());
+        assert!(!screen.is_null());
+        let window = repaint::Buffer::create(screen, app.width, app.height, false);
+        ReleaseDC(null_mut(), screen);
+        window.expect("offscreen bitmap")
+    };
+    let mut repaint = repaint::Repaint::default();
+    let mut resources = RenderResources::default();
+    run(app, &mut |app| {
+        let rows = repaint.draw_update(window.dc, app, &mut resources);
+        // SAFETY: finish the queued drawing before the caller reads the clock.
+        unsafe { GdiFlush() };
+        rows
+    })
+}
+
 pub fn fonts(target: FontTarget) -> Vec<String> {
     // SAFETY: GDI calls this synchronously with the LOGFONTW and collector supplied below.
     unsafe extern "system" fn collect(
