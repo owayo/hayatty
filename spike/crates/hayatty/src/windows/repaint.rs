@@ -2063,16 +2063,26 @@ mod tests {
     #[test]
     fn command_guides_match_full_paint() {
         crate::app::tests::check_command_views(|a| {
-            let full = pixels(a, 1., None);
-            for row in 0..a.tab().term.rows() {
-                let band = Band::new(a, 1., row..row + 1);
-                let strip = pixels(a, 1., Some(&band));
-                let r = band.rect;
-                let width = (r.right - r.left) as usize;
-                for (dy, line) in strip.chunks_exact(width).enumerate() {
-                    let start = (r.top as usize + dy) * a.width as usize + r.left as usize;
-                    for x in [4..10, width - 14..width - 7] {
-                        assert_eq!(&line[x.clone()], &full[start + x.start..start + x.end]);
+            for dpi in [1., 1.25, 1.5] {
+                let full = pixels(a, dpi, None);
+                paint::assert_solid_command_lines(a, &full, dpi);
+                for row in 0..a.tab().term.rows() {
+                    let band = Band::new(a, dpi, row..row + 1);
+                    let strip = pixels(a, dpi, Some(&band));
+                    let r = band.rect;
+                    let width = (r.right - r.left) as usize;
+                    let x = |n: i32| ((n as f32 * dpi).round() as i32 - r.left) as usize;
+                    let guide = x(a.left() + 4)..x(a.left() + 10);
+                    let dots = x(a.width - 14)..x(a.width - 7);
+                    for (dy, line) in strip.chunks_exact(width).enumerate() {
+                        let start = (r.top as usize + dy) * r.right as usize + r.left as usize;
+                        for area in [&guide, &dots] {
+                            assert_eq!(
+                                &line[area.clone()],
+                                &full[start + area.start..start + area.end],
+                                "row {row}, dy {dy}, dpi {dpi}"
+                            );
+                        }
                     }
                 }
             }
