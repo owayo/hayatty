@@ -2832,7 +2832,7 @@ fn next_message(hwnd: HWND, msg: &mut MSG) -> bool {
         if msg.message == DATA && PeekMessageW(msg, null_mut(), 0, WM_USER - 1, PM_REMOVE) != 0 {
             return msg.message != WM_QUIT;
         }
-        // Only a short, pending input response needs a precision wait. Drop
+        // Wait for short frame deadlines alongside queued messages. Drop
         // the State borrow before dispatching any synchronous window messages.
         while let Some(handle) = state(|s| s.frames.wait_handle()).flatten() {
             let result =
