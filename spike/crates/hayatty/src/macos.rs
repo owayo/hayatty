@@ -1923,7 +1923,7 @@ define_class!(
             if app.update_hover(target, x, y) {
                 self.setNeedsDisplay(true);
             }
-            if app.hovered_link().is_some() {
+            if matches!(target, Target::FontLink(_)) || app.hovered_link().is_some() {
                 NSCursor::pointingHandCursor().set();
             } else {
                 NSCursor::arrowCursor().set();
@@ -2173,6 +2173,7 @@ impl View {
                 alert.runModal();
             }
             Action::Settings => self.ivars().borrow_mut().open_settings(),
+            Action::OpenFontPage(url) => self.open_link(Destination::Web(url.into())),
             Action::Copy(part) => self.copy(self.ivars().borrow_mut().copy_part(part)),
             Action::CopyMcp(button) => {
                 let text = self.ivars().borrow().mcp_copy(button);

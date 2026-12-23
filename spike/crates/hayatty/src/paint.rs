@@ -1927,6 +1927,31 @@ fn overlays(app: &App, c: &mut impl Canvas) {
             let preview = tr!("日本語 ABC 0123  1時間38分後", "日本語 ABC 0123  in 1h 38m");
             let top = y + 279 + (38 - app.font.line_height()) / 2;
             terminal_line(app, c, x + 34, top, (ui.fg, ui.base), preview);
+            #[cfg(target_os = "macos")]
+            {
+                let top = y + FONT_LINK_ROW.start;
+                let height = FONT_LINK_ROW.end - FONT_LINK_ROW.start;
+                let text_y = top + (height - app.font.size - 2) / 2;
+                c.text(
+                    x + 22,
+                    text_y,
+                    Font::Small,
+                    ui.muted,
+                    tr!("配布先", "Downloads"),
+                );
+                for link in &FONT_LINKS {
+                    let left = x + link.left;
+                    if app.hover == Target::FontLink(link) {
+                        c.rect(left, top, link.width, height, 4, ui.hover);
+                    }
+                    let label = names
+                        .fit_prefix(link.label, |s| c.text_width(Font::Small, s) <= link.width);
+                    let width = c.text_width(Font::Small, label);
+                    let start = left + (link.width - width) / 2;
+                    c.text(start, text_y, Font::Small, ui.accent, label);
+                    c.rect(start, text_y + app.font.size + 2, width, 1, 0, ui.accent);
+                }
+            }
         }
         if app.page == Page::Appearance {
             c.text(
@@ -2555,6 +2580,110 @@ mod tests {
                 }
             }
             true
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn font_downloads_fit_the_smallest_window_and_open_the_matching_page() {
+        use crate::language::Choice;
+
+        let mut a = crate::app::tests::app();
+        a.font = crate::preferences::Fonts::defaults();
+        a.resize(580, 370);
+        a.open_settings();
+        a.page = Page::Fonts;
+        let (x, y) = a.settings_origin();
+        for language in [Choice::Japanese, Choice::English] {
+            language.apply();
+            for size in [12, 18] {
+                a.font.size = size;
+                let mut grid = Grid::default();
+                overlays(&a, &mut grid);
+                let preview = grid
+                    .rects
+                    .iter()
+                    .find(|r| r.4 == a.colors().base && r.2 == 454)
+                    .unwrap();
+                let caption = tr!("配布先", "Downloads");
+                let heading = grid.glyphs.iter().find(|g| g.4 == caption).unwrap();
+                let mut right = heading.0 + grid.text_width(Font::Small, caption);
+                for (label, url) in [
+                    (
+                        "Fira Code",
+                        "https://github.com/tonsky/FiraCode/releases/latest",
+                    ),
+                    (
+                        "Symbols Nerd Font Mono",
+                        "https://github.com/ryanoasis/nerd-fonts/tree/master/patched-fonts/NerdFontsSymbolsOnly",
+                    ),
+                ] {
+                    let &(left, top, ..) = grid
+                        .glyphs
+                        .iter()
+                        .find(|g| g.2 == Font::Small as usize && g.4 == label)
+                        .unwrap();
+                    let width = grid.text_width(Font::Small, label);
+                    assert!(left >= right && top > preview.1 + preview.3);
+                    assert_eq!(top, heading.1);
+                    assert_eq!(a.hit(left, preview.1 + preview.3), Target::None);
+                    right = left + width;
+                    assert!(right <= x + 476);
+                    a.message = None;
+                    assert_eq!(
+                        a.click(left + width / 2, top + size / 2),
+                        Action::OpenFontPage(url)
+                    );
+                    let mut clicked = Grid::default();
+                    overlays(&a, &mut clicked);
+                    let hint = tr!(
+                        "インストールしたら Hayatty を開き直してください",
+                        "Reopen Hayatty after installing the font."
+                    );
+                    let footer = clicked.glyphs.iter().find(|g| g.4 == hint).unwrap();
+                    assert!(top + size + 2 <= footer.1 && footer.1 + size + 2 <= y + 370);
+                    assert!(footer.0 + clicked.text_width(Font::Small, hint) <= x + 476);
+                    assert_eq!(a.hit(left, footer.1), Target::None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn font_menu_hides_downloads_and_intercepts_clicks() {
+        use crate::preferences::{FontMenu, FontTarget};
+
+        let mut a = crate::app::tests::app();
+        a.open_settings();
+        a.page = Page::Fonts;
+        a.font.menu = Some(Box::new(FontMenu {
+            target: FontTarget::Latin,
+            list: vec![],
+            query: String::new(),
+            results: vec![],
+            first: 0,
+            active: 0,
+        }));
+        let (x, y) = a.settings_origin();
+        let mut grid = Grid::default();
+        overlays(&a, &mut grid);
+        assert!(
+            !grid
+                .glyphs
+                .iter()
+                .any(|g| matches!(g.4.as_str(), "Fira Code" | "Symbols Nerd Font Mono"))
+        );
+        assert_eq!(a.hit(x + 175, y + 330), Target::CloseFonts);
+        assert_eq!(a.click(x + 358, y + 330), Action::None);
+        assert!(a.font.menu.is_none());
+        #[cfg(windows)]
+        {
+            let mut grid = Grid::default();
+            overlays(&a, &mut grid);
+            assert!(!grid.glyphs.iter().any(|g| g.2 == Font::Small as usize
+                && matches!(g.4.as_str(), "Fira Code" | "Symbols Nerd Font Mono")));
+            assert_eq!(a.hit(x + 175, y + 330), Target::None);
+            assert_eq!(a.hit(x + 358, y + 330), Target::None);
         }
     }
 
