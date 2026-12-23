@@ -1283,7 +1283,7 @@ struct MacDamage {
 impl MacDamage {
     fn presented(&mut self, app: &mut App, scale: f32, full: bool, measured: Option<i32>) {
         if let Some(extra) = measured
-            && EchoBand::eligible(app)
+            && OutputBand::eligible(app)
         {
             // A partial draw cannot discard the bounds of untouched rows.
             self.overhang = if full {
@@ -1298,14 +1298,14 @@ impl MacDamage {
     }
 }
 
-// A partial echo is valid only between the synchronous invalidation and
-// displayIfNeeded. Ordinary output still goes through the full-frame throttle.
-struct EchoBand {
+// A band is valid only between invalidation and displayIfNeeded. Never
+// carry a row range across an output deadline or another run-loop turn.
+struct OutputBand {
     area: NSRect,
     rows: std::ops::Range<usize>,
 }
 
-impl EchoBand {
+impl OutputBand {
     fn eligible(app: &App) -> bool {
         !app.holding_frame() && app.tab().selected.is_none() && !app.font.symbols.maps_ascii()
     }
@@ -1395,12 +1395,23 @@ impl EchoBand {
 
 thread_local! {
     static DAMAGE: RefCell<MacDamage> = RefCell::default();
-    static ECHO_BAND: std::cell::Cell<Option<EchoBand>> = const { std::cell::Cell::new(None) };
+    static OUTPUT_BAND: std::cell::Cell<Option<OutputBand>> = const { std::cell::Cell::new(None) };
     static DISPLAY_INTERVAL: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     static FRAMES: RefCell<crate::output_frames::OutputFrames> = RefCell::default();
 }
 
-fn request_output_frame(view: &View, timer: bool, immediate: bool, band: Option<EchoBand>) {
+#[derive(Clone, Copy, PartialEq)]
+enum FrameRequest {
+    Output,
+    Deadline,
+    Echo,
+    SyncTimeout,
+}
+
+fn request_output_frame(view: &View, request: FrameRequest) {
+    let timer = request == FrameRequest::Deadline;
+    let echo = request == FrameRequest::Echo;
+    let immediate = echo || request == FrameRequest::SyncTimeout;
     let invalidate = FRAMES.with_borrow_mut(|frames| {
         frames.request(Instant::now(), timer, immediate, |delay| {
             DispatchTime::try_from(delay).is_ok_and(|when| {
@@ -1408,7 +1419,7 @@ fn request_output_frame(view: &View, timer: bool, immediate: bool, band: Option<
                     .after(when, || {
                         VIEW.with_borrow(|slot| {
                             if let Some(view) = slot {
-                                request_output_frame(view, true, false, None);
+                                request_output_frame(view, FrameRequest::Deadline);
                             }
                         });
                     })
@@ -1416,14 +1427,47 @@ fn request_output_frame(view: &View, timer: bool, immediate: bool, band: Option<
             })
         })
     });
+    if !invalidate && !echo {
+        return;
+    }
+    let visible = view.window().filter(|w| {
+        w.occlusionState()
+            .contains(objc2_app_kit::NSWindowOcclusionState::Visible)
+    });
     if invalidate {
+        // Output may have changed more rows or scrolled since the first wake.
+        // Compute the band only after the frame is due, and release the app
+        // borrow before displayIfNeeded reenters drawRect.
+        let band = visible.as_ref().and_then(|w| {
+            let app = view.ivars().try_borrow().ok()?;
+            DAMAGE.with_borrow(|damage| {
+                // A stream that scrolls every frame never needs font lookup.
+                if damage.output.scroll != Some(app.tab().term.scroll_generation()) {
+                    return None;
+                }
+                OutputBand::new(
+                    &app,
+                    damage,
+                    w.backingScaleFactor() as f32,
+                    &FontSet::current(&app.font),
+                )
+            })
+        });
         if let Some(band) = band {
             let area = band.area;
-            ECHO_BAND.set(Some(band));
+            OUTPUT_BAND.set(Some(band));
             view.setNeedsDisplayInRect(area);
-        } else {
-            view.setNeedsDisplay(true);
+            view.displayIfNeeded();
+            if OUTPUT_BAND.take().is_some() {
+                view.setNeedsDisplay(true);
+            }
+            return;
         }
+        view.setNeedsDisplay(true);
+    }
+    // Complete an echo even when AppKit already owes us a full frame.
+    if echo && visible.is_some() {
+        view.displayIfNeeded();
     }
 }
 
@@ -1450,7 +1494,7 @@ fn process_output(timer: bool) {
             return;
         };
         let echo = app.awaiting_echo();
-        let partial = echo && !timer && !app.holding_frame();
+        let held = app.holding_frame();
         let repaint = app.output_event(timer, |delay| {
             DispatchTime::try_from(delay).is_ok_and(|when| {
                 DispatchQueue::main()
@@ -1460,32 +1504,19 @@ fn process_output(timer: bool) {
         });
         let copy = app.take_clipboard_write();
         let attention = app.take_attention();
+        drop(app);
         if repaint {
-            let visible = echo.then(|| view.window()).flatten().filter(|w| {
-                w.occlusionState()
-                    .contains(objc2_app_kit::NSWindowOcclusionState::Visible)
-            });
-            let band = visible.as_ref().filter(|_| partial).and_then(|w| {
-                DAMAGE.with_borrow(|damage| {
-                    EchoBand::new(
-                        &app,
-                        damage,
-                        w.backingScaleFactor() as f32,
-                        &FontSet::current(&app.font),
-                    )
-                })
-            });
-            drop(app);
-            request_output_frame(view, false, timer || echo, band);
-            // Complete a visible echo even if AppKit already owes us a frame.
-            if visible.is_some() {
-                view.displayIfNeeded();
-                if ECHO_BAND.take().is_some() {
-                    view.setNeedsDisplay(true);
-                }
+            if held || timer {
+                DAMAGE.with_borrow_mut(|damage| *damage = MacDamage::default());
             }
-        } else {
-            drop(app);
+            let request = if echo {
+                FrameRequest::Echo
+            } else if timer {
+                FrameRequest::SyncTimeout
+            } else {
+                FrameRequest::Output
+            };
+            request_output_frame(view, request);
         }
         if let Some(text) = copy {
             View::put_text(&text);
@@ -1682,7 +1713,7 @@ define_class!(
             let (w,h)=(size.width as i32,size.height as i32);
             let resized = (w,h)!=(app.width,app.height);
             if resized {app.resize(w,h);}
-            let band = ECHO_BAND.take().filter(|b| !resized && dirty == b.area);
+            let band = OUTPUT_BAND.take().filter(|b| !resized && dirty == b.area);
             let complete = full || band.is_some();
             FRAMES.with_borrow_mut(|frames|frames.painting(begin,interval,complete));
             let measured = {
@@ -2851,7 +2882,45 @@ mod tests {
     }
 
     #[test]
-    fn echo_replays_damage_and_cursor_over_the_previous_frame() {
+    fn ordinary_progress_only_redraws_the_last_rows_at_the_display_deadline() {
+        use crate::output_frames::OutputFrames;
+        let mut a = crate::app::tests::app();
+        let _tx = crate::app::tests::connect_output(a.tab_mut());
+        a.width = 1600;
+        a.height = 1000;
+        let fonts = test_fonts();
+        for scale in [1., 2.] {
+            a.tab_mut().term = hayatty_vt::Terminal::new(120, 40, Default::default());
+            a.tab_mut().term.feed("log\r\n".repeat(39).as_bytes());
+            let mut frames = OutputFrames::default();
+            let mut damage = MacDamage::default();
+            let start = Instant::now();
+            let interval = Duration::from_millis(16);
+            for i in 0..100 {
+                damage.presented(&mut a, scale, i == 0, Some(0));
+                let now = start + Duration::from_millis(i * 100);
+                a.tab_mut().term.feed(format!("\r{i:02}").as_bytes());
+                assert!(frames.request(now, false, false, |_| panic!()));
+                let band = OutputBand::new(&a, &damage, scale, &fonts).unwrap();
+                assert!(band.rows.start >= 38 && band.rows.end == 40);
+                frames.painting(now, interval, true);
+            }
+            damage.presented(&mut a, scale, false, Some(0));
+            let now = start + Duration::from_millis(9900);
+            a.tab_mut().term.feed(b"\r00");
+            assert!(!frames.request(now, false, false, |delay| delay == interval));
+            a.tab_mut().term.feed(b"\x1b[30;1Hmore");
+            assert!(!frames.request(now, false, false, |_| panic!()));
+            assert!(frames.request(now + interval, true, false, |_| panic!()));
+            let band = OutputBand::new(&a, &damage, scale, &fonts).unwrap();
+            assert!(band.rows.contains(&29) && band.rows.contains(&39));
+            a.tab_mut().term.feed(b"\x1b[40;1H\r\n");
+            assert!(OutputBand::new(&a, &damage, scale, &fonts).is_none());
+        }
+    }
+
+    #[test]
+    fn output_replays_damage_and_cursor_over_the_previous_frame() {
         autoreleasepool(|_| {
             let mut a = crate::app::tests::app();
             let _tx = crate::app::tests::connect_output(a.tab_mut());
@@ -2859,7 +2928,7 @@ mod tests {
             let mut damage = MacDamage::default();
             for scale in [1, 2] {
                 let (w, h) = (a.width as usize * scale, a.height as usize * scale);
-                let pixels = |a: &App, band: Option<&EchoBand>| {
+                let pixels = |a: &App, band: Option<&OutputBand>| {
                     let mut measured = None;
                     let image = bitmap(w, h, scale, || {
                         let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
@@ -2884,13 +2953,15 @@ mod tests {
                     "\x1b[4;1H\x1b[3m東京\x1b[0m┌─┐",
                     "\x1b[4;1H\x1b[K",
                     "\x1b[5;1H",
+                    "\x1b[12;1Hclock",
+                    "\r00:01\n\x1b[2;1Hnew\x1b[12;1H",
                     "\x1b[20;1Hlast",
                     "\x1b[20;1H\x1b[K",
                 ] {
                     damage.presented(&mut a, scale as f32, full, measured);
                     full = false;
                     a.tab_mut().term.feed(bytes.as_bytes());
-                    let band = EchoBand::new(&a, &damage, scale as f32, &fonts).unwrap();
+                    let band = OutputBand::new(&a, &damage, scale as f32, &fonts).unwrap();
                     if bytes == "\x1b[20;1H\x1b[K" {
                         assert!(band.rows.start >= 18);
                     }
@@ -2911,14 +2982,14 @@ mod tests {
                         .term
                         .feed(format!("\x1b[6;1H{glyph}\x1b[20;1H").as_bytes());
                     assert!(
-                        EchoBand::new(&a, &damage, scale as f32, &fonts).is_none(),
+                        OutputBand::new(&a, &damage, scale as f32, &fonts).is_none(),
                         "{glyph}"
                     );
                     let (_, extra) = pixels(&a, None);
                     damage.presented(&mut a, scale as f32, true, extra);
                     a.tab_mut().term.feed(b"x");
                     assert!(
-                        EchoBand::new(&a, &damage, scale as f32, &fonts).is_none(),
+                        OutputBand::new(&a, &damage, scale as f32, &fonts).is_none(),
                         "{glyph}"
                     );
                     a.tab_mut().term.feed(b"\x1b[6;1H\x1b[K\x1b[20;1H\x1b[K");
@@ -2970,16 +3041,16 @@ mod tests {
     }
 
     #[test]
-    fn echo_requires_a_stable_view_and_known_ink_bounds() {
+    fn output_requires_a_stable_view_and_known_ink_bounds() {
         use crate::shell::Output;
         let mut a = crate::app::tests::app();
         let tx = crate::app::tests::connect_output(a.tab_mut());
         let fonts = test_fonts();
         let mut damage = MacDamage::default();
         damage.output.presented(&mut a, 1.);
-        let band = |a: &App| EchoBand::new(a, &damage, 1., &fonts);
+        let band = |a: &App| OutputBand::new(a, &damage, 1., &fonts);
         assert!(band(&a).is_some());
-        assert!(EchoBand::new(&a, &damage, 2., &fonts).is_none());
+        assert!(OutputBand::new(&a, &damage, 2., &fonts).is_none());
         a.width += 1;
         assert!(band(&a).is_none());
         a.width -= 1;
@@ -3002,14 +3073,14 @@ mod tests {
         damage.output.presented(&mut a, 1.);
         tx.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
         a.handle_wake();
-        assert!(EchoBand::new(&a, &damage, 1., &fonts).is_none());
+        assert!(OutputBand::new(&a, &damage, 1., &fonts).is_none());
         damage.output.presented(&mut a, 1.);
         a.tab_mut().term.feed(b"\x1b[20;1H\r\n\x1b[H");
-        assert!(EchoBand::new(&a, &damage, 1., &fonts).is_none());
+        assert!(OutputBand::new(&a, &damage, 1., &fonts).is_none());
         a.tab_mut().term.feed(b"\x1b[4;1H");
         damage.output.presented(&mut a, 1.);
         a.tab_mut().term.feed("e\u{301}語".as_bytes());
-        assert!(EchoBand::new(&a, &damage, 1., &fonts).is_none());
+        assert!(OutputBand::new(&a, &damage, 1., &fonts).is_none());
     }
 
     #[test]
