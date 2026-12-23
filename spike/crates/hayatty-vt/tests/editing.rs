@@ -68,6 +68,59 @@ fn discarded_wide_character_does_not_break_an_existing_wrap() {
 }
 
 #[test]
+fn insert_mode_shifts_by_cell_width_and_preserves_clusters() {
+    for chunk in [1, usize::MAX] {
+        for (text, expected, cols) in [
+            ("X", "XABC", 1),
+            ("日", "日ABC", 2),
+            ("abc", "abcABC", 3),
+            ("aéαZ", "aéαZABC", 4),
+            ("日本x", "日本xABC", 5),
+            ("e\u{301}", "e\u{301}ABC", 1),
+            ("👩‍💻", "👩‍💻ABC", 2),
+            ("❤️", "❤️ABC", 2),
+            ("x\x1b[2b", "xxxABC", 3),
+            ("\x1b(0qq\x1b(B", "──ABC", 2),
+        ] {
+            let mut t = term(8, 3);
+            for input in format!("ABC\r\x1b[4h{text}\x1b[4l")
+                .as_bytes()
+                .chunks(chunk)
+            {
+                t.feed(input);
+            }
+            assert_eq!(t.row_text(0), expected, "input={text:?} chunk={chunk}");
+            assert_eq!(t.cursor(), (0, cols));
+            t.feed(b"!");
+            assert_eq!(t.row_text(0), expected.replace("ABC", "!BC"));
+        }
+    }
+}
+
+#[test]
+fn widening_an_inserted_grapheme_keeps_the_next_style() {
+    let mut t = term(8, 3);
+    t.feed("ABC\r\x1b[4h❤\x1b[31m\u{fe0f}X".as_bytes());
+    assert_eq!(t.row_text(0), "❤️XABC");
+    assert_eq!(t.style_of(t.row_cells(0)[0]).fg, Color::DEFAULT);
+    assert_eq!(t.style_of(t.row_cells(0)[2]).fg, Color::indexed(1));
+}
+
+#[test]
+fn inserting_text_never_splits_a_wide_cell_or_moves_the_next_row() {
+    let mut t = term(8, 3);
+    t.feed("123456末\r\nnext\x1b[H\x1b[4hX".as_bytes());
+    assert_eq!(t.row_text(0), "X123456");
+    assert!(t.row_cells(0)[7].is_unwritten());
+    assert_eq!(t.row_text(1), "next");
+    t.feed("\x1b[8G日".as_bytes());
+    assert_eq!(t.row_text(1), "日next");
+    assert_eq!(t.row_cells(0)[7].kind(), WidthKind::WrapPad);
+    t.feed(b"\x1b[2;2H!");
+    assert_eq!(t.row_text(1), " ! next");
+}
+
+#[test]
 fn insert_characters_shifts_the_rest_of_the_line() {
     let mut t = term(10, 3);
     t.feed(b"abcdef\x1b[1;3H\x1b[2@");

@@ -598,7 +598,7 @@ impl Terminal {
     /// 折り返しや直前の書記素の処理が必要なら、1 文字ずつ書く処理に戻す。
     #[inline]
     fn prepare_utf8_run(&mut self) -> bool {
-        if self.pending_wrap {
+        if self.pending_wrap || self.insert_mode {
             return false;
         }
         // ZWJ に続く記号は直前の書記素に含まれる場合がある。
@@ -1274,14 +1274,10 @@ impl Terminal {
     }
 
     fn ansi_mode_state(&self, mode: u16) -> u8 {
+        let flag = |on: bool| if on { 1 } else { 2 };
         match mode {
-            20 => {
-                if self.newline_mode {
-                    1
-                } else {
-                    2
-                }
-            }
+            4 => flag(self.insert_mode),
+            20 => flag(self.newline_mode),
             _ => 0,
         }
     }
@@ -1930,11 +1926,14 @@ impl Terminal {
                 self.set_private_mode(p, on)
             } else {
                 match p {
+                    4 => {
+                        self.insert_mode = on;
+                        Outcome::Executed
+                    }
                     20 => {
                         self.newline_mode = on;
                         Outcome::Executed
                     }
-                    // 挿入モード（IRM）など。
                     _ => Outcome::Unsupported,
                 }
             };

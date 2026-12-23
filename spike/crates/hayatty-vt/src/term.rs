@@ -321,6 +321,8 @@ pub struct Terminal {
     /// 右端に書いた直後で、次の文字で折り返す状態か。
     pub(crate) pending_wrap: bool,
     pub(crate) autowrap: bool,
+    /// 印字幅だけ行の残りを右へ送る（IRM）。
+    pub(crate) insert_mode: bool,
     /// LF で行頭へも戻るモード（LNM）。
     pub(crate) newline_mode: bool,
     /// スクロール領域（表示上の行、両端を含む）。
@@ -400,6 +402,7 @@ impl Terminal {
             cur_phys: 0,
             pending_wrap: false,
             autowrap: true,
+            insert_mode: false,
             newline_mode: false,
             region_top: 0,
             region_bot: rows - 1,
@@ -831,6 +834,10 @@ impl Terminal {
             let n = s.len().min(cols - col);
             let end = col + n;
             let phys = self.cur_phys;
+            // 1 セル文字は、この行に収まる分をまとめて挿入する。
+            if self.insert_mode && end < cols && col < usize::from(self.meta[phys].hw) {
+                self.shift_right(n, Cell::EMPTY);
+            }
             let base = phys * cols;
             let meta = &mut self.meta[phys];
             if meta.flags & row_flag::HAS_WIDE != 0 {
@@ -894,10 +901,10 @@ impl Terminal {
         if self.style_dirty {
             self.sync_style();
         }
-        self.write_cell(c, w);
+        self.write_cell(c, w, 0);
     }
 
-    fn write_cell(&mut self, c: char, w: usize) {
+    fn write_cell(&mut self, c: char, w: usize, mut occupied: usize) {
         if self.pending_wrap {
             self.wrap_to_next_row();
         }
@@ -931,6 +938,7 @@ impl Terminal {
                     self.cells[base + col] = Cell(tmpl & Cell::STYLE_MASK);
                 }
                 self.wrap_to_next_row();
+                occupied = 0;
             } else {
                 // 残りは 1 セル。折り返せないときは左隣にも右端にも書かない。
                 return;
@@ -940,6 +948,10 @@ impl Terminal {
         let base = phys * cols;
         let col = self.col;
         let end = col + w;
+        if self.insert_mode && end < cols && col + occupied < usize::from(self.meta[phys].hw) {
+            // 書記素が 1 セルから 2 セルに広がるときは、増えた分だけずらす。
+            self.shift_right(w - occupied, Cell::EMPTY);
+        }
         let meta = &mut self.meta[phys];
         if meta.flags & row_flag::HAS_WIDE != 0 {
             fix_wide(&mut self.cells[base..base + cols], meta, col, end);
@@ -1042,7 +1054,7 @@ impl Terminal {
             self.col = col;
             let tmpl = self.tmpl;
             self.tmpl = cell.0 & Cell::STYLE_MASK;
-            self.write_cell(first, 2);
+            self.write_cell(first, 2, 1);
             self.tmpl = tmpl;
             for ch in joined.chars().skip(1) {
                 self.attach_zero_width(ch);
@@ -1374,6 +1386,7 @@ impl Terminal {
 
     /// DECSTR。現在位置と画面の内容を保ったまま、以後の印字と入力の設定を戻す。
     pub(crate) fn soft_reset(&mut self) {
+        self.insert_mode = false;
         // DECSTBM や DECOM の通常の切り替えはカーソルを動かす。
         self.region_top = 0;
         self.region_bot = self.rows - 1;
@@ -1417,6 +1430,7 @@ impl Terminal {
             self.reset_row(p);
         }
         self.autowrap = true;
+        self.insert_mode = false;
         self.newline_mode = false;
         self.region_top = 0;
         self.region_bot = self.rows - 1;
@@ -1810,12 +1824,16 @@ impl Terminal {
         if self.style_dirty {
             self.sync_style();
         }
+        self.shift_right(n, self.erase_cell);
+    }
+
+    /// ICH では背景色付きの空欄を挿入し、IRM では印字対象の領域を空ける。
+    fn shift_right(&mut self, n: usize, erase: Cell) {
         let cols = self.cols;
         let col = self.col;
         let n = n.min(cols - col);
         let phys = self.cur_phys;
         let base = phys * cols;
-        let erase = self.erase_cell;
         let meta = &mut self.meta[phys];
         let hw = usize::from(meta.hw);
         self.pending_wrap = false;
@@ -1828,7 +1846,10 @@ impl Terminal {
             // カーソルが全角文字の右半分にあれば、その文字は 2 つに割れる。両方を空にする。
             fix_wide(row, meta, col, col);
         }
-        row.copy_within(col..cols - n, col + n);
+        // hw より右の空セルは動かさない。背景色を付けて空欄に挿入する場合もある。
+        if col < hw {
+            row.copy_within(col..hw.min(cols - n), col + n);
+        }
         row[col..col + n].fill(erase);
         // 右端で、全角文字の左半分だけが残ることがある。
         let last = row[cols - 1];

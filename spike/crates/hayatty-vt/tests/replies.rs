@@ -228,7 +228,14 @@ fn mode_reports_tell_what_the_core_really_tracks() {
     // ANSI のモード。
     assert_eq!(ask(&mut t, "\x1b[20$p"), "\x1b[20;2$y");
     assert_eq!(ask(&mut t, "\x1b[20h\x1b[20$p"), "\x1b[20;1$y");
-    assert_eq!(ask(&mut t, "\x1b[4$p"), "\x1b[4;0$y");
+    assert_eq!(ask(&mut t, "\x1b[4$p"), "\x1b[4;2$y");
+    assert_eq!(ask(&mut t, "\x1b[4h\x1b[4$p"), "\x1b[4;1$y");
+    for reset in ["\x1b[4l", "\x1b[!p", "\x1bc"] {
+        assert_eq!(
+            ask(&mut t, &format!("\x1b[4h{reset}\x1b[4$p")),
+            "\x1b[4;2$y"
+        );
+    }
     assert_eq!(ask(&mut t, "\x1b[12$p"), "\x1b[12;0$y");
 }
 
@@ -806,7 +813,7 @@ fn cursor_style_is_independent_of_visibility_and_text() {
 fn sequences_that_are_not_executed_are_counted() {
     let mut t = term();
     t.feed(b"\x1b[1;5;31;53mx\x1b[5m\x1b[38;5m\x1b[4:9m\x1b[0m");
-    t.feed(b"\x1b[?25;9999h\x1b[?1000;1006h\x1b[?1005;1016h\x1b[?9999l\x1b[4h");
+    t.feed(b"\x1b[?25;9999h\x1b[?1000;1006h\x1b[?1005;1016h\x1b[?9999l\x1b[9999h");
     t.feed(b"\x1b[1;10s\x1b]9999;x\x07\x1b]0;title\x07\x1b(0\x1b(B\x1b[2 q\x07\x07\x0e");
     t.feed(b"\x1b_Gf=24;AAAA\x1b\\\x1bPq#0\x1b\\\x1b^pm\x1b\\\x1b[1;2");
     t.feed(b"\x18\xff");
@@ -837,7 +844,7 @@ fn sequences_that_are_not_executed_are_counted() {
     assert_eq!(c(SeqKey::mode(b'?', 1006, true), Outcome::Ignored), 0);
     assert_eq!(c(SeqKey::mode(b'?', 1005, true), Outcome::Ignored), 1);
     assert_eq!(c(SeqKey::mode(b'?', 1016, true), Outcome::Ignored), 1);
-    assert_eq!(c(SeqKey::mode(0, 4, true), Outcome::Unsupported), 1);
+    assert_eq!(c(SeqKey::mode(0, 9999, true), Outcome::Unsupported), 1);
     assert_eq!(c(csi(b'?', [0; 2], b'h'), Outcome::Partly), 1);
     assert_eq!(c(csi(b'?', [0; 2], b'h'), Outcome::Ignored), 1);
     assert_eq!(c(csi(b'?', [0; 2], b'l'), Outcome::Unsupported), 1);
