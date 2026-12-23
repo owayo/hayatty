@@ -310,7 +310,7 @@ impl App {
         };
         self.menu = Some(Box::new(ContextMenu {
             x,
-            y,
+            y: self.window_y(y),
             title,
             subject: Subject::Output {
                 prompt,

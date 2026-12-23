@@ -1,5 +1,5 @@
 //! Window size in terminal cells. The picker and its presets live only while open.
-use super::{Action, App, BOTTOM, GRID_VERTICAL_INSETS, OverlayKey, PAD, Target};
+use super::{Action, App, BOTTOM, BOTTOM_PADDING, OverlayKey, PAD, Target};
 use crate::{
     paint::{Canvas, Font},
     preferences,
@@ -380,7 +380,8 @@ impl App {
         maximum: (i32, i32),
     ) -> Result<(i32, i32), &'static str> {
         let width = (self.left() + 2 * PAD + cols * self.font.cell_width()).max(minimum.0);
-        let height = (GRID_VERTICAL_INSETS + rows * self.font.line_height()).max(minimum.1);
+        let bottom = self.row_grid().bottom_of(rows);
+        let height = (bottom + BOTTOM + BOTTOM_PADDING).max(minimum.1);
         if self.grid_for(width, height) != (cols as usize, rows as usize) {
             return Err(tr!("最小サイズを下回ります", "Below minimum size"));
         }

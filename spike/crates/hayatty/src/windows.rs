@@ -258,6 +258,8 @@ struct Surface<'a> {
     marks: &'a mut Vec<CommandMark>,
     tiles: &'a mut Vec<rounded::Tile>,
     origin: (i32, i32),
+    // Set while painting terminal rows.
+    rows: Option<RowGrid>,
     ascii_widths: [std::cell::OnceCell<Option<[ABC; 95]>>; 2],
     cyrillic: std::cell::OnceCell<[u16; 96]>,
     emoji_renderer: &'a mut Option<Box<EmojiRenderer>>,
@@ -432,10 +434,13 @@ impl<'a> Surface<'a> {
         self.px(n) - self.origin.0
     }
     fn y(&self, n: i32) -> i32 {
-        self.px(n) - self.origin.1
+        self.device_y(n) - self.origin.1
     }
     fn px(&self, n: i32) -> i32 {
         (self.dpi * n as f32).round() as i32
+    }
+    fn device_y(&self, n: i32) -> i32 {
+        self.rows.map_or_else(|| self.px(n), |rows| rows.device(n))
     }
     // 呼び出し元で対象の書体を選択しておく。
     fn text_origin(&mut self, index: usize, y: i32) -> (i32, i32) {
@@ -519,6 +524,7 @@ impl<'a> Surface<'a> {
             narrow: None,
             marks: &mut resources.marks,
             tiles: &mut resources.tiles,
+            rows: None,
             emoji_renderer: &mut resources.emoji,
             ascii_widths: Default::default(),
             cyrillic: std::cell::OnceCell::new(),
@@ -967,11 +973,9 @@ impl Canvas for Surface<'_> {
 
     fn image(&mut self, part: &paint::ImagePart<'_>) {
         let bitmap = part.bitmap;
-        // 枠の左上だけを丸める。行ごとに描いても、画像の継ぎ目はずれない。`round` は負の数で
-        // 0.5 を逆の向きに丸め、上端が窓の外にある画像だけ、転送した画素と 1 画素ずれてしまう。
-        let px = |n: i32| (self.dpi * n as f32 + 0.5).floor() as i32;
-        let left = px(part.frame.0) - self.origin.0 + part.offset.0;
-        let top = px(part.frame.1) - self.origin.1 + part.offset.1;
+        // 枠の左上だけを丸める。行ごとに描いても、画像の継ぎ目はずれない。
+        let left = self.x(part.frame.0) + part.offset.0;
+        let top = self.y(part.frame.1) + part.offset.1;
         let [x, y, w, h] = part.cells;
         let (l, t) = (self.x(x).max(left), self.y(y).max(top));
         let w = self.x(x + w).min(left + bitmap.width) - l;
@@ -1472,15 +1476,17 @@ impl Canvas for Surface<'_> {
             }
         }
     }
+    fn rows(&mut self, height: Option<i32>) {
+        self.rows = height.map(|height| RowGrid::new(height, self.dpi));
+    }
     // Place the strokes in device pixels, so that both lines of a double rule have
     // the same weight at fractional scales.
     fn box_drawing(&mut self, ch: char, cell: [i32; 4], cells: usize, ink: u32) -> bool {
-        let ([x, y, w, h], dpi, origin, dc) = (cell, self.dpi, self.origin, self.dc);
-        let px = |n: i32| (n as f32 * dpi).round() as i32;
+        let ([x, y, w, h], dc) = (cell, self.dc);
         let axes = |i| {
             [
-                paint::box_drawing::Axis::new(x + i as i32 * w, w, w, |n| px(n) - origin.0),
-                paint::box_drawing::Axis::new(y, h, w, |n| px(n) - origin.1),
+                paint::box_drawing::Axis::new(x + i as i32 * w, w, w, |n| self.x(n)),
+                paint::box_drawing::Axis::new(y, h, w, |n| self.y(n)),
             ]
         };
         // SAFETY: the surface owns the DC. Rectangles are clipped by GDI.
@@ -2444,12 +2450,14 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
     }
 }
 
-fn position(hwnd: HWND, l: LPARAM) -> (i32, i32) {
+// Client pixels to the logical position that hit testing expects.
+fn logical(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
     let dpi = scale(hwnd);
-    (
-        (l as i16 as f32 / dpi) as i32,
-        ((l >> 16) as i16 as f32 / dpi) as i32,
-    )
+    let plain = |n: i32| (n as f32 / dpi) as i32;
+    with_app(|a| a.pointer(x, y)).unwrap_or_else(|| (plain(x), plain(y)))
+}
+fn position(hwnd: HWND, l: LPARAM) -> (i32, i32) {
+    logical(hwnd, l as i16 as i32, (l >> 16) as i16 as i32)
 }
 fn mouse_position(hwnd: HWND, screen: LPARAM) -> (i32, i32) {
     let mut point = POINT {
@@ -2459,8 +2467,7 @@ fn mouse_position(hwnd: HWND, screen: LPARAM) -> (i32, i32) {
     if unsafe { ScreenToClient(hwnd, &mut point) } == 0 {
         return (-1, -1);
     }
-    let dpi = scale(hwnd);
-    ((point.x as f32 / dpi) as i32, (point.y as f32 / dpi) as i32)
+    logical(hwnd, point.x, point.y)
 }
 fn mouse_modifiers(w: WPARAM) -> MouseModifiers {
     MouseModifiers {

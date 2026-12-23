@@ -354,16 +354,15 @@ fn all_equal(pixels: &[u32], color: u32) -> bool {
 fn fill_dots(
     dst: &mut [u32],
     stride: usize,
-    (dpi, origin): (f32, (i32, i32)),
+    at: impl Fn(i32, i32) -> (usize, usize),
     cell: [i32; 4],
     ch: char,
     ink: u32,
 ) {
-    let px = |n: i32, origin: i32| ((n as f32 * dpi).round() as i32 - origin) as usize;
     paint::braille_dots(cell, ch.encode_utf8(&mut [0; 4]), |x, y, dot| {
-        let columns = px(x, origin.0)..px(x + dot, origin.0);
-        for row in px(y, origin.1)..px(y + dot, origin.1) {
-            dst[row * stride..][columns.clone()].fill(ink);
+        let ((left, top), (right, bottom)) = (at(x, y), at(x + dot, y + dot));
+        for row in top..bottom {
+            dst[row * stride..][left..right].fill(ink);
         }
     });
 }
@@ -419,8 +418,10 @@ impl Surface<'_> {
         }
         let placements = &plan.placements[..plan.len];
         let (underline_top, underline_bottom) = (self.y(y + lh - 3), self.y(y + lh - 2));
-        let (dpi, origin) = (self.dpi, self.origin);
+        let (dpi, origin, rows) = (self.dpi, self.origin, self.rows);
         let px = |n: i32| (n as f32 * dpi).round() as i32;
+        let across = |n: i32| px(n) - origin.0;
+        let down = |n: i32| rows.map_or_else(|| px(n), |rows| rows.device(n)) - origin.1;
         let dst = self.dib.as_mut()?.pixels()?;
         // A previous row drawn directly (e.g. in italic) may have extended into
         // this one. Never erase that ink with a precomposited default background.
@@ -447,17 +448,11 @@ impl Surface<'_> {
                     }
                     if let Image::Block(ch, fg) = p.image {
                         paint::block_element(ch, p.x, y, cw, lh, (fg, p.bg), |x, y, w, h, ink| {
-                            fill(
-                                dst,
-                                px(x) - origin.0,
-                                px(y) - origin.1,
-                                px(x + w) - origin.0,
-                                px(y + h) - origin.1,
-                                ink,
-                            );
+                            fill(dst, across(x), down(y), across(x + w), down(y + h), ink);
                         });
                     } else if let Image::Braille(ch, fg) = p.image {
-                        fill_dots(dst, stride, (dpi, origin), [p.x, y, cw, lh], ch, fg);
+                        let at = |x, y| (across(x) as usize, down(y) as usize);
+                        fill_dots(dst, stride, at, [p.x, y, cw, lh], ch, fg);
                     }
                 }
                 Image::Pending(i) | Image::Cached(i) => {
@@ -527,7 +522,7 @@ impl Surface<'_> {
         for (i, m) in missing.iter().enumerate() {
             self.origin = (
                 self.px(m.x) - GUARD as i32,
-                self.px(y) - (i * height + GUARD) as i32,
+                self.device_y(y) - (i * height + GUARD) as i32,
             );
             let k = m.key;
             let font = if k.bold { Font::Bold } else { Font::Mono };
