@@ -77,7 +77,8 @@ fn collect(root: &Path, requested: Option<[i32; 2]>) -> io::Result<Value> {
         fs::write(config.join("window-size.json"), "[2510,1370]")?;
     }
     if requested.is_none() && fixed_log() {
-        fs::write(config.join("window-size.json"), "[996,765]")?;
+        // 120 列 × 40 行。painted がほかの大きさの結果を捨てる。
+        fs::write(config.join("window-size.json"), "[996,789]")?;
         settings.push_str(
             "show-sidebar = false\nterminal-font-size = 13\nterminal-font-latin = \"Menlo\"\n",
         );
@@ -238,19 +239,29 @@ fn fixed_log() -> bool {
     env::var_os("HAYATTY_MEASURE_LOG").is_some()
 }
 
-// Keep the same four glyphs in every run. Only the number of inks varies.
-fn log_line(colors: u8, width: usize) -> String {
-    match colors {
+// 1 文字ずつ書体を探して描く記号・仮名・絵文字・アイコン・結合文字。全部で 24 桁。
+const SYMBOLS: &str = "⏺ abcd · ⎿ ━━ ✻ ｶﾅ ✅ \u{f07b} e\u{301}";
+const SYMBOL_SCENE: u8 = 7;
+
+// Keep the same four glyphs in every colored run. Only the number of inks varies.
+fn log_line(scene: u8, width: usize) -> String {
+    match scene {
         0 => String::new(),
+        SYMBOL_SCENE => SYMBOLS.to_owned() + &"abcd".repeat(width / 4 - 6),
         1 => "abcd".repeat(width / 4),
         _ => {
             let mut line = String::new();
             for i in 0..width / 4 {
-                line.push_str(&format!("\x1b[3{}mabcd", 1 + i % usize::from(colors)));
+                line.push_str(&format!("\x1b[3{}mabcd", 1 + i % usize::from(scene)));
             }
             line + "\x1b[0m"
         }
     }
+}
+
+fn log_case(scene: u8) -> (u8, bool) {
+    let symbols = scene == SYMBOL_SCENE;
+    (if symbols { 1 } else { scene }, symbols)
 }
 
 pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
@@ -330,7 +341,7 @@ pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
                 next_line = !next_line;
                 send(Output::from_bytes(b"x"));
             }
-            [scene @ b'0'..=b'6'] => {
+            [scene @ b'0'..=b'7'] => {
                 let line = log_line(scene - b'0', 96);
                 let screen = format!("\x1b[0m\x1b[2J\x1b[H{}$ ", (line + "\r\n").repeat(39));
                 send(Output::from_bytes(screen.as_bytes()));
@@ -583,17 +594,18 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     }
     if fixed_log() {
         let mut runs = Vec::new();
-        for scene in b'0'..=b'6' {
+        for scene in 0..=SYMBOL_SCENE {
             {
                 let mut s = samples();
                 s.end_received = false;
                 s.end_painted = false;
             }
-            post(Some(scene));
+            post(Some(b'0' + scene));
             wait(|s| s.end_painted)?;
             thread::sleep(Duration::from_millis(100));
             let typing = typing_trial(post, |i| 8 + (i * 13 % 7) as u64)?;
-            runs.push(json!({"colors": scene - b'0', "typing": typing}));
+            let (colors, symbols) = log_case(scene);
+            runs.push(json!({"colors": colors, "symbols": symbols, "typing": typing}));
         }
         return Some(json!({"schema": 1, "fixed_log": runs}));
     }
@@ -676,13 +688,14 @@ pub fn offscreen(app: &mut App) {
             let cols = app.tab().term.cols();
             let rows = app.tab().term.rows();
             assert!(cols >= width);
-            for colors in 1..=6 {
+            for scene in 1..=SYMBOL_SCENE {
                 let mut term = hayatty_vt::Terminal::new(cols, rows, Default::default());
-                term.feed(vec![log_line(colors, width); rows].join("\r\n").as_bytes());
+                term.feed(vec![log_line(scene, width); rows].join("\r\n").as_bytes());
                 app.tab_mut().term = term;
                 let (_, times) = platform::draw_samples(app);
+                let (colors, symbols) = log_case(scene);
                 cases.push(json!({"width": w, "height": h, "cols": cols, "rows": rows,
-                    "colors": colors, "cells": width, "count": times.len(),
+                    "colors": colors, "symbols": symbols, "cells": width, "count": times.len(),
                     "draw_ms": distribution(times)}));
             }
         }

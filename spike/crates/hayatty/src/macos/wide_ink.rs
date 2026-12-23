@@ -1,4 +1,4 @@
-use super::{CFRetained, CTFont, NSRect, Type, glyph_bounds, overhang};
+use super::{CFRetained, CTFont, NSRect, Reach, Type, glyph_bounds};
 
 // FontSet owns the baseline and cell height. Core Text reports design bounds
 // in points, before the graphics context applies the display scale.
@@ -21,14 +21,8 @@ struct Face {
 const _: () = assert!(size_of::<Face>() + 256 * size_of::<Page>() <= 67 * 1024);
 
 pub(super) struct Ink {
-    extra: Option<i32>,
+    pub(super) reach: Reach,
     pub(super) extends_left: bool,
-}
-
-impl Ink {
-    pub(super) fn include(&self, prior: Option<i32>) -> Option<i32> {
-        Some(prior?.max(self.extra?))
-    }
 }
 
 // One byte per glyph. Zero is unmeasured. The low seven bits store the
@@ -48,7 +42,7 @@ impl WideInkCache {
         if height / 2 >= i32::from(UNBOUNDED - 1) {
             let bounds = glyph_bounds(font, glyphs);
             return Ink {
-                extra: overhang(0, bounds, baseline, height),
+                reach: Reach::new(bounds, baseline, height),
                 extends_left: bounds.origin.x < 0.,
             };
         }
@@ -96,7 +90,12 @@ fn cached_ink(
         let saved = &mut page[usize::from(offset)];
         if *saved == 0 {
             let bounds = measure(glyph);
-            *saved = overhang(0, bounds, baseline, height).map_or(UNBOUNDED, |n| n as u8 + 1);
+            let reach = Reach::new(bounds, baseline, height);
+            *saved = if reach == Reach::FAR {
+                UNBOUNDED
+            } else {
+                reach.largest() as u8 + 1
+            };
             if bounds.origin.x < 0. {
                 *saved |= LEFT;
             }
@@ -106,8 +105,18 @@ fn cached_ink(
         level = level.max(*saved & !LEFT);
         extends_left |= *saved & LEFT != 0;
     }
+    // 1 バイトに収めるため上下を分けずに覚え、大きいほうにそろえて返す。
+    let reach = if level == UNBOUNDED {
+        Reach::FAR
+    } else {
+        let extra = u16::from(level) - 1;
+        Reach {
+            above: extra,
+            below: extra,
+        }
+    };
     Ink {
-        extra: (level != UNBOUNDED).then_some(i32::from(level) - 1),
+        reach,
         extends_left,
     }
 }
@@ -132,19 +141,17 @@ mod tests {
         assert_eq!(seen, [255, 0, 256]);
         assert_eq!(pages.iter().flatten().count(), 2);
         assert!(ink.extends_left);
-        assert_eq!(ink.include(Some(0)), Some(4));
-        assert_eq!(ink.include(Some(7)), Some(7));
-        assert_eq!(ink.include(None), None);
+        assert_eq!(ink.reach, Reach { above: 4, below: 4 });
         let clipped = cached_ink(&mut pages, &[u16::MAX, 255], 13., 16, |glyph| {
             assert_eq!(glyph, u16::MAX);
             rect(0, 0, 6, 24)
         });
         assert!(clipped.extends_left);
-        assert_eq!(clipped.include(Some(0)), None);
+        assert_eq!(clipped.reach, Reach::FAR);
         assert_eq!(pages.iter().flatten().count(), 3);
         let hit = cached_ink(&mut pages, &[u16::MAX], 13., 16, |_| panic!());
         assert!(!hit.extends_left);
-        assert_eq!(hit.include(Some(0)), None);
+        assert_eq!(hit.reach, Reach::FAR);
     }
 
     #[test]
@@ -166,7 +173,8 @@ mod tests {
                 let ink = cache.measure(face, &mut glyphs, 13., 16);
                 assert_eq!(glyphs, order);
                 assert_eq!(cache.measured, 2 * (index + 1));
-                assert_eq!(ink.include(Some(0)), overhang(0, bounds, 13., 16));
+                let reach = Reach::new(bounds, 13., 16);
+                assert_eq!(ink.reach.largest(), reach.largest());
                 assert_eq!(ink.extends_left, bounds.origin.x < 0.);
             }
         });
