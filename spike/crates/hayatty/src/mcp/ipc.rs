@@ -3,6 +3,7 @@ mod discovery;
 pub(super) mod lifetime;
 mod proposal;
 mod terminal;
+use super::room::{Call, Room, View};
 use crate::shell::Wake;
 use discovery::Announcement;
 pub use discovery::list_pending;
@@ -41,6 +42,7 @@ const SESSION_TIME: Duration = Duration::from_secs(900);
 const IO_TIME: Duration = Duration::from_secs(2);
 const MAX_REPLY: usize = 96 * 1024;
 const MAX_BODY: usize = 512;
+const ROOM_BODY: usize = 12 * 1024;
 
 pub fn valid_id(id: &str) -> bool {
     id.len() == 32
@@ -88,6 +90,7 @@ struct State {
     snapshot: Option<Arc<String>>,
     inbox: Option<Box<Inbox>>,
     review_changed: bool,
+    room: Option<Room>,
 }
 
 impl State {
@@ -97,6 +100,7 @@ impl State {
         self.pending = None;
         self.inbox = None;
         self.snapshot = None;
+        self.room = None;
     }
 
     fn phase(&mut self) -> Phase {
@@ -140,6 +144,74 @@ enum Request {
     Read,
     Propose(Proposal),
     Send(Command),
+    Room(Call),
+}
+
+// Resolve interfaces on the IPC worker, never while holding the UI lock.
+// A second, explicit GUI confirmation is required before binding or dialing.
+fn room_reply(
+    shared: &Mutex<State>,
+    call: Call,
+    epoch: u64,
+    wake: &Wake,
+) -> io::Result<Option<(Phase, Vec<u8>)>> {
+    let mut state = shared.lock().unwrap();
+    let allowed = state.phase() == Phase::Connected
+        && state.epoch == epoch
+        && state.permission == Permission::Room;
+    // Retrying initial participation still needs fresh LAN and peer approval.
+    // The original tab deadline remains unchanged.
+    if allowed
+        && matches!(call, Call::Open { .. })
+        && state.room.as_ref().is_some_and(Room::reopenable)
+    {
+        state.room = None;
+    }
+    let reply = if !allowed {
+        json!({"error":"Requires active room-only permission."})
+    } else if let Some(room) = &state.room {
+        if let Call::Wait { timeout_ms } = call {
+            let session = room.shared.clone();
+            drop(state);
+            let result = session.wait(timeout_ms);
+            state = shared.lock().unwrap();
+            if state.phase() != Phase::Connected || state.epoch != epoch {
+                return Ok(None);
+            }
+            result
+        } else {
+            room.call(call)
+        }
+    } else if let Call::Open {
+        name,
+        local_ip,
+        join,
+    } = call
+    {
+        let deadline = state.deadline;
+        drop(state);
+        let result = Room::start(name, local_ip, join, deadline, wake.clone());
+        state = shared.lock().unwrap();
+        if state.phase() != Phase::Connected || state.epoch != epoch {
+            return Ok(None);
+        }
+        match result {
+            Ok(room) => {
+                state.room = Some(room);
+                state.review_changed = true;
+                drop(state);
+                wake();
+                state = shared.lock().unwrap();
+                json!({"status":"pending","instruction":"Confirm addresses and fingerprints in Hayatty. Use room_status."})
+            }
+            Err(_) => {
+                json!({"error":"Check the name, private IPv4 interface and on-link peer address (port >= 1024)."})
+            }
+        }
+    } else {
+        json!({"error":"Use room_open first."})
+    };
+    Ok(Some((state.phase(), serde_json::to_vec(&reply)?)))
 }
 
 fn encode_reply(
@@ -153,6 +225,7 @@ fn encode_reply(
 ) -> io::Result<Option<(Phase, Vec<u8>)>> {
     let read = matches!(request, Request::Read);
     let (outcome, proposal) = match request {
+        Request::Room(call) => return room_reply(shared, call, epoch, wake),
         Request::Status => (None, None),
         Request::Propose(p) => (None, Some(p)),
         Request::Read => (terminal::request(shared, epoch, None, wake), None),
@@ -164,7 +237,9 @@ fn encode_reply(
     let phase = state.phase();
     let revision = state.revision;
     let permission = state.permission;
-    let source = if state.snapshot.is_some() {
+    let source = if permission == Permission::Room {
+        "room"
+    } else if state.snapshot.is_some() {
         "selection"
     } else {
         "screen"
@@ -237,6 +312,9 @@ impl Share {
         permission: Permission,
         wake: Wake,
     ) -> io::Result<Box<Self>> {
+        if permission == Permission::Room && selection.is_some() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         let mut random = [0; 20];
         getrandom::fill(&mut random).map_err(|_| ErrorKind::Other)?;
         let target = format!(
@@ -265,6 +343,7 @@ impl Share {
             snapshot: selection.map(Arc::new),
             inbox: None,
             review_changed: false,
+            room: None,
         }));
         let shared = Arc::clone(&state);
         let number = code.clone();
@@ -330,7 +409,7 @@ impl Share {
                             (SocketReader(&stream).read(&mut request), access.epoch)
                         };
                         match result {
-                            Ok(1) if matches!(request[0], b'S' | b'R' | b'P' | b'W') => {}
+                            Ok(1) if matches!(request[0], b'S' | b'R' | b'P' | b'W' | b'M') => {}
                             #[cfg(unix)]
                             Err(e) if pending(&e) => {
                                 let Stream::UdSocket(socket) = &stream;
@@ -341,14 +420,21 @@ impl Share {
                             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                             _ => return Ok(()),
                         }
-                        let request = if matches!(request[0], b'P' | b'W') {
+                        let request = if matches!(request[0], b'P' | b'W' | b'M') {
                             let deadline = Instant::now() + IO_TIME;
                             #[cfg(unix)]
                             let mut reader = SocketReader(&stream);
                             #[cfg(windows)]
                             let mut reader = stream.reader(&shared, deadline);
-                            let bytes = read_frame(&mut reader, MAX_BODY, deadline)?;
-                            if request[0] == b'P' {
+                            let limit = if request[0] == b'M' {
+                                ROOM_BODY
+                            } else {
+                                MAX_BODY
+                            };
+                            let bytes = read_frame(&mut reader, limit, deadline)?;
+                            if request[0] == b'M' {
+                                Request::Room(serde_json::from_slice(&bytes)?)
+                            } else if request[0] == b'P' {
                                 Request::Propose(serde_json::from_slice(&bytes)?)
                             } else {
                                 let command: Command = serde_json::from_slice(&bytes)?;
@@ -440,15 +526,55 @@ impl Share {
         true
     }
 
+    pub fn room_view(&self) -> Option<View> {
+        let mut s = self.state.lock().unwrap();
+        if s.phase() != Phase::Connected {
+            return None;
+        }
+        s.room.as_ref().map(Room::view)
+    }
+
+    pub fn room_notice(&self) -> Option<super::room::Notice> {
+        self.phase_with_notice().1
+    }
+
+    pub fn phase_with_notice(&self) -> (Phase, Option<super::room::Notice>) {
+        let mut s = self.state.lock().unwrap();
+        let phase = s.phase();
+        (phase, s.room.as_ref().and_then(Room::notice))
+    }
+
+    pub fn retry_room(&self) {
+        let mut s = self.state.lock().unwrap();
+        if s.phase() == Phase::Connected
+            && let Some(room) = &s.room
+        {
+            room.retry();
+        }
+    }
+
+    pub fn decide_room(&self, token: u64, allow: bool) {
+        let mut s = self.state.lock().unwrap();
+        if s.phase() == Phase::Connected
+            && let Some(room) = &s.room
+        {
+            room.decide(token, allow);
+        }
+    }
+
     pub fn changed(&mut self) -> bool {
         let mut state = self.state.lock().unwrap();
         let phase = state.phase();
-        let review = std::mem::take(&mut state.review_changed);
+        let review = std::mem::take(&mut state.review_changed)
+            | state.room.as_ref().is_some_and(Room::changed);
         std::mem::replace(&mut self.last, phase) != phase || review
     }
 
     pub fn transition(&self, next: Phase) {
         let mut state = self.state.lock().unwrap();
+        if state.permission == Permission::Room && next == Phase::Paused {
+            return;
+        }
         match (state.phase(), next) {
             (Phase::Verify, Phase::Connected) => state.deadline = Instant::now() + SESSION_TIME,
             (Phase::Connected, Phase::Paused)
@@ -571,26 +697,114 @@ impl Connection {
         self.send_frame(b'W', command)
     }
 
+    pub fn room(&mut self, call: &Call) -> io::Result<Value> {
+        self.send_frame(b'M', call)
+    }
+
     fn send_frame(&mut self, kind: u8, body: &impl serde::Serialize) -> io::Result<Value> {
         let mut frame = Vec::with_capacity(MAX_BODY + 5);
         frame.extend_from_slice(&[kind, 0, 0, 0, 0]);
         serde_json::to_writer(&mut frame, body)?;
         let len = frame.len() - 5;
-        if len > MAX_BODY {
+        let limit = if kind == b'M' { ROOM_BODY } else { MAX_BODY };
+        if len > limit {
             return Err(ErrorKind::InvalidInput.into());
         }
         frame[1..5].copy_from_slice(&(len as u32).to_be_bytes());
         self.exchange(&frame)
     }
 
+    #[cfg(unix)]
+    fn await_room_reply(&self, deadline: Instant) -> io::Result<()> {
+        let Stream::UdSocket(socket) = &self.stream;
+        let mut fd = libc::pollfd {
+            fd: socket.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as i32;
+        // SAFETY: the socket stays open and fd is a single initialized poll descriptor.
+        match unsafe { libc::poll(&mut fd, 1, millis) } {
+            0 => Err(ErrorKind::TimedOut.into()),
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(windows)]
+    fn await_room_reply(&self, deadline: Instant) -> io::Result<()> {
+        let mut delay = Duration::from_millis(2);
+        while Instant::now() < deadline {
+            if pipe_available(&self.stream)? > 0 {
+                return Ok(());
+            }
+            thread::sleep(delay);
+            delay = (delay * 2).min(Duration::from_millis(50));
+        }
+        Err(ErrorKind::TimedOut.into())
+    }
+
     fn exchange(&mut self, request: &[u8]) -> io::Result<Value> {
         let deadline = Instant::now() + IO_TIME;
-        self.stream.write_all(request)?;
+        let mut rest = request;
+        while !rest.is_empty() {
+            if Instant::now() >= deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            match self.stream.write(&rest[..rest.len().min(1024)]) {
+                // A nonblocking Windows byte pipe can accept zero bytes when
+                // full. Keep the original deadline and retry only the unwritten tail.
+                #[cfg(windows)]
+                Ok(0) => {
+                    pipe_available(&self.stream)?;
+                    retry(deadline)?;
+                }
+                #[cfg(not(windows))]
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(n) => rest = &rest[n..],
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    retry(deadline)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // A room_wait can hold the reply for a full second. Avoid retrying
+        // at the 3 ms interval used for partial frames during this time.
+        if request.first() == Some(&b'M') {
+            self.await_room_reply(deadline)?;
+        }
         let bytes = read_frame(&mut SocketReader(&self.stream), MAX_REPLY, deadline)?;
         let mut response: Value = serde_json::from_slice(&bytes)?;
         let object = response.as_object_mut().ok_or(ErrorKind::InvalidData)?;
         object.insert("target_id".into(), json!(self.id));
         Ok(response)
+    }
+}
+
+#[cfg(windows)]
+fn pipe_available(stream: &Stream) -> io::Result<u32> {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    let mut available = 0;
+    // SAFETY: the borrowed pipe stays open. Only available is written.
+    let ok = unsafe {
+        PeekNamedPipe(
+            stream.as_handle().as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut available,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(available)
     }
 }
 
@@ -600,30 +814,10 @@ impl Read for SocketReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.0.read(buf)?;
         #[cfg(windows)]
-        if n == 0 && !buf.is_empty() {
-            use std::{
-                os::windows::io::{AsHandle, AsRawHandle},
-                ptr::null_mut,
-            };
-            use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-
-            // interprocess maps both ERROR_NO_DATA and a broken pipe to EOF.
-            // A successful peek means the pipe is still open. The caller will
-            // retry under its normal deadline, even if data just arrived.
-            // SAFETY: the stream owns the handle and all output pointers are optional.
-            let connected = unsafe {
-                PeekNamedPipe(
-                    self.0.as_handle().as_raw_handle(),
-                    null_mut(),
-                    0,
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
-                )
-            };
-            if connected != 0 {
-                return Err(ErrorKind::WouldBlock.into());
-            }
+        // interprocess maps both ERROR_NO_DATA and a broken pipe to EOF.
+        // A successful peek means the pipe is still open.
+        if n == 0 && !buf.is_empty() && pipe_available(self.0).is_ok() {
+            return Err(ErrorKind::WouldBlock.into());
         }
         Ok(n)
     }

@@ -47,10 +47,22 @@ impl SharedTab {
 
     pub(super) fn draw_row(&self, app: &App, c: &mut impl Canvas, x: i32, y: i32, phase: Phase) {
         let ui = app.colors();
+        use crate::mcp::room::Notice;
+        let notice = if phase == Phase::Connected {
+            self.locate(app)
+                .and_then(|(i, j, _)| app.spaces[i].tabs[j].share.as_ref()?.room_notice())
+        } else {
+            None
+        };
         let (label, color) = match phase {
             Phase::Waiting => (tr!("接続待ち", "Listening"), ui.muted),
             Phase::Verify => (tr!("許可待ち", "Pending"), ui.warning),
-            Phase::Connected => (tr!("接続中", "Connected"), ui.positive),
+            Phase::Connected => match notice {
+                Some(Notice::Approval) => (tr!("許可待ち", "Pending"), ui.warning),
+                Some(Notice::Retry) => (tr!("要確認", "Check"), ui.warning),
+                Some(Notice::Unread) => (tr!("未読あり", "Unread"), ui.accent),
+                None => (tr!("接続中", "Connected"), ui.positive),
+            },
             Phase::Paused => (tr!("一時停止中", "Paused"), ui.warning),
             Phase::Closed => (tr!("共有終了", "Ended"), ui.muted),
         };

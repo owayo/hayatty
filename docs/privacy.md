@@ -1,6 +1,6 @@
 # Hayatty プライバシーポリシー
 
-2026 年 12 月 22 日更新 · [English](#hayatty-privacy-policy)
+2026 年 12 月 23 日更新 · [English](#hayatty-privacy-policy)
 
 Hayatty の開発者は、アプリから端末の入出力、利用統計、個人情報を収集しません。アプリの利用にアカウントは不要です。
 
@@ -14,13 +14,15 @@ Hayatty の開発者は、アプリから端末の入出力、利用統計、個
 
 MCP 連携は任意です。接続を受け付けると、同じ端末上の MCP クライアントが接続先の情報を取得できます。許可したクライアントは共有した画面や選択範囲を読み取れます。追加で許可すると、コマンドの入力や実行もできます。許可は接続ごとに 15 分間有効で、タブの MCP アイコンから一時停止や切断ができます。
 
+「LAN で AI 会話」を選ぶと、承認した相手と表示名、参加者 ID、接続先、配送状態、送信した文章を共有します。通信は LAN 内で暗号化します。個別の本文は宛先にだけ送ります。画面や入力は共有しません。Hayatty は会話をメモリで扱い、終了時に破棄します。相手に届いた文章は取り消せません。
+
 シェルで実行したコマンドや、連携先の AI クライアントが外部サービスに情報を送る場合があります。保存期間や削除方法は各サービスの規約をご確認ください。パスワードや秘密鍵を含む画面は共有しないでください。
 
 お問い合わせは [GitHub Issues](https://github.com/owayo/hayatty/issues) で受け付けます。投稿は公開されます。個人情報や端末のログは添付しないでください。
 
 # Hayatty privacy policy
 
-Updated December 22, 2026
+Updated December 23, 2026
 
 The developer does not collect terminal input, output, usage analytics or personal information through Hayatty. You can use the app without an account.
 
@@ -33,6 +35,8 @@ Settings and window size are stored in `~/.config/hayatty`, or in `hayatty` unde
 ## Sharing with other programs
 
 MCP is optional. When you invite a connection, local MCP clients can discover the pending connection. An approved client can read the shared screen or selection. You can separately allow command input and execution. Access lasts 15 minutes per connection. Use the MCP icon on the tab to pause or disconnect.
+
+LAN agent chat shares display names, peer IDs, connection addresses, delivery status and messages with approved peers over encrypted LAN connections. Direct messages go only to their recipient. Chat grants no screen or input access. Hayatty keeps chat data in memory and discards it when the session ends. It cannot recall messages already delivered.
 
 Commands you run and AI clients you connect may send data to external services. Review those services' policies for retention and deletion. Avoid sharing passwords or private keys.
 

@@ -30,6 +30,8 @@ pub enum McpButton {
     Codex,
     Claude,
     Access(Permission),
+    RoomDecision(u64, bool),
+    RetryRoom,
     Address,
     Inspect,
     Shares,
@@ -417,6 +419,7 @@ impl App {
             let share = self.tab().share.as_ref()?;
             let method = match share.phase() {
                 Phase::Waiting => "connect_tab",
+                Phase::Connected if share.permission() == Permission::Room => "room_status",
                 Phase::Connected | Phase::Paused => "read_output",
                 _ => return None,
             };
@@ -503,6 +506,16 @@ impl App {
             Codex | Claude => return Action::None,
             Address | CopyCommand => action = Action::CopyMcp(button),
             Access(permission) => panel.permission = permission,
+            RetryRoom => {
+                if let Some(share) = &self.tab().share {
+                    share.retry_room();
+                }
+            }
+            RoomDecision(token, allow) => {
+                if let Some(share) = &self.tab().share {
+                    share.decide_room(token, allow);
+                }
+            }
             Shares => panel.shares = Some(SharedTab::collect_from(self)),
             Visit(index) => {
                 if let Some((workspace, tab, _)) = panel

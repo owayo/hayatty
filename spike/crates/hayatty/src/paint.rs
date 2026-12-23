@@ -574,13 +574,20 @@ fn draw_tabs(
         }
         let progress = t.progress();
         if let Some(share) = &t.share {
-            use crate::mcp::Phase;
-            let phase = share.phase();
+            use crate::mcp::{Phase, room::Notice};
+            let (phase, notice) = share.phase_with_notice();
             if matches!(phase, Phase::Connected | Phase::Paused) {
                 c.ui_icon(x + 11, BAR + 12, UiIcon::Mcp, ui.light);
             }
             match phase {
-                Phase::Connected => c.rect(x + 28, BAR + 17, 7, 7, 4, ui.positive),
+                Phase::Connected => match notice {
+                    Some(Notice::Approval) => {
+                        c.text(x + 27, BAR + 9, Font::Strong, ui.warning, "?")
+                    }
+                    Some(Notice::Retry) => c.text(x + 27, BAR + 9, Font::Strong, ui.warning, "!"),
+                    Some(Notice::Unread) => c.rect(x + 27, BAR + 16, 9, 9, 3, ui.accent),
+                    None => c.rect(x + 28, BAR + 17, 7, 7, 4, ui.positive),
+                },
                 Phase::Paused => {
                     c.rect(x + 29, BAR + 16, 2, 9, 1, ui.warning);
                     c.rect(x + 33, BAR + 16, 2, 9, 1, ui.warning);

@@ -68,7 +68,10 @@ impl Share {
         getrandom::fill(&mut bytes).ok()?;
         let id = format!("{:032x}", u128::from_be_bytes(bytes));
         let mut state = self.state.lock().unwrap();
-        if state.phase() != Phase::Connected || state.inbox.is_some() {
+        if state.phase() != Phase::Connected
+            || state.permission == super::Permission::Room
+            || state.inbox.is_some()
+        {
             return None;
         }
         state.inbox = Some(Box::new(Inbox {
@@ -103,7 +106,10 @@ impl State {
     // The first accepted command is immutable. A retry cannot swap the text
     // between the time the panel draws it and the user's click.
     pub(super) fn offer(&mut self, proposal: Proposal) -> Result<bool, ()> {
-        if self.phase() != Phase::Connected || !proposal.valid() {
+        if self.phase() != Phase::Connected
+            || self.permission == super::Permission::Room
+            || !proposal.valid()
+        {
             return Err(());
         }
         let inbox = self.inbox.as_mut().ok_or(())?;
