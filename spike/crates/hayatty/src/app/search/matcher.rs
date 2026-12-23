@@ -4,14 +4,18 @@ use std::{ops::Range, task::Poll, time::Instant};
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
+fn fold_kana(ch: char, kana: bool) -> char {
+    if kana && matches!(ch, 'ァ'..='ヶ' | 'ヽ' | 'ヾ') {
+        char::from_u32(ch as u32 - 0x60).unwrap()
+    } else {
+        ch
+    }
+}
+
 fn fold(text: &str, kana: bool) -> impl Iterator<Item = char> + '_ {
-    text.nfkc().flat_map(char::to_lowercase).map(move |ch| {
-        if kana && matches!(ch, 'ァ'..='ヶ' | 'ヽ' | 'ヾ') {
-            char::from_u32(ch as u32 - 0x60).unwrap()
-        } else {
-            ch
-        }
-    })
+    text.nfkc()
+        .flat_map(char::to_lowercase)
+        .map(move |ch| fold_kana(ch, kana))
 }
 
 #[derive(Default)]
@@ -60,16 +64,51 @@ impl Matcher {
         self.found = None;
     }
 
+    pub fn extends(&self, old: &Self) -> bool {
+        self.kana == old.kana && !old.pattern.is_empty() && self.pattern.starts_with(&old.pattern)
+    }
+
+    fn advance(&self, mut matched: usize, ch: char) -> usize {
+        while matched > 0 && ch != self.pattern[matched] {
+            matched = self.fallback[matched - 1];
+        }
+        matched + usize::from(ch == self.pattern[matched])
+    }
+
+    // Stream the same folded pattern without tracking grapheme or cell offsets.
+    // Only reject a line if every scalar folds independently in one step.
+    fn may_match(&self, text: &str, ascii: bool) -> bool {
+        let mut matched = 0;
+        let first = self.pattern[0];
+        let mut push = |ch| {
+            if matched == 0 && ch != first {
+                return false;
+            }
+            matched = self.advance(matched, ch);
+            matched == self.pattern.len()
+        };
+        if ascii {
+            return first.is_ascii() && text.bytes().any(|b| push(b.to_ascii_lowercase() as char));
+        }
+        text.chars().any(|ch| match ch {
+            c if c.is_ascii() => push(c.to_ascii_lowercase()),
+            // Kana letters and iteration marks, excluding combining and
+            // compatibility characters such as ゟ and ヿ.
+            'ぁ'..='ゖ' | 'ゝ'..='ゞ' | 'ァ'..='ヾ' => push(fold_kana(ch, self.kana)),
+            '、' | '。' | '「' | '」' | '\u{2500}'..='\u{257f}' | '\u{4e00}'..='\u{9fff}' => {
+                push(ch)
+            }
+            _ => true,
+        })
+    }
+
     fn push(&mut self, ch: char, start: u32) -> Option<u32> {
         self.starts[self.offset] = start;
         self.offset += 1;
         if self.offset == self.pattern.len() {
             self.offset = 0;
         }
-        while self.matched > 0 && ch != self.pattern[self.matched] {
-            self.matched = self.fallback[self.matched - 1];
-        }
-        self.matched += usize::from(ch == self.pattern[self.matched]);
+        self.matched = self.advance(self.matched, ch);
         if self.matched != self.pattern.len() {
             return None;
         }
@@ -94,6 +133,23 @@ impl Matcher {
         if self.pattern.is_empty() || starts.is_empty() {
             return Poll::Ready(None);
         }
+        // Bound the uninterrupted work. Long wrapped lines keep their existing
+        // deadline checks, as do resumed searches that already found a match.
+        if !self.partial() && text.len() <= 4096 && !self.may_match(text, ascii) {
+            return Poll::Ready(None);
+        }
+        self.match_cells(text, ascii, clusters, starts, previous, deadline)
+    }
+
+    fn match_cells(
+        &mut self,
+        text: &str,
+        ascii: bool,
+        clusters: Clusters<'_>,
+        starts: Range<u32>,
+        previous: bool,
+        deadline: Instant,
+    ) -> Poll<Option<(u32, u32)>> {
         let from = self.resume;
         if ascii {
             for (i, &byte) in text.as_bytes().iter().enumerate().skip(from) {
@@ -147,5 +203,101 @@ impl Matcher {
             }
         }
         Poll::Ready(self.found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_only_unambiguous_misses_before_visiting_cells() {
+        let matcher = Matcher::new("qz", true);
+        assert!(!matcher.may_match("12:00:00 [情報] 処理が完了しました。", false));
+        assert!(!matcher.may_match("  └ 履歴を読み込みました", false));
+        assert!(!matcher.may_match("queue", true));
+        assert!(matcher.may_match("abcQZ", true));
+        assert!(matcher.may_match("あQzあ", false));
+        for text in ["Ｑｚ", "ｶﾞ", "a\u{301}", "👩‍💻", "ﬃ", "ゟ", "ヿ"] {
+            assert!(matcher.may_match(text, false), "{text}");
+        }
+    }
+
+    fn find(
+        text: &str,
+        query: &str,
+        kana: bool,
+        previous: bool,
+        starts: Range<u32>,
+        prefilter: bool,
+    ) -> Option<(u32, u32)> {
+        let mut matcher = Matcher::new(query, kana);
+        let search = if prefilter {
+            Matcher::line
+        } else {
+            Matcher::match_cells
+        };
+        // An expired deadline forces every possible yield on a wrapped line.
+        for _ in 0..=text.len() {
+            if let Poll::Ready(found) = search(
+                &mut matcher,
+                text,
+                text.is_ascii(),
+                Clusters::default(),
+                starts.clone(),
+                previous,
+                Instant::now(),
+            ) {
+                return found;
+            }
+        }
+        panic!("search stopped making progress");
+    }
+
+    #[test]
+    fn prefilter_preserves_cell_ranges_in_both_directions_and_across_yields() {
+        let wrapped = format!("{}ガガガ{}ガガ", "あ".repeat(127), "ア".repeat(126));
+        let long = format!("{}abc", "日本語".repeat(512));
+        for text in [
+            "aAaA",
+            "あAaAa",
+            "ＡaＡA",
+            "ｶﾞガが",
+            "か\u{3099}が",
+            "e\u{301}É",
+            "ﬃffi",
+            "👩‍💻👩‍💻",
+            "ゟヿ",
+            "「かな・カナ」、カー。",
+            &wrapped,
+            &long,
+        ] {
+            for query in [
+                "aa",
+                "ＡＡ",
+                "が",
+                "ガガ",
+                "é",
+                "fi",
+                "👩‍💻",
+                "より",
+                "コト",
+                "カナ",
+                "abc",
+                "q",
+            ] {
+                for kana in [false, true] {
+                    for previous in [false, true] {
+                        for starts in [0..u32::MAX, 0..2, 2..u32::MAX] {
+                            assert_eq!(
+                                find(text, query, kana, previous, starts.clone(), true),
+                                find(text, query, kana, previous, starts.clone(), false),
+                                "{text:?} {query:?} {kana} {previous} {starts:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

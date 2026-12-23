@@ -86,6 +86,9 @@ pub(super) struct HistorySearch {
     scan: Option<Scan>,
     hit: Option<Hit>,
     screen: u64,
+    // Each whole history line in missed_from..screen failed to match.
+    // The live screen (including a partially scrolled line) is always mutable.
+    missed_from: u64,
     dirty: Option<u64>,
 }
 
@@ -96,6 +99,7 @@ impl HistorySearch {
 
     fn restart(&mut self, term: &Terminal, previous: bool, origin: Option<TextPos>) {
         self.screen = term.first_screen_line_id();
+        self.missed_from = self.screen;
         self.dirty = None;
         self.hit = None;
         self.matcher.reset_line();
@@ -114,6 +118,7 @@ impl HistorySearch {
         }
         let changed = self.screen.min(screen).max(first);
         self.screen = screen;
+        self.missed_from = screen;
         if let Some((start, _)) = self.hit {
             if start.line < first {
                 self.restart(term, true, None);
@@ -192,6 +197,15 @@ impl HistorySearch {
                 self.scan = None;
                 self.dirty = None;
                 return;
+            }
+            if scan.previous && scan.origin.is_none() {
+                if id == self.screen {
+                    // An extended query has just rechecked the live screen.
+                    // Advance past the contiguous suffix its prefix ruled out.
+                    scan.line = self.missed_from;
+                } else if id + 1 == self.missed_from && result.is_some() {
+                    self.missed_from = id;
+                }
             }
             if !scan.advance() {
                 self.scan = self
@@ -347,8 +361,18 @@ impl App {
             }
         }
         if old != search.query.len() {
-            search.matcher = Matcher::new(&search.query, search.kana);
-            search.restart(&self.tab().term, true, None);
+            let term = &self.tab().term;
+            let matcher = Matcher::new(&search.query, search.kana);
+            // Appending a combining mark can change the last folded scalar.
+            let reuse = old < search.query.len()
+                && matcher.extends(&search.matcher)
+                && search.screen == term.first_screen_line_id();
+            let missed_from = search.missed_from;
+            search.matcher = matcher;
+            search.restart(term, true, None);
+            if reuse {
+                search.missed_from = missed_from.max(term.history().first_id());
+            }
             if search.pending() {
                 (self.wake)();
             }
