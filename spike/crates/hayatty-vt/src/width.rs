@@ -38,6 +38,13 @@ pub(crate) fn run_width(c: char, graphemes: bool) -> u8 {
     if (0x2500..=0x259f).contains(&cp) {
         return 1;
     }
+    // 絵文字のうち、幅 2 が続く大きな範囲。
+    if matches!(
+        cp,
+        0x1f442..=0x1f4fc | 0x1f600..=0x1f64f | 0x1f680..=0x1f6c5 | 0x1f90c..=0x1f93a | 0x1f947..=0x1f9ff
+    ) {
+        return 2;
+    }
     if graphemes && may_join(c) {
         return 0;
     }

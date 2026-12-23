@@ -122,9 +122,7 @@ impl RowBuilder {
         }
         let at = self.col - if wide { 2 } else { 1 };
         let extra = self.extra.get_or_insert_with(RowExtra::default);
-        let index = extra.clusters.len() as u32;
-        extra.clusters.push(text.to_string());
-        self.cells[at] = self.cells[at].with_cluster(index);
+        self.cells[at] = self.cells[at].with_cluster(extra.push(text));
         self.flags |= row_flag::HAS_EXTRA | row_flag::NON_ASCII;
         true
     }
@@ -323,8 +321,8 @@ fn make_row(rng: &mut Rng, shape: Shape, styles: &[u32]) -> (Vec<Cell>, RowMeta,
             ]);
             if rng.chance(30) {
                 let extra = b.extra.get_or_insert_with(RowExtra::default);
-                extra.clusters.push("e\u{0301}".to_string());
-                extra.clusters.push(String::new());
+                extra.push("e\u{0301}");
+                extra.push("");
             }
         }
         Shape::RandomBits => {
@@ -340,9 +338,9 @@ fn make_row(rng: &mut Rng, shape: Shape, styles: &[u32]) -> (Vec<Cell>, RowMeta,
             b.flags |= row_flag::NON_ASCII | row_flag::HAS_WIDE;
             if rng.chance(50) {
                 b.flags |= row_flag::HAS_EXTRA;
-                b.extra = Some(RowExtra {
-                    clusters: vec!["a\u{0308}".to_string(), "か\u{3099}".to_string()],
-                });
+                let extra = b.extra.insert(RowExtra::default());
+                extra.push("a\u{0308}");
+                extra.push("か\u{3099}");
             }
         }
     }

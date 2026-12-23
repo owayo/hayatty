@@ -9,7 +9,7 @@
 use crate::audit::{AuditRecord, Unhandled};
 use crate::bulk;
 use crate::cell::{Cell, WidthKind};
-use crate::clusters::{Cluster, Clusters};
+use crate::clusters::{self, Cluster, Clusters};
 use crate::graphics::Placeholder;
 use crate::history::{History, HistoryConfig, OpenLine};
 use crate::palette::Palette;
@@ -120,6 +120,16 @@ struct OffScreen {
     top: usize,
 }
 
+// 行ごとの表の並びと、それぞれの表が確保しているバイト数。
+fn extras_bytes(extras: &Vec<Option<Box<RowExtra>>>) -> usize {
+    extras.capacity() * std::mem::size_of::<Option<Box<RowExtra>>>()
+        + extras
+            .iter()
+            .flatten()
+            .map(|extra| extra.allocated_bytes())
+            .sum::<usize>()
+}
+
 impl OffScreen {
     fn blank(cols: usize, rows: usize) -> Self {
         OffScreen {
@@ -134,7 +144,7 @@ impl OffScreen {
     fn allocated_bytes(&self) -> usize {
         self.cells.capacity() * std::mem::size_of::<Cell>()
             + self.meta.capacity() * std::mem::size_of::<RowMeta>()
-            + self.extras.capacity() * std::mem::size_of::<Option<Box<RowExtra>>>()
+            + extras_bytes(&self.extras)
             + self.map.capacity() * std::mem::size_of::<u16>()
     }
 }
@@ -323,6 +333,8 @@ pub struct Terminal {
     pub(crate) cells: Vec<Cell>,
     pub(crate) meta: Vec<RowMeta>,
     pub(crate) extras: Vec<Option<Box<RowExtra>>>,
+    /// 消した行が使っていた表。次に要る行で使い回す。
+    spare_extra: Option<Box<RowExtra>>,
     /// 番号の輪。表示上の r 行目は、物理的な `map[(top + r) % rows]` 行目にある。
     pub(crate) map: Vec<u16>,
     pub(crate) top: usize,
@@ -457,6 +469,7 @@ impl Terminal {
             charsets: Charsets::default(),
             tabs: tabs::TabStops::default(),
             graphics: None,
+            spare_extra: None,
         }
     }
 
@@ -646,10 +659,11 @@ impl Terminal {
     pub fn screen_allocated_bytes(&self) -> usize {
         self.cells.capacity() * std::mem::size_of::<Cell>()
             + self.meta.capacity() * std::mem::size_of::<RowMeta>()
-            + self.extras.capacity() * std::mem::size_of::<Option<Box<RowExtra>>>()
+            + extras_bytes(&self.extras)
             + self.map.capacity() * std::mem::size_of::<u16>()
             + self.styles.allocated_bytes()
             + self.palette.allocated_bytes()
+            + self.spare_extra.as_ref().map_or(0, |e| e.allocated_bytes())
             + self.off.as_ref().map_or(0, |o| o.allocated_bytes())
     }
 
@@ -1048,7 +1062,6 @@ impl Terminal {
     // 個別に書く普通の文字には、書記素を組み立てるスタック領域を持たせない。
     #[inline(never)]
     fn extend_grapheme(&mut self, c: char) -> bool {
-        use unicode_segmentation::GraphemeCursor;
         use unicode_width::UnicodeWidthStr;
         let Some((col, cell)) = self.preceding_cell() else {
             return false;
@@ -1058,14 +1071,7 @@ impl Terminal {
             let Some(extra) = &self.extras[self.cur_phys] else {
                 return false;
             };
-            let cluster = extra.cluster(cell.codepoint());
-            // Another pictograph starts a new cell unless a joiner precedes it.
-            if matches!(c,'\u{1f300}'..='\u{1f3fa}'|'\u{1f400}'..='\u{1faff}')
-                && !cluster.ends_with('\u{200d}')
-            {
-                return false;
-            }
-            cluster
+            extra.cluster(cell.codepoint())
         } else {
             // Two positive-width scalars usually start separate graphemes.
             if !matches!(c,'\u{1f1e6}'..='\u{1f1ff}'|'\u{1f3fb}'..='\u{1f3ff}'|'\u{fe0f}')
@@ -1077,70 +1083,65 @@ impl Terminal {
                 .unwrap_or(char::REPLACEMENT_CHARACTER)
                 .encode_utf8(&mut base)
         };
-        if text.is_empty() || text.len() > RowExtra::MAX_CLUSTER_BYTES {
+        if text.is_empty()
+            || text.len() > RowExtra::MAX_CLUSTER_BYTES
+            || !clusters::continues_grapheme(text, c)
+        {
             return false;
         }
-        let mut bytes = [0u8; RowExtra::MAX_CLUSTER_BYTES + 4];
-        bytes[..text.len()].copy_from_slice(text.as_bytes());
-        let len = text.len() + c.encode_utf8(&mut bytes[text.len()..]).len();
-        let joined = std::str::from_utf8(&bytes[..len]).unwrap();
-        if GraphemeCursor::new(text.len(), len, true).is_boundary(joined, 0) != Ok(false) {
-            return false;
-        }
+        let len = text.len() + c.len_utf8();
         if len > RowExtra::MAX_CLUSTER_BYTES {
             return true;
         }
-        if cell.kind() != WidthKind::WideLeft && joined.width() >= 2 {
-            // VS16 and regional indicators can promote a narrow cell. Rewrite
-            // using the normal wide-character path so the last column wraps too.
-            let first = joined.chars().next().unwrap();
-            self.pending_wrap = false;
-            self.col = col;
-            let tmpl = self.tmpl;
-            self.tmpl = cell.0 & Cell::STYLE_MASK;
-            self.write_cell(first, 2, 1);
-            self.tmpl = tmpl;
-            for ch in joined.chars().skip(1) {
-                self.attach_zero_width(ch);
+        if cell.kind() != WidthKind::WideLeft {
+            let mut bytes = [0u8; RowExtra::MAX_CLUSTER_BYTES];
+            let joined = clusters::join(&mut bytes, text, c);
+            if clusters::regional(c) || joined.width() >= 2 {
+                // VS16 and regional indicators can promote a narrow cell. Rewrite
+                // using the normal wide-character path so the last column wraps too.
+                let first = joined.chars().next().unwrap();
+                self.pending_wrap = false;
+                self.col = col;
+                let tmpl = self.tmpl;
+                self.tmpl = cell.0 & Cell::STYLE_MASK;
+                self.write_cell(first, 2, 1);
+                self.tmpl = tmpl;
+                for ch in joined.chars().skip(1) {
+                    self.attach_zero_width(ch);
+                }
+                return true;
             }
-        } else {
-            self.attach_zero_width(c);
         }
+        self.attach(col, cell, c);
         true
     }
 
-    /// 幅 0 の文字や結合した絵文字を直前のセルに記録する。
-    fn attach_zero_width(&mut self, c: char) {
-        let Some((col, cell)) = self.preceding_cell() else {
-            return;
-        };
-        let cols = self.cols;
-        let phys = self.cur_phys;
-        let base = phys * cols;
-        let extra = self.extras[phys].get_or_insert_with(Default::default);
-        if cell.is_cluster() {
-            if let Some(s) = extra.clusters.get_mut(cell.codepoint() as usize)
-                && s.len() + c.len_utf8() <= RowExtra::MAX_CLUSTER_BYTES
-            {
-                s.push(c);
-            }
-        } else {
-            let mut s = String::with_capacity(if c == '\u{200d}' { 12 } else { 8 });
-            s.push(char::from_u32(cell.codepoint()).unwrap_or(char::REPLACEMENT_CHARACTER));
-            s.push(c);
-            let index = extra.clusters.len() as u32;
-            extra.clusters.push(s);
-            self.cells[base + col] = cell.with_cluster(index);
-        }
-        self.meta[phys].flags |= row_flag::DIRTY | row_flag::HAS_EXTRA | row_flag::NON_ASCII;
-        if self.extras[phys]
-            .as_ref()
-            .is_some_and(|e| e.clusters.len() > 2 * cols)
-        {
-            self.compact_row_clusters(phys);
+    /// 幅 0 の文字を直前のセルに記録する。
+    pub(crate) fn attach_zero_width(&mut self, c: char) {
+        if let Some((col, cell)) = self.preceding_cell() {
+            self.attach(col, cell, c);
         }
     }
 
+    /// 結合文字や、結合した絵文字の続きを、カーソル行のセルに足す。
+    pub(crate) fn attach(&mut self, col: usize, cell: Cell, c: char) {
+        let cols = self.cols;
+        let phys = self.cur_phys;
+        let extra =
+            self.extras[phys].get_or_insert_with(|| self.spare_extra.take().unwrap_or_default());
+        if cell.is_cluster() {
+            extra.append(cell.codepoint(), c);
+        } else {
+            let base = char::from_u32(cell.codepoint()).unwrap_or(char::REPLACEMENT_CHARACTER);
+            let index = extra.push_pair(base, c);
+            self.cells[phys * cols + col] = cell.with_cluster(index);
+        }
+        let crowded = extra.clusters().len() > 2 * cols;
+        self.meta[phys].flags |= row_flag::DIRTY | row_flag::HAS_EXTRA | row_flag::NON_ASCII;
+        if crowded {
+            self.compact_row_clusters(phys);
+        }
+    }
     /// 行のクラスタの表から、どのセルも指していないものを取り除く。
     fn compact_row_clusters(&mut self, phys: usize) {
         let cols = self.cols;
@@ -1480,6 +1481,7 @@ impl Terminal {
         for p in 0..self.rows {
             self.reset_row(p);
         }
+        self.spare_extra = None;
         self.autowrap = true;
         self.insert_mode = false;
         self.newline_mode = false;
@@ -1690,7 +1692,14 @@ impl Terminal {
     #[cold]
     #[inline(never)]
     fn drop_row_extra(&mut self, phys: usize) {
-        self.extras[phys] = None;
+        // 結合文字の多い出力では、消す行と書く行が交互に来る。小さな表を 1 つだけ残して使い回す。
+        const SPARE_BYTES: usize = 768;
+        if let Some(mut extra) = self.extras[phys].take()
+            && extra.allocated_bytes() <= SPARE_BYTES
+        {
+            extra.truncate(0);
+            self.spare_extra = Some(extra);
+        }
     }
 
     // ----- 消去 -----
@@ -2122,11 +2131,11 @@ impl Terminal {
             if r == self.row {
                 out.to_cursor = Some(self.col + usize::from(self.pending_wrap));
             }
-            let mut extra = self.extras[p].take();
+            let extra = self.extras[p].take();
             if !continued && !meta.is_wrapped() && cells.len() <= new_cols {
                 out.copy_complete_row(cells, meta.flags, extra);
             } else {
-                out.append_cells(cells, extra.as_deref_mut());
+                out.append_cells(cells, extra.as_deref());
                 if !meta.is_wrapped() || r == last {
                     out.finish_line();
                 }
@@ -2584,7 +2593,6 @@ fn fix_wide(row: &mut [Cell], meta: &mut RowMeta, start: usize, end: usize) {
 }
 
 /// 参照されている文字列だけを、セルの並び順に残す。連番なら表ごと使う。
-/// 上書きで欠番がある場合も、文字列のバッファは複製しない。
 fn compact_clusters(cells: &mut [Cell], meta: &mut RowMeta, extra: &mut Option<Box<RowExtra>>) {
     let Some(table) = extra.as_mut() else {
         return;
@@ -2602,19 +2610,17 @@ fn compact_clusters(cells: &mut [Cell], meta: &mut RowMeta, extra: &mut Option<B
     }
     meta.flags |= row_flag::HAS_EXTRA | row_flag::NON_ASCII;
     if ordered {
-        table.clusters.truncate(live);
-        if table.clusters.capacity() > (2 * live).max(4) {
-            table.clusters.shrink_to_fit();
+        if table.clusters().len() != live {
+            table.truncate(live);
+            table.shrink_to_fit();
         }
         return;
     }
-    let mut packed = Vec::with_capacity(live);
+    let mut packed = RowExtra::default();
     for cell in cells.iter_mut().filter(|c| c.is_cluster()) {
-        let from = cell.codepoint() as usize;
-        *cell = cell.with_cluster(packed.len() as u32);
-        packed.push(std::mem::take(&mut table.clusters[from]));
+        *cell = cell.with_cluster(packed.push(table.cluster(cell.codepoint())));
     }
-    table.clusters = packed;
+    **table = packed;
 }
 
 /// 新しい画面に直接、表示順に書く。画面が埋まった後にもう一行必要になったら、
@@ -2705,7 +2711,7 @@ impl<'a> Reflow<'a> {
             if width == 2 {
                 cell.0 |= Cell::WIDE_LEFT;
             }
-            let text = (unit.len() > ch.len_utf8()).then(|| unit.to_owned());
+            let text = (unit.len() > ch.len_utf8()).then_some(unit);
             if self.col + width as usize > self.cols {
                 self.wrap_row(cell);
             }
@@ -2749,7 +2755,7 @@ impl<'a> Reflow<'a> {
 
     /// 論理行の一部分。結合文字の番号は入力の一行の中だけで使い、
     /// 文字列を移すときに出力先の行に合わせて振り直す。
-    fn append_cells(&mut self, cells: &[Cell], mut extra: Option<&mut RowExtra>) {
+    fn append_cells(&mut self, cells: &[Cell], extra: Option<&RowExtra>) {
         let mut k = 0;
         while k < cells.len() {
             let cell = cells[k];
@@ -2781,15 +2787,10 @@ impl<'a> Reflow<'a> {
                     self.to_cursor = Some(left - consumed);
                 }
             }
-            let text = if cell.is_cluster() {
-                let slot = extra
-                    .as_deref_mut()
-                    .and_then(|e| e.clusters.get_mut(cell.codepoint() as usize));
-                debug_assert!(slot.is_some());
-                Some(slot.map(std::mem::take).unwrap_or_default())
-            } else {
-                None
-            };
+            let text = cell
+                .is_cluster()
+                .then(|| extra.map_or("", |e| e.cluster(cell.codepoint())));
+            debug_assert!(text != Some(""));
             self.put(cell, width, text);
             k += consumed;
         }
@@ -2819,13 +2820,12 @@ impl<'a> Reflow<'a> {
         self.begin_row(out_width);
     }
 
-    fn put(&mut self, mut cell: Cell, width: usize, text: Option<String>) {
+    fn put(&mut self, mut cell: Cell, width: usize, text: Option<&str>) {
         let base = self.phys * self.cols + self.col;
         let meta = &mut self.screen.meta[self.phys];
         if let Some(s) = text {
             let extra = self.screen.extras[self.phys].get_or_insert_with(Default::default);
-            cell = cell.with_cluster(extra.clusters.len() as u32);
-            extra.clusters.push(s);
+            cell = cell.with_cluster(extra.push(s));
             meta.flags |= row_flag::HAS_EXTRA | row_flag::NON_ASCII;
         } else if cell.codepoint() >= 0x80 {
             meta.flags |= row_flag::NON_ASCII;

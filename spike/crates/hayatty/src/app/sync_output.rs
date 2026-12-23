@@ -66,11 +66,7 @@ impl Frame {
             left = left.checked_sub(used * size_of::<Cell>())?;
             count += used;
             if let Some(extra) = t.row_extra(row) {
-                left = left.checked_sub(
-                    size_of::<RowExtra>()
-                        + extra.clusters.len()
-                            * (size_of::<String>() + RowExtra::MAX_CLUSTER_BYTES),
-                )?;
+                left = left.checked_sub(extra.stored_bytes())?;
             }
         }
         let mut cells = Vec::with_capacity(count);

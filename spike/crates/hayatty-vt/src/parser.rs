@@ -326,6 +326,14 @@ fn last_sync_end(mut bytes: &[u8]) -> Option<usize> {
     None
 }
 
+/// 仮名（U+3040〜30FF）か、よく使う漢字（U+4E00〜9FFF）で始まるか。濁点と半濁点を除けば、
+/// 直前の文字とは必ず別の書記素になる。
+fn starts_kana_or_kanji(input: &[u8]) -> bool {
+    matches!(
+        input,
+        [0xE3, 0x81..=0x83, ..] | [0xE4, 0xB8..=0xBF, ..] | [0xE5..=0xE9, ..]
+    )
+}
 impl Terminal {
     /// PTY から届いたバイト列を処理する。どこで区切って渡してもよい。
     pub fn feed(&mut self, input: &[u8]) {
@@ -553,43 +561,24 @@ impl Terminal {
     /// 0x80 以上のバイトで始まる部分を処理する。返り値は消費したバイト数。
     fn print_utf8(&mut self, input: &[u8]) -> usize {
         let mut i = 0;
-        while i < input.len() {
-            let b0 = input[i];
-            if b0 < 0x80 {
-                break;
-            }
-            // 3 バイトの文字（日本語の大半）が丸ごと届いていれば、その場で復号する。
+        while i < input.len() && input[i] >= 0x80 {
+            // 3 バイトの文字（日本語の大半）が丸ごと届いていれば、いまの行に収まるぶんをまとめて書く。
             // 受け付ける範囲は、下の状態機械と同じである。
-            if b0 & 0xF0 == 0xE0 && i + 2 < input.len() {
-                // まず、いまの行に収まるぶんをまとめて書く。
-                let used = self.print_three_byte_run(&input[i..]);
-                if used != 0 {
-                    i += used;
-                    continue;
+            if input[i] & 0xF0 == 0xE0 && i + 2 < input.len() {
+                i += self.print_three_byte_run::<false>(&input[i..]);
+                // 続きがあれば、この区間には書けない文字である。同じ処理を繰り返さず、下へ進む。
+                if i == input.len() || input[i] < 0x80 {
+                    break;
                 }
-                // まとめて書けない文字（折り返しが要る、幅が 0、など）は、1 文字ずつ書く。
-                let (b1, b2) = (input[i + 1], input[i + 2]);
-                if b1 & 0xC0 == 0x80 && b2 & 0xC0 == 0x80 {
-                    let cp = (u32::from(b0 & 0x0F) << 12)
-                        | (u32::from(b1 & 0x3F) << 6)
-                        | u32::from(b2 & 0x3F);
-                    if cp >= 0x800
-                        && let Some(c) = char::from_u32(cp)
-                    {
-                        self.print_char(c);
-                        i += 3;
-                        continue;
-                    }
-                }
-            } else if (0xc2..=0xdf).contains(&b0) && i + 1 < input.len() {
-                let used = self.print_two_byte_run(&input[i..]);
-                if used != 0 {
-                    i += used;
-                    continue;
-                }
+            }
+            // ほかの文字は、別の関数でまとめて扱う。
+            let used = self.print_other_utf8(&input[i..]);
+            if used != 0 {
+                i += used;
+                continue;
             }
             // それ以外は、1 バイトずつ進める。
-            self.utf8_start(b0);
+            self.utf8_start(input[i]);
             i += 1;
             i += self.utf8_continue(&input[i..]);
             if self.parser.utf8_need != 0 {
@@ -600,14 +589,44 @@ impl Terminal {
         i
     }
 
+    /// 3 バイト文字の区間に入らない文字を書く。折り返しが要る文字、幅が 0 の文字、2 バイトと
+    /// 4 バイトの文字が来る。返り値が 0 なら、1 バイトずつ進める処理に任せる。
+    ///
+    /// `print_utf8` に展開すると、そこを通る通常の日本語まで数 % 遅くなる。
+    #[inline(never)]
+    fn print_other_utf8(&mut self, input: &[u8]) -> usize {
+        match *input {
+            [0xc2..=0xdf, _, ..] => self.print_two_byte_run(input),
+            [b0 @ 0xe0..=0xef, b1, b2, ..] if b1 & 0xc0 == 0x80 && b2 & 0xc0 == 0x80 => {
+                let cp = (u32::from(b0 & 0x0f) << 12)
+                    | (u32::from(b1 & 0x3f) << 6)
+                    | u32::from(b2 & 0x3f);
+                match char::from_u32(cp) {
+                    Some(c @ ('\u{3099}' | '\u{309a}')) => {
+                        self.attach_zero_width(c);
+                        return 3 + self.print_voiced_run(&input[3..]);
+                    }
+                    Some(c @ '\u{200d}') => self.attach_zero_width(c),
+                    Some(c) if cp >= 0x800 => self.print_char(c),
+                    _ => return 0,
+                }
+                3
+            }
+            [0xf0..=0xff, ..] => self.print_four_byte_run(input),
+            _ => 0,
+        }
+    }
     /// 折り返しや直前の書記素の処理が必要なら、1 文字ずつ書く処理に戻す。
-    #[inline]
-    fn prepare_utf8_run(&mut self) -> bool {
+    /// `separate` は、次の文字が直前のセルにつながらないと分かっているとき。
+    /// 短い単語が並ぶ出力では何度も通るので、呼び出し元に展開させる。
+    #[inline(always)]
+    fn prepare_utf8_run(&mut self, separate: bool) -> bool {
         if self.pending_wrap || self.insert_mode {
             return false;
         }
         // ZWJ に続く記号は直前の書記素に含まれる場合がある。
-        if self.modes.graphemes
+        if !separate
+            && self.modes.graphemes
             && self.col > 0
             && self.meta[self.cur_phys].flags & row_flag::HAS_EXTRA != 0
             && self
@@ -621,12 +640,11 @@ impl Terminal {
         }
         true
     }
-
     /// 2 バイト文字で始まり、途中に表示可能な ASCII を含む幅 1 の区間を書く。
     /// 不正な並びや幅 0 の文字は消費せず、次の反復で通常の復号処理に渡す。
     #[inline(never)]
     fn print_two_byte_run(&mut self, input: &[u8]) -> usize {
-        if !self.prepare_utf8_run() {
+        if !self.prepare_utf8_run(false) {
             return 0;
         }
         // 特殊図形を選んでいる間は、後続の ASCII を print_ascii で変換する。
@@ -669,42 +687,55 @@ impl Terminal {
     ///
     /// 返り値は消費したバイト数。折り返しが要る文字、幅が 0 の文字、正しくない並びに当たったら、
     /// そこで止まる（その文字は消費しない）。結果は、1 文字ずつ `print_char` で書いた場合と同じである。
-    fn print_three_byte_run(&mut self, input: &[u8]) -> usize {
-        if !self.prepare_utf8_run() {
+    ///
+    /// `VOICED` は、分かれた濁点や半濁点の直後に使う。この区間では、続く濁点もその場で付ける。
+    /// ふだんの日本語が通る側には、そのための分岐を持たせない。
+    fn print_three_byte_run<const VOICED: bool>(&mut self, input: &[u8]) -> usize {
+        if !self.prepare_utf8_run(VOICED) {
             return 0;
         }
         let cols = self.cols;
         let tmpl = self.tmpl;
         let phys = self.cur_phys;
         let start = self.col;
-        let row = &mut self.cells[phys * cols..(phys + 1) * cols];
         let mut col = start;
         let mut wide = false;
         let mut i = 0;
-        while i + 2 < input.len() {
-            let (b0, b1, b2) = (input[i], input[i + 1], input[i + 2]);
-            if b0 & 0xF0 != 0xE0 || b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 {
+        loop {
+            let row = &mut self.cells[phys * cols..(phys + 1) * cols];
+            while i + 2 < input.len() {
+                let (b0, b1, b2) = (input[i], input[i + 1], input[i + 2]);
+                if b0 & 0xF0 != 0xE0 || b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 {
+                    break;
+                }
+                let cp = (u32::from(b0 & 0x0F) << 12)
+                    | (u32::from(b1 & 0x3F) << 6)
+                    | u32::from(b2 & 0x3F);
+                if cp < 0x800 {
+                    break;
+                }
+                let Some(c) = char::from_u32(cp) else { break };
+                let w = usize::from(crate::width::run_width(c, self.modes.graphemes));
+                if w == 0 || col + w > cols {
+                    break;
+                }
+                if w == 2 {
+                    row[col] = Cell(tmpl | Cell::WIDE_LEFT | u64::from(cp));
+                    row[col + 1] = Cell(tmpl | Cell::WIDE_RIGHT);
+                    wide = true;
+                } else {
+                    row[col] = Cell(tmpl | u64::from(cp));
+                }
+                col += w;
+                i += 3;
+            }
+            if !VOICED || col == start || !self.attach_voiced_mark(&input[i..], col) {
                 break;
             }
-            let cp =
-                (u32::from(b0 & 0x0F) << 12) | (u32::from(b1 & 0x3F) << 6) | u32::from(b2 & 0x3F);
-            if cp < 0x800 {
-                break;
-            }
-            let Some(c) = char::from_u32(cp) else { break };
-            let w = usize::from(crate::width::run_width(c, self.modes.graphemes));
-            if w == 0 || col + w > cols {
-                break;
-            }
-            if w == 2 {
-                row[col] = Cell(tmpl | Cell::WIDE_LEFT | u64::from(cp));
-                row[col + 1] = Cell(tmpl | Cell::WIDE_RIGHT);
-                wide = true;
-            } else {
-                row[col] = Cell(tmpl | u64::from(cp));
-            }
-            col += w;
             i += 3;
+            if !starts_kana_or_kanji(&input[i..]) {
+                break;
+            }
         }
         if col > start {
             self.finish_utf8_run(col, wide);
@@ -712,6 +743,73 @@ impl Terminal {
         i
     }
 
+    /// 絵文字などの 4 バイト文字を、続くかぎり書く。ZWJ と VS16 が間にあれば、それも直前のセルに付ける。
+    /// 途中で切れた文字や正しくない並びは消費せず、1 バイトずつ進める処理に任せる。
+    #[inline(never)]
+    fn print_four_byte_run(&mut self, input: &[u8]) -> usize {
+        let mut i = 0;
+        loop {
+            match input[i..] {
+                [b0 @ 0xf0..=0xf4, b1, b2, b3, ..]
+                    if [b1, b2, b3].iter().all(|b| b & 0xc0 == 0x80) =>
+                {
+                    let cp = (u32::from(b0 & 0x07) << 18)
+                        | (u32::from(b1 & 0x3f) << 12)
+                        | (u32::from(b2 & 0x3f) << 6)
+                        | u32::from(b3 & 0x3f);
+                    match char::from_u32(cp) {
+                        Some(c) if cp >= 0x10000 => self.print_char(c),
+                        _ => return i,
+                    }
+                    i += 4;
+                }
+                [0xe2, 0x80, 0x8d, ..] if i > 0 => {
+                    self.attach_zero_width('\u{200d}');
+                    i += 3;
+                }
+                _ => return i,
+            }
+        }
+    }
+
+    /// 分かれた濁点か半濁点の直後の区間を書く。続く濁点もその場で付け、読み直しを減らす。
+    #[inline(never)]
+    fn print_voiced_run(&mut self, input: &[u8]) -> usize {
+        if !starts_kana_or_kanji(input) {
+            return 0;
+        }
+        let used = self.print_three_byte_run::<true>(input);
+        if used != 0
+            && let Some((_, cell)) = self.preceding_cell().filter(|(_, c)| c.is_cluster())
+        {
+            // REP は、濁点を除いた元の文字を繰り返す。
+            let extra = self.extras[self.cur_phys].as_ref();
+            self.last_printed = extra.and_then(|e| e.cluster(cell.codepoint()).chars().next());
+        }
+        used
+    }
+
+    /// `input` が濁点か半濁点で始まれば、書いたばかりの `end` の手前のセルに付ける。
+    #[inline(never)]
+    fn attach_voiced_mark(&mut self, input: &[u8], end: usize) -> bool {
+        let mark = match input {
+            [0xE3, 0x82, 0x99, ..] => '\u{3099}',
+            [0xE3, 0x82, 0x9A, ..] => '\u{309a}',
+            _ => return false,
+        };
+        // 表の詰め直しは、行の書き込みを終えてから通常の経路で行う。
+        let extra = self.extras[self.cur_phys].as_ref();
+        if extra.is_some_and(|extra| extra.clusters().len() >= 2 * self.cols) {
+            return false;
+        }
+        let base = self.cur_phys * self.cols;
+        let mut col = end - 1;
+        if self.cells[base + col].kind() == WidthKind::WideRight {
+            col -= 1;
+        }
+        self.attach(col, self.cells[base + col], mark);
+        true
+    }
     /// 1 文字以上書いた後に、全角文字の境界、REP、行の印とカーソルを一度だけ更新する。
     fn finish_utf8_run(&mut self, col: usize, wide: bool) {
         let start = self.col;
