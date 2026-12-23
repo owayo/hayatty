@@ -1,0 +1,806 @@
+//! Reuse opaque terminal cells only when GDI drew entirely inside their bounds.
+//! The cache belongs to one window and font set. A failed row plan has not
+//! touched the destination, so the usual renderer can still draw the whole row.
+use super::*;
+use hayatty_vt::{
+    Cell, Style, WidthKind,
+    style::{Underline, attr},
+};
+
+const MAX_BYTES: usize = 4 * 1024 * 1024;
+const SLOTS: usize = 2048;
+const MAX_COLUMNS: usize = 4 * paint::MAX_RUN;
+const MAX_MISSES: usize = 64;
+
+// Keep the device bitmap for ordinary logs and echoes. Check only the
+// prefix inspected by grouped_row, and only on the rows about to be drawn.
+pub(super) fn needed(app: &App, mut rows: std::ops::Range<usize>) -> bool {
+    let history = &app.tab().history;
+    rows.any(|row| {
+        let Some(live) = row.checked_sub(history.rows.len()) else {
+            return history.rows[row].cells >= 16;
+        };
+        let (cells, used, _) = app.display_row(live);
+        let len = used.min(cells.len());
+        (16..=MAX_COLUMNS).contains(&len)
+            && cells[..len.min(32)]
+                .iter()
+                .any(|c| !matches!(c.0, 32..=126))
+    })
+}
+
+/// A compatible bitmap or a top-down BGRX DIB with accessible pixels.
+pub(super) struct Bitmap {
+    handle: HBITMAP,
+    bits: *mut u32,
+    width: i32,
+    height: i32,
+}
+
+impl Bitmap {
+    pub(super) fn accessible(&self) -> bool {
+        !self.bits.is_null()
+    }
+
+    pub(super) fn new(dc: HDC, width: i32, height: i32, direct: bool) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        if !direct {
+            // SAFETY: the caller supplies the destination DC. No CPU access
+            // to the device-dependent backing store is permitted.
+            let handle = unsafe { CreateCompatibleBitmap(dc, width, height) };
+            return (!handle.is_null()).then(|| Self {
+                handle,
+                bits: null_mut(),
+                width,
+                height,
+            });
+        }
+        let len = width.checked_mul(height)? as usize;
+        if len > isize::MAX as usize / size_of::<u32>() || len > u32::MAX as usize / 4 {
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: each row contains exactly width DWORDs. Initialize before
+        // selecting into a DC, including any unused part of a reused strip.
+        unsafe {
+            let mut bits = null_mut();
+            let handle = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if handle.is_null() {
+                return None;
+            }
+            if bits.is_null() {
+                DeleteObject(handle);
+                return None;
+            }
+            let bits = bits.cast::<u32>();
+            bits.write_bytes(0, len);
+            Some(Self {
+                handle,
+                bits,
+                width,
+                height,
+            })
+        }
+    }
+
+    pub(super) fn bitmap(&self) -> HBITMAP {
+        self.handle
+    }
+
+    fn pixels(&mut self) -> Option<&mut [u32]> {
+        if !self.accessible() {
+            return None;
+        }
+        // SAFETY: only the paint thread uses this bitmap. Finish pending GDI
+        // work before borrowing it. The borrow ends before the next DC call.
+        unsafe {
+            (GdiFlush() != 0).then(|| {
+                std::slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize)
+            })
+        }
+    }
+}
+
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        // SAFETY: Buffer restored its original selection or selection failed.
+        unsafe {
+            DeleteObject(self.handle);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Key {
+    ch: char,
+    fg: u32,
+    bg: u32,
+    width: u16,
+    height: u16,
+    bold: bool,
+    wide: bool,
+}
+
+impl Key {
+    fn bytes(self) -> usize {
+        usize::from(self.width) * usize::from(self.height) * size_of::<u32>()
+    }
+
+    // Bounded probes even for inputs chosen to collide. Always compare
+    // the complete key, including the independently rounded dimensions.
+    fn probes(self) -> impl Iterator<Item = usize> {
+        let shape = (u64::from(self.width) << 18)
+            | (u64::from(self.height) << 2)
+            | (u64::from(self.bold) << 1)
+            | u64::from(self.wide);
+        let mut hash = (self.ch as u64) | (shape << 21);
+        for value in [self.fg, self.bg] {
+            hash = hash.rotate_left(5) ^ u64::from(value);
+            hash = hash.wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        let start = (hash >> (64 - SLOTS.ilog2())) as usize;
+        (0..16).map(move |i| (start + i) & (SLOTS - 1))
+    }
+}
+
+struct Tile {
+    key: Key,
+    // Empty means ink outside the cell. Remember that result too, so an
+    // incompatible font doesn't trigger another trial on every row.
+    pixels: Box<[u32]>,
+}
+
+#[derive(Default)]
+pub(super) struct CellCache {
+    slots: Box<[Option<Tile>]>,
+    count: usize,
+    bytes: usize,
+}
+
+impl CellCache {
+    pub(super) fn release(&mut self) {
+        *self = Self::default();
+    }
+
+    fn reserve(&mut self, count: usize, bytes: usize, temporary: usize) -> bool {
+        let index = SLOTS * size_of::<Option<Tile>>();
+        if self.count + count > SLOTS / 2 || index + self.bytes + bytes + temporary > MAX_BYTES {
+            // No stale indices in a plan: abandon this row before copying.
+            self.release();
+            return false;
+        }
+        if self.slots.is_empty() {
+            self.slots = std::iter::repeat_with(|| None).take(SLOTS).collect();
+        }
+        true
+    }
+
+    fn lookup(&self, key: Key) -> Option<usize> {
+        for slot in key.probes() {
+            let tile = self.slots.get(slot)?.as_ref()?;
+            if tile.key == key {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, key: Key, pixels: Box<[u32]>) -> Option<usize> {
+        let Some(slot) = key.probes().find(|&i| self.slots[i].is_none()) else {
+            self.release();
+            return None;
+        };
+        self.bytes += size_of_val(&*pixels);
+        self.count += 1;
+        self.slots[slot] = Some(Tile { key, pixels });
+        Some(slot)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Miss {
+    key: Key,
+    x: i32,
+    slot: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Image {
+    #[default]
+    Blank,
+    Block(char, u32),
+    Cached(usize),
+    Pending(usize),
+}
+
+#[derive(Clone, Copy, Default)]
+struct Placement {
+    x: i32,
+    left: i32,
+    right: i32,
+    bg: u32,
+    underline: Option<u32>,
+    image: Image,
+}
+
+struct Plan {
+    placements: [Placement; MAX_COLUMNS],
+    len: usize,
+    missing: [Miss; MAX_MISSES],
+    count: usize,
+    glyphs: usize,
+}
+
+impl Plan {
+    fn image(&mut self, cache: &CellCache, key: Key, x: i32) -> Option<Image> {
+        self.glyphs += 1;
+        if let Some(slot) = cache.lookup(key) {
+            return (!cache.slots[slot].as_ref()?.pixels.is_empty()).then_some(Image::Cached(slot));
+        }
+        if let Some(index) = self.missing[..self.count].iter().position(|m| m.key == key) {
+            return Some(Image::Pending(index));
+        }
+        let index = self.count;
+        *self.missing.get_mut(index)? = Miss { key, x, slot: 0 };
+        self.count += 1;
+        // A long sequence of different characters or colours is cheaper as
+        // an existing glyph run. Stop before allocating or issuing any GDI.
+        if self.count >= 32 && self.count * 8 >= self.glyphs * 7 {
+            return None;
+        }
+        Some(Image::Pending(index))
+    }
+
+    fn collect(
+        &mut self,
+        s: &Surface<'_>,
+        x: i32,
+        height: u16,
+        cells: &[Cell],
+        styles: &[Style],
+        colors: paint::RowInk<'_>,
+    ) -> Option<()> {
+        let mut col = 0;
+        let mut left = s.x(x);
+        while col < cells.len() {
+            let cell = cells[col];
+            let style = *styles.get(cell.style() as usize)?;
+            if cell.is_cluster()
+                || style.attrs & (attr::ITALIC | attr::STRIKE | attr::OVERLINE) != 0
+                || !matches!(style.underline(), Underline::None | Underline::Single)
+            {
+                return None;
+            }
+            let wide = match cell.kind() {
+                WidthKind::Narrow => false,
+                WidthKind::WideLeft if cells.get(col + 1)?.kind() == WidthKind::WideRight => true,
+                _ => return None,
+            };
+            let at = x + col as i32 * s.cell.0;
+            col += 1 + usize::from(wide);
+            let right = s.x(x + col as i32 * s.cell.0);
+            let mut fg = colors.palette.resolve(style.fg, colors.fg);
+            let mut bg = colors.palette.resolve(style.bg, colors.base);
+            if style.attrs & attr::REVERSE != 0 {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if style.attrs & attr::DIM != 0 {
+                fg = crate::theme::mix(fg, bg, 50);
+            }
+            let hidden = style.attrs & attr::HIDDEN != 0;
+            let ch = char::from_u32(cell.codepoint())?;
+            let image = match ch {
+                '\0' | ' ' => Image::Blank,
+                _ if hidden => Image::Blank,
+                '\u{1}'..='\u{1f}' | '\u{7f}' => return None,
+                '▀'..='▟' if !wide => Image::Block(ch, fg),
+                // Box rules, braille, emoji and clusters use specialised
+                // drawing paths. A partial row is never copied.
+                '\u{2500}'..='\u{259f}' | '\u{2800}'..='\u{28ff}' | '\u{10000}'.. => return None,
+                '\u{2300}'..='\u{27ff}' if wide => return None,
+                _ => self.image(
+                    s.cells,
+                    Key {
+                        ch,
+                        fg,
+                        bg,
+                        width: (right - left).try_into().ok()?,
+                        height,
+                        bold: style.attrs & attr::BOLD != 0,
+                        wide,
+                    },
+                    at,
+                )?,
+            };
+            self.placements[self.len] = Placement {
+                x: at,
+                left,
+                right,
+                bg,
+                image,
+                underline: (!hidden && style.attrs & attr::UNDERLINE != 0)
+                    .then(|| colors.palette.resolve(style.ul, fg)),
+            };
+            left = right;
+            self.len += 1;
+        }
+        Some(())
+    }
+}
+
+impl Surface<'_> {
+    pub(super) fn cached_row(
+        &mut self,
+        x: i32,
+        y: i32,
+        cells: &[Cell],
+        styles: &[Style],
+        colors: paint::RowInk<'_>,
+    ) -> bool {
+        if self.dib.is_none() || !(16..=MAX_COLUMNS).contains(&cells.len()) {
+            return false;
+        }
+        self.copy_cells(x, y, cells, styles, colors).is_some()
+    }
+
+    fn copy_cells(
+        &mut self,
+        x: i32,
+        y: i32,
+        cells: &[Cell],
+        styles: &[Style],
+        colors: paint::RowInk<'_>,
+    ) -> Option<()> {
+        let (cw, lh) = self.cell;
+        let (left, top) = (self.x(x), self.y(y));
+        let (right, bottom) = (self.x(x + cells.len() as i32 * cw), self.y(y + lh));
+        let dib = self.dib.as_ref()?;
+        if left < 0 || top < 0 || right > dib.width || bottom > dib.height {
+            return None;
+        }
+        let stride = dib.width as usize;
+        let mut plan = Plan {
+            placements: [Placement::default(); MAX_COLUMNS],
+            len: 0,
+            missing: [Miss::default(); MAX_MISSES],
+            count: 0,
+            glyphs: 0,
+        };
+        plan.collect(
+            self,
+            x,
+            (bottom - top).try_into().ok()?,
+            cells,
+            styles,
+            colors,
+        )?;
+        if plan.count > 0 {
+            self.render_misses(y, &mut plan.missing[..plan.count])?;
+        }
+        let placements = &plan.placements[..plan.len];
+        let (underline_top, underline_bottom) = (self.y(y + lh - 3), self.y(y + lh - 2));
+        let (dpi, origin) = (self.dpi, self.origin);
+        let px = |n: i32| (n as f32 * dpi).round() as i32;
+        let dst = self.dib.as_mut()?.pixels()?;
+        // A previous row drawn directly (e.g. in italic) may have extended into
+        // this one. Never erase that ink with a precomposited default background.
+        if plan.glyphs != 0 && placements.iter().any(|p| p.bg == colors.base) {
+            for row in top..bottom {
+                let at = row as usize * stride;
+                if dst[at + left as usize..at + right as usize]
+                    .iter()
+                    .any(|&p| p != colors.base)
+                {
+                    return None;
+                }
+            }
+        }
+        let fill = |dst: &mut [u32], l: i32, t: i32, r: i32, b: i32, color: u32| {
+            for row in t..b {
+                let at = row as usize * stride;
+                dst[at + l as usize..at + r as usize].fill(color);
+            }
+        };
+        for &p in placements {
+            match p.image {
+                Image::Blank | Image::Block(..) => {
+                    if p.bg != colors.base {
+                        fill(dst, p.left, top, p.right, bottom, p.bg);
+                    }
+                    if let Image::Block(ch, fg) = p.image {
+                        paint::block_element(ch, p.x, y, cw, lh, (fg, p.bg), |x, y, w, h, ink| {
+                            fill(
+                                dst,
+                                px(x) - origin.0,
+                                px(y) - origin.1,
+                                px(x + w) - origin.0,
+                                px(y + h) - origin.1,
+                                ink,
+                            );
+                        });
+                    }
+                }
+                Image::Pending(i) | Image::Cached(i) => {
+                    let slot = if matches!(p.image, Image::Pending(_)) {
+                        plan.missing[i].slot
+                    } else {
+                        i
+                    };
+                    let tile = self.cells.slots[slot].as_ref().unwrap();
+                    let width = (p.right - p.left) as usize;
+                    let mut offset = top as usize * stride + p.left as usize;
+                    for row in tile.pixels.chunks_exact(width) {
+                        dst[offset..offset + width].copy_from_slice(row);
+                        offset += stride;
+                    }
+                }
+            }
+            if let Some(ink) = p.underline {
+                fill(dst, p.left, underline_top, p.right, underline_bottom, ink);
+            }
+        }
+        Some(())
+    }
+
+    fn render_misses(&mut self, y: i32, missing: &mut [Miss]) -> Option<()> {
+        const GUARD: usize = 6;
+        let width = usize::from(missing.iter().map(|m| m.key.width).max()?) + 2 * GUARD;
+        let height = usize::from(missing[0].key.height) + 2 * GUARD;
+        let area = width * height;
+        let bytes = missing.iter().map(|m| m.key.bytes()).sum();
+        if !self.cells.reserve(
+            missing.len(),
+            bytes,
+            area * missing.len() * size_of::<u32>(),
+        ) {
+            return None;
+        }
+        let mut scratch =
+            repaint::Buffer::new(self.dc, width as i32, (height * missing.len()) as i32)?;
+        // Give each channel in the guard high contrast, even on cells with
+        // identical foreground and background. Neighbours may have other colours.
+        let guard_color = |fg: u32| ((!fg & 0x808080) >> 7) * 255;
+        for (rect, m) in scratch
+            .dib
+            .pixels()?
+            .chunks_exact_mut(area)
+            .zip(missing.iter())
+        {
+            rect.fill(guard_color(m.key.fg));
+            for row in rect
+                .chunks_exact_mut(width)
+                .skip(GUARD)
+                .take(usize::from(m.key.height))
+            {
+                row[GUARD..GUARD + usize::from(m.key.width)].fill(m.key.bg);
+            }
+        }
+
+        // Use the same Surface methods and absolute coordinates as the direct
+        // path, shifting only the physical origin into this temporary strip.
+        // SAFETY: scratch owns its private DC and restores the bitmap on drop.
+        if unsafe { SetBkMode(scratch.dc, TRANSPARENT as i32) } == 0 {
+            return None;
+        }
+        let (dc, origin) = (self.dc, self.origin);
+        self.dc = scratch.dc;
+        for (i, m) in missing.iter().enumerate() {
+            self.origin = (
+                self.px(m.x) - GUARD as i32,
+                self.px(y) - (i * height + GUARD) as i32,
+            );
+            let k = m.key;
+            let font = if k.bold { Font::Bold } else { Font::Mono };
+            let mut buf = [0; 4];
+            let text = k.ch.encode_utf8(&mut buf);
+            let drawn = if k.ch.is_ascii() {
+                self.ascii_run(m.x, y, font, k.fg, text.as_bytes())
+            } else {
+                k.wide && paint::wide_glyph(k.ch as u32) && self.wide_run(m.x, y, font, k.fg, text)
+            };
+            if !drawn {
+                self.text(m.x, y, font, k.fg, text);
+            }
+        }
+        (self.dc, self.origin) = (dc, origin);
+
+        let mut fits = true;
+        for (rect, m) in scratch.dib.pixels()?.chunks_exact(area).zip(missing) {
+            let k = m.key;
+            let guard = guard_color(k.fg);
+            let end = GUARD + usize::from(k.width);
+            let mut pixels = Vec::with_capacity(k.bytes() / size_of::<u32>());
+            let outside = rect.chunks_exact(width).enumerate().any(|(i, row)| {
+                if (GUARD..height - GUARD).contains(&i) {
+                    pixels.extend_from_slice(&row[GUARD..end]);
+                    row[..GUARD].iter().chain(&row[end..]).any(|&p| p != guard)
+                } else {
+                    row.iter().any(|&p| p != guard)
+                }
+            });
+            if outside {
+                fits = false;
+                pixels.clear();
+            }
+            m.slot = self.cells.insert(k, pixels.into_boxed_slice())?;
+        }
+        fits.then_some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::app;
+
+    // The reference uses the old GDI paths on the same kind of bitmap. A strip
+    // starts at a nonzero physical origin, just as in Repaint::copy.
+    fn render(
+        a: &App,
+        dpi: f32,
+        rows: std::ops::Range<usize>,
+        resources: &mut RenderResources,
+        cached: bool,
+    ) -> Vec<u32> {
+        let px = |x: i32| (x as f32 * dpi).round() as i32;
+        let y = |r: usize| TOP + r as i32 * a.font.line_height();
+        let (left, top) = (px(a.left()), px(y(rows.start)));
+        let mut buffer =
+            repaint::Buffer::new(null_mut(), px(a.width) - left, px(y(rows.end)) - top).unwrap();
+        // SAFETY: buffer and resources outlive the selected bitmap and fonts.
+        unsafe {
+            let saved = SaveDC(buffer.dc);
+            SetBkMode(buffer.dc, TRANSPARENT as i32);
+            let mut s = Surface::new(buffer.dc, dpi, &a.font, resources);
+            s.origin = (left, top);
+            if cached {
+                s.dib = Some(&mut buffer.dib);
+            }
+            s.rect(
+                a.left(),
+                y(rows.start),
+                a.width - a.left(),
+                y(rows.end) - y(rows.start),
+                0,
+                a.terminal_background(),
+            );
+            paint::terminal_rows(a, &mut s, rows);
+            drop(s);
+            RestoreDC(buffer.dc, saved);
+        }
+        buffer.dib.pixels().unwrap().to_vec()
+    }
+
+    #[test]
+    fn repeated_cells_match_direct_drawing_after_each_change_and_partial_paint() {
+        let mut a = app();
+        a.resize(880, 400);
+        let lines = [
+            "\x1b[41;1mabc \x1b[42;22m日本語 ".repeat(5),
+            "\x1b[31mabc\x1b[32mdef\x1b[33mghi\x1b[34mjkl\x1b[35mmno\x1b[36mpqr".repeat(3),
+            "한국어 价格 ｶﾀｶﾅ ①★∞\u{e0b0}".repeat(3),
+            "\x1b[2;7m▁▂▃▄▅▆▇█▀▐▊▍▕░▒▓▖▘▙▚▛▜▝▞▟".repeat(2),
+            "\x1b[4;58;5;5munder \x1b[24;44m語 \x1b[0m   ".repeat(5),
+            "abc\x1b[3mfj\x1b[0;44mZ\x1b[0me\u{301}😀 か\u{3099}".repeat(3),
+            "\x1b[4:3mwave\x1b[0;9mstrike\x1b[0;53moverline".repeat(2),
+            "https://example.org/long-link".to_owned(),
+        ];
+        for line in lines {
+            a.tab_mut().term.feed(line.as_bytes());
+            a.tab_mut().term.feed(b"\x1b[0m\r\n");
+        }
+        let mut resources = RenderResources::default();
+        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+            for rows in [0..8, 0..8, 2..4, 6..8, 0..8] {
+                let direct = render(
+                    &a,
+                    dpi,
+                    rows.clone(),
+                    &mut RenderResources::default(),
+                    false,
+                );
+                let cached = render(&a, dpi, rows.clone(), &mut resources, true);
+                let mismatch = cached.iter().zip(direct).position(|(a, b)| *a != b);
+                assert_eq!(mismatch, None, "dpi {dpi} rows {rows:?}");
+            }
+            assert!(!resources.cells.slots.is_empty());
+            a.tab_mut()
+                .term
+                .feed(b"\x1b]4;1;#123456\x07\x1b[1;3H\x1b[31mabc\x1b[0m");
+            a.selection = Some(Selection::Drag((0, 1), (1, 6)));
+            a.update_hover(
+                Target::Screen,
+                a.left() + PAD + 1,
+                TOP + 7 * a.font.line_height() + 1,
+            );
+            let direct = render(&a, dpi, 0..8, &mut RenderResources::default(), false);
+            assert!(render(&a, dpi, 0..8, &mut resources, true) == direct);
+            a.selection = None;
+        }
+    }
+
+    #[test]
+    fn fills_need_no_tiles_and_diverse_or_unsupported_rows_never_paint_a_prefix() {
+        let mut a = app();
+        a.resize(960, 240);
+        let colors = (0..64)
+            .map(|i| format!("\x1b[48;5;{}m▀", i + 16))
+            .collect::<String>();
+        let unique: String = (0..36)
+            .map(|i| char::from_u32(0x4e00 + i).unwrap())
+            .collect();
+        for line in [
+            colors,
+            unique,
+            "A".repeat(30) + "\x1b[3mfi",
+            "한국어".repeat(5) + "😀",
+        ] {
+            a.tab_mut().term.feed(b"\x1b[0m\x1b[2J\x1b[H");
+            a.tab_mut().term.feed(line.as_bytes());
+            let mut resources = RenderResources::default();
+            let cached = render(&a, 1.25, 0..1, &mut resources, true);
+            let direct = render(&a, 1.25, 0..1, &mut RenderResources::default(), false);
+            assert!(cached == direct);
+            assert!(resources.cells.slots.is_empty());
+        }
+    }
+
+    #[test]
+    fn cached_pixels_never_erase_ink_from_another_row_or_a_rejected_glyph() {
+        let mut a = app();
+        let mut resources = RenderResources::default();
+        let (w, h) = (a.font.cell_width(), a.font.line_height());
+        let mut buffer = repaint::Buffer::new(null_mut(), 16 * w, h).unwrap();
+        let mut s = Surface::new(buffer.dc, 1., &a.font, &mut resources);
+        s.dib = Some(&mut buffer.dib);
+        let colors = paint::RowInk {
+            fg: 0xffcc00,
+            base: 0,
+            palette: a.display_palette(),
+        };
+        let styles = [Style::default(); 2];
+        let cells = [Cell::narrow('x' as u32, 1); 16];
+        let key = Key {
+            ch: 'x',
+            width: w as u16,
+            height: h as u16,
+            fg: colors.fg,
+            ..Default::default()
+        };
+        // A synthetic tile makes both paths independent of installed fonts.
+        assert!(s.cells.reserve(1, key.bytes(), 0));
+        let slot = s
+            .cells
+            .insert(key, vec![colors.fg; (w * h) as usize].into_boxed_slice())
+            .unwrap();
+        let last = (16 * w * h - 1) as usize;
+        s.dib.as_mut().unwrap().pixels().unwrap()[last] = 0x131415;
+        assert!(!s.cached_row(0, 0, &cells, &styles, colors));
+        let pixels = s.dib.as_mut().unwrap().pixels().unwrap();
+        assert!(pixels[..last].iter().all(|&p| p == 0));
+        assert_eq!(pixels[last], 0x131415);
+        pixels[last] = 0;
+        assert!(s.cached_row(0, 0, &cells, &styles, colors));
+        let pixels = s.dib.as_mut().unwrap().pixels().unwrap();
+        assert!(pixels.iter().all(|&p| p == colors.fg));
+        pixels.fill(0);
+        s.cells.slots[slot].as_mut().unwrap().pixels = Box::default();
+        assert!(!s.cached_row(0, 0, &cells, &styles, colors));
+        assert!(
+            s.dib
+                .as_mut()
+                .unwrap()
+                .pixels()
+                .unwrap()
+                .iter()
+                .all(|&p| p == 0)
+        );
+        drop(s);
+        a.font.terminal_size += 1;
+        drop(Surface::new(buffer.dc, 1., &a.font, &mut resources));
+        assert!(resources.cells.slots.is_empty());
+        assert!(resources.cells.reserve(1, 512, 128));
+        repaint::Repaint::default().release(null_mut(), &mut resources);
+        assert!(resources.cells.slots.is_empty());
+    }
+
+    #[test]
+    fn font_sizes_and_fractional_cell_sizes_match_direct_output() {
+        let mut a = app();
+        let mut resources = RenderResources::default();
+        for size in [10, 11, 12, 13, 15, 18, 21, 24] {
+            a.font.terminal_size = size;
+            a.resize(1224, 789);
+            for scene in [
+                "\x1b[42m朝日本語語わざ計算 abc ",
+                "aＡアか中국か价格そ字漢字",
+                "αΣαβ Москва Привет ",
+                "\x1b[4màÃÄæåéñôú字語半角ｱἄ ",
+                "あいう 漢字 仮名 々",
+                "\x1b[1mA1A2█▄あ福漢字ｱﾊﾝ ",
+                "象形文字 簡体字测试记录",
+                "\x1b[48;5;24mAaBbCc ×☐にほんご",
+                "\x1b[35m█\x1b[32m▲★ℂΩ◔✭⎿ \x1b[34m☑",
+                "タイภาษาไทย אבג العربية ",
+                "\x1b[1m\x1b[2m㊤㊥㊦○◆♠\x1b[0m",
+                "\x1b[48;5;23m\x1b[31mabc \x1b[32mdef \x1b[33mghi \x1b[34mjkl \x1b[35mmno \x1b[36mpqr ",
+            ] {
+                let t = &mut a.tab_mut().term;
+                t.feed(b"\x1b[0m\x1b[2J\x1b[H");
+                t.feed(scene.repeat(5).as_bytes());
+                for dpi in [1., 1.25, 1.5, 1.75, 2., 2.25] {
+                    let direct = render(&a, dpi, 0..3, &mut RenderResources::default(), false);
+                    let accelerated = render(&a, dpi, 0..3, &mut resources, true);
+                    let mismatch = direct
+                        .iter()
+                        .zip(accelerated.iter())
+                        .position(|(a, b)| a != b);
+                    assert_eq!(mismatch, None, "{scene:?} size {size}, scale {dpi}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_and_short_echoes_keep_the_device_bitmap() {
+        let mut a = app();
+        a.resize(880, 400);
+        a.tab_mut().term.feed(b"ordinary terminal output\r\n$ x");
+        assert!(!needed(&a, 0..2));
+        a.tab_mut().term.feed("\r\n한국어 한국어 한국어".as_bytes());
+        assert!(!needed(&a, 0..2));
+        assert!(needed(&a, 2..3));
+        assert!(needed(&a, 0..3));
+        a.tab_mut().term.feed(b"\r\n\x1b[44m0123456789abcdef");
+        assert!(needed(&a, 3..4));
+    }
+
+    #[test]
+    fn cache_budget_includes_the_index_and_idle_drops_both() {
+        let mut cache = CellCache::default();
+        assert!(cache.reserve(1, 256, 128));
+        assert!(!cache.slots.is_empty());
+        assert!(!cache.reserve(1, MAX_BYTES - 1, 0));
+        assert!(cache.slots.is_empty());
+        assert!(cache.reserve(1, 1024, 128));
+        let key = Key {
+            ch: '水',
+            width: 16,
+            height: 16,
+            wide: true,
+            ..Default::default()
+        };
+        let slot = cache
+            .insert(key, vec![0u32; 256].into_boxed_slice())
+            .unwrap();
+        assert_eq!(cache.bytes, 1024);
+        assert_eq!(cache.lookup(key), Some(slot));
+        assert_eq!(cache.lookup(Key { width: 17, ..key }), None);
+        assert_eq!(
+            cache.lookup(Key {
+                bg: 0x333333,
+                ..key
+            }),
+            None
+        );
+        assert_eq!(cache.lookup(Key { bold: true, ..key }), None);
+        assert_eq!(cache.lookup(Key { wide: false, ..key }), None);
+        cache.release();
+        assert!(cache.slots.is_empty());
+        assert_eq!(cache.bytes, 0);
+        assert_eq!(cache.count, 0);
+    }
+}

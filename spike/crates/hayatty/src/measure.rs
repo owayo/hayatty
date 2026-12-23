@@ -695,6 +695,10 @@ pub fn offscreen(app: &mut App) {
         let rows = app.tab().term.rows();
         let extra = [
             "bold",
+            "diff-color",
+            "diff-japanese",
+            "half-block",
+            "hangul",
             #[cfg(windows)]
             "mixed-color",
             #[cfg(windows)]
@@ -730,6 +734,10 @@ pub fn offscreen(app: &mut App) {
             let width = cols * 4 / 5;
             let line = match scene {
                 "prompt" => "$ ".to_owned(),
+                "diff-color" => format!("\x1b[48;5;22m{}\x1b[0m", "\x1b[31mabc \x1b[32mdef \x1b[33mghi \x1b[34mjkl \x1b[35mmno \x1b[36mpqr ".repeat(width / 24)),
+                "diff-japanese" => format!("\x1b[48;5;22m{}\x1b[0m", "日本語 text ".repeat(width / 12)),
+                "half-block" => (0..width).map(|i| format!("\x1b[38;5;{};48;5;{}m▀", 16 + i % 216, 16 + (i * 7) % 216)).collect::<String>() + "\x1b[0m",
+                "hangul" => "한국어 텍스트 ".repeat(width / 14),
                 "bold" => "\x1b[1mabcd\x1b[22mefgh".repeat(width / 8),
                 "italic" => format!("\x1b[3m{}\x1b[0m", "a".repeat(width)),
                 "bold-italic" => format!("\x1b[1;3m{}\x1b[0m", "a".repeat(width)),

@@ -712,18 +712,19 @@ impl NameBuffer {
     }
 }
 // U+2580..U+259F は比率と象限をセルの端から求める。隣の文字との間に余白を残さない。
-fn block_element(
-    c: &mut impl Canvas,
+#[inline]
+pub(crate) fn block_element(
     ch: char,
     x: i32,
     y: i32,
     w: i32,
     h: i32,
     (ink, background): (u32, u32),
+    mut rect: impl FnMut(i32, i32, i32, i32, u32),
 ) {
     let code = ch as i32;
     let (mx, my) = ((w + 1) / 2, h / 2);
-    let mut fill = |dx, dy, width, height| c.rect(x + dx, y + dy, width, height, 0, ink);
+    let mut fill = |dx, dy, width, height| rect(x + dx, y + dy, width, height, ink);
     match ch {
         '▀' => fill(0, 0, w, my),
         '▁'..='█' => {
@@ -736,7 +737,7 @@ fn block_element(
             // Ghostty と同じ 8 ビットの濃度で、選択や反転を反映した背景に重ねる。
             let alpha = (ch as u32 - 0x2590) * 0x40;
             let shade = crate::theme::mix_ratio(background, ink, alpha, 255);
-            c.rect(x, y, w, h, 0, shade);
+            rect(x, y, w, h, shade);
         }
         '▔' => fill(0, 0, w, (h + 4) / 8),
         '▕' => {
@@ -807,7 +808,9 @@ fn terminal_text(
                 return;
             };
             if ('▀'..='▟').contains(&ch) && text.len() == 3 {
-                return block_element(c, ch, x, y, w, h, colors);
+                return block_element(ch, x, y, w, h, colors, |x, y, w, h, color| {
+                    c.rect(x, y, w, h, 0, color)
+                });
             }
             if ch == Placeholder::CHAR {
                 // 画像のセル。文字を描き終えてから、画像をまとめて描く。
@@ -1161,6 +1164,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
         let highlight = link.filter(|link| (link.start.0..=link.end.0).contains(&row));
         #[cfg(windows)]
         if highlight.is_none()
+            && row_bg == ui.base
             && !selection.is_some_and(|(start, end)| {
                 if rectangle {
                     (start.0..=end.0).contains(&row)
@@ -1169,7 +1173,6 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                 }
             })
         {
-            // 選んだコマンドの背景は既に行全体に塗ってある。
             let ink = RowInk {
                 fg: ui.fg,
                 base: ui.base,
@@ -1243,7 +1246,15 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                     } else if text == "─" {
                         c.rect(x, y + lh / 2, width, 1, 0, fg);
                     } else if cells > 1 && matches!(text, "█" | "░" | "▒" | "▓") {
-                        block_element(c, text.chars().next().unwrap(), x, y, width, lh, (fg, bg));
+                        block_element(
+                            text.chars().next().unwrap(),
+                            x,
+                            y,
+                            width,
+                            lh,
+                            (fg, bg),
+                            |x, y, w, h, color| c.rect(x, y, w, h, 0, color),
+                        );
                     } else if (text.len() > 1 && text.is_ascii())
                         || (C::SINGLE_GLYPH_RUNS && matches!(text.as_bytes(), [b'!'..=b'~']))
                     {
@@ -4484,7 +4495,9 @@ mod tests {
             let h = 2 * w;
             let mask = |ch| {
                 let mut canvas = Cells::default();
-                block_element(&mut canvas, ch, 0, 0, w, h, (1, 0));
+                block_element(ch, 0, 0, w, h, (1, 0), |x, y, w, h, color| {
+                    canvas.rect(x, y, w, h, 0, color)
+                });
                 let mut pixels = vec![false; (w * h) as usize];
                 for (x, y, width, height) in canvas.0 {
                     assert!(x >= 0 && y >= 0 && x + width <= w && y + height <= h);
