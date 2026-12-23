@@ -2637,6 +2637,11 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                     "端末でドラッグしてマウスを離すとコピーします。",
                     "Copy when you release the mouse button."
                 )),
+                #[cfg(windows)]
+                Setting::PasteCtrlV => Some(tr!(
+                    "オフにすると、端末内のアプリにキーを渡します。",
+                    "Turn off to send the key to terminal apps."
+                )),
                 Setting::CopyPrompt => Some(tr!(
                     "シェルに合わせて > や $ を付けます。",
                     "Include > or $ to match your shell."
@@ -2663,7 +2668,9 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 label,
             );
             if let Some(hint) = hint {
-                c.text(x + 22, y + 24, Font::Small, ui.muted, hint);
+                // 詰めて並べるページでは、説明を次の行の見出しから離す。
+                let offset = if row <= 40 { 21 } else { 24 };
+                c.text(x + 22, y + offset, Font::Small, ui.muted, hint);
             }
             c.setting_switch(
                 x + 440,

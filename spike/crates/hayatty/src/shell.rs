@@ -105,6 +105,9 @@ pub enum Input {
     Write(PtyBytes),
     #[cfg(windows)]
     Paste(Box<[u8]>),
+    /// クリップボードの画像を読ませるキー。Claude Code に送るものと、ほかのアプリに送るもの。
+    #[cfg(windows)]
+    PasteImage(Box<[PtyBytes; 2]>),
     Motion(Motion),
     Resize(u16, u16),
     #[cfg(windows)]
@@ -861,6 +864,7 @@ fn run_conpty(
         while let Some(input) = deferred.take().or_else(|| commands.try_recv().ok()) {
             match input {
                 Input::Write(bytes) => write_conpty_input(&session, &bytes)?,
+                Input::PasteImage(keys) => ready.paste_image(&session, &keys)?,
                 Input::Paste(bytes) => {
                     ready.paste(&sink, &session, &bytes)?;
                     if ready.closed.load(std::sync::atomic::Ordering::Acquire) {

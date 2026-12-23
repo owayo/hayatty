@@ -141,8 +141,8 @@ fn main() -> ExitCode {
             }
         }
         #[cfg(windows)]
-        [flag, pid] if flag == "--check-vt-input" => {
-            return shell::paste_mode::check(pid);
+        [flag, pid] if let Some(question) = shell::paste_mode::Question::from_flag(flag) => {
+            return shell::paste_mode::check(question, pid);
         }
         [flag, path] if flag == "--directory" => match shell::Launch::directory(path.into()) {
             Ok(launch) => return platform::run(launch),

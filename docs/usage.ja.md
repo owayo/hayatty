@@ -90,6 +90,7 @@ match-first-tab-folder = false
 restore-workspaces = false
 bundled-conpty = false # Windows
 copy-on-select = true
+paste-with-ctrl-v = true # Windows
 clipboard-write = true
 cursor-blink = true
 ```
@@ -168,7 +169,7 @@ Windows では PSReadLine のインライン予測を使います。予測に対
 | 次、前のタブ | `Ctrl` + `Tab` / `Ctrl` + `Shift` + `Tab` | `⌃` + `Tab` / `⌃` + `⇧` + `Tab` |
 | サイドバーを切り替え | `Ctrl` + `Shift` + `B` | `⌘` + `B` |
 | 設定 | `Ctrl` + `Shift` + `,` | `⌘` + `,` |
-| コピー、貼り付け | `Ctrl` + `Shift` + `C` / `Ctrl` + `Shift` + `V` | `⌘` + `C` / `⌘` + `V` |
+| コピー、貼り付け | `Ctrl` + `Shift` + `C` / `Ctrl` + `V` または `Ctrl` + `Shift` + `V` | `⌘` + `C` / `⌘` + `V` |
 | クリップボード履歴から文字列を貼り付ける | `Win` + `V` で項目を選ぶ | — |
 | 出力をコピー | `Ctrl` + `Alt` + `Shift` + `C` | `⌥` + `⇧` + `⌘` + `C` |
 | コマンドの操作メニュー | `Ctrl` + `Shift` + `O` | `⇧` + `⌘` + `O` |
@@ -184,7 +185,9 @@ Codex CLI で`⇧← to answer`と表示されたら、`Shift` + `←` で回答
 
 macOS の JIS キーボードでは、`¥` でバックスラッシュ（`\`）、`Option` + `¥` で円記号を入力できます。
 
-Windows では、`Win` + `V` で履歴から選んだ文字列も通常の貼り付けと同じように扱います。キーボードで押した `Ctrl` + `V` は端末のアプリに届きます。履歴からの入力はキーのスキャンコードが 0 かどうかで見分けるため、同じコードを送る遠隔操作ツールでも貼り付けになることがあります。
+Windows では、`Ctrl` + `V` も `Ctrl` + `Shift` + `V` と同じ貼り付けになります。bash の `quoted-insert` のように端末内のアプリで `Ctrl` + `V` を使う場合は、「設定」→「操作」→「Ctrl + V で貼り付ける」をオフにすると、キーがアプリに届きます。Vim の矩形選択は `Ctrl` + `Q` でも始められます。貼り付けるものがないときは、設定がオンでもキーがアプリに届きます。
+
+`Win` + `V` で履歴から選んだ項目は、設定がオフでも貼り付けられます。履歴からの入力はキーのスキャンコードが 0 かどうかで見分けるため、同じコードを送る遠隔操作ツールでも貼り付けになることがあります。
 
 貼り付け先がブラケットペーストを使っていない場合、改行でコマンドが実行されることがあります。Hayatty は 1 行の末尾の改行を取り除き、複数行のときは送信前に確認します。Windows では、貼り付け先の VT 入力が無効な場合や、設定を確認できない場合も同じ扱いです。
 
@@ -199,7 +202,9 @@ Claude Code 2.1.346 以降を[全画面表示](https://code.claude.com/docs/en/f
 
 サムネイルをクリックすると、Claude Code が画像を送り直します。Hayatty は届いた画像の 1 画素を画面の 1 画素で表示し、表示枠より大きいときだけ縦横比を保って縮めます。元画像が大きい場合は、Claude Code が送る前に縮小することがあります。もう一度クリックするとサムネイルに戻ります。
 
-画像だけをコピーした状態で、Mac では `⌘` + `V`、Windows では `Ctrl` + `Shift` + `V` を押すと、Claude Code に画像を貼れます。クリップボードの画像は Claude Code が読むので、SSH の接続先で動かしている Claude Code には貼れません。
+画像だけをコピーした状態で、Mac では `⌘` + `V`、Windows では `Ctrl` + `V` を押すと、Claude Code に画像を貼れます。クリップボードの画像は Claude Code が読むので、SSH の接続先で動かしている Claude Code には貼れません。
+
+Windows の Claude Code が画像を読むキーは `Alt` + `V` です。Hayatty は、画像を貼るときにタブで `claude.exe` が動いていれば `Alt` + `V` を、動いていなければ `Ctrl` + `V` をアプリに送ります。`claude.exe` を使わない起動方法で画像が入らないときは、`Alt` + `V` を押してください。
 
 次のような起動のしかたでは、画像は自動では出ません。
 

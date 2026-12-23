@@ -17,6 +17,8 @@ pub enum Setting {
     CursorBlink,
     Case,
     CopyOnSelect,
+    #[cfg(windows)]
+    PasteCtrlV,
     CopyPrompt,
     Mouse,
     MouseMotion,
@@ -86,6 +88,11 @@ pub const SETTINGS: &[(Setting, crate::language::Label)] = &[
     (
         Setting::CopyOnSelect,
         label!("選択した文字を自動でコピー", "Copy on selection"),
+    ),
+    #[cfg(windows)]
+    (
+        Setting::PasteCtrlV,
+        label!("Ctrl + V で貼り付ける", "Paste with Ctrl + V"),
     ),
     (
         Setting::CopyPrompt,
@@ -185,6 +192,8 @@ impl Setting {
             | Self::Mouse
             | Self::MouseMotion => Page::Controls,
             #[cfg(windows)]
+            Self::PasteCtrlV => Page::Controls,
+            #[cfg(windows)]
             Self::Batch | Self::FolderMenu | Self::BundledConpty => Page::Windows,
             #[cfg(all(windows, feature = "store"))]
             Self::StoreDesktop | Self::StoreMenu => Page::Windows,
@@ -225,6 +234,8 @@ fn key_name(key: Setting) -> Option<&'static str> {
         Setting::CursorBlink => "cursor-blink",
         Setting::Case => "case-sensitive",
         Setting::CopyOnSelect => "copy-on-select",
+        #[cfg(windows)]
+        Setting::PasteCtrlV => "paste-with-ctrl-v",
         Setting::ClipboardWrite => "clipboard-write",
         Setting::CopyPrompt => "copy-prompt-symbol",
         Setting::Mouse => "mouse-reporting",
@@ -997,6 +1008,15 @@ theme = "blue"
         assert_eq!(doc["ui-font"].as_str(), Some("Test Font"));
         assert_eq!(doc["ui-font-size"].as_integer(), Some(15));
         assert_eq!(doc["terminal-font-size"].as_integer(), Some(13));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ctrl_v_pastes_until_it_is_turned_off() {
+        let mut doc = DocumentMut::new();
+        assert!(read_from(&doc, Setting::PasteCtrlV));
+        doc["paste-with-ctrl-v"] = value(false);
+        assert!(!read_from(&doc, Setting::PasteCtrlV));
     }
 
     #[cfg(windows)]

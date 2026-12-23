@@ -1695,14 +1695,21 @@ fn clipboard(hwnd: HWND, copy: bool, part: Option<Part>) {
         }
         return;
     }
-    if let Some(text) = read_clipboard(hwnd) {
+    paste(hwnd);
+}
+
+/// 貼り付けるものが無いか、読み出せなければ false。
+fn paste(hwnd: HWND) -> bool {
+    if let Some(text) = read_clipboard(hwnd).filter(|text| !text.is_empty()) {
         paste_text(hwnd, text);
-    } else if unsafe {
-        IsClipboardFormatAvailable(CF_DIB) != 0 && IsClipboardFormatAvailable(UNICODE_TEXT) == 0
-    } {
-        // CF_DIB. Let the application read the image itself.
-        with_app(App::paste_image);
+        return true;
     }
+    // SAFETY: 形式の有無だけを調べ、クリップボードは開かない。
+    let image = unsafe {
+        IsClipboardFormatAvailable(CF_DIB) != 0 && IsClipboardFormatAvailable(UNICODE_TEXT) == 0
+    };
+    // Let the application read the image itself.
+    image && with_app(App::paste_image) == Some(true)
 }
 
 fn read_clipboard(hwnd: HWND) -> Option<String> {
@@ -2164,28 +2171,29 @@ fn order_shortcut(a: &mut App, k: u16, mods: KeyModifiers) -> bool {
     true
 }
 
-fn history_paste_text(
+/// 端末で押した Ctrl + V を貼り付けとして扱うなら、押し始めかどうかを返す。`None` なら
+/// 通常のキーとしてアプリに渡す。
+fn ctrl_v_paste(
     msg: &MSG,
     mods: KeyModifiers,
     down: impl Fn(u16) -> bool,
-    read: impl FnOnce(HWND) -> Option<String>,
-) -> Option<String> {
-    // Win+V の履歴から届いたかを V のスキャンコード（ビット 16〜23）で推定する。
-    // 他の合成入力でも 0 になり得るため、Ctrl だけを伴う初回の押下に限る。
+    enabled: bool,
+) -> Option<bool> {
     if msg.message != WM_KEYDOWN
         || msg.wParam != usize::from(VK_V)
         || !mods.ctrl
         || mods.shift
         || mods.alt
-        || (msg.lParam >> 16) & 0xff != 0
-        || msg.lParam & (1 << 30) != 0
         || down(VK_LWIN)
         || down(VK_RWIN)
     {
         return None;
     }
-    // 画像などを Ctrl+V で読み込むアプリにはキーをそのまま渡す。
-    read(msg.hwnd).filter(|text| !text.is_empty())
+    let first = msg.lParam & (1 << 30) == 0;
+    // Win+V の履歴から届いたかを V のスキャンコード（ビット 16〜23）で推定する。
+    // 他の合成入力でも 0 になり得るため、設定がオフなら初回の押下に限る。
+    let history = first && (msg.lParam >> 16) & 0xff == 0;
+    (enabled || history).then_some(first)
 }
 
 fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
@@ -2305,8 +2313,12 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
         return true;
     }
     let mods = KeyModifiers { shift, alt, ctrl };
-    if let Some(text) = history_paste_text(msg, mods, down, read_clipboard) {
-        paste_text(hwnd, text);
+    let enabled = with_app(|a| a.paste_ctrl_v) == Some(true);
+    if let Some(first) = ctrl_v_paste(msg, mods, down, enabled)
+        // 押し続けた分は重ねて貼り付けず、アプリにも渡さない。貼り付けるものが
+        // 無ければ、Ctrl + V を自分で処理するアプリに任せる。
+        && (!first || paste(hwnd))
+    {
         return true;
     }
     let mut scroll = false;
@@ -3399,7 +3411,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn history_paste_only_reads_text_for_an_initial_scanless_ctrl_v() {
+    fn ctrl_v_pastes_once_unless_the_app_should_receive_it() {
+        const V: LPARAM = 1 | (47 << 16); // スキャンコード付きの初回の押下
+        const REPEAT: LPARAM = 1 << 30;
         let ctrl = KeyModifiers {
             ctrl: true,
             ..Default::default()
@@ -3407,51 +3421,48 @@ mod tests {
         let msg = MSG {
             message: WM_KEYDOWN,
             wParam: VK_V.into(),
-            lParam: 1,
             ..Default::default()
         };
-        let read = |_| Some(String::from("履歴 📋\r\n次の行"));
-        assert_eq!(
-            history_paste_text(&msg, ctrl, |_| false, read).as_deref(),
-            Some("履歴 📋\r\n次の行")
-        );
-        // 画像のみ、読み取り失敗、空文字ならアプリが Ctrl+V を受け取る。
-        for text in [None, Some(String::new())] {
-            assert!(history_paste_text(&msg, ctrl, |_| false, |_| text).is_none());
-        }
-
-        let unexpected = |_| -> Option<String> { panic!("unexpected clipboard read") };
-        for (message, key, lparam) in [
-            (WM_KEYDOWN, VK_V, 1 | (47 << 16)),
-            (WM_KEYDOWN, VK_V, 1 | (128 << 16)),
-            (WM_KEYDOWN, VK_V, 1 | (1 << 30)),
-            (WM_KEYDOWN, VK_C, 1),
-            (WM_SYSKEYDOWN, VK_V, 1),
-            (WM_KEYUP, VK_V, 1),
+        // 設定がオンのとき、オフのとき。履歴から届いた V はオフでも貼り付ける。
+        for (lparam, on, off) in [
+            (V, Some(true), None),
+            (V | REPEAT, Some(false), None),
+            (1, Some(true), Some(true)),
+            (1 | REPEAT, Some(false), None),
+            (1 | (128 << 16), Some(true), None),
         ] {
             let event = MSG {
-                message,
-                wParam: key.into(),
                 lParam: lparam,
                 ..msg
             };
-            assert!(history_paste_text(&event, ctrl, |_| false, unexpected).is_none());
-        }
-        for mods in [
-            KeyModifiers::default(),
-            KeyModifiers { alt: true, ..ctrl },
-            KeyModifiers {
-                shift: true,
-                ..ctrl
-            },
-        ] {
-            assert!(history_paste_text(&msg, mods, |_| false, unexpected).is_none());
-        }
-        for win in [VK_LWIN, VK_RWIN] {
-            assert!(history_paste_text(&msg, ctrl, |k| k == win, unexpected).is_none());
+            for (enabled, expected) in [(true, on), (false, off)] {
+                let actual = ctrl_v_paste(&event, ctrl, |_| false, enabled);
+                assert_eq!(actual, expected, "{lparam:#x} {enabled}");
+                for win in [VK_LWIN, VK_RWIN] {
+                    let actual = ctrl_v_paste(&event, ctrl, |k| k == win, enabled);
+                    assert_eq!(actual, None);
+                }
+            }
+            for (message, key) in [(WM_KEYDOWN, VK_C), (WM_SYSKEYDOWN, VK_V), (WM_KEYUP, VK_V)] {
+                let event = MSG {
+                    message,
+                    wParam: key.into(),
+                    ..event
+                };
+                assert_eq!(ctrl_v_paste(&event, ctrl, |_| false, true), None);
+            }
+            for mods in [
+                KeyModifiers::default(),
+                KeyModifiers { alt: true, ..ctrl },
+                KeyModifiers {
+                    shift: true,
+                    ..ctrl
+                },
+            ] {
+                assert_eq!(ctrl_v_paste(&event, mods, |_| false, true), None);
+            }
         }
     }
-
     #[test]
     fn moving_does_not_steal_the_existing_switch_shortcuts() {
         let mut a = crate::app::tests::app();

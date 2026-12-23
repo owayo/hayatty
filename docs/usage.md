@@ -90,6 +90,7 @@ match-first-tab-folder = false
 restore-workspaces = false
 bundled-conpty = false # Windows
 copy-on-select = true
+paste-with-ctrl-v = true # Windows
 clipboard-write = true
 cursor-blink = true
 ```
@@ -166,7 +167,7 @@ Hayatty keeps the latest notification per tab, up to 32 per window. Closing a ta
 | Next or previous tab | `Ctrl` + `Tab` / `Ctrl` + `Shift` + `Tab` | `⌃` + `Tab` / `⌃` + `⇧` + `Tab` |
 | Toggle sidebar | `Ctrl` + `Shift` + `B` | `⌘` + `B` |
 | Settings | `Ctrl` + `Shift` + `,` | `⌘` + `,` |
-| Copy or paste | `Ctrl` + `Shift` + `C` / `Ctrl` + `Shift` + `V` | `⌘` + `C` / `⌘` + `V` |
+| Copy or paste | `Ctrl` + `Shift` + `C` / `Ctrl` + `V` or `Ctrl` + `Shift` + `V` | `⌘` + `C` / `⌘` + `V` |
 | Paste text from clipboard history | Press `Win` + `V` and choose an item | — |
 | Copy output | `Ctrl` + `Alt` + `Shift` + `C` | `⌥` + `⇧` + `⌘` + `C` |
 | Open the command menu | `Ctrl` + `Shift` + `O` | `⇧` + `⌘` + `O` |
@@ -182,7 +183,9 @@ When Codex CLI shows `⇧← to answer`, press `Shift` + `←` to open the answe
 
 On a Japanese JIS keyboard on macOS, press `¥` for a backslash (`\`) and `Option` + `¥` for a yen sign.
 
-On Windows, choosing text from clipboard history with `Win` + `V` follows the usual paste rules. Pressing `Ctrl` + `V` on your keyboard sends the key to the terminal app. Hayatty identifies clipboard history by a zero scan code for `V`. Remote control tools that send the same code can also trigger a paste.
+On Windows, `Ctrl` + `V` pastes just like `Ctrl` + `Shift` + `V`. If you need `Ctrl` + `V` in a terminal app, for example as `quoted-insert` in bash, turn off **Settings → Input → Paste with Ctrl + V**. Vim also starts a block selection with `Ctrl` + `Q`. With nothing to paste, the app receives the key even while the setting is on.
+
+Items chosen from clipboard history with `Win` + `V` are pasted even with the setting off. Hayatty identifies clipboard history by a zero scan code for `V`. Remote control tools that send the same code can also trigger a paste.
 
 When the receiving app has bracketed paste turned off, a pasted newline can run a command. Hayatty removes the trailing newline from a single line and asks for confirmation before pasting multiple lines. On Windows, Hayatty takes the same precautions when VT input is off or its status is unknown.
 
@@ -197,7 +200,9 @@ In Claude Code 2.1.346 or later with [fullscreen rendering](https://code.claude.
 
 Click a thumbnail to request the larger image from Claude Code. Hayatty shows each pixel it receives as one physical screen pixel. If the image exceeds its frame, Hayatty shrinks it proportionally. Claude Code may downsize a large image before sending it. Click again to return to the thumbnail.
 
-With only an image on the clipboard, press `⌘` + `V` on Mac or `Ctrl` + `Shift` + `V` on Windows to paste it into Claude Code. Claude Code reads the image from the clipboard itself, so this does not work when Claude Code runs on a remote host over SSH.
+With only an image on the clipboard, press `⌘` + `V` on Mac or `Ctrl` + `V` on Windows to paste it into Claude Code. Claude Code reads the image from the clipboard itself, so this does not work when Claude Code runs on a remote host over SSH.
+
+Claude Code on Windows reads images when you press `Alt` + `V`. When you paste an image, Hayatty sends `Alt` + `V` if `claude.exe` is running in the tab and `Ctrl` + `V` otherwise. If you start Claude Code without `claude.exe` and the image does not appear, press `Alt` + `V` yourself.
 
 Images do not appear automatically when you start Claude Code in these ways:
 

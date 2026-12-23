@@ -958,6 +958,9 @@ pub struct App {
     copy_prompt: bool,
     clipboard_write: bool,
     copy_on_select: bool,
+    /// 端末で押した Ctrl + V を、アプリに渡さずに貼り付ける。
+    #[cfg(windows)]
+    pub(crate) paste_ctrl_v: bool,
     blink: blink::Blink,
     /// 点滅の消灯中など、カーソルを除いた本文を描く間だけ立てる。
     pub(crate) omit_cursor: bool,
@@ -1069,6 +1072,8 @@ impl App {
             copy_prompt: read_from(&config, Setting::CopyPrompt),
             clipboard_write: read_from(&config, Setting::ClipboardWrite),
             copy_on_select: read_from(&config, Setting::CopyOnSelect),
+            #[cfg(windows)]
+            paste_ctrl_v: read_from(&config, Setting::PasteCtrlV),
             blink: blink::Blink::new(read_from(&config, Setting::CursorBlink)),
             omit_cursor: false,
             selecting: false,
@@ -2017,16 +2022,34 @@ impl App {
             && self.grid_picker.is_none()
             && self.mcp_panel.is_none()
     }
-    /// 画像しかないペーストボードを貼り付けるときに呼ぶ。端末は画像を渡せないので、貼り付けの操作が
-    /// あったことだけを、中身のない貼り付けで伝える。画像を扱うアプリは自分で読みに行く。
-    pub(crate) fn paste_image(&mut self) {
+    /// 画像しかないクリップボードを貼り付けるときに呼ぶ。端末は画像を渡せないので、貼り付けの操作が
+    /// あったことだけを伝える。画像を扱うアプリは自分で読みに行く。伝えたら true。
+    pub(crate) fn paste_image(&mut self) -> bool {
         let tab = self.tab();
-        if self.terminal_input_active()
-            && tab.term.modes().bracketed_paste
-            && !tab.shell.as_ref().is_some_and(Shell::is_log)
+        if !self.terminal_input_active()
+            || !tab.term.modes().bracketed_paste
+            || tab.shell.as_ref().is_some_and(Shell::is_log)
         {
-            self.write_terminal(PtyBytes::copy(b"\x1b[200~\x1b[201~"));
+            return false;
         }
+        // 中身のない貼り付けで伝える。Windows の Claude Code はこれに反応しない。
+        #[cfg(target_os = "macos")]
+        self.write_terminal(PtyBytes::copy(b"\x1b[200~\x1b[201~"));
+        #[cfg(windows)]
+        {
+            let key = |alt| {
+                let mods = KeyModifiers {
+                    alt,
+                    ctrl: !alt,
+                    ..Default::default()
+                };
+                self.encode_key(TerminalKey::Character('v'), mods)
+            };
+            let keys = Box::new([key(true), key(false)]);
+            tab.send(Input::PasteImage(keys));
+            self.terminal_sent();
+        }
+        true
     }
     pub fn paste(&mut self, text: &str) -> PasteResult {
         if self.mcp_panel.is_some() {
@@ -3031,7 +3054,8 @@ impl App {
         if self.page == Page::General {
             41
         } else if self.page == Page::Controls {
-            43
+            // Windows では Ctrl + V の行が加わる。
+            if cfg!(windows) { 40 } else { 43 }
         } else {
             45
         }
@@ -3100,6 +3124,8 @@ impl App {
             Setting::Case => self.case_sensitive = on,
             Setting::CopyPrompt => self.copy_prompt = on,
             Setting::CopyOnSelect => self.copy_on_select = on,
+            #[cfg(windows)]
+            Setting::PasteCtrlV => self.paste_ctrl_v = on,
             Setting::CursorBlink => {
                 self.blink.enabled = on;
                 self.refresh_cursor_blink();
@@ -4165,16 +4191,35 @@ pub(crate) mod tests {
         let (input, keys) = std::sync::mpsc::channel();
         let (_, output) = std::sync::mpsc::channel();
         a.tab_mut().shell = Some(Shell::mock(input, output));
-        a.paste_image();
+        assert!(!a.paste_image());
         assert!(keys.try_recv().is_err());
         a.tab_mut().term.feed(b"\x1b[?2004h");
-        a.paste_image();
-        let Input::Write(bytes) = keys.try_recv().unwrap() else {
-            panic!()
-        };
-        assert_eq!(bytes.as_slice(), b"\x1b[200~\x1b[201~");
+        assert!(a.paste_image());
+        #[cfg(target_os = "macos")]
+        {
+            let Input::Write(bytes) = keys.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(bytes.as_slice(), b"\x1b[200~\x1b[201~");
+        }
+        // The input thread picks one of the two after it has looked at the console.
+        #[cfg(windows)]
+        for (mode, claude, other) in [
+            ("", "\x1bv", "\x16"),
+            ("\x1b[>1u", "\x1b[118;3u", "\x1b[118;5u"),
+        ] {
+            if !mode.is_empty() {
+                a.tab_mut().term.feed(mode.as_bytes());
+                assert!(a.paste_image());
+            }
+            let Input::PasteImage(image) = keys.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(image[0].as_slice(), claude.as_bytes());
+            assert_eq!(image[1].as_slice(), other.as_bytes());
+        }
         a.settings = true;
-        a.paste_image();
+        assert!(!a.paste_image());
         assert!(keys.try_recv().is_err());
     }
 
