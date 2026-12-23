@@ -269,7 +269,7 @@ impl App {
 }
 
 impl Tab {
-    fn visible_rows(&self) -> impl Iterator<Item = TextPos> {
+    pub(crate) fn visible_rows(&self) -> impl Iterator<Item = TextPos> {
         let history = self.history.rows.iter().map(|r| TextPos {
             line: r.line,
             cell: r.cell_start,

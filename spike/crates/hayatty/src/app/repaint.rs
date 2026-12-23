@@ -126,9 +126,10 @@ struct View {
     running: bool,
     mouse: Option<&'static str>,
     command: Option<CommandState>,
+    #[cfg(not(windows))]
     pinned: bool,
     #[cfg(windows)]
-    selection_view: (Option<TextPos>, usize, Option<TextPos>),
+    selected: Option<TextPos>,
 }
 
 impl View {
@@ -143,8 +144,7 @@ impl View {
             || app.grid_picker.is_some()
             || tab.share.is_some()
             || tab.filter.is_some()
-            || (!tab.history.rows.is_empty() && (!cfg!(windows) || app.selection.is_none()))
-            || (!cfg!(windows) && app.selection.is_some())
+            || (!cfg!(windows) && (!tab.history.rows.is_empty() || app.selection.is_some()))
             || !app.marked.is_empty()
             // 通常画面では保留中のプロンプトがステータスバーの操作にも影響する。
             || (app.holding_frame() && !tab.term.alternate_screen())
@@ -161,9 +161,10 @@ impl View {
             running: tab.shell.is_some(),
             mouse: app.mouse_status(),
             command: tab.command_state(),
+            #[cfg(not(windows))]
             pinned: app.pinned_name().is_some(),
             #[cfg(windows)]
-            selection_view: (tab.history_anchor, tab.history.rows.len(), tab.selected),
+            selected: tab.selected,
         })
     }
 }

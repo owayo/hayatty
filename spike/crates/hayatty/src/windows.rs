@@ -1465,6 +1465,15 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     state(|s| f(&mut s.app))
 }
 impl State {
+    fn scroll_repaint(&mut self, hwnd: HWND) -> bool {
+        if self.app.tab().history.rows.is_empty() && !self.repaint.reading() {
+            return false;
+        }
+        self.repaint
+            .invalidate(hwnd, &self.app, self.resources.emoji.as_deref_mut());
+        true
+    }
+
     fn request_output(&mut self, hwnd: HWND, request: frames::Request) {
         self.frames.request(hwnd, request, || {
             self.repaint
@@ -2069,6 +2078,7 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
         clipboard(hwnd, k == VK_C, alt.then_some(Part::Output));
         return true;
     }
+    let mut scroll = false;
     let action = with_app(|a| {
         let mods = KeyModifiers { shift, alt, ctrl };
         if order_shortcut(a, k, mods) {
@@ -2094,11 +2104,13 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
             VK_W if ctrl && shift => return Some(a.close(a.workspace().active)),
             VK_TAB if ctrl => a.cycle(shift),
             VK_1..=VK_9 if ctrl && alt => a.select((k - VK_1) as usize),
-            VK_PRIOR | VK_NEXT if shift && !ctrl && !alt && !a.tab().term.alternate_screen() => a
-                .scroll(
+            VK_PRIOR | VK_NEXT if shift && !ctrl && !alt && !a.tab().term.alternate_screen() => {
+                a.scroll(
                     false,
                     a.size().1 as i32 * if k == VK_PRIOR { 1 } else { -1 },
-                ),
+                );
+                scroll = true;
+            }
             VK_UP | VK_DOWN | VK_RIGHT | VK_LEFT | VK_HOME | VK_END => {
                 let code = match k {
                     VK_UP => 'A',
@@ -2148,6 +2160,9 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
     })
     .flatten();
     if let Some(action) = action {
+        if scroll && state(|s| s.scroll_repaint(hwnd)) == Some(true) {
+            *repaint = false;
+        }
         act(hwnd, action);
         true
     } else {
@@ -2663,10 +2678,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             WM_MOUSEWHEEL => {
                 let (x, y) = mouse_position(hwnd, l);
                 let delta = f64::from((w >> 16) as i16) / 120.0;
-                if with_app(|a| {
-                    let changed = a.pointer_wheel(x, y, delta, false, mouse_modifiers(w));
-                    update_drag_timer(hwnd, a);
-                    changed
+                if state(|s| {
+                    let changed = s.app.pointer_wheel(x, y, delta, false, mouse_modifiers(w));
+                    update_drag_timer(hwnd, &mut s.app);
+                    changed && (x < s.app.left() || !s.scroll_repaint(hwnd))
                 }) != Some(true)
                 {
                     return 0;
@@ -2707,14 +2722,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
             }
             WM_TIMER if w == DRAG_TIMER => {
-                if with_app(|a| {
+                if state(|s| {
+                    let a = &mut s.app;
                     let changed = if GetCapture() != hwnd {
                         a.cancel_drag()
                     } else {
                         a.drag_timer && a.drag_scroll_tick()
                     };
                     update_drag_timer(hwnd, a);
-                    changed
+                    changed && (!a.selecting || !s.scroll_repaint(hwnd))
                 }) != Some(true)
                 {
                     return 0;
