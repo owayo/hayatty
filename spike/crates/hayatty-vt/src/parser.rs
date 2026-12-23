@@ -1837,6 +1837,10 @@ impl Terminal {
             0
         };
         match (private, interm, final_byte) {
+            (0, [b'!', 0], b'p') if self.parser.nparams == 0 => {
+                self.soft_reset();
+                Outcome::Executed
+            }
             // DECSCA。以後に印字する文字を選択消去から保護する。
             (0, [b'"', 0], b'q') if self.parser.nparams <= 1 && mode <= 2 => {
                 if mode == 1 {

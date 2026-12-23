@@ -1372,6 +1372,30 @@ impl Terminal {
         true
     }
 
+    /// DECSTR。現在位置と画面の内容を保ったまま、以後の印字と入力の設定を戻す。
+    pub(crate) fn soft_reset(&mut self) {
+        // DECSTBM や DECOM の通常の切り替えはカーソルを動かす。
+        self.region_top = 0;
+        self.region_bot = self.rows - 1;
+        self.modes.origin = false;
+        self.modes.cursor_visible = true;
+        self.modes.app_cursor_keys = false;
+        self.modes.app_keypad = false;
+        self.pending_wrap = false;
+        self.charsets = Charsets::default();
+        self.cur_style = Style {
+            link: self.cur_style.link,
+            ..Style::default()
+        };
+        self.style_dirty = true;
+        // 1049 で退避した主画面のカーソルは代替画面からは変更しない。
+        if self.alternate_screen() {
+            self.saved_alt = SavedCursor::default();
+        } else {
+            self.saved = SavedCursor::default();
+        }
+    }
+
     /// 端末を初期状態に戻す（RIS）。主画面へ戻り、画面と履歴を消し、モードを初期値にする。
     ///
     /// 履歴も消すのは、xterm、alacritty_terminal、libghostty-vt に合わせたものである。

@@ -404,6 +404,21 @@ mod tests {
     }
 
     #[test]
+    fn soft_reset_restores_the_cursor_when_synchronized_output_ends() {
+        let mut a = app();
+        let (input, _keys) = std::sync::mpsc::channel();
+        let (tx, output) = std::sync::mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        tx.send(Output::from_bytes(b"abc\x1b[?25l\x1b[?2026h\x1b[!p"))
+            .unwrap();
+        assert!(a.output_event(false, |_| true));
+        assert_eq!(a.display_cursor(), ((0, 3), None));
+        tx.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
+        assert!(a.output_event(false, |_| panic!()));
+        assert_eq!(a.display_cursor(), ((0, 3), Some(CursorShape::default())));
+    }
+
+    #[test]
     fn terminal_answers_during_a_hold_without_painting_partial_results() {
         let mut a = app();
         let (input, keys) = std::sync::mpsc::channel();
