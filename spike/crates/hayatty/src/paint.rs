@@ -244,7 +244,83 @@ pub(crate) const ANSI: [u32; 16] = [
 #[derive(Clone, Copy)]
 pub(crate) struct RowInk<'a> {
     pub fg: u32,
+    pub base: u32,
     pub palette: &'a hayatty_vt::Palette,
+}
+
+// 履歴は書式を値で持つ。1 行だけ端末と同じセルに戻し、書式番号はこの行内で振る。
+// まとめ描きで扱える 4 組を超えたら、描く前に通常の区間処理に戻す。
+#[cfg(windows)]
+fn grouped_history(
+    canvas: &mut impl Canvas,
+    x: i32,
+    y: i32,
+    history: &hayatty_vt::ViewRows,
+    row: usize,
+    ink: RowInk<'_>,
+) -> bool {
+    use hayatty_vt::Cell;
+    const LIMIT: usize = 4 * MAX_RUN;
+    let len = usize::from(history.rows[row].cells);
+    if !(16..=LIMIT).contains(&len) {
+        return false;
+    }
+    let spans = history.row_spans(row);
+    // 全角だけの区間は wide_run で既にまとめて描ける。
+    if spans.len() == 1
+        && history
+            .row_text(row)
+            .chars()
+            .take(16)
+            .all(|ch| wide_glyph(ch as u32))
+    {
+        return false;
+    }
+    let mut cells = [Cell::EMPTY; LIMIT];
+    let mut styles = [Style::default(); 5];
+    let mut count = 1;
+    let mut units = history.row_cells(row);
+    let mut col = 0;
+    for span in spans {
+        let index = if let Some(index) = styles[..count].iter().position(|s| *s == span.style) {
+            index
+        } else {
+            if count == styles.len() {
+                return false;
+            }
+            styles[count] = span.style;
+            count += 1;
+            count - 1
+        };
+        let end = col + usize::from(span.cells);
+        if end > len {
+            return false;
+        }
+        while col < end {
+            let Some((text, width)) = units.next() else {
+                return false;
+            };
+            let Some(ch) = text.chars().next() else {
+                return false;
+            };
+            if text.len() != ch.len_utf8() {
+                return false;
+            }
+            let cell = Cell::narrow(ch as u32, index as u32);
+            match width {
+                1 => cells[col] = cell,
+                2 if col + 1 < end => {
+                    cells[col] = Cell(cell.0 | Cell::WIDE_LEFT);
+                    cells[col + 1] = Cell(Cell::blank(index as u32).0 | Cell::WIDE_RIGHT);
+                }
+                _ => return false,
+            }
+            col += usize::from(width);
+        }
+    }
+    col == len
+        && units.next().is_none()
+        && canvas.grouped_row(x, y, &cells[..len], &styles[..count], ink)
 }
 
 fn truncate_cells(s: &str, n: usize) -> std::borrow::Cow<'_, str> {
@@ -964,19 +1040,29 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
             .map(|r| app.display_row(r));
         let highlight = link.filter(|link| (link.start.0..=link.end.0).contains(&row));
         #[cfg(windows)]
-        if let Some((cells, used, _)) = live
-            && selection.is_none()
-            && row_bg == ui.base
-            && highlight.is_none()
-            && c.grouped_row(
-                x0,
-                y,
-                &cells[..used.min(cells.len())],
-                styles,
-                RowInk { fg: ui.fg, palette },
-            )
+        if highlight.is_none()
+            && !selection.is_some_and(|(start, end)| {
+                if rectangle {
+                    (start.0..=end.0).contains(&row)
+                } else {
+                    start < end && start.0 <= row && (row, 0) < end
+                }
+            })
         {
-            continue;
+            // 選んだコマンドの背景は既に行全体に塗ってある。
+            let ink = RowInk {
+                fg: ui.fg,
+                base: ui.base,
+                palette,
+            };
+            let grouped = if let Some((cells, used, _)) = live {
+                c.grouped_row(x0, y, &cells[..used.min(cells.len())], styles, ink)
+            } else {
+                grouped_history(c, x0, y, &tab.history, row, ink)
+            };
+            if grouped {
+                continue;
+            }
         }
         let selected = |col: usize, width: usize| {
             selection.is_some_and(|(start, end)| {

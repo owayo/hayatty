@@ -770,6 +770,19 @@ mod tests {
         pixels_with(a, dpi, band, &mut RenderResources::default())
     }
 
+    // 選択や強調を含めて表示条件を保ったまま、区間ごとに描いた画素と比べる。
+    fn sequential_pixels(a: &App, dpi: f32) -> Vec<u32> {
+        pixels_with(
+            a,
+            dpi,
+            None,
+            &mut RenderResources {
+                sequential: true,
+                ..Default::default()
+            },
+        )
+    }
+
     fn pixels_with(
         a: &App,
         dpi: f32,
@@ -892,8 +905,7 @@ mod tests {
             for dpi in [1., 1.25, 1.5, 1.75, 2.] {
                 a.selection = None;
                 let grouped = pixels(&a, dpi, None);
-                a.selection = Some(crate::app::Selection::Drag((0, 0), (0, 0)));
-                let sequential = pixels(&a, dpi, None);
+                let sequential = sequential_pixels(&a, dpi);
                 let diff = grouped
                     .iter()
                     .zip(&sequential)
@@ -915,9 +927,7 @@ mod tests {
         for dpi in [1., 1.25, 1.5, 2.] {
             a.selection = None;
             let grouped = pixels(&a, dpi, None);
-            // 長さ 0 の選択で見た目を変えずに、色の出現順で描く経路を通す。
-            a.selection = Some(crate::app::Selection::Drag((0, 0), (0, 0)));
-            assert!(grouped == pixels(&a, dpi, None), "dpi {dpi}");
+            assert!(grouped == sequential_pixels(&a, dpi), "dpi {dpi}");
         }
     }
 
@@ -949,9 +959,7 @@ mod tests {
         for dpi in [1., 1.25, 1.5, 1.75, 2.] {
             a.selection = None;
             let grouped = pixels(&a, dpi, None);
-            // 空の選択で書体ごとの一括描画を無効にする。
-            a.selection = Some(crate::app::Selection::Drag((0, 0), (0, 0)));
-            assert!(grouped == pixels(&a, dpi, None), "dpi {dpi}");
+            assert!(grouped == sequential_pixels(&a, dpi), "dpi {dpi}");
         }
     }
 
@@ -965,8 +973,69 @@ mod tests {
             term.feed(format!("a日b{suffix}\r\n").as_bytes());
         }
         let actual = pixels(&a, 1., None);
-        a.selection = Some(crate::app::Selection::Drag((0, 0), (0, 0)));
-        assert!(actual == pixels(&a, 1., None));
+        assert!(actual == sequential_pixels(&a, 1.));
+    }
+
+    #[test]
+    fn grouped_history_and_unselected_rows_keep_the_same_pixels() {
+        use crate::app::{Selection, Target};
+        let mut a = app();
+        a.resize(1024, 386);
+        let t = &mut a.tab_mut().term;
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07");
+        let rows = t.rows();
+        let lines = [
+            "\x1b[31mabcd\x1b[32mefgh".repeat(8),
+            "ab日本cde語 ".repeat(6),
+            "\x1b[1mxxxx\x1b[22myyyy".repeat(8),
+            "\x1b[3mIf fj 日本".repeat(5),
+            "Привет, мир! ".repeat(5),
+            "│ abc │ def │".repeat(5),
+            "─".repeat(64),
+            "\x1b[44mbackground test ".repeat(4),
+            "abc e\u{301} 日本😀".repeat(5),
+            "https://example.org/long-link".to_owned(),
+        ];
+        for line in lines.iter().cycle().take(rows * 3) {
+            t.feed(line.as_bytes());
+            t.feed(b"\x1b[0m\r\n");
+        }
+        let command = t.commands()[0].prompt;
+        for back in [0, 3, rows - 3] {
+            a.scroll(false, back as i32);
+            for (case, selection) in [
+                None,
+                Some(((0, 0), (0, 0))),
+                Some(((1, 3), (5, 4))),
+                Some(((5, 2), (3, 0))),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                a.tab_mut().selected = (case == 2).then_some(command);
+                a.selection = selection.map(|(start, end)| Selection::Drag(start, end));
+                for r in 0..rows {
+                    a.update_hover(
+                        Target::Screen,
+                        a.left() + PAD + 1,
+                        TOP + r as i32 * a.font.line_height() + 1,
+                    );
+                    if a.hovered_link().is_some() {
+                        break;
+                    }
+                }
+                assert!(a.hovered_link().is_some());
+                for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+                    let grouped = pixels(&a, dpi, None);
+                    let expected = sequential_pixels(&a, dpi);
+                    assert!(
+                        grouped == expected,
+                        "history={} case={case} dpi={dpi}",
+                        a.tab().history.rows.len()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
