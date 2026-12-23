@@ -16,3 +16,9 @@ If a proposed feature conflicts with these goals, explain the expected impact an
 - Keep Hayatty's memory footprint low. Avoid increasing idle memory when adding features. Load optional resources on demand, render only visible items, bound caches and release temporary data when the feature closes. Reuse system fonts and shared resources across tabs. Review allocation and lifetime changes even when measurements are out of scope.
 - Keep performance measurements separate from setup, tests and CI. Run `make measure-ui` on an idle desktop before and after UI changes. Compare the same scene, size and scaling across several runs.
 - Keep the default Japanese `README.md` and English `README.en.md` in sync. Record design decisions in `docs/adr/12-decisions.md`.
+
+## GitHub Issues
+
+When opening an issue, add `Windows`, `macOS` or both according to where the problem occurs or the requested change applies. Use both labels for shared features, project-wide documentation and common CI checks. Ignore platforms mentioned only for comparison or testing.
+
+Choose the matching template on GitHub. With the CLI or API, specify the OS labels explicitly alongside any category labels. For both platforms, pass `--label Windows --label macOS` to `gh issue create`. Verify the labels after creation and update them if the scope changes.
