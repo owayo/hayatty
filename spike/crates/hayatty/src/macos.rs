@@ -485,6 +485,41 @@ struct FontSet {
 }
 
 impl FontSet {
+    fn with_narrow_glyphs(
+        &self,
+        font: Font,
+        symbols: &crate::symbol_fonts::SymbolFonts,
+        text: &str,
+        draw: impl FnOnce(&CTFont, &mut [u16]),
+    ) -> bool {
+        let base = font.upright() as usize;
+        let face: &CTFont = if font.italic() {
+            &self.italic(base - Font::Mono as usize).font
+        } else {
+            (*self.fonts[base]).as_ref()
+        };
+        // Use the chosen face only. Missing glyphs, explicit mappings and
+        // clusters must still go through individual AppKit fallback.
+        let mut units = [0; paint::MAX_RUN];
+        let mut len = 0;
+        for ch in text.chars() {
+            if len == units.len()
+                || ch.len_utf16() != 1
+                || symbols.for_char(ch, face.as_ref(), false).is_some()
+            {
+                return false;
+            }
+            units[len] = ch as u16;
+            len += 1;
+        }
+        let mut glyphs = [0; paint::MAX_RUN];
+        if len == 0 || !map_glyphs(face, &mut units[..len], &mut glyphs[..len]) {
+            return false;
+        }
+        draw(face, &mut glyphs[..len]);
+        true
+    }
+
     // Use the same resolved face and shear for the damage check and the draw.
     fn with_wide_glyphs(
         &self,
@@ -818,6 +853,37 @@ impl Drop for AppKitSurface<'_> {
 }
 impl Canvas for AppKitSurface<'_> {
     const SINGLE_GLYPH_RUNS: bool = true;
+
+    #[cfg(test)]
+    fn group_narrow(&self) -> bool {
+        !self.immediate
+    }
+    fn narrow_run(&mut self, x: i32, y: i32, font: Font, ink: u32, text: &str) -> bool {
+        if self.pass.is_none() {
+            return false;
+        }
+        self.flush_ascii();
+        let set = Rc::clone(&self.set);
+        let start = NSPoint::new(f64::from(x), f64::from(y) + set.baseline);
+        set.with_narrow_glyphs(font, &self.settings.symbols, text, |face, glyphs| {
+            self.overhang = self.overhang.and_then(|prior| {
+                overhang(
+                    prior,
+                    glyph_bounds(face, glyphs),
+                    set.baseline,
+                    self.settings.line_height(),
+                )
+            });
+            draw_glyphs(
+                face,
+                self.pass.as_mut().unwrap(),
+                start,
+                self.settings.cell_width(),
+                self.colors.get(ink),
+                glyphs,
+            );
+        })
+    }
 
     fn ascii_run(&mut self, x: i32, y: i32, font: Font, color: u32, bytes: &[u8]) -> bool {
         if self.settings.symbols.maps_ascii() {
@@ -1238,6 +1304,22 @@ struct InkCheck<'a> {
 }
 impl Canvas for InkCheck<'_> {
     const SINGLE_GLYPH_RUNS: bool = true;
+    fn narrow_run(&mut self, _: i32, _: i32, font: Font, _: u32, text: &str) -> bool {
+        if self.extra.is_none() {
+            return true;
+        }
+        self.fonts
+            .with_narrow_glyphs(font, &self.settings.symbols, text, |face, glyphs| {
+                self.extra = self.extra.and_then(|prior| {
+                    overhang(
+                        prior,
+                        glyph_bounds(face, glyphs),
+                        self.fonts.baseline,
+                        self.settings.line_height(),
+                    )
+                });
+            })
+    }
     fn ui_icon(&mut self, _: i32, _: i32, _: UiIcon, _: bool) {
         unreachable!()
     }
@@ -2878,6 +2960,47 @@ mod tests {
                 };
                 assert!(pixels(true) == pixels(false));
             });
+        });
+    }
+
+    #[test]
+    fn narrow_runs_match_appkit_cells_and_preserve_fallback() {
+        autoreleasepool(|_| {
+            let mut a = crate::app::tests::app();
+            let fonts = test_fonts();
+            for line in [
+                "café déjà größer señal",
+                "Καλημέρα κόσμε",
+                "Привет, мир!",
+                "● ✓ → … • ❯",
+                "ø ←┌ é\u{301} e\u{301} ⇓ ✓\u{fe0e} ✈\u{fe0f} \u{378}▞⣿",
+            ] {
+                let t = &mut a.tab_mut().term;
+                t.feed(b"\x1b[2J\x1b[H");
+                for sgr in ["0", "1", "3", "1;3", "32;44", "1;34", "4;35"] {
+                    t.feed(format!("\x1b[{sgr}m{line}\x1b[0m\r\n").as_bytes());
+                }
+                t.feed(b"\x1b[10;71H\xc3\xa9\xce\xa9");
+                a.selection = Some(crate::app::Selection::Drag((4, 3), (5, 8)));
+                for scale in [1, 2] {
+                    let render = |individual| {
+                        bitmap(1000 * scale, 320 * scale, scale, || {
+                            let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                            c.immediate = individual;
+                            c.rect(0, 0, 1000, 320, 0, a.colors().base);
+                            paint::terminal_rows(&a, &mut c, 0..10);
+                        })
+                    };
+                    let grouped = render(false);
+                    let single = render(true);
+                    let diff = grouped
+                        .iter()
+                        .zip(&single)
+                        .position(|(p, q)| p != q)
+                        .map(|i| (i % (1000 * scale), i / (1000 * scale)));
+                    assert_eq!(diff, None, "scale {scale}, {line:?}");
+                }
+            }
         });
     }
 
