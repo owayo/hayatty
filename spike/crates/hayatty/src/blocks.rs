@@ -1,5 +1,7 @@
 use hayatty_vt::{CommandBlock, Terminal, TextPos, wrap::Wrap};
-use std::ops::Range;
+use std::{collections::VecDeque, ops::Range};
+mod output;
+use output::Output;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Part {
@@ -55,16 +57,16 @@ struct FilterPrefix {
 
 // 折り返しの続きが始まる表示行と、元の出力でのバイト位置。
 struct Continuation {
-    row: usize,
+    row: isize,
     byte: usize,
 }
 
 // 短い行は UTF-8 のバイト数を幅の上限とする。実際に折り返しを調べた行は、
 // 全角や結合文字も含めて数えたセル数を、次のリサイズで再利用する。
 fn wrap_line(
-    breaks: &mut Vec<Continuation>,
+    breaks: &mut VecDeque<Continuation>,
     line: &str,
-    index: usize,
+    index: isize,
     base: usize,
     cols: usize,
 ) -> usize {
@@ -74,8 +76,8 @@ fn wrap_line(
     let mut width = 0;
     for seg in Wrap::new(line, line.is_ascii(), cols as u16) {
         if seg.byte_start != 0 {
-            breaks.push(Continuation {
-                row: index + 1 + breaks.len(),
+            breaks.push_back(Continuation {
+                row: index + 1 + breaks.len() as isize,
                 byte: base + seg.byte_start as usize,
             });
         }
@@ -85,7 +87,7 @@ fn wrap_line(
 }
 
 // 絞り込みや幅の変更で大きく減った索引を返す。小さな変動では確保し直さない。
-fn trim_index<T>(items: &mut Vec<T>) {
+fn trim_index<T>(items: &mut VecDeque<T>) {
     if items.capacity() > (items.len() * 4).max(4096) {
         items.shrink_to(items.len() * 2);
     }
@@ -160,6 +162,11 @@ fn line_matcher(query: &str, case: bool) -> impl FnMut(&str) -> bool + '_ {
     }
 }
 
+fn line_content(raw: &str) -> &str {
+    raw.strip_suffix('\n')
+        .map_or(raw, |s| s.strip_suffix('\r').unwrap_or(s))
+}
+
 pub struct Filter {
     pub block: TextPos,
     pub command: String,
@@ -170,10 +177,13 @@ pub struct Filter {
     anchor: Option<usize>,
     pub total: usize,
     // 検索は論理行単位。幅を変えるときは一致した行の折り返しだけを作り直す。
-    lines: Vec<Range<usize>>,
-    breaks: Vec<Continuation>,
+    lines: VecDeque<Range<usize>>,
+    breaks: VecDeque<Continuation>,
+    // 先頭を捨てるたびに、残った折り返し位置を全件書き換えずに済むようにする。
+    row_base: isize,
+    splits: VecDeque<(u64, usize)>,
     width_bound: usize,
-    output: String,
+    output: Output,
     prefix: Option<FilterPrefix>,
     pub pending: bool,
 }
@@ -188,10 +198,12 @@ impl Filter {
             offset: 0,
             anchor: None,
             total: 0,
-            lines: vec![],
-            breaks: vec![],
+            lines: VecDeque::new(),
+            breaks: VecDeque::new(),
+            row_base: 0,
+            splits: VecDeque::new(),
             width_bound: 0,
-            output: String::new(),
+            output: Output::default(),
             prefix: None,
             pending: false,
         };
@@ -207,8 +219,9 @@ impl Filter {
         let end = b.end.unwrap_or_else(|| term.cursor_position());
         let screen = term.first_screen_line_id();
         let mut start = first;
-        if let Some(p) = &self.prefix
-            && p.first == first
+        if let Some(p) = self.prefix.take()
+            && p.first <= first
+            && first < p.next
             && p.next.line <= screen
             && p.next <= end
         {
@@ -219,9 +232,13 @@ impl Filter {
             self.width_bound = p.width_bound;
             self.total = p.total;
             self.anchor = self.anchor.filter(|&byte| byte < p.bytes);
+            if first > p.first {
+                self.prune(first.line - p.first.line, first.line, cols);
+            }
+            self.remember(first, start);
         } else {
-            self.prefix = None;
-            self.output.clear();
+            self.output = Output::default();
+            self.splits.clear();
             self.clear_matches();
         }
 
@@ -240,33 +257,89 @@ impl Filter {
                 .with_line(next.line, |l| !l.continues_previous())
                 == Some(true)
         {
-            let from = self.output.len();
-            self.append(term.extract_text(start, next));
-            self.index(from..self.output.len(), cols);
+            let from = self.output.end();
+            self.append_history(term, start, next);
+            self.index(from..self.output.end(), cols);
             self.remember(first, next);
             start = next;
         }
-        let from = self.output.len();
+        let from = self.output.end();
         let mut tail = term.extract_text(start, end);
         if tail.ends_with('\n') {
             tail.pop();
         }
-        self.append(tail);
-        self.index(from..self.output.len(), cols);
+        self.output.append_tail(tail);
+        self.index(from..self.output.end(), cols);
         self.offset = self.offset.min(self.row_count().saturating_sub(1));
     }
-    fn append(&mut self, text: String) {
-        if self.output.is_empty() {
-            self.output = text;
-        } else {
-            self.output.push_str(&text);
+    // 履歴は長い論理行を複数の番号に分けて格納する。絞り込みでは改行を
+    // 加えずにつなぐため、分割位置だけ番号とバイト位置を控える。
+    fn append_history(&mut self, term: &mut Terminal, start: TextPos, next: TextPos) {
+        let mut id = start.line;
+        let _ = term.visit_text(start, next, |newline, text| {
+            if newline {
+                self.output.append("\n");
+            } else if id > start.line {
+                self.splits.push_back((id, self.output.end()));
+            }
+            self.output.append(text);
+            id += 1;
+            Some(())
+        });
+    }
+
+    fn prune(&mut self, lost: u64, first: u64, cols: usize) {
+        let mut complete = lost as usize;
+        let mut partial = None;
+        while let Some(&(id, byte)) = self.splits.front() {
+            if id > first {
+                break;
+            }
+            self.splits.pop_front();
+            complete -= 1;
+            if id == first {
+                partial = Some(byte);
+            }
         }
+        // 先頭が論理行の途中なら、古い一致判定をその行の分まで取り除く。
+        let after = self
+            .output
+            .skip_lines(complete + usize::from(partial.is_some()));
+        let head = partial.unwrap_or(after);
+        let lines = self.lines.partition_point(|l| l.start < after);
+        let breaks = self.breaks.partition_point(|b| b.byte < after);
+        self.lines.drain(..lines);
+        self.breaks.drain(..breaks);
+        self.row_base += (lines + breaks) as isize;
+        self.total -= complete;
+        self.output.discard_before(head);
+        self.anchor = self.anchor.filter(|&byte| byte >= head);
+        let remaining = self.offset.checked_sub(lines + breaks);
+        let retained_rows = self.row_count();
+
+        // 除外検索では、行の先頭が消えたために初めて一致することもある。
+        if let Some(start) = partial {
+            let raw = (self.output.reader())(&(start..after));
+            let line = line_content(raw);
+            if self.query.is_empty() || line_matcher(&self.query, self.case)(line) != self.exclude {
+                let mut wraps = VecDeque::new();
+                let width = wrap_line(&mut wraps, line, 0, start, cols);
+                self.width_bound = self.width_bound.max(width);
+                self.row_base -= (1 + wraps.len()) as isize;
+                self.lines.push_front(start..start + line.len());
+                for mut b in wraps.into_iter().rev() {
+                    b.row += self.row_base;
+                    self.breaks.push_front(b);
+                }
+            }
+        }
+        self.offset = remaining.map_or(0, |r| r + (self.row_count() - retained_rows));
     }
     fn remember(&mut self, first: TextPos, next: TextPos) {
         self.prefix = Some(FilterPrefix {
             first,
             next,
-            bytes: self.output.len(),
+            bytes: self.output.end(),
             breaks: self.breaks.len(),
             width_bound: self.width_bound,
             total: self.total,
@@ -281,27 +354,37 @@ impl Filter {
     }
     fn visible_ranges(&self) -> impl Iterator<Item = Range<usize>> {
         // 先頭だけ二分探索し、後は表示行に合わせて折り返し位置をたどる。
-        let mut next = self.breaks.partition_point(|b| b.row < self.offset);
+        let mut next = self
+            .breaks
+            .partition_point(|b| b.row < self.row_base + self.offset as isize);
         (self.offset..self.row_count()).map(move |row| {
-            let start = self.breaks.get(next).filter(|b| b.row == row);
+            let start = self
+                .breaks
+                .get(next)
+                .filter(|b| b.row == self.row_base + row as isize);
             next += usize::from(start.is_some());
-            let end = self.breaks.get(next).filter(|b| b.row == row + 1);
+            let end = self
+                .breaks
+                .get(next)
+                .filter(|b| b.row == self.row_base + row as isize + 1);
             let line = &self.lines[row - next];
             start.map_or(line.start, |b| b.byte)..end.map_or(line.end, |b| b.byte)
         })
     }
     pub fn visible_rows(&self, count: usize) -> impl Iterator<Item = &str> {
-        self.visible_ranges().take(count).map(|r| &self.output[r])
+        let mut read = self.output.reader();
+        self.visible_ranges().take(count).map(move |r| read(&r))
     }
     pub fn result(&self) -> String {
         let size =
             self.lines.iter().map(Range::len).sum::<usize>() + self.lines.len().saturating_sub(1);
         let mut text = String::with_capacity(size);
+        let mut read = self.output.reader();
         for (i, line) in self.lines.iter().enumerate() {
             if i != 0 {
                 text.push('\n');
             }
-            text.push_str(&self.output[line.clone()]);
+            text.push_str(read(line));
         }
         text
     }
@@ -339,16 +422,12 @@ impl Filter {
     }
     fn rebuild_wrapping(&mut self, cols: usize) {
         self.breaks.clear();
+        self.row_base = 0;
         if self.width_bound > cols {
             let mut bound = 0;
+            let mut read = self.output.reader();
             for (i, line) in self.lines.iter().enumerate() {
-                let width = wrap_line(
-                    &mut self.breaks,
-                    &self.output[line.clone()],
-                    i,
-                    line.start,
-                    cols,
-                );
+                let width = wrap_line(&mut self.breaks, read(line), i as isize, line.start, cols);
                 bound = bound.max(width);
             }
             self.width_bound = self.width_bound.min(bound);
@@ -391,8 +470,8 @@ impl Filter {
         self.anchor = None;
         {
             let mut matches = line_matcher(&self.query, self.case);
-            self.lines
-                .retain(|range| matches(&self.output[range.clone()]));
+            let mut read = self.output.reader();
+            self.lines.retain(|range| matches(read(range)));
         }
         trim_index(&mut self.lines);
         if let Some(p) = &mut self.prefix {
@@ -403,17 +482,17 @@ impl Filter {
     pub fn apply(&mut self, cols: usize) {
         self.offset = 0;
         self.clear_matches();
-        let mut start = 0;
+        let mut start = self.output.head;
         if let Some(mut p) = self.prefix.take() {
             start = p.bytes;
-            self.index(0..start, cols);
+            self.index(self.output.head..start, cols);
             p.breaks = self.breaks.len();
             p.width_bound = self.width_bound;
             p.total = self.total;
             p.matched = self.matched();
             self.prefix = Some(p);
         }
-        self.index(start..self.output.len(), cols);
+        self.index(start..self.output.end(), cols);
         trim_index(&mut self.lines);
         trim_index(&mut self.breaks);
     }
@@ -422,6 +501,7 @@ impl Filter {
         self.anchor = None;
         self.lines.clear();
         self.breaks.clear();
+        self.row_base = 0;
         self.width_bound = 0;
     }
     fn index(&mut self, bytes: Range<usize>, cols: usize) {
@@ -430,25 +510,36 @@ impl Filter {
         }
         let mut matches = line_matcher(&self.query, self.case);
         let mut next = bytes.start;
-        for raw in self.output[bytes].split_inclusive('\n') {
+        for raw in self
+            .output
+            .parts(bytes)
+            .flat_map(|part| part.split_inclusive('\n'))
+        {
             let base = next;
             next += raw.len();
-            let line = raw
-                .strip_suffix('\n')
-                .map_or(raw, |s| s.strip_suffix('\r').unwrap_or(s));
+            let line = line_content(raw);
             self.total += 1;
             if !self.query.is_empty() && matches(line) == self.exclude {
                 continue;
             }
-            let width = wrap_line(&mut self.breaks, line, self.lines.len(), base, cols);
+            let width = wrap_line(
+                &mut self.breaks,
+                line,
+                self.row_base + self.lines.len() as isize,
+                base,
+                cols,
+            );
             self.width_bound = self.width_bound.max(width);
-            self.lines.push(base..base + line.len());
+            self.lines.push_back(base..base + line.len());
         }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn output(f: &Filter) -> String {
+        f.output.parts(f.output.head..f.output.end()).collect()
+    }
     #[test]
     fn extending_a_query_agrees_with_a_full_search_while_output_changes() {
         let mut t = Terminal::new(12, 4, Default::default());
@@ -532,8 +623,9 @@ mod tests {
             let cols = t.cols();
             f.refresh(&mut t, &b, cols);
             let expected = extract(&mut t, &b, Part::Output);
-            assert_eq!(f.output, expected, "step {i}");
-            let mut full = f.output.lines();
+            assert_eq!(output(&f), expected, "step {i}");
+            let source = output(&f);
+            let mut full = source.lines();
             let total = full.clone().count();
             let matches = full
                 .by_ref()
@@ -556,12 +648,122 @@ mod tests {
                 "step {i}"
             );
         }
-        assert!(f.prefix.as_ref().unwrap().bytes > f.output.len() / 2);
+        assert!(f.prefix.as_ref().unwrap().bytes > f.output.end() / 2);
         t.feed(b"\x1b]133;D;0\x07other command");
         let b = t.commands()[0].clone();
         let cols = t.cols();
         f.refresh(&mut t, &b, cols);
-        assert_eq!(f.output, extract(&mut t, &b, Part::Output));
+        assert_eq!(output(&f), extract(&mut t, &b, Part::Output));
+    }
+
+    #[test]
+    fn live_filter_drops_only_expired_matches_and_wraps() {
+        let mut t = Terminal::new(
+            32,
+            5,
+            hayatty_vt::HistoryConfig {
+                block_bytes: 1024,
+                keep_raw: 0,
+                cache_blocks: 0,
+                ..Default::default()
+            },
+        );
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
+        let b = t.commands()[0].clone();
+        for i in 0..4200 {
+            t.feed(format!("{i:05} 日本語の ERROR 行\r\n\r\nok\r\n").as_bytes());
+        }
+        let mut f = Filter::new(&mut t, &b, false, 12);
+        let mut cols = 12;
+        for i in 0..32 {
+            if i % 5 == 0 {
+                f.case = i % 2 == 0;
+                f.exclude = i % 3 == 0;
+                f.query = if i % 4 == 0 {
+                    "日本語".into()
+                } else {
+                    "error".into()
+                };
+                f.apply(cols);
+            } else if i % 5 == 1 {
+                f.extend_query(" ", cols);
+            }
+            if i % 4 == 0 {
+                cols = if cols == 12 { 31 } else { 12 };
+                f.reflow(cols, 4);
+            }
+            f.scroll_by(-120, 4);
+            let top = f.visible_ranges().next().map(|r| r.start);
+            for _ in 0..4 {
+                t.history_mut().discard_oldest_block();
+            }
+            t.feed("新しい日本語の error 行\r\n".as_bytes());
+            let before = t.history().stats().unpacked;
+            f.refresh(&mut t, &b, cols);
+            assert!(t.history().stats().unpacked - before < 10);
+            if let Some(top) = top
+                && top >= f.output.head
+            {
+                assert_eq!(f.visible_ranges().next().map(|r| r.start), Some(top));
+            }
+            assert_like_fresh(&mut t, &b, &f, cols);
+        }
+        t.feed(b"\x1b]133;D;0\x07other command");
+        let b = t.commands()[0].clone();
+        f.refresh(&mut t, &b, cols);
+        assert_like_fresh(&mut t, &b, &f, cols);
+        t.feed(b"\x1b[3J\x1b[2J");
+        f.refresh(&mut t, &b, cols);
+        assert_like_fresh(&mut t, &b, &f, cols);
+    }
+
+    fn assert_like_fresh(t: &mut Terminal, b: &CommandBlock, f: &Filter, cols: usize) {
+        let mut all = Filter::new(t, b, f.case, cols);
+        all.query.clone_from(&f.query);
+        all.exclude = f.exclude;
+        all.apply(cols);
+        assert_eq!(output(f), extract(t, b, Part::Output));
+        assert_eq!(
+            (f.total, f.matched(), f.row_count()),
+            (all.total, all.matched(), all.row_count())
+        );
+        assert_eq!(f.result(), all.result());
+        all.offset = f.offset;
+        assert!(f.visible_rows(usize::MAX).eq(all.visible_rows(usize::MAX)));
+    }
+
+    #[test]
+    fn pruning_part_of_a_split_line_can_add_or_remove_a_match() {
+        for exclude in [true, false] {
+            let mut t = Terminal::new(
+                80,
+                4,
+                hayatty_vt::HistoryConfig {
+                    block_bytes: 512,
+                    ..Default::default()
+                },
+            );
+            t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07HEAD");
+            let b = t.commands()[0].clone();
+            t.feed("日本語".repeat(14000).as_bytes());
+            t.feed(b"\r\nHEAD other\r\nthird\r\n");
+            t.feed(&b"ok\r\n".repeat(32));
+            let mut f = Filter::new(&mut t, &b, false, 41);
+            f.query = "HEAD".into();
+            f.exclude = exclude;
+            f.apply(41);
+            assert!(f.splits.len() >= 4);
+            for _ in 0..4 {
+                t.history_mut().discard_oldest_block();
+                let first = t.history().first_id();
+                assert!(t.line_continues_previous(first));
+                f.refresh(&mut t, &b, 41);
+                assert_like_fresh(&mut t, &b, &f, 41);
+                f.reflow(53, 3);
+                assert_like_fresh(&mut t, &b, &f, 53);
+                f.reflow(41, 3);
+            }
+        }
     }
 
     #[test]
@@ -591,7 +793,7 @@ mod tests {
         t.feed(&b"new data\r\n".repeat(10_000));
         assert!(t.history().first_id() > b.output.line);
         f.refresh(&mut t, &b, 32);
-        assert_eq!(f.output, extract(&mut t, &b, Part::Output));
+        assert_eq!(output(&f), extract(&mut t, &b, Part::Output));
         assert!(!f.result().contains("test"));
     }
 
