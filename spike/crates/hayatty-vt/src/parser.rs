@@ -1984,7 +1984,7 @@ impl Terminal {
         self.screen.record(mode, on);
         if let Some(tracking) = mouse_tracking_mode(mode) {
             if on != (self.mouse.tracking == tracking) {
-                self.mouse.cancel_gesture();
+                self.mouse.mark_changed();
                 self.mouse.tracking = if on { tracking } else { MouseTracking::Off };
             }
             return Outcome::Executed;
@@ -2055,7 +2055,7 @@ impl Terminal {
             1004 => self.modes.focus_events = on,
             1006 => {
                 if self.mouse.sgr != on {
-                    self.mouse.cancel_gesture();
+                    self.mouse.mark_changed();
                     self.mouse.sgr = on;
                 }
             }
@@ -2065,7 +2065,7 @@ impl Terminal {
                     && self.mouse.tracking == MouseTracking::Off
                     && self.alternate_screen()
                 {
-                    self.mouse.cancel_gesture();
+                    self.mouse.mark_changed();
                 }
                 self.modes.alternate_scroll = on;
             }

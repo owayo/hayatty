@@ -168,8 +168,8 @@ pub enum MouseTracking {
     Any,
 }
 
-/// アプリが要求したマウス操作と座標形式。操作の途中でモードや画面が
-/// 切り替わり、同じ受信データ内で元に戻った場合も、比較すると異なる値になる。
+/// アプリが要求したマウス操作と座標形式。モードや画面が切り替わったら、
+/// 同じ受信データ内で元に戻った場合も、比較すると異なる値になる。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MouseMode {
     pub tracking: MouseTracking,
@@ -179,7 +179,7 @@ pub struct MouseMode {
 }
 
 impl MouseMode {
-    pub(crate) fn cancel_gesture(&mut self) {
+    pub(crate) fn mark_changed(&mut self) {
         self.generation = self.generation.wrapping_add(1);
     }
 }
@@ -1381,7 +1381,7 @@ impl Terminal {
     /// 切り替えた先の画面の行とは、関係が無い。
     pub(crate) fn enter_alt_screen(&mut self) {
         if !self.alternate_screen() {
-            self.mouse.cancel_gesture();
+            self.mouse.mark_changed();
             self.swap_screens();
             self.screen.0 |= ScreenState::ALT_ACTIVE;
             self.pending_wrap = false;
@@ -1393,7 +1393,7 @@ impl Terminal {
     /// 主画面へ戻る。すでに主画面なら、何もしない。切り替えたときは、折り返しの保留を解除する。
     pub(crate) fn leave_alt_screen(&mut self) {
         if self.alternate_screen() {
-            self.mouse.cancel_gesture();
+            self.mouse.mark_changed();
             self.swap_screens();
             self.screen.0 &= !ScreenState::ALT_ACTIVE;
             self.pending_wrap = false;
@@ -1482,7 +1482,7 @@ impl Terminal {
         self.modes = Modes::default();
         self.keyboard_stack = [0; 2];
         self.modify_other_keys = 0;
-        self.mouse.cancel_gesture();
+        self.mouse.mark_changed();
         self.mouse.tracking = MouseTracking::Off;
         self.mouse.sgr = false;
         // 直前に書いた文字も忘れる。初期化の後の REP は、何も書かない。
