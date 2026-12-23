@@ -1516,12 +1516,11 @@ fn status_bar(app: &App, c: &mut impl Canvas) {
             } else {
                 tr!("Shift を押しながらドラッグで選択", "Shift-drag to select")
             })
-        } else if app.filtering() || app.block().is_none() {
-            None
-        } else if tab.selected.is_some() {
+        } else if tab.selected.is_some() && !app.filtering() && app.block().is_some() {
+            // 既定の対象である直近のコマンドは示さない。選んだコマンドは画面の外に出ることもある。
             Some(tr!("選択したコマンド", "Selected command"))
         } else {
-            Some(tr!("直近のコマンド", "Last command"))
+            None
         };
         if let Some(label) = label
             && right - x >= c.text_width(Font::Status, label)
@@ -3181,6 +3180,52 @@ mod tests {
         assert!(hover.glyphs.iter().any(|g| g.4 == "https://example.com/94"));
         assert!(a.update_hover(Target::None, 0, 0));
         assert_eq!(draw(&a).glyphs, before.glyphs);
+    }
+
+    #[test]
+    fn status_bar_names_the_target_command_only_while_it_is_selected() {
+        use crate::{app::Part, language::Choice};
+        let mut a = crate::app::tests::app();
+        a.width = 1280;
+        for name in ["one", "two"] {
+            a.tab_mut().term.feed(
+                format!(
+                    "\x1b]133;A\x07> \x1b]133;B\x07{name}\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07"
+                )
+                .as_bytes(),
+            );
+        }
+        let texts = |a: &App| {
+            let mut grid = Grid::default();
+            status_bar(a, &mut grid);
+            grid.glyphs.sort_by_key(|g| g.0);
+            grid.glyphs.into_iter().map(|g| g.4).collect::<Vec<_>>()
+        };
+        let (cols, rows) = a.size();
+        let size = format!("{cols} × {rows}");
+        for (language, selected, [command, output, filter]) in [
+            (
+                Choice::English,
+                "Selected command",
+                ["Copy command", "Copy output", "Filter"],
+            ),
+            (
+                Choice::Japanese,
+                "選択したコマンド",
+                ["コマンドをコピー", "出力をコピー", "フィルタ"],
+            ),
+        ] {
+            language.apply();
+            for deselect in [App::escape, |a: &mut App| a.write("x")] {
+                assert_eq!(texts(&a), [size.as_str(), command, output, filter]);
+                assert_eq!(a.copy_part(Part::Command), "> two");
+                a.click(a.left() + PAD, TOP);
+                assert_eq!(texts(&a), [selected, &size, command, output, filter]);
+                assert_eq!(a.copy_part(Part::Command), "> one");
+                assert!(deselect(&mut a));
+            }
+            assert_eq!(texts(&a), [size.as_str(), command, output, filter]);
+        }
     }
 
     #[test]
