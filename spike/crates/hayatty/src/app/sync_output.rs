@@ -121,9 +121,11 @@ impl Presentation {
             return false;
         }
         if !tab.history.rows.is_empty() || tab.filter.is_some() {
+            // 読んでいる行への影響は履歴位置とフィルタを更新した後、バッチごとに調べる。
+            let held = self.held();
             self.clear();
             tab.feed_output(bytes);
-            return true;
+            return held;
         }
 
         let mut repaint = false;

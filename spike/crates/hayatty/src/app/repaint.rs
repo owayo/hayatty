@@ -1,6 +1,92 @@
 //! 直前の描画と比較して端末の行だけで更新できる範囲を求める。
-use super::{App, TextPos};
+use super::{App, OutputBudget, Presentation, Tab, TabUpdate, TextPos};
 use std::ops::Range;
+
+type CommandState = (TextPos, Option<TextPos>, Option<i32>);
+
+impl Tab {
+    fn command_state(&self) -> Option<CommandState> {
+        self.term
+            .commands()
+            .back()
+            .map(|b| (b.prompt, b.end, b.status))
+    }
+
+    // この経路は履歴か絞り込みを表示している前面タブだけで使う。終了、作業フォルダ、
+    // 共有状態などから来た更新要求は残す。通常画面の変更行の印には触れない。
+    pub(super) fn update_reading(
+        &mut self,
+        screen: &mut Presentation,
+        budget: &mut OutputBudget,
+        filter_rows: Option<usize>,
+    ) -> TabUpdate {
+        let before = ReadingView::new(self);
+        let filtered = filter_rows.and_then(|rows| {
+            let f = self.filter.as_ref()?;
+            let running = before
+                .command
+                .is_some_and(|(prompt, end, _)| prompt == f.block && end.is_none());
+            (running || f.pending).then(|| (rows, f.visible_key(rows)))
+        });
+        let history = self.history.rows.len();
+        let mixed = filter_rows.is_none() && history < self.term.rows();
+        let scrolled = self.term.scroll_generation();
+        let cursor = self.visible_cursor();
+        if mixed {
+            self.term.clear_dirty_rows();
+        }
+        let mut update = self.update(Some(screen), OutputBudget::EVENTS, budget, None);
+        if update.repaint || !update.received {
+            return update;
+        }
+        update.repaint = update.prompt || before != ReadingView::new(self);
+        if !update.repaint {
+            if let Some((rows, key)) = filtered {
+                update.repaint = self
+                    .filter
+                    .as_ref()
+                    .is_none_or(|f| f.visible_key(rows) != key);
+            } else if mixed {
+                // 端末の先頭から履歴へ移った分だけ表示中の履歴行が増えれば、
+                // 残りの行の表示位置は変わらない。移る直前の書き換えも見落とさない。
+                let now = self.history.rows.len();
+                let moved = self.term.scroll_generation().wrapping_sub(scrolled);
+                update.repaint = now.checked_sub(history) != Some(moved as usize)
+                    || self.term.changed_scroll()
+                    || cursor != self.visible_cursor()
+                    || (0..self.term.rows().saturating_sub(now))
+                        .any(|r| self.term.row_meta(r).is_dirty());
+            }
+        }
+        update
+    }
+
+    fn visible_cursor(&self) -> Option<(usize, usize)> {
+        let (r, c) = self.term.cursor();
+        let row = self.history.rows.len() + r;
+        (row < self.term.rows() && self.term.modes().cursor_visible).then_some((row, c))
+    }
+}
+
+// 履歴の確定行は不変。先頭位置の補正、コマンドの境界や終了状態、
+// 画面全体の配色など、端末の変更行だけでは分からない差を拾う。
+#[derive(PartialEq)]
+struct ReadingView {
+    top: Option<TextPos>,
+    alternate: bool,
+    palette: u64,
+    command: Option<CommandState>,
+}
+impl ReadingView {
+    fn new(tab: &Tab) -> Self {
+        Self {
+            top: tab.history_anchor,
+            alternate: tab.term.alternate_screen(),
+            palette: tab.term.palette().generation(),
+            command: tab.command_state(),
+        }
+    }
+}
 
 #[derive(PartialEq)]
 struct View {
@@ -11,7 +97,7 @@ struct View {
     palette_generation: u64,
     running: bool,
     mouse: Option<&'static str>,
-    command: Option<(TextPos, Option<TextPos>, Option<i32>)>,
+    command: Option<CommandState>,
     pinned: bool,
 }
 
@@ -42,11 +128,7 @@ impl View {
             palette_generation: app.display_palette().generation(),
             running: tab.shell.is_some(),
             mouse: app.mouse_status(),
-            command: tab
-                .term
-                .commands()
-                .back()
-                .map(|b| (b.prompt, b.end, b.status)),
+            command: tab.command_state(),
             pinned: app.pinned_name().is_some(),
         })
     }
@@ -94,10 +176,124 @@ impl OutputDamage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::tests::{app, connect_output};
+    use crate::shell::Output;
+
+    #[test]
+    fn reading_stays_still_as_live_rows_move_into_history() {
+        for back in [3, 20] {
+            let mut a = app();
+            let tx = connect_output(a.tab_mut());
+            tx.send(Output::from_bytes(
+                b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07",
+            ))
+            .unwrap();
+            assert!(a.handle_wake());
+            for i in 0..300 {
+                a.tab_mut().term.feed(format!("line {i}\r\n").as_bytes());
+            }
+            a.scroll(false, back);
+            let first = a.tab().history.rows[0];
+            assert_eq!(a.pinned_name(), Some("run"));
+            for _ in 0..100 {
+                tx.send(Output::from_bytes(b"next\r\n")).unwrap();
+                assert!(!a.handle_wake());
+            }
+            assert_eq!(a.tab().history.rows[0], first);
+            assert_eq!(a.pinned_name(), Some("run"));
+            assert_eq!(a.tab().history.rows.len(), 20);
+            for bytes in [
+                b"\x1b]4;1;#010203\x07".as_slice(),
+                b"\x1b]133;D;1\x07",
+                b"\x07",
+            ] {
+                tx.send(Output::from_bytes(bytes)).unwrap();
+                assert!(a.handle_wake(), "{bytes:?}");
+            }
+            tx.send(Output::End("done".into())).unwrap();
+            assert!(a.handle_wake());
+        }
+    }
+
+    #[test]
+    fn losing_the_first_visible_row_invalidates_the_history_page() {
+        use hayatty_vt::{HistoryConfig, Terminal};
+        let mut a = app();
+        a.tab_mut().term = Terminal::new(
+            72,
+            20,
+            HistoryConfig {
+                budget_bytes: 64 << 10,
+                block_bytes: 2048,
+                keep_raw: 0,
+                ..Default::default()
+            },
+        );
+        let tx = connect_output(a.tab_mut());
+        let mut lines = String::new();
+        for n in 0..3000u64 {
+            use std::fmt::Write;
+            write!(
+                lines,
+                "{n:06} {:016x}\r\n",
+                n.wrapping_mul(0xabcdef987654321)
+            )
+            .unwrap();
+        }
+        a.tab_mut().term.feed(lines.as_bytes());
+        a.scroll(false, i32::MAX);
+        let top = a.tab().history.rows[0].line;
+        tx.send(Output::from_bytes(lines.as_bytes())).unwrap();
+        assert!(a.handle_wake());
+        assert!(a.tab().history.rows[0].line > top);
+    }
+
+    #[test]
+    fn writes_to_visible_live_rows_and_dirty_rows_entering_history_repaint() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        a.tab_mut().term.feed(&b"old\r\n".repeat(80));
+        a.scroll(false, 3);
+        let mut feed = |data: &[u8]| {
+            tx.send(Output::from_bytes(data)).unwrap();
+            a.handle_wake()
+        };
+        assert!(!feed(b"hidden"));
+        assert!(feed(b"\x1b[2;1H"));
+        assert!(feed(b"new"));
+        assert!(feed(b"\r\x1b[K"));
+        assert!(feed(b"\x1b[20;1H"));
+        assert!(feed(b"\x1b[1;1Hnow\x1b[20;1H\r\n"));
+        assert!(!feed(b"newer"));
+        assert!(feed(b"\x1b[?1049h"));
+        assert!(a.tab().history.rows.is_empty());
+    }
+
+    #[test]
+    fn filter_updates_only_when_visible_text_counts_or_command_change() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        tx.send(Output::from_bytes(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07first",
+        ))
+        .unwrap();
+        assert!(a.handle_wake());
+        a.toggle_filter();
+        let mut feed = |data: &[u8]| {
+            tx.send(Output::from_bytes(data)).unwrap();
+            a.handle_wake()
+        };
+        assert!(!feed(b"\rfirst"));
+        assert!(feed(b"\rother"));
+        assert!(feed(b"\r\none"));
+        assert!(feed(b"\x1b]133;D;0\x07"));
+        assert!(!feed(b"\r\nunrelated"));
+        assert_eq!(a.copy(), "other\none");
+    }
 
     #[test]
     fn a_click_leaves_only_the_changed_row_to_repaint() {
-        use crate::app::{MouseModifiers, PAD, TOP, tests::app};
+        use crate::app::{MouseModifiers, PAD, TOP};
         for alternate in [false, true] {
             for alt in [false, true] {
                 for copy in [true, false] {
