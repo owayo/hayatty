@@ -367,9 +367,66 @@ impl Highlight {
     }
 }
 
+// A running command can extend through the last row. On completion
+// invalidate that whole suffix, including the old line below its new end.
+#[derive(Default, PartialEq)]
+struct Commands {
+    first: Option<TextPos>,
+    last: Option<(TextPos, Option<TextPos>, Option<i32>)>,
+    actions: bool,
+}
+
+impl Commands {
+    fn current(app: &App) -> Self {
+        let tab = app.tab();
+        Self {
+            first: tab.term.commands().front().map(|c| c.prompt),
+            last: tab.command_state(),
+            actions: app.block().is_some(),
+        }
+    }
+
+    fn changed_from(&self, app: &App) -> usize {
+        let tab = app.tab();
+        let rows = tab.term.rows();
+        let after = Self::current(app);
+        if self == &after || tab.term.alternate_screen() {
+            return rows;
+        }
+        let commands = tab.term.commands();
+        let Some(mut prompt) = after.first else {
+            return 0;
+        };
+        if let Some((old, end, status)) = self.last {
+            if self.first != after.first {
+                return 0;
+            }
+            let Ok(index) = commands.binary_search_by_key(&old, |block| block.prompt) else {
+                return 0;
+            };
+            let previous = &commands[index];
+            // Several complete commands can arrive in a single wake. Skip
+            // the previous command only if it was already final last time.
+            prompt = if end.is_some() && previous.end == end && previous.status == status {
+                commands.get(index + 1).map_or(old, |c| c.prompt)
+            } else {
+                old
+            };
+        }
+        tab.visible_rows()
+            .position(|start| {
+                start.line > prompt.line
+                    || (start.line == prompt.line
+                        && start.cell.saturating_add(tab.term.cols() as u32) >= prompt.cell)
+            })
+            .unwrap_or(rows)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Repaint {
     damage: OutputDamage,
+    commands: Commands,
     history: History,
     highlight: Option<Highlight>,
     previous: Vec<u16>,
@@ -387,6 +444,7 @@ impl Repaint {
         // A drag can change either end before WM_PAINT. The update region
         // below keeps the disjoint rows even if a second move reverses it.
         let rows = if self.highlight.is_some()
+            || self.commands != Commands::current(app)
             || app.selection.is_some()
             || self.history.top.is_some()
             || !app.tab().history.rows.is_empty()
@@ -409,6 +467,7 @@ impl Repaint {
     ) -> Option<Slide> {
         let term = &app.tab().term;
         let mut old_cursor = self.damage.cursor;
+        let guides = self.commands.changed_from(app);
         let history = app.tab().history.rows.len();
         let moved = self.history.top != History::top(app) || self.history.count != history;
         // Scrolling dismisses the link preview before invalidation. Its
@@ -419,7 +478,11 @@ impl Repaint {
         }
         // ScrollWindowEx already moved pixels. A second input can return
         // to the original row before WM_PAINT records the first move.
-        if history != 0 && (app.reading_dirty || self.pending.as_ref().is_some_and(|p| p.shifted)) {
+        if history != 0
+            && (guides < term.rows()
+                || app.reading_dirty
+                || self.pending.as_ref().is_some_and(|p| p.shifted))
+        {
             visit(band.rows.clone());
             return None;
         }
@@ -462,7 +525,9 @@ impl Repaint {
             runs(
                 band.rows.clone(),
                 |row| {
-                    Highlight::columns(self.highlight, row) != Highlight::columns(current, row)
+                    row >= guides
+                        || Highlight::columns(self.highlight, row)
+                            != Highlight::columns(current, row)
                         || (moved && (row == old_cursor || row == term.cursor().0))
                         || (row >= history && term.row_meta(row - history).is_dirty())
                 },
@@ -500,7 +565,8 @@ impl Repaint {
         runs(
             band.rows.clone(),
             |r| {
-                r == old_cursor
+                r >= guides
+                    || r == old_cursor
                     || r == term.cursor().0
                     || term.row_meta(r).is_dirty()
                     || slide.as_ref().is_some_and(|s| {
@@ -551,6 +617,7 @@ impl Repaint {
             },
         );
         let mut bars = self.history.bars(app);
+        bars.status |= self.commands.actions != app.block().is_some();
         if let Some(pending) = &self.pending {
             bars.status |= pending.bars.status;
             bars.title |= pending.bars.title;
@@ -581,6 +648,7 @@ impl Repaint {
             .extend((0..term.rows()).map(|r| term.row_id(r)));
         self.highlight = Highlight::new(app);
         self.history.presented(app);
+        self.commands = Commands::current(app);
         app.reading_dirty = false;
         self.damage.presented(app, dpi);
     }
@@ -635,6 +703,8 @@ impl Repaint {
                 let band = pending.filter(|p| p.band.covers(dst, r, app, dpi, p.bars));
                 #[cfg(feature = "measure-ui")]
                 crate::measure::wheel::painting(hwnd, app, dpi, band.is_none());
+                #[cfg(feature = "measure-ui")]
+                crate::measure::commands::presented(app, band.is_none());
                 if let Some(Pending { band, bars, .. }) = band {
                     for strip in Band::strips(app, dpi, bars) {
                         self.copy(dst, resources, app, dpi, strip.rect, Some(&strip));
@@ -868,6 +938,20 @@ mod tests {
         assert_eq!(repaint.band(&a, 1.).unwrap().rows, 0..a.tab().term.rows());
     }
 
+    fn apply_strips(a: &App, dpi: f32, screen: &mut [u32], width: usize, bars: Bars) {
+        for strip in Band::strips(a, dpi, bars) {
+            let update = pixels(a, dpi, Some(&strip));
+            let r = strip.rect;
+            for (row, src) in screen
+                .chunks_exact_mut(width)
+                .skip(r.top as usize)
+                .zip(update.chunks_exact((r.right - r.left) as usize))
+            {
+                row[r.left as usize..r.right as usize].copy_from_slice(src);
+            }
+        }
+    }
+
     fn apply_updates(
         a: &App,
         dpi: f32,
@@ -898,6 +982,57 @@ mod tests {
                 .zip(update.chunks_exact((r.right - r.left) as usize))
             {
                 row[r.left as usize..].copy_from_slice(src);
+            }
+        }
+    }
+
+    #[test]
+    fn command_updates_and_action_strips_match_full_paint() {
+        for dpi in [1., 1.25, 1.5] {
+            let mut a = app();
+            let tx = connect_output(a.tab_mut());
+            let mut repaint = Repaint::default();
+            let mut screen = pixels(&a, dpi, None);
+            repaint.presented(&mut a, dpi);
+            for text in [
+                "\x1b[8;1H\x1b]133;A\x07$ \x1b]133;B\x07first",
+                "\r\n\x1b]133;C\x07result",
+                "\x1b]9;4;1;42\x07",
+                "\r\n\x1b]133;D;1\x07",
+                "\x1b]133;A\x07$ \x1b]133;B\x07next\r\n\x1b]133;C\x07",
+                "ok\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07",
+                "long\r\n\x1b]133;C\x07",
+                &"長い出力\r\n".repeat(30),
+                "\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;B\x07",
+                "one\r\n\x1b]133;C\x07result\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07two\r\n\x1b]133;C\x07result\r\n\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;B\x07",
+                "\x1b[2J\x1b[H\x1b]133;A\x07$ \x1b]133;B\x07",
+            ] {
+                tx.send(Output::from_bytes(text.as_bytes())).unwrap();
+                assert!(a.handle_wake());
+                let band = repaint
+                    .band(&a, dpi)
+                    .unwrap_or_else(|| panic!("full {text:?}"));
+                let w = band.rect.right as usize;
+                let mut bars = repaint.history.bars(&a);
+                bars.status |= repaint.commands.actions != a.block().is_some();
+                apply_strips(&a, dpi, &mut screen, w, bars);
+                let mut parts = Vec::new();
+                let slide =
+                    repaint.changes(&a, dpi, &band, None, |_| true, |rows| parts.push(rows));
+                apply_updates(
+                    &a,
+                    dpi,
+                    &mut screen,
+                    &band,
+                    slide,
+                    parts,
+                    &mut RenderResources::default(),
+                );
+                let expected = pixels(&a, dpi, None);
+                if let Some(i) = screen.iter().zip(expected).position(|(a, b)| *a != b) {
+                    panic!("dpi {dpi}, {text:?}, ({}, {})", i % w, i / w);
+                }
+                repaint.presented(&mut a, dpi);
             }
         }
     }
@@ -1047,17 +1182,7 @@ mod tests {
                 let w = band.rect.right as usize;
                 let bars = repaint.history.bars(&a);
                 titles += usize::from(bars.title);
-                for strip in Band::strips(&a, dpi, bars) {
-                    let update = pixels(&a, dpi, Some(&strip));
-                    let r = strip.rect;
-                    for (row, src) in screen
-                        .chunks_exact_mut(w)
-                        .skip(r.top as usize)
-                        .zip(update.chunks_exact((r.right - r.left) as usize))
-                    {
-                        row[r.left as usize..r.right as usize].copy_from_slice(src);
-                    }
-                }
+                apply_strips(&a, dpi, &mut screen, w, bars);
                 let mut parts = Vec::new();
                 let slide =
                     repaint.changes(&a, dpi, &band, None, |_| true, |rows| parts.push(rows));

@@ -17,6 +17,8 @@ use std::{
 };
 
 #[cfg(windows)]
+pub mod commands;
+#[cfg(windows)]
 pub mod drag;
 pub mod headers;
 pub mod pipeline;
@@ -164,6 +166,8 @@ struct Samples {
     drag: drag::Timing,
     #[cfg(windows)]
     wheel: wheel::Trial,
+    #[cfg(windows)]
+    commands: commands::Timing,
     counts: Counts,
     prompt_received: bool,
     first_ns: Option<u128>,
@@ -248,6 +252,10 @@ fn log_line(colors: u8, width: usize) -> String {
 }
 
 pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
+    #[cfg(windows)]
+    if commands::enabled() {
+        return commands::echo(input, send);
+    }
     let emoji = !headers::enabled() && env::var_os("HAYATTY_MEASURE_EMOJI").is_some();
     let split = !headers::enabled() && env::var_os("HAYATTY_MEASURE_SPLIT").is_some();
     let mut next_line = false;
@@ -407,6 +415,8 @@ pub fn painted(begin: Instant, app: &App) {
     s.end_painted = s.end_received;
     #[cfg(windows)]
     wheel::painted(&mut s.wheel, end);
+    #[cfg(windows)]
+    commands::painted(&mut s, end);
     pipeline::painted(&mut s, end);
     CHANGED.notify_all();
 }
@@ -522,6 +532,10 @@ fn row_session(post: &impl Fn(Option<u8>)) -> Option<Value> {
 }
 
 fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
+    #[cfg(windows)]
+    if commands::enabled() {
+        return commands::session(post);
+    }
     wait(|s| s.first_ns.is_some())?;
     if headers::enabled() {
         return headers::session(post);
@@ -614,6 +628,10 @@ fn distribution(mut durations: Vec<Duration>) -> Value {
 }
 
 pub fn offscreen(app: &mut App) {
+    #[cfg(windows)]
+    if commands::enabled() {
+        return;
+    }
     #[cfg(windows)]
     if wheel::enabled() {
         return;
