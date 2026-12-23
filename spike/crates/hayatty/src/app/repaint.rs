@@ -1,5 +1,5 @@
 //! 直前の描画と比較して端末の行だけで更新できる範囲を求める。
-use super::{App, OutputBudget, Presentation, Tab, TabUpdate, TextPos};
+use super::{App, OutputBudget, Presentation, SearchAction, Tab, TabUpdate, Target, TextPos};
 use hayatty_vt::Images;
 use std::{ops::Range, sync::Arc};
 
@@ -27,6 +27,24 @@ impl Headers {
             self.0 &= u64::MAX.checked_shl(end).unwrap_or(0);
             Some(start as usize..end as usize)
         })
+    }
+}
+
+impl App {
+    /// The header slots to repaint. An open search field takes the whole strip,
+    /// so any change there is a single area.
+    pub(crate) fn dirty_headers(&self) -> impl Iterator<Item = Range<usize>> {
+        let field = self.searching() && self.headers.0 != 0;
+        if field { Headers(1) } else { self.headers }.ranges()
+    }
+
+    /// The left and right edges of the header slots.
+    pub(crate) fn header_edges(&self, slots: &Range<usize>) -> (i32, i32) {
+        if self.searching() {
+            (self.left(), self.width)
+        } else {
+            (self.header_x(slots.start), self.header_x(slots.end))
+        }
     }
 }
 
@@ -140,6 +158,8 @@ struct View {
     palette_generation: u64,
     images: u64,
     running: bool,
+    // The caret and the pointed button of an open search field.
+    search: Option<(bool, Option<SearchAction>)>,
     mouse: Option<&'static str>,
     #[cfg(not(windows))]
     command: Option<CommandState>,
@@ -156,7 +176,6 @@ impl View {
     fn current(app: &App, dpi: f32) -> Option<Self> {
         let tab = app.tab();
         if app.settings
-            || app.searching()
             || app.rename.is_some()
             || app.insertion_line().is_some()
             || app.menu.is_some()
@@ -179,6 +198,13 @@ impl View {
             palette_generation: app.display_palette().generation(),
             images: version(app.display_images()),
             running: tab.shell.is_some(),
+            search: app.searching().then(|| {
+                let button = match app.hover {
+                    Target::Search(action) => Some(action),
+                    _ => None,
+                };
+                (app.focused, button)
+            }),
             mouse: app.mouse_status(),
             #[cfg(not(windows))]
             command: tab.command_state(),

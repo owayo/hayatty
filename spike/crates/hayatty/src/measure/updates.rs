@@ -27,10 +27,18 @@ enum Scene {
     Selection,
     /// A running command that scrolls above a fixed input area, as inline agents do.
     Region,
+    /// The same log below an open search field, with a match on the screen.
+    Search,
 }
 
 impl Scene {
-    const ALL: [Self; 4] = [Self::Log, Self::Shared, Self::Selection, Self::Region];
+    const ALL: [Self; 5] = [
+        Self::Log,
+        Self::Shared,
+        Self::Selection,
+        Self::Region,
+        Self::Search,
+    ];
 
     fn name(self) -> &'static str {
         match self {
@@ -38,6 +46,7 @@ impl Scene {
             Self::Shared => "shared",
             Self::Selection => "selection",
             Self::Region => "region",
+            Self::Search => "search",
         }
     }
 
@@ -65,6 +74,12 @@ impl Scene {
                 for step in 0..term.rows() {
                     term.feed(line(step).as_bytes());
                 }
+            }
+            Self::Search => {
+                app.toggle_history_search();
+                app.write("module");
+                app.handle_wake();
+                assert!(app.search_range().is_some());
             }
         }
     }
@@ -100,6 +115,9 @@ pub(super) fn run(app: &mut App) -> Vec<Value> {
             }));
             app.selection = None;
             app.tab_mut().share = None;
+            if app.searching() {
+                app.toggle_history_search();
+            }
         }
     }
     cases
@@ -120,7 +138,9 @@ fn sample(app: &mut App, scene: Scene, paint: &mut dyn FnMut(&mut App) -> Option
     paint(app);
     let (mut receive, mut draw) = (Vec::new(), Vec::new());
     let (mut full, mut painted) = (0, 0);
-    for step in 0..UPDATES {
+    // A search holds the view once its match reaches the top row.
+    let updates = UPDATES.min(rows - 1);
+    for step in 0..updates {
         let bytes = scene.update(2 * rows + step, rows);
         tx.send(Output::from_bytes(bytes.as_bytes())).unwrap();
         let start = Instant::now();
@@ -134,8 +154,8 @@ fn sample(app: &mut App, scene: Scene, paint: &mut dyn FnMut(&mut App) -> Option
     }
     json!({
         "scene": scene.name(), "width": app.width, "height": app.height,
-        "cols": cols, "rows": rows, "updates": UPDATES, "full_paints": full,
-        "rows_per_update": painted as f64 / UPDATES as f64,
+        "cols": cols, "rows": rows, "updates": updates, "full_paints": full,
+        "rows_per_update": painted as f64 / updates as f64,
         "receive_ms": distribution(receive), "draw_ms": distribution(draw)
     })
 }

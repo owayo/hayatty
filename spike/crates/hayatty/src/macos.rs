@@ -1785,11 +1785,10 @@ impl OutputBand {
     }
 
     fn regions(&self, app: &App) -> impl Iterator<Item = NSRect> {
-        app.headers
-            .ranges()
+        app.dirty_headers()
             .map(|slots| {
-                let x = app.header_x(slots.start);
-                rect(x, BAR, app.header_x(slots.end) - x, 41)
+                let (x, right) = app.header_edges(&slots);
+                rect(x, BAR, right - x, 41)
             })
             .chain((!self.rows.is_empty()).then_some(self.area))
     }
@@ -1805,7 +1804,7 @@ impl OutputBand {
     }
 
     fn draw(&self, app: &App, canvas: &mut impl Canvas) {
-        for slots in app.headers.ranges() {
+        for slots in app.dirty_headers() {
             paint::headers(app, canvas, slots);
         }
         if self.rows.is_empty() {

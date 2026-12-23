@@ -568,16 +568,13 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
 }
 
 pub(crate) fn headers(app: &App, c: &mut impl Canvas, slots: std::ops::Range<usize>) {
-    let x = app.header_x(slots.start);
-    c.rect(
-        x,
-        BAR,
-        app.header_x(slots.end) - x,
-        41,
-        0,
-        app.colors().side,
-    );
-    draw_tabs(app, c, &mut NameBuffer::default(), slots);
+    let (x, right) = app.header_edges(&slots);
+    c.rect(x, BAR, right - x, 41, 0, app.colors().side);
+    if app.searching() {
+        app.draw_search(c);
+    } else {
+        draw_tabs(app, c, &mut NameBuffer::default(), slots);
+    }
 }
 
 fn draw_tabs(
