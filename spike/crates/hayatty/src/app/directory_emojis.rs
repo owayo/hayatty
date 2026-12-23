@@ -212,6 +212,26 @@ mod tests {
     }
 
     #[test]
+    fn moving_the_first_tab_uses_the_new_folder_without_editing_its_emoji() {
+        let mut a = app();
+        let dir = std::env::temp_dir();
+        a.spaces[0].tabs[1].dir = dir.clone();
+        a.directory_emojis
+            .entries
+            .insert(key(&dir).into_owned(), "🌱".into());
+        let before = a.directory_emojis.entries.clone();
+        assert_eq!(a.matching_space(&dir), None);
+        a.move_by(Target::Tab(1), -1);
+        assert_eq!(a.matching_space(&dir), Some(0));
+        assert_eq!(a.workspace().emoji, "🌱");
+        a.move_by(Target::Tab(0), 1);
+        a.spaces[0].emoji = "🚀".into();
+        a.move_by(Target::Tab(0), 1);
+        assert_eq!(a.workspace().emoji, "🚀");
+        assert_eq!(a.directory_emojis.entries, before);
+    }
+
+    #[test]
     fn only_first_tab_directory_changes_fill_an_unset_emoji() {
         let mut a = app();
         let dir = std::env::temp_dir();

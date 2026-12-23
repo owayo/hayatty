@@ -40,6 +40,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn bracket_shortcut(a: &mut App, previous: bool, mods: KeyModifiers) {
+    let direction = if previous { -1 } else { 1 };
+    if mods.alt && mods.ctrl && !mods.shift {
+        a.move_by(Target::Workspace(a.current), direction);
+    } else if mods.alt && mods.shift && !mods.ctrl {
+        a.move_by(Target::Tab(a.workspace().active), direction);
+    } else if mods.ctrl {
+        a.cycle_space(previous);
+    } else if mods.shift {
+        a.cycle(previous);
+    }
+}
+
 // キーコードが配列に依存しない特殊キーだけをここで変換する。
 fn special_key(code: u16) -> Option<TerminalKey> {
     use TerminalKey::*;
@@ -1743,7 +1756,7 @@ define_class!(
         fn resigned_key(&self, _note: &NSNotification) {
             if let Ok(mut app) = self.ivars().try_borrow_mut() {
                 app.set_focused(false);
-                self.update_selection_timer(&mut app);
+                self.update_drag_timer(&mut app);
                 self.setNeedsDisplay(true);
             }
         }
@@ -1883,12 +1896,12 @@ define_class!(
         fn drag(&self,event:&NSEvent){
             self.mouse_drag(event,true);
         }
-        #[unsafe(method(hayattySelectionScroll:))]
-        fn selection_scroll(&self, _sender: Option<&AnyObject>) {
+        #[unsafe(method(hayattyDragScroll:))]
+        fn drag_scroll(&self, _sender: Option<&AnyObject>) {
             let mut app = self.ivars().borrow_mut();
-            app.selection_timer = false;
-            if app.selection_scroll_tick() {
-                self.update_selection_timer(&mut app);
+            app.drag_timer = false;
+            if app.drag_scroll_tick() {
+                self.update_drag_timer(&mut app);
                 self.setNeedsDisplay(true);
             }
         }
@@ -1904,8 +1917,11 @@ define_class!(
             let text = {
                 let mut app = self.ivars().borrow_mut();
                 if app.mouse_up(x,y,MouseButton::Left){ return; }
+                if app.finish_reorder(x, y) {
+                    self.setNeedsDisplay(true);
+                }
                 let copy = app.finish_selection();
-                self.update_selection_timer(&mut app);
+                self.update_drag_timer(&mut app);
                 copy.then(|| app.copy())
             };
             if let Some(text) = text {
@@ -1941,7 +1957,7 @@ define_class!(
             let (x,y)=self.coords(event);
             let mut app=self.ivars().borrow_mut();
             if app.pointer_wheel(x,y,event.scrollingDeltaY(),event.hasPreciseScrollingDeltas(),mouse_modifiers(event)) {
-                self.update_selection_timer(&mut app);
+                self.update_drag_timer(&mut app);
                 self.setNeedsDisplay(true);
             }
         }
@@ -2049,26 +2065,26 @@ impl View {
             app.mouse_moved(x, y, mouse_modifiers(event));
         } else if left {
             let changed = app.drag(x, y);
-            self.update_selection_timer(&mut app);
+            self.update_drag_timer(&mut app);
             if changed {
                 self.setNeedsDisplay(true);
             }
         }
     }
 
-    fn update_selection_timer(&self, app: &mut App) {
-        let needed = app.wants_selection_scroll();
-        if app.selection_timer == needed {
+    fn update_drag_timer(&self, app: &mut App) {
+        let interval = app.drag_scroll_interval();
+        if app.drag_timer == interval.is_some() {
             return;
         }
-        app.selection_timer = needed;
+        app.drag_timer = interval.is_some();
         // Schedule a single main-run-loop callback. Cancel only our own
         // selector on this view, leaving output and display scheduling alone.
-        let tick = sel!(hayattySelectionScroll:);
+        let tick = sel!(hayattyDragScroll:);
         let argument = None::<&AnyObject>;
         unsafe {
-            if needed {
-                let delay = f64::from(App::SELECTION_SCROLL_MS) / 1000.0;
+            if let Some(ms) = interval {
+                let delay = f64::from(ms) / 1000.0;
                 let _: () =
                     msg_send![self, performSelector: tick, withObject: argument, afterDelay: delay];
             } else {
@@ -2213,6 +2229,7 @@ impl View {
             return false;
         }
         if event.keyCode() == 53 && a.marked.is_empty() && a.escape() {
+            self.update_drag_timer(&mut a);
         } else if a.overlay_active(matches!(event.keyCode(), 36 | 49 | 76), event.isARepeat()) {
             if a.grid_picker.is_some() {
                 if cmd && key == "v" {
@@ -2401,8 +2418,18 @@ impl View {
                         return true;
                     }
                 }
-                "[" | "]" | "{" | "}" if ctrl => a.cycle_space(matches!(key.as_str(), "[" | "{")),
-                "[" | "]" | "{" | "}" if shift => a.cycle(matches!(key.as_str(), "[" | "{")),
+                "[" | "]" | "{" | "}" if ctrl || shift => {
+                    bracket_shortcut(
+                        &mut a,
+                        matches!(key.as_str(), "[" | "{"),
+                        KeyModifiers {
+                            ctrl,
+                            alt: option,
+                            shift,
+                        },
+                    );
+                    self.update_drag_timer(&mut a);
+                }
                 _ => {
                     if let Some(i) = key.parse::<usize>().ok().filter(|i| (1..=9).contains(i)) {
                         a.select(i - 1);
@@ -2767,6 +2794,38 @@ pub fn draw_samples(app: &App) -> (std::time::Duration, Vec<std::time::Duration>
 mod tests {
     use super::*;
     use objc2_core_graphics::{CGBitmapContextCreate, CGBitmapContextGetData, CGColorSpace};
+
+    #[test]
+    fn option_moves_and_plain_command_brackets_still_switch() {
+        let mut a = crate::app::tests::app();
+        let tab = KeyModifiers {
+            ctrl: false,
+            shift: true,
+            alt: true,
+        };
+        let workspace = KeyModifiers {
+            ctrl: true,
+            shift: false,
+            alt: true,
+        };
+        bracket_shortcut(&mut a, true, tab);
+        assert_eq!((a.workspace().active, a.tab().id), (0, 2));
+        bracket_shortcut(&mut a, false, tab);
+        assert_eq!((a.workspace().active, a.tab().id), (1, 2));
+        bracket_shortcut(&mut a, true, KeyModifiers { alt: false, ..tab });
+        assert_eq!(a.tab().id, 1);
+        bracket_shortcut(&mut a, false, workspace);
+        assert_eq!((a.current, a.workspace().id), (1, 1));
+        bracket_shortcut(
+            &mut a,
+            true,
+            KeyModifiers {
+                alt: false,
+                ..workspace
+            },
+        );
+        assert_eq!(a.workspace().id, 2);
+    }
 
     #[test]
     fn finder_drop_decodes_local_urls_once_and_rejects_mixed_items() {

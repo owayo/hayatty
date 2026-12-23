@@ -470,6 +470,9 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
     } else {
         draw_tabs(app, c, &mut names);
     }
+    if let Some((x, y, width, height)) = app.insertion_line() {
+        c.rect(x, y, width, height, 1, ui.accent);
+    }
     let tab = app.tab();
     if let Some(f) = &tab.filter {
         filtered(app, c, f);
@@ -2936,10 +2939,12 @@ mod tests {
             [
                 ("タブ名を変更…", Target::Menu(0), false),
                 ("MCP接続…", Target::Menu(1), false),
-                ("このタブを閉じる", Target::Menu(2), false),
+                ("左へ移動", Target::Menu(2), false),
+                ("右へ移動", Target::None, true),
+                ("このタブを閉じる", Target::Menu(4), false),
                 ("右のタブを閉じる", Target::None, true),
-                ("その他のタブを閉じる", Target::Menu(4), false),
-                ("すべてのタブを閉じる", Target::Menu(5), false),
+                ("その他のタブを閉じる", Target::Menu(6), false),
+                ("すべてのタブを閉じる", Target::Menu(7), false),
             ]
         );
     }

@@ -16,6 +16,10 @@ New tabs open in the working directory of the selected tab in that workspace. Af
 
 On Mac, the sidebar can also show the folder name from shells that send only OSC 7. When you open a tab, Hayatty checks that the directory exists on this Mac. A different host, a network share or a deleted directory sends the new shell to your home directory. Hayatty keeps the reported path out of Git lookups. An explicit folder in AppleScript takes precedence.
 
+Drag a workspace up or down, or drag a tab within its workspace. Pressing selects the item. Release it at the insertion line to move it. Hold it near the edge to scroll through hidden items. Press `Esc`, release far outside the strip, or switch to another app to cancel.
+
+To move an item without switching to it, right-click it and choose **Move up**, **Move down**, **Move left**, or **Move right**. Moves stop at the ends. Number shortcuts follow the new order. Workspace and tab IDs stay the same for the current session. On Windows, Hayatty uses `Ctrl` + `Shift` + `PageUp` / `PageDown` to move tabs and consumes those keys before they reach the shell. If the first tab changes, its folder determines future folder matches. A workspace keeps its emoji. If it has none, it can pick up the new first folder’s saved emoji.
+
 Right-click a workspace or its × in the sidebar to edit its name and emoji or close it. Opening the menu keeps the current workspace in view. **Close workspaces below** closes every row below the one you clicked. **Close other workspaces** keeps only the row you clicked. Both actions include rows outside the visible area.
 
 Right-click a tab to rename or close it. Choose MCP connection… to switch to that tab and open the [MCP panel](#share-a-tab-over-mcp). Sharing requires approval in the panel.
@@ -139,8 +143,10 @@ Hayatty keeps the latest notification per tab, up to 32 per window. Closing a ta
 | New window (workspace in single-window mode) | — | `⇧` + `⌘` + `N` |
 | Select workspace | `Ctrl` + `Alt` + `1`…`9` | `⌘` + `1`…`9` |
 | Previous or next workspace | `Ctrl` + `Alt` + `[` / `Ctrl` + `Alt` + `]` | `⌃` + `⌘` + `[` / `⌃` + `⌘` + `]` |
+| Move workspace up or down | `Ctrl` + `Alt` + `Shift` + `[` / `]` | `⌃` + `⌥` + `⌘` + `[` / `]` |
 | Close workspace | `Ctrl` + `Shift` + `Alt` + `W` | `⇧` + `⌘` + `W` |
 | New or close tab | `Ctrl` + `Shift` + `T` / `Ctrl` + `Shift` + `W` | `⌘` + `T` / `⌘` + `W` |
+| Move tab left or right | `Ctrl` + `Shift` + `PageUp` / `PageDown` | `⌥` + `⇧` + `⌘` + `[` / `]` |
 | Select tab | `Ctrl` + `1`…`9` | `⌃` + `1`…`9` |
 | Open the latest notification | `Ctrl` + `Shift` + `U` | `⇧` + `⌘` + `U` |
 | Next or previous tab | `Ctrl` + `Tab` / `Ctrl` + `Shift` + `Tab` | `⌃` + `Tab` / `⌃` + `⇧` + `Tab` |

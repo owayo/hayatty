@@ -230,7 +230,7 @@ impl App {
         precise: bool,
         mods: MouseModifiers,
     ) -> bool {
-        if self.grid_picker.is_some() || !dy.is_finite() || dy == 0.0 {
+        if self.reorder.is_some() || self.grid_picker.is_some() || !dy.is_finite() || dy == 0.0 {
             return false;
         }
         let side = x < self.left();
