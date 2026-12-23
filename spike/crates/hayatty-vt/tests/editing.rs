@@ -570,6 +570,39 @@ fn erase_saved_lines_is_local_to_the_active_screen() {
 }
 
 #[test]
+fn private_mode_slots_are_independent_of_each_other_and_the_saved_cursor() {
+    for chunk in [1, usize::MAX] {
+        let mut t = term(10, 4);
+        let data=b"\x1b[2;3H\x1b[s\x1b[H\x1b[?2004h\x1b[?25;65535;2004s\x1b[?25;2004l\x1b[?1h\x1b[?25;1;65535;2004r\x1b[?25$p\x1b[?2004$p\x1b[?1$p\x1b[u";
+        for bytes in data.chunks(chunk) {
+            t.feed(bytes);
+        }
+        assert_eq!(t.take_replies(), b"\x1b[?25;1$y\x1b[?2004;1$y\x1b[?1;1$y");
+        assert_eq!(t.cursor(), (1, 2));
+        t.feed(b"\x1b[?25l\x1b[?25s\x1b[?25h\x1b[?25r");
+        assert!(!t.modes().cursor_visible);
+        t.feed(b"\x1b[?25h\x1b[?25r");
+        assert!(!t.modes().cursor_visible);
+        t.feed(b"\x1bc\x1b[?25;2004r");
+        assert!(t.modes().cursor_visible);
+        assert!(!t.modes().bracketed_paste);
+    }
+}
+
+#[test]
+fn restoring_private_modes_runs_their_normal_side_effects() {
+    let mut t = term(8, 4);
+    t.feed(b"\x1b[2;4r\x1b[?6h\x1b[?7l\x1b[?6;7s\x1b[?6l\x1b[?7h12345678");
+    assert!(t.pending_wrap());
+    t.feed(b"\x1b[?7r");
+    assert!(!t.pending_wrap());
+    assert_eq!(t.cursor(), (0, 7));
+    t.feed(b"\x1b[?6r");
+    assert_eq!(t.cursor(), (1, 0));
+    assert!(t.modes().origin);
+}
+
+#[test]
 fn soft_reset_changes_only_future_output_and_preserves_the_screen() {
     use hayatty_vt::style::attr;
     for chunk in [1, usize::MAX] {
