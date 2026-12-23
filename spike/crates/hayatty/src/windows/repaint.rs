@@ -682,6 +682,7 @@ impl Repaint {
 
     pub(super) fn release(&mut self, hwnd: HWND, resources: &mut RenderResources) {
         resources.marks = Vec::new();
+        resources.tiles = Vec::new();
         self.history.positions = Vec::new();
         if let Some(emoji) = &mut resources.emoji {
             emoji.release_images();
