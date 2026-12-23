@@ -335,18 +335,17 @@ fn draw_wide(
     true
 }
 
-fn extends_left(font: &CTFont, glyphs: &mut [u16]) -> bool {
+fn glyph_bounds(font: &CTFont, glyphs: &mut [u16]) -> NSRect {
     // SAFETY: these glyphs belong to this face. A null output array requests
     // only the union of their bounds, all measured at the same origin.
-    let bounds = unsafe {
+    unsafe {
         font.bounding_rects_for_glyphs(
             objc2_core_text::CTFontOrientation::Horizontal,
             NonNull::from(&mut *glyphs).cast(),
             std::ptr::null_mut(),
             glyphs.len() as _,
         )
-    };
-    bounds.origin.x < 0.
+    }
 }
 
 fn draw_glyphs(
@@ -486,6 +485,34 @@ struct FontSet {
 }
 
 impl FontSet {
+    // Use the same resolved face and shear for the damage check and the draw.
+    fn with_wide_glyphs(
+        &self,
+        font: Font,
+        symbols: &crate::symbol_fonts::SymbolFonts,
+        text: &str,
+        draw: impl FnOnce(&CTFont, &mut [u16]),
+    ) -> bool {
+        let base = font.upright() as usize;
+        let slot = base - Font::Mono as usize;
+        let face: &NSFont = if font.italic() {
+            let slot = slot + if self.japanese.is_some() { 2 } else { 0 };
+            (*self.italic(slot).font).as_ref()
+        } else {
+            self.japanese
+                .as_ref()
+                .map_or(&self.fonts[base], |jp| &jp[slot])
+        };
+        draw_wide(face, symbols, text, |resolved, glyphs| {
+            // Preserve the glyph IDs of a fallback which lost the italic trait.
+            if font.italic() && !std::ptr::eq(resolved, face.as_ref()) {
+                draw(&sheared(resolved), glyphs)
+            } else {
+                draw(resolved, glyphs)
+            }
+        })
+    }
+
     fn italic(&self, slot: usize) -> &ItalicFace {
         self.italics[slot].get_or_init(|| {
             let base = if slot < 2 {
@@ -722,6 +749,8 @@ struct AppKitSurface<'a> {
     ascii: [OnceCell<Retained<NSString>>; 95],
     wide: [Option<WideEntry>; 4],
     next_wide: usize,
+    // Largest measured overhang, or None after unbounded AppKit text.
+    overhang: Option<i32>,
 }
 impl<'a> AppKitSurface<'a> {
     fn new(settings: &'a crate::preferences::Fonts) -> Self {
@@ -746,6 +775,7 @@ impl<'a> AppKitSurface<'a> {
             ascii: std::array::from_fn(|_| OnceCell::new()),
             wide: Default::default(),
             next_wide: 0,
+            overhang: Some(0),
         }
     }
     fn flush_ink(&mut self, slot: usize, index: usize, y: i32) {
@@ -892,28 +922,13 @@ impl Canvas for AppKitSurface<'_> {
             return true;
         }
         let set = Rc::clone(&self.set);
-        let base = font.upright() as usize;
-        let slot = base - Font::Mono as usize;
-        let face: &NSFont = if font.italic() {
-            let slot = slot + if set.japanese.is_some() { 2 } else { 0 };
-            (*set.italic(slot).font).as_ref()
-        } else {
-            set.japanese
-                .as_ref()
-                .map_or(&set.fonts[base], |jp| &jp[slot])
-        };
-        let italic = font.italic();
-        draw_wide(face, &self.settings.symbols, text, |font, glyphs| {
-            // A fallback selected for Japanese may have lost the italic trait.
-            // Preserve the mapped glyph IDs by transforming that same face.
-            let fallback;
-            let font = if italic && !std::ptr::eq(font, face.as_ref()) {
-                fallback = sheared(font);
-                &*fallback
-            } else {
-                font
-            };
-            let left = (cacheable || self.row.is_some()) && extends_left(font, glyphs);
+        set.with_wide_glyphs(font, &self.settings.symbols, text, |font, glyphs| {
+            // Cache hits in this frame already contributed their bounds.
+            let bounds = glyph_bounds(font, glyphs);
+            self.overhang = self.overhang.and_then(|prior| {
+                overhang(prior, bounds, set.baseline, self.settings.line_height())
+            });
+            let left = bounds.origin.x < 0.;
             if left {
                 self.flush_ascii();
             }
@@ -1078,6 +1093,9 @@ impl Canvas for AppKitSurface<'_> {
         if matches!(font.upright(), Font::Mono | Font::Bold)
             && let Some(ch) = text.chars().next()
         {
+            if !text.is_ascii() {
+                self.overhang = None;
+            }
             let mut slot = index - Font::Mono as usize;
             if let Some(japanese) = &self.set.japanese
                 && (0x2e80..0x1f000).contains(&(ch as u32))
@@ -1201,6 +1219,85 @@ fn wake() {
     DispatchQueue::main().exec_async(|| process_output(false));
 }
 
+fn overhang(prior: i32, bounds: NSRect, baseline: f64, height: i32) -> Option<i32> {
+    if bounds.origin.x < -f64::from(PAD) {
+        return None;
+    }
+    let above = bounds.origin.y + bounds.size.height - baseline;
+    let below = baseline - bounds.origin.y - f64::from(height);
+    let extra = prior.max(above.max(below).ceil() as i32 + 1);
+    (extra <= height / 2).then_some(extra)
+}
+
+// Only non-ASCII damage needs a dry pass. Reuse the painter's exact grouping:
+// a fallback can change when one character joins or leaves a run.
+struct InkCheck<'a> {
+    fonts: &'a FontSet,
+    settings: &'a crate::preferences::Fonts,
+    extra: Option<i32>,
+}
+impl Canvas for InkCheck<'_> {
+    const SINGLE_GLYPH_RUNS: bool = true;
+    fn ui_icon(&mut self, _: i32, _: i32, _: UiIcon, _: bool) {
+        unreachable!()
+    }
+    fn text_width(&self, _: Font, _: &str) -> i32 {
+        unreachable!()
+    }
+    fn rect(&mut self, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32) {}
+    fn ascii_run(&mut self, _: i32, _: i32, _: Font, _: u32, _: &[u8]) -> bool {
+        true
+    }
+    fn braille_run(&mut self, _: [i32; 4], _: u32, _: &str) -> bool {
+        true
+    }
+    fn text(&mut self, _: i32, _: i32, _: Font, _: u32, text: &str) {
+        if !text.is_ascii() {
+            self.extra = None;
+        }
+    }
+    fn wide_run(&mut self, _: i32, _: i32, font: Font, _: u32, text: &str) -> bool {
+        if self.extra.is_none() {
+            return true;
+        }
+        self.fonts
+            .with_wide_glyphs(font, &self.settings.symbols, text, |face, glyphs| {
+                self.extra = self.extra.and_then(|prior| {
+                    overhang(
+                        prior,
+                        glyph_bounds(face, glyphs),
+                        self.fonts.baseline,
+                        self.settings.line_height(),
+                    )
+                });
+            })
+    }
+}
+
+#[derive(Default)]
+struct MacDamage {
+    output: OutputDamage,
+    overhang: i32,
+}
+
+impl MacDamage {
+    fn presented(&mut self, app: &mut App, scale: f32, full: bool, measured: Option<i32>) {
+        if let Some(extra) = measured
+            && EchoBand::eligible(app)
+        {
+            // A partial draw cannot discard the bounds of untouched rows.
+            self.overhang = if full {
+                extra
+            } else {
+                extra.max(self.overhang)
+            };
+            self.output.presented(app, scale);
+        } else {
+            *self = Self::default();
+        }
+    }
+}
+
 // A partial echo is valid only between the synchronous invalidation and
 // displayIfNeeded. Ordinary output still goes through the full-frame throttle.
 struct EchoBand {
@@ -1210,18 +1307,12 @@ struct EchoBand {
 
 impl EchoBand {
     fn eligible(app: &App) -> bool {
-        use hayatty_vt::row::row_flag;
-        let term = &app.tab().term;
-        // Fallback fonts and combining sequences can extend arbitrarily far.
-        !app.holding_frame()
-            && app.tab().selected.is_none()
-            && !app.font.symbols.maps_ascii()
-            && (0..term.rows())
-                .all(|r| term.row_meta(r).flags & (row_flag::NON_ASCII | row_flag::HAS_EXTRA) == 0)
+        !app.holding_frame() && app.tab().selected.is_none() && !app.font.symbols.maps_ascii()
     }
 
-    fn new(app: &App, damage: &OutputDamage, scale: f32, fonts: &FontSet) -> Option<Self> {
-        let rows = damage.rows(app, scale)?;
+    fn new(app: &App, damage: &MacDamage, scale: f32, fonts: &FontSet) -> Option<Self> {
+        use hayatty_vt::row::row_flag;
+        let rows = damage.output.rows(app, scale)?;
         let count = app.tab().term.rows();
         if rows.len() >= count || !Self::eligible(app) {
             return None;
@@ -1229,14 +1320,20 @@ impl EchoBand {
         // Include ink outside the cell on both the old and the new frame.
         // The faces share a baseline. Round outwards for antialiasing.
         let height = app.font.line_height();
-        let mut extra = 0;
+        let mut extra = damage.overhang;
+        if rows.clone().any(|r| {
+            app.tab().term.row_meta(r).flags & (row_flag::NON_ASCII | row_flag::HAS_EXTRA) != 0
+        }) {
+            let mut check = InkCheck {
+                fonts,
+                settings: &app.font,
+                extra: Some(extra),
+            };
+            paint::terminal_rows(app, &mut check, rows.clone());
+            extra = check.extra?;
+        }
         let mut include = |b: NSRect| {
-            if b.origin.x < -f64::from(PAD) {
-                return None;
-            }
-            let above = b.origin.y + b.size.height - fonts.baseline;
-            let below = fonts.baseline - b.origin.y - f64::from(height);
-            extra = extra.max(above.max(below).ceil() as i32 + 1);
+            extra = overhang(extra, b, fonts.baseline, height)?;
             Some(())
         };
         // Check only damaged rows for a newly needed italic face. Include
@@ -1269,9 +1366,6 @@ impl EchoBand {
                 )?;
             }
         }
-        if extra * 2 > height {
-            return None;
-        }
         let y = TOP + rows.start as i32 * height - extra;
         let bottom = (TOP + rows.end as i32 * height + extra).min(app.height - BOTTOM);
         if y < BAR + 42 || bottom <= y {
@@ -1300,7 +1394,7 @@ impl EchoBand {
 }
 
 thread_local! {
-    static DAMAGE: RefCell<OutputDamage> = RefCell::default();
+    static DAMAGE: RefCell<MacDamage> = RefCell::default();
     static ECHO_BAND: std::cell::Cell<Option<EchoBand>> = const { std::cell::Cell::new(None) };
     static DISPLAY_INTERVAL: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     static FRAMES: RefCell<crate::output_frames::OutputFrames> = RefCell::default();
@@ -1591,19 +1685,20 @@ define_class!(
             let band = ECHO_BAND.take().filter(|b| !resized && dirty == b.area);
             let complete = full || band.is_some();
             FRAMES.with_borrow_mut(|frames|frames.painting(begin,interval,complete));
-            {
+            let measured = {
                 let mut canvas = AppKitSurface::new(&app.font);
                 if let Some(band) = band {
                     band.draw(&app,&mut canvas);
                 } else {
                     paint::draw(&app,&mut canvas);
                 }
-            }
+                canvas.overhang
+            };
             DAMAGE.with_borrow_mut(|damage| {
-                if complete && EchoBand::eligible(&app) && let Some(window) = self.window() {
-                    damage.presented(&mut app,window.backingScaleFactor() as f32);
+                if complete && let Some(window) = self.window() {
+                    damage.presented(&mut app,window.backingScaleFactor() as f32,full,measured);
                 } else {
-                    *damage = OutputDamage::default();
+                    *damage = MacDamage::default();
                 }
             });
             #[cfg(feature = "measure-ui")]
@@ -2761,11 +2856,12 @@ mod tests {
             let mut a = crate::app::tests::app();
             let _tx = crate::app::tests::connect_output(a.tab_mut());
             let fonts = test_fonts();
-            let mut damage = OutputDamage::default();
+            let mut damage = MacDamage::default();
             for scale in [1, 2] {
                 let (w, h) = (a.width as usize * scale, a.height as usize * scale);
                 let pixels = |a: &App, band: Option<&EchoBand>| {
-                    bitmap(w, h, scale, || {
+                    let mut measured = None;
+                    let image = bitmap(w, h, scale, || {
                         let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
                         if let Some(band) = band {
                             band.draw(a, &mut c);
@@ -2773,24 +2869,33 @@ mod tests {
                             c.rect(0, 0, a.width, a.height, 0, a.colors().base);
                             paint::terminal_rows(a, &mut c, 0..a.tab().term.rows());
                         }
-                    })
+                        measured = c.overhang;
+                    });
+                    (image, measured)
                 };
-                a.tab_mut()
-                    .term
-                    .feed(b"\x1b[2J\x1b[3;1Hgjy_\x1b[4;1HOLD\x1b[5;1HABC\x1b[7;1H");
-                let mut screen = pixels(&a, None);
+                a.tab_mut().term.feed(
+                    "\x1b[2J\x1b[H日\x1b[3;1Hgjy_│\x1b[4;1HOLD\x1b[5;1HABC語\x1b[7;1H".as_bytes(),
+                );
+                let (mut screen, mut measured) = pixels(&a, None);
+                let mut full = true;
                 for bytes in [
                     "\x1b[4;1H\x1b[1;4;9;44mQgj\x1b[0m\x1b[6;1H",
                     "\x1b[4;1H\x1b[3mf\x1b[1mjj\x1b[0;44mX\x1b[0m",
+                    "\x1b[4;1H\x1b[3m東京\x1b[0m┌─┐",
                     "\x1b[4;1H\x1b[K",
                     "\x1b[5;1H",
                     "\x1b[20;1Hlast",
                     "\x1b[20;1H\x1b[K",
                 ] {
-                    damage.presented(&mut a, scale as f32);
+                    damage.presented(&mut a, scale as f32, full, measured);
+                    full = false;
                     a.tab_mut().term.feed(bytes.as_bytes());
                     let band = EchoBand::new(&a, &damage, scale as f32, &fonts).unwrap();
-                    let strip = pixels(&a, Some(&band));
+                    if bytes == "\x1b[20;1H\x1b[K" {
+                        assert!(band.rows.start >= 18);
+                    }
+                    let (strip, extra) = pixels(&a, Some(&band));
+                    measured = extra;
                     let r = band.area;
                     let x = r.origin.x as usize * scale;
                     let y = r.origin.y as usize * scale;
@@ -2798,7 +2903,28 @@ mod tests {
                         let range = row * w + x..(row + 1) * w;
                         screen[range.clone()].copy_from_slice(&strip[range]);
                     }
-                    assert!(screen == pixels(&a, None), "scale {scale}, {bytes:?}");
+                    assert!(screen == pixels(&a, None).0, "scale {scale}, {bytes:?}");
+                }
+                for glyph in ["ｶ", "e\u{301}", "😀", "\u{e0af}"] {
+                    damage.presented(&mut a, scale as f32, true, Some(0));
+                    a.tab_mut()
+                        .term
+                        .feed(format!("\x1b[6;1H{glyph}\x1b[20;1H").as_bytes());
+                    assert!(
+                        EchoBand::new(&a, &damage, scale as f32, &fonts).is_none(),
+                        "{glyph}"
+                    );
+                    let (_, extra) = pixels(&a, None);
+                    damage.presented(&mut a, scale as f32, true, extra);
+                    a.tab_mut().term.feed(b"x");
+                    assert!(
+                        EchoBand::new(&a, &damage, scale as f32, &fonts).is_none(),
+                        "{glyph}"
+                    );
+                    a.tab_mut().term.feed(b"\x1b[6;1H\x1b[K\x1b[20;1H\x1b[K");
+                    let (erased, extra) = pixels(&a, None);
+                    assert!(erased == screen, "scale {scale}, erase {glyph}");
+                    assert!(extra.is_some());
                 }
             }
         });
@@ -2849,8 +2975,8 @@ mod tests {
         let mut a = crate::app::tests::app();
         let tx = crate::app::tests::connect_output(a.tab_mut());
         let fonts = test_fonts();
-        let mut damage = OutputDamage::default();
-        damage.presented(&mut a, 1.);
+        let mut damage = MacDamage::default();
+        damage.output.presented(&mut a, 1.);
         let band = |a: &App| EchoBand::new(a, &damage, 1., &fonts);
         assert!(band(&a).is_some());
         assert!(EchoBand::new(&a, &damage, 2., &fonts).is_none());
@@ -2873,15 +2999,17 @@ mod tests {
         tx.send(Output::from_bytes(b"\x1b[?2026hpartial")).unwrap();
         a.handle_wake();
         assert!(a.holding_frame() && band(&a).is_none());
-        damage.presented(&mut a, 1.);
+        damage.output.presented(&mut a, 1.);
         tx.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
         a.handle_wake();
         assert!(EchoBand::new(&a, &damage, 1., &fonts).is_none());
-        damage.presented(&mut a, 1.);
+        damage.output.presented(&mut a, 1.);
         a.tab_mut().term.feed(b"\x1b[20;1H\r\n\x1b[H");
         assert!(EchoBand::new(&a, &damage, 1., &fonts).is_none());
+        a.tab_mut().term.feed(b"\x1b[4;1H");
+        damage.output.presented(&mut a, 1.);
         a.tab_mut().term.feed("e\u{301}語".as_bytes());
-        assert!(!EchoBand::eligible(&a));
+        assert!(EchoBand::new(&a, &damage, 1., &fonts).is_none());
     }
 
     #[test]
