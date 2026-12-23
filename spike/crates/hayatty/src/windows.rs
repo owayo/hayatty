@@ -102,6 +102,8 @@ fn forward_folder(class: &[u16], dir: &std::path::Path) -> bool {
     }
 }
 
+#[path = "windows/cell_cache.rs"]
+mod cell_cache;
 #[path = "windows/font_warmup.rs"]
 mod font_warmup;
 #[path = "windows/frames.rs"]
@@ -187,6 +189,7 @@ use color_emoji::EmojiRenderer;
 
 #[derive(Default)]
 struct RenderResources {
+    cells: cell_cache::CellCache,
     #[cfg(test)]
     sequential: bool,
     marks: Vec<CommandMark>,
@@ -243,6 +246,8 @@ struct GdiFonts {
 }
 
 struct Surface<'a> {
+    cells: &'a mut cell_cache::CellCache,
+    dib: Option<&'a mut cell_cache::Bitmap>,
     narrow: Option<[narrow::Glyph; 256]>,
     #[cfg(test)]
     sequential: bool,
@@ -494,6 +499,7 @@ impl<'a> Surface<'a> {
             .is_some_and(|set| set.dpi != dpi || set.sizes != sizes || set.names != names)
         {
             resources.fonts = None;
+            resources.cells.release();
         }
         let set = resources
             .fonts
@@ -504,6 +510,8 @@ impl<'a> Surface<'a> {
             #[cfg(test)]
             sequential: resources.sequential,
             graphics: &resources.graphics,
+            cells: &mut resources.cells,
+            dib: None,
             narrow: None,
             marks: &mut resources.marks,
             tiles: &mut resources.tiles,
@@ -1065,6 +1073,9 @@ impl Canvas for Surface<'_> {
         };
         if head.iter().all(|c| matches!(c.0, 32..=126)) {
             return self.plain_row(x, y, cells, colors.fg) || mixed(self);
+        }
+        if self.cached_row(x, y, cells, styles, colors) {
+            return true;
         }
         if styled::candidate(head, styles) {
             return self.styled_row(x, y, cells, styles, colors).is_some();
@@ -3302,12 +3313,17 @@ pub fn draw_samples(app: &App) -> (Duration, Vec<Duration>) {
     unsafe {
         let screen = GetDC(null_mut());
         assert!(!screen.is_null());
-        let buffer = repaint::Buffer::new(screen, app.width, app.height);
+        let buffer = repaint::Buffer::create(
+            screen,
+            app.width,
+            app.height,
+            cell_cache::needed(app, 0..app.tab().term.rows()),
+        );
         ReleaseDC(null_mut(), screen);
-        let buffer = buffer.expect("offscreen bitmap");
+        let mut buffer = buffer.expect("offscreen bitmap");
         let mut resources = RenderResources::default();
         crate::measure::timed(|| {
-            repaint::draw_full(buffer.dc, &mut resources, app);
+            repaint::draw_full(&mut buffer, &mut resources, app);
             GdiFlush();
         })
     }

@@ -743,7 +743,7 @@ impl Repaint {
             // 両方を一度に描いておき、以後の点滅では書体にも絵文字にも触れない。
             for (omit, phase) in [false, true].into_iter().zip(&mut self.phases) {
                 app.omit_cursor = omit;
-                *phase = Buffer::new(dst, w, h)
+                *phase = Buffer::create(dst, w, h, false)
                     .inspect(|buffer| draw(buffer.dc, resources, app, dpi, Some(cell)));
             }
             app.omit_cursor = omit;
@@ -781,15 +781,15 @@ impl Repaint {
         band: Option<&Band>,
     ) {
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-        if self
-            .buffer
-            .as_ref()
-            .is_none_or(|b| b.width < w || b.height < h || b.height > 4 * h)
-        {
-            self.buffer = Buffer::new(dst, w, h);
+        let rows = band.map_or_else(|| 0..app.tab().term.rows(), |b| b.rows.clone());
+        let direct = cell_cache::needed(app, rows);
+        if self.buffer.as_ref().is_none_or(|b| {
+            b.width < w || b.height < h || b.height > 4 * h || (direct && !b.dib.accessible())
+        }) {
+            self.buffer = Buffer::create(dst, w, h, direct);
         }
-        if let Some(buffer) = &self.buffer {
-            draw(buffer.dc, resources, app, dpi, band);
+        if let Some(buffer) = &mut self.buffer {
+            buffer.draw(resources, app, dpi, band);
             // SAFETY: the source bitmap covers the entire strip.
             if unsafe { BitBlt(dst, rect.left, rect.top, w, h, buffer.dc, 0, 0, SRCCOPY) } != 0 {
                 return;
@@ -800,6 +800,7 @@ impl Repaint {
 
     pub(super) fn release(&mut self, hwnd: HWND, resources: &mut RenderResources) {
         resources.marks = Vec::new();
+        resources.cells.release();
         resources.tiles = Vec::new();
         self.history.positions = Vec::new();
         if let Some(emoji) = &mut resources.emoji {
@@ -861,11 +862,22 @@ impl Repaint {
 }
 
 #[cfg(feature = "measure-ui")]
-pub(super) fn draw_full(dc: HDC, resources: &mut RenderResources, app: &App) {
-    draw(dc, resources, app, 1., None);
+pub(super) fn draw_full(buffer: &mut Buffer, resources: &mut RenderResources, app: &App) {
+    buffer.draw(resources, app, 1., None);
 }
 
 fn draw(dc: HDC, resources: &mut RenderResources, app: &App, dpi: f32, band: Option<&Band>) {
+    draw_surface(dc, None, resources, app, dpi, band);
+}
+
+fn draw_surface(
+    dc: HDC,
+    dib: Option<&mut cell_cache::Bitmap>,
+    resources: &mut RenderResources,
+    app: &App,
+    dpi: f32,
+    band: Option<&Band>,
+) {
     unsafe {
         let saved = SaveDC(dc);
         SetBkMode(dc, TRANSPARENT as i32);
@@ -876,6 +888,7 @@ fn draw(dc: HDC, resources: &mut RenderResources, app: &App, dpi: f32, band: Opt
             Section::Status => app.height - BOTTOM..app.height,
         });
         let mut canvas = Surface::for_paint(dc, dpi, &app.font, resources, updated);
+        canvas.dib = dib;
         if let Some(band) = band
             && !matches!(band.part, Section::Rows)
         {
@@ -911,14 +924,21 @@ fn draw(dc: HDC, resources: &mut RenderResources, app: &App, dpi: f32, band: Opt
 
 pub(super) struct Buffer {
     pub(super) dc: HDC,
-    bitmap: HBITMAP,
+    pub(super) dib: cell_cache::Bitmap,
     old: HGDIOBJ,
     width: i32,
     height: i32,
 }
 
 impl Buffer {
+    fn draw(&mut self, resources: &mut RenderResources, app: &App, dpi: f32, band: Option<&Band>) {
+        let dib = self.dib.accessible().then_some(&mut self.dib);
+        draw_surface(self.dc, dib, resources, app, dpi, band);
+    }
     pub(super) fn new(dst: HDC, width: i32, height: i32) -> Option<Self> {
+        Self::create(dst, width, height, true)
+    }
+    pub(super) fn create(dst: HDC, width: i32, height: i32, direct: bool) -> Option<Self> {
         // SAFETY: select the bitmap only into its own memory DC. On failure,
         // release each object already created before drawing directly.
         unsafe {
@@ -926,20 +946,18 @@ impl Buffer {
             if dc.is_null() {
                 return None;
             }
-            let bitmap = CreateCompatibleBitmap(dst, width, height);
-            if bitmap.is_null() {
+            let Some(dib) = cell_cache::Bitmap::new(dst, width, height, direct) else {
                 DeleteDC(dc);
                 return None;
-            }
-            let old = SelectObject(dc, bitmap);
+            };
+            let old = SelectObject(dc, dib.bitmap());
             if old.is_null() {
-                DeleteObject(bitmap);
                 DeleteDC(dc);
                 return None;
             }
             Some(Self {
                 dc,
-                bitmap,
+                dib,
                 old,
                 width,
                 height,
@@ -952,7 +970,6 @@ impl Drop for Buffer {
     fn drop(&mut self) {
         unsafe {
             SelectObject(self.dc, self.old);
-            DeleteObject(self.bitmap);
             DeleteDC(self.dc);
         }
     }
