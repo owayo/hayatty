@@ -20,6 +20,7 @@ use std::{
 pub mod commands;
 #[cfg(windows)]
 pub mod drag;
+mod echo_frames;
 pub mod headers;
 pub mod pipeline;
 mod updates;
@@ -270,6 +271,9 @@ pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
     if commands::enabled() {
         return commands::echo(input, send);
     }
+    if echo_frames::enabled() {
+        return echo_frames::echo(input, send);
+    }
     let emoji = !headers::enabled() && env::var_os("HAYATTY_MEASURE_EMOJI").is_some();
     let split = !headers::enabled() && env::var_os("HAYATTY_MEASURE_SPLIT").is_some();
     let mut next_line = false;
@@ -381,7 +385,8 @@ pub fn notification() {
 }
 
 pub fn key() {
-    if active() && !headers::enabled() {
+    // These trials time from posting the key, including the queue.
+    if active() && !headers::enabled() && !echo_frames::enabled() {
         samples().pending = Some(Instant::now());
     }
 }
@@ -393,7 +398,9 @@ pub fn received(bytes: &[u8]) {
             s.counts.header_updates += 1;
         }
         s.prompt_received |= bytes == PROMPT;
-        s.echoed |= bytes == b"x" || bytes.ends_with(b"\x1b8x");
+        s.echoed |= bytes == b"x"
+            || bytes.ends_with(b"\x1b8x")
+            || (echo_frames::enabled() && echo_frames::is_echo(bytes));
         s.end_received |= bytes == END || bytes.ends_with(b"\r\n$ ");
     }
 }
@@ -575,6 +582,9 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     if headers::enabled() {
         return headers::session(post);
     }
+    if echo_frames::enabled() {
+        return echo_frames::session(post);
+    }
     let first = samples().first_ns?;
     let process = platform::process_start_ns()?;
     thread::sleep(Duration::from_secs(2));
@@ -674,6 +684,7 @@ pub fn offscreen(app: &mut App) {
     if !active()
         || pipeline::active()
         || headers::enabled()
+        || echo_frames::enabled()
         || row_trial()
         || samples().report.is_none()
     {

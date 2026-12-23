@@ -1017,11 +1017,8 @@ pub struct App {
     pub(crate) headers: repaint::Headers,
     /// What the last paint highlighted under the pointer.
     pointed: repaint::Pointed,
-    #[cfg(windows)]
     pub(crate) input_response: bool,
-    #[cfg(windows)]
     pub(crate) input_follow_up: bool,
-    #[cfg(windows)]
     follow_until: Option<Instant>,
     #[cfg(windows)]
     paste_confirmation: Option<Box<PendingPaste>>,
@@ -1127,11 +1124,8 @@ impl App {
             reading_dirty: false,
             headers: repaint::Headers::default(),
             pointed: repaint::Pointed::default(),
-            #[cfg(windows)]
             input_response: false,
-            #[cfg(windows)]
             input_follow_up: false,
-            #[cfg(windows)]
             follow_until: None,
             #[cfg(windows)]
             paste_confirmation: None,
@@ -1417,10 +1411,7 @@ impl App {
         self.sync_tab_size(self.current, i);
         let ws = &mut self.spaces[self.current];
         self.input_wakes_left = 0;
-        #[cfg(windows)]
-        {
-            self.follow_until = None;
-        }
+        self.follow_until = None;
         self.presentation.clear();
         ws.tabs[i].term.cancel_sync_output();
         self.grid_picker = None;
@@ -1469,11 +1460,8 @@ impl App {
             self.cancel_reorder();
         }
         self.presentation.hidden = hidden;
-        #[cfg(windows)]
-        {
-            self.follow_until = None;
-            self.input_wakes_left = 0;
-        }
+        self.follow_until = None;
+        self.input_wakes_left = 0;
         self.changes.set_window_visible(visible);
         self.read_visible_notification();
         self.presentation.clear();
@@ -1680,10 +1668,6 @@ impl App {
         self.sidebar = !self.sidebar;
         self.resize(self.width, self.height);
     }
-    #[cfg(target_os = "macos")]
-    pub fn awaiting_echo(&self) -> bool {
-        self.input_wakes_left != 0
-    }
     pub fn handle_wake(&mut self) -> bool {
         self.drain_output(Some(Duration::from_millis(2)))
     }
@@ -1713,7 +1697,12 @@ impl App {
         self.sync_output();
         (0..self.tab().term.rows()).any(|row| self.display_row(row).1 != 0)
     }
-    fn background_budget(&mut self, slice: Option<Duration>, received: bool) -> OutputBudget {
+    fn background_budget(
+        &mut self,
+        slice: Option<Duration>,
+        received: bool,
+        answered: bool,
+    ) -> OutputBudget {
         let mut budget = OutputBudget::new(slice);
         // キーのエコーは、前面を読み終えた直後に届くことがある。
         // 次の巡回までの背面処理を短くし、前面に届いた回も背面を 1 件は進める。
@@ -1726,7 +1715,7 @@ impl App {
             };
             budget.bytes_left = 8 * 1024;
         }
-        if received {
+        if answered {
             self.input_wakes_left = 0;
         }
         budget
@@ -1765,26 +1754,27 @@ impl App {
             // Mixed history/live output can lose individual dirty flags
             // on the next drain. Keep this request until WM_PAINT.
             self.reading_dirty |= foreground.repaint && !tab.history.rows.is_empty();
-            // 背面の未読表示だけでも再描画は起きる。入力直後の枠を消費する前に、
-            // 今回の通知で前面のタブに表示できる出力が届いたかを区別する。
-            let visible = slice.is_some()
-                && foreground.received
-                && foreground.repaint
-                && !self.presentation.held()
-                && !self.presentation.hidden
-                && tab.shell.is_some();
-            self.input_response = visible && self.input_wakes_left != 0;
-            // A cursor change can precede the text. Never extend the window
-            // on subsequent reads, or boost a full queue of streaming output.
-            if foreground.full_batch || self.presentation.held() || tab.shell.is_none() {
-                self.follow_until = None;
-            } else if self.input_response {
-                self.follow_until = Some(Instant::now() + Duration::from_millis(34));
-            }
-            self.input_follow_up = visible
-                && !self.input_response
-                && self.follow_until.is_some_and(|end| Instant::now() < end);
         }
+        // 背面の未読表示、タイトルや進捗だけの更新、同期出力の保留は、入力への応答とみなさない。
+        // 前面のタブに見える変化が届くまで、入力直後の枠を残す。
+        let answered = slice.is_some()
+            && foreground.received
+            && foreground.repaint
+            && !self.presentation.held()
+            && !self.presentation.hidden
+            && tab.shell.is_some();
+        self.input_response = answered && self.input_wakes_left != 0;
+        // A cursor change can precede the text, and a hold can hide the rest of a
+        // response. Never extend the window on subsequent reads, or boost a full
+        // queue of streaming output.
+        if foreground.full_batch || tab.shell.is_none() {
+            self.follow_until = None;
+        } else if self.input_response {
+            self.follow_until = Some(Instant::now() + Duration::from_millis(34));
+        }
+        self.input_follow_up = answered
+            && !self.input_response
+            && self.follow_until.is_some_and(|end| Instant::now() < end);
         if foreground.received && foreground.repaint {
             // 表示に影響する出力だけを活動とみなし、カーソルを点灯から数え直す。
             self.blink.touch();
@@ -1849,7 +1839,7 @@ impl App {
         let base = active - ws.active;
         let visible_tabs = base + ws.first..base + (ws.first + self.capacity()).min(ws.tabs.len());
         let pending = self.live_resize.then(|| self.layout());
-        let mut budget = self.background_budget(slice, foreground.received);
+        let mut budget = self.background_budget(slice, foreground.received, answered);
         'scan: for range in [start..count, 0..start] {
             for (index, (space, t, emoji)) in self
                 .spaces
@@ -2013,10 +2003,7 @@ impl App {
         if tab.shell.is_some() {
             self.input_wakes_left = OutputBudget::INPUT_WAKES;
             self.blink.touch();
-            #[cfg(windows)]
-            {
-                self.follow_until = None;
-            }
+            self.follow_until = None;
         }
         let selection = self.selection.take().is_some();
         if moved {
@@ -4567,7 +4554,6 @@ pub(crate) mod tests {
         assert_eq!(a.spaces[0].tabs[0].term.row_text(0), "abc");
     }
 
-    #[cfg(windows)]
     #[test]
     fn only_visible_foreground_responses_get_input_priority() {
         let mut a = app();
@@ -4588,21 +4574,53 @@ pub(crate) mod tests {
         a.output_event(false, |_| panic!());
         assert!(!a.input_follow_up);
 
+        // Nothing appears while a frame is held. Its release answers the key.
         assert!(!a.write("y"));
         active.send(Output::from_bytes(b"\x1b[?2026h")).unwrap();
         assert!(!a.output_event(false, |_| true));
         assert!(!a.input_response);
-        assert!(!a.write("z"));
         active.send(Output::from_bytes(b"partial")).unwrap();
         assert!(!a.output_event(false, |_| panic!()));
         assert!(!a.input_response);
         active.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
         assert!(a.output_event(false, |_| panic!()));
-        assert!(!a.input_response);
-        assert!(!a.input_follow_up);
+        assert!(a.input_response);
+
+        // So does the text that arrives after a title or a progress report.
+        assert!(!a.write("z"));
+        for status in [b"\x1b]0;busy\x07".as_slice(), b"\x1b]9;4;1;50\x07"] {
+            active.send(Output::from_bytes(status)).unwrap();
+            a.output_event(false, |_| true);
+            assert!(!a.input_response && !a.input_follow_up);
+        }
+        active.send(Output::from_bytes(b"z")).unwrap();
+        assert!(a.output_event(false, |_| panic!()));
+        assert!(a.input_response);
     }
 
-    #[cfg(windows)]
+    #[test]
+    fn a_hold_after_the_first_response_keeps_the_rest_quick() {
+        let mut a = app();
+        let active = connect_output(a.tab_mut());
+        a.write("x");
+        active.send(Output::from_bytes(b"\x1b[?25l")).unwrap();
+        assert!(a.output_event(false, |_| panic!()));
+        assert!(a.input_response);
+        active.send(Output::from_bytes(b"\x1b[?2026hx")).unwrap();
+        a.output_event(false, |_| true);
+        assert!(!a.input_response && !a.input_follow_up);
+        a.follow_until = Some(Instant::now() + Duration::from_secs(60));
+        active.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
+        assert!(a.output_event(false, |_| panic!()));
+        assert!(!a.input_response && a.input_follow_up);
+        // Output that no key asked for keeps the display interval.
+        a.follow_until = None;
+        active.send(Output::from_bytes(b"\x1b[?2026hmore")).unwrap();
+        a.output_event(false, |_| true);
+        active.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
+        assert!(a.output_event(false, |_| panic!()));
+        assert!(!a.input_response && !a.input_follow_up);
+    }
     #[test]
     fn input_follow_ups_end_on_timeout_backlog_switch_or_hide() {
         let mut a = app();
@@ -4677,7 +4695,6 @@ pub(crate) mod tests {
         a.write("x");
         for i in 1..=8 {
             a.drain_output(Some(Duration::MAX));
-            #[cfg(windows)]
             assert!(!a.input_response);
             assert_eq!(a.spaces[0].tabs[0].term.cursor(), (0, 2 * i));
             assert!(a.wake_pending.load(Ordering::Acquire));
@@ -4706,7 +4723,6 @@ pub(crate) mod tests {
         a.write("y");
         a.select_tab(0);
         a.drain_output(Some(Duration::MAX));
-        #[cfg(windows)]
         assert!(!a.input_response);
         assert_eq!(a.tab().term.cursor(), (0, 10));
         assert_eq!(a.spaces[1].tabs[0].term.cursor(), (0, 10));

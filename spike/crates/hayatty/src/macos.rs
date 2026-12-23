@@ -1854,12 +1854,18 @@ enum FrameRequest {
     Output,
     Deadline,
     Echo,
+    // More of the response to a key, such as the text after hiding the cursor.
+    FollowUp,
     SyncTimeout,
 }
 
 fn request_output_frame(view: &View, request: FrameRequest) {
     let timer = request == FrameRequest::Deadline;
-    let echo = request == FrameRequest::Echo;
+    let echo = match request {
+        FrameRequest::Echo => FRAMES.with_borrow_mut(|frames| frames.answer()),
+        FrameRequest::FollowUp => FRAMES.with_borrow_mut(|frames| frames.follow_up()),
+        _ => false,
+    };
     let immediate = echo || request == FrameRequest::SyncTimeout;
     let invalidate = FRAMES.with_borrow_mut(|frames| {
         frames.request(Instant::now(), timer, immediate, |delay| {
@@ -1948,7 +1954,6 @@ fn process_output(timer: bool) {
             DispatchQueue::main().exec_async(move || process_output(timer));
             return;
         };
-        let echo = app.awaiting_echo();
         let repaint = app.output_event(timer, |delay| {
             DispatchTime::try_from(delay).is_ok_and(|when| {
                 DispatchQueue::main()
@@ -1958,10 +1963,13 @@ fn process_output(timer: bool) {
         });
         let copy = app.take_clipboard_write();
         let attention = app.take_attention();
+        let (echo, follow_up) = (app.input_response, app.input_follow_up);
         drop(app);
         if repaint {
-            let request = if echo {
+            let request = if !timer && echo {
                 FrameRequest::Echo
+            } else if !timer && follow_up {
+                FrameRequest::FollowUp
             } else if timer {
                 FrameRequest::SyncTimeout
             } else {
