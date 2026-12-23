@@ -22,6 +22,8 @@ pub struct Theme {
     pub positive: u32,
     pub negative: u32,
     pub warning: u32,
+    pub github: u32,
+    pub gitlab: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -71,6 +73,21 @@ impl Theme {
     pub fn components(&self) -> [u32; 3] {
         [self.base, self.fg, self.accent]
     }
+
+    /// 文字は実際のホスト名のまま描くので、名前からの推測が外れても変わるのは色だけ。
+    pub fn remote_host(&self, host: &str) -> u32 {
+        if host == "github.com" {
+            self.github
+        } else if host
+            .as_bytes()
+            .windows(6)
+            .any(|part| part.eq_ignore_ascii_case(b"gitlab"))
+        {
+            self.gitlab
+        } else {
+            self.muted
+        }
+    }
 }
 
 pub fn brightness(rgb: u32) -> u32 {
@@ -111,6 +128,8 @@ const DARK: Theme = Theme {
     positive: 0x78dfb7,
     negative: 0xff929c,
     warning: 0xf4c974,
+    github: 0xbc8cff,
+    gitlab: 0xfc6d26,
 };
 
 pub static THEMES: [Theme; 4] = [
@@ -177,6 +196,8 @@ pub static THEMES: [Theme; 4] = [
         positive: 0x12623d,
         negative: 0xad2746,
         warning: 0xa45a00,
+        github: 0x7d4ade,
+        gitlab: 0xb54008,
     },
 ];
 
@@ -254,6 +275,43 @@ mod tests {
         }
         assert_eq!(by_id("unknown").id, "dark");
         assert_eq!(by_id("").id, "dark");
+    }
+
+    #[test]
+    fn remote_hosts_use_readable_service_colors() {
+        // WCAG 2 の相対輝度とコントラスト比。
+        let luminance = |rgb: u32| {
+            [(16, 0.2126), (8, 0.7152), (0, 0.0722)]
+                .map(|(shift, weight)| {
+                    let value = f64::from((rgb >> shift) & 255) / 255.;
+                    weight
+                        * if value <= 0.04045 {
+                            value / 12.92
+                        } else {
+                            ((value + 0.055) / 1.055).powf(2.4)
+                        }
+                })
+                .iter()
+                .sum::<f64>()
+        };
+        for theme in THEMES {
+            assert_eq!(theme.remote_host("github.com"), theme.github);
+            for host in ["gitlab.com", "my-gitlab.example.org", "GitLab-Work"] {
+                assert_eq!(theme.remote_host(host), theme.gitlab, "{host}");
+            }
+            for host in ["code.example.org", "github.example.org", "git", "社内"] {
+                assert_eq!(theme.remote_host(host), theme.muted, "{host}");
+            }
+            for color in [theme.github, theme.gitlab] {
+                let (a, b) = (luminance(color), luminance(theme.bar));
+                let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(contrast >= 4.5, "{} {color:06x}: {contrast:.2}", theme.id);
+            }
+        }
+        let light = Theme::custom([0xfdf6e3, 0x223344, 0x005577]);
+        assert_eq!(light.remote_host("github.com"), THEMES[3].github);
+        let dark = Theme::custom([0x282a36, 0xf8f8f2, 0x50fa7b]);
+        assert_eq!(dark.remote_host("gitlab.com"), DARK.gitlab);
     }
 
     #[test]

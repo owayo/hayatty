@@ -55,13 +55,13 @@ fn numstat(mut input: impl BufRead) -> Option<Changes> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Repository {
     pub name: String,
-    pub host: Option<&'static str>,
+    pub host: Option<String>,
     pub branch: String,
     pub changes: Option<Changes>,
 }
 
-// Only return fixed labels. A remote can contain credentials or a private hostname.
-fn remote_host(url: &str) -> Option<&'static str> {
+// Only return the host name or SSH alias. A remote can contain credentials.
+fn remote_host(url: &str) -> Option<String> {
     if url.contains(['\r', '\n', '\\']) {
         return None;
     }
@@ -73,11 +73,15 @@ fn remote_host(url: &str) -> Option<&'static str> {
             return None;
         }
         rest.split_once('/')?
+    } else if let Some(rest) = url.strip_prefix('[') {
+        // Git also accepts [user@host:port]:path.
+        rest.split_once("]:")?
     } else {
         // Git also accepts [user@]host:path when no slash precedes the colon.
         url.split_once(':')?
     };
-    if path.is_empty() || authority.contains(['/', '?', '#']) {
+    // Two colons select a remote helper, as in ext::command.
+    if path.is_empty() || path.starts_with(':') || authority.contains(['/', '?', '#']) {
         return None;
     }
     let host_port = authority.rsplit('@').next()?;
@@ -88,15 +92,19 @@ fn remote_host(url: &str) -> Option<&'static str> {
         }
         None => host_port,
     };
-    if host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("ssh.github.com") {
-        Some("github.com")
-    } else if host.eq_ignore_ascii_case("gitlab.com")
-        || host.eq_ignore_ascii_case("altssh.gitlab.com")
+    // A single letter is a drive on Windows.
+    if host.len() < 2
+        || !host
+            .chars()
+            .all(|c| c.is_alphanumeric() || ".-_".contains(c))
     {
-        Some("gitlab.com")
-    } else {
-        None
+        return None;
     }
+    Some(match host.to_ascii_lowercase().as_str() {
+        "github.com" | "ssh.github.com" => "github.com".into(),
+        "gitlab.com" | "altssh.gitlab.com" => "gitlab.com".into(),
+        _ => host.into(),
+    })
 }
 
 #[derive(Debug)]
@@ -197,7 +205,7 @@ struct Monitor {
     roots: Vec<PathBuf>,
     watches: Vec<watch::Watch>,
     common_known: bool,
-    remote: Option<(RemoteKey, Option<&'static str>)>,
+    remote: Option<(RemoteKey, Option<String>)>,
 }
 
 impl Monitor {
@@ -282,13 +290,13 @@ impl Monitor {
                 && let Some((previous, host)) = &self.remote
                 && previous == &key
             {
-                return *host;
+                return host.clone();
             }
             // --get-url resolves insteadOf locally and never contacts the server.
             let host = git(&request.path, &["ls-remote", "--get-url"])
                 .as_deref()
                 .and_then(remote_host);
-            self.remote = Some((key, host));
+            self.remote = Some((key, host.clone()));
             host
         });
         if value.is_none() {
@@ -309,7 +317,7 @@ fn read(request: &Request) -> Option<Repository> {
 
 fn read_status(
     request: &Request,
-    host_for: impl FnOnce(&Path, &str) -> Option<&'static str>,
+    host_for: impl FnOnce(&Path, &str) -> Option<String>,
 ) -> Option<Repository> {
     let path = &request.path;
     let (committed, info) = git_line(
@@ -704,34 +712,63 @@ mod tests {
     }
 
     #[test]
-    fn remote_labels_use_only_known_hosts() {
-        for url in [
-            "https://user:example@GitHub.COM:443/team/project.git",
-            "git@github.com:team/project",
-            "ssh://git@ssh.github.com:443/team/project",
+    fn remote_host_drops_credentials_ports_and_paths() {
+        for (url, host) in [
+            (
+                "https://user:xxxx@GitHub.COM:443/team/project.git",
+                "github.com",
+            ),
+            ("git@github.com:team/project", "github.com"),
+            ("ssh://git@ssh.github.com:443/team/project", "github.com"),
+            ("https://gitlab.com/group/subgroup/project", "gitlab.com"),
+            ("gitlab.com:group/project.git", "gitlab.com"),
+            (
+                "ssh://git@altssh.gitlab.com:443/group/project",
+                "gitlab.com",
+            ),
+            (
+                "https://user:xxxx@gitlab.example.org:8443/group/project.git",
+                "gitlab.example.org",
+            ),
+            (
+                "git@gitlab.example.org:group/project.git",
+                "gitlab.example.org",
+            ),
+            (
+                "ssh://git@gitlab.example.org:2222/group/project",
+                "gitlab.example.org",
+            ),
+            (
+                "[git@gitlab.example.org:2222]:group/project",
+                "gitlab.example.org",
+            ),
+            ("http://192.0.2.1/group/project", "192.0.2.1"),
+            // SSH aliases keep the name from the user's configuration.
+            ("GitLab-Work:group/project", "GitLab-Work"),
+            ("git@社内:group/project", "社内"),
+            // Another host in the credentials or path must not win.
+            ("https://github.com@example.org/team/project", "example.org"),
+            ("https://example.org/gitlab.com/project", "example.org"),
         ] {
-            assert_eq!(remote_host(url), Some("github.com"));
+            assert_eq!(remote_host(url).as_deref(), Some(host), "{url:?}");
         }
         for url in [
-            "https://gitlab.com/group/subgroup/project",
-            "gitlab.com:group/project.git",
-            "ssh://git@altssh.gitlab.com:443/group/project",
-        ] {
-            assert_eq!(remote_host(url), Some("gitlab.com"));
-        }
-        for url in [
-            "https://github.com.example.org/team/project",
-            "https://github.com@example.org/team/project",
             "https://example.org?user=@github.com/team/project",
-            "https://example.org/gitlab.com/project",
-            "git@gitlab.example.org:group/project",
             "file://github.com/share/project",
             "/tmp/git@github.com:team/project",
+            "../github.com:team/project",
             r"C:\gitlab.com\project",
+            "C:/gitlab.com/project",
+            "ext::github.com",
+            "git@[2001:db8::1]:group/project",
+            "[2001:db8::1]:group/project",
+            "ssh://git@[2001:db8::1]:2222/group/project",
             ".",
+            "",
             "https://github.com:bad/project",
             "github.com:",
             "git@github.com:team/project\nextra",
+            "git@github.com\u{202e}:team/project",
         ] {
             assert_eq!(remote_host(url), None, "{url:?}");
         }
@@ -795,16 +832,16 @@ mod tests {
             &["remote", "add", "origin", "https://github.com/team/project"],
         )
         .unwrap();
-        assert_eq!(read(&request).unwrap().host, Some("github.com"));
+        assert_eq!(read(&request).unwrap().host.as_deref(), Some("github.com"));
         git(&repo, &["remote", "add", "source", "sample:group/project"]).unwrap();
         git(&repo, &["config", "branch.feature/日本語.remote", "source"]).unwrap();
-        assert_eq!(read(&request).unwrap().host, None);
+        assert_eq!(read(&request).unwrap().host.as_deref(), Some("sample"));
         git(
             &repo,
             &["config", "url.git@gitlab.com:.insteadOf", "sample:"],
         )
         .unwrap();
-        assert_eq!(read(&request).unwrap().host, Some("gitlab.com"));
+        assert_eq!(read(&request).unwrap().host.as_deref(), Some("gitlab.com"));
         git(
             &repo,
             &["-c", "core.hooksPath=.disabled", "checkout", "--detach"],
@@ -841,7 +878,7 @@ mod tests {
             })
         );
         assert_eq!(detached.branch, format!("HEAD · {hash}"));
-        assert_eq!(detached.host, Some("github.com"));
+        assert_eq!(detached.host.as_deref(), Some("github.com"));
         let other = root.join("Work");
         git(
             &repo,
@@ -861,7 +898,7 @@ mod tests {
         let linked = read(&request).unwrap();
         assert_eq!(linked.branch, "feature/other");
         assert_eq!(linked.name, "Work");
-        assert_eq!(linked.host, Some("github.com"));
+        assert_eq!(linked.host.as_deref(), Some("github.com"));
         assert_eq!(linked.changes, Some(Changes::default()));
         check_linked_worktree_prompts(request, linked);
         std::fs::remove_dir_all(root).unwrap();
@@ -1143,7 +1180,7 @@ mod tests {
             &["remote", "add", "origin", "https://github.com/team/example"],
         )
         .unwrap();
-        assert_eq!(next(&mut tracker).host, Some("github.com"));
+        assert_eq!(next(&mut tracker).host.as_deref(), Some("github.com"));
         drop(tracker);
         std::fs::remove_dir_all(root).unwrap();
     }

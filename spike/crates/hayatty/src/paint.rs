@@ -1706,13 +1706,13 @@ pub(crate) fn status_bar(app: &App, c: &mut impl Canvas) {
         c.text(x + 22, text_top, Font::Status, ui.fg, &name);
         x += 22 + name_width;
         // Only use space left over after both Git labels fit in full.
-        if let Some(host) = repo.host
+        if let Some(host) = &repo.host
             && name == repo.name
             && branch == repo.branch
         {
             let host_width = c.text_width(Font::Status, host);
             if name_width + 8 + host_width + branch_width <= available {
-                c.text(x + 8, text_top, Font::Status, ui.muted, host);
+                c.text(x + 8, text_top, Font::Status, ui.remote_host(host), host);
                 x += 8 + host_width;
             }
         }
