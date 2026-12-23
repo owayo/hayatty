@@ -106,6 +106,8 @@ fn forward_folder(class: &[u16], dir: &std::path::Path) -> bool {
 mod frames;
 #[path = "windows/mixed.rs"]
 mod mixed;
+#[path = "windows/narrow.rs"]
+mod narrow;
 #[path = "windows/repaint.rs"]
 mod repaint;
 #[path = "windows/styled.rs"]
@@ -234,6 +236,7 @@ struct GdiFonts {
 }
 
 struct Surface<'a> {
+    narrow: Option<[narrow::Glyph; 256]>,
     #[cfg(test)]
     sequential: bool,
     graphics: &'a std::cell::OnceCell<Option<GdiPlus>>,
@@ -493,6 +496,7 @@ impl<'a> Surface<'a> {
             #[cfg(test)]
             sequential: resources.sequential,
             graphics: &resources.graphics,
+            narrow: None,
             marks: &mut resources.marks,
             emoji_renderer: &mut resources.emoji,
             ascii_widths: Default::default(),
@@ -889,6 +893,13 @@ impl Surface<'_> {
 }
 
 impl Canvas for Surface<'_> {
+    #[cfg(test)]
+    fn group_narrow(&self) -> bool {
+        !self.sequential
+    }
+    fn narrow_run(&mut self, x: i32, y: i32, font: Font, ink: u32, text: &str) -> bool {
+        self.narrow(x, y, font, ink, text).is_some()
+    }
     // 色の境界で 1 字だけ残る区切り記号にも、取得済みの ASCII 字形を使う。
     const SINGLE_GLYPH_RUNS: bool = true;
 
@@ -1384,25 +1395,7 @@ impl Canvas for Surface<'_> {
                         right: self.x(x + self.cell.0),
                         bottom: self.y(y + self.cell.1),
                     };
-                    let height = self.px(self.cell.1 * 3 / 4);
-                    let symbol = *self.symbol.get_or_insert_with(|| {
-                        CreateFontW(
-                            -height,
-                            0,
-                            0,
-                            0,
-                            400,
-                            0,
-                            0,
-                            0,
-                            DEFAULT_CHARSET as u32,
-                            0,
-                            0,
-                            CLEARTYPE_QUALITY as u32,
-                            0,
-                            w!("Segoe UI Symbol"),
-                        )
-                    });
+                    let symbol = self.symbol_font();
                     if !symbol.is_null() {
                         SelectObject(self.dc, symbol);
                         let mut extent = SIZE::default();

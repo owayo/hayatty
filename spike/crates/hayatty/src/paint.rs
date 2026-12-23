@@ -225,6 +225,14 @@ pub trait Canvas {
     fn ascii_run(&mut self, _x: i32, _y: i32, _font: Font, _color: u32, _bytes: &[u8]) -> bool {
         false
     }
+    // 1 セル 1 字形で表示できる BMP の文字と ASCII の列。
+    fn narrow_run(&mut self, _x: i32, _y: i32, _font: Font, _color: u32, _text: &str) -> bool {
+        false
+    }
+    #[cfg(test)]
+    fn group_narrow(&self) -> bool {
+        true
+    }
     // 結合文字や異体字セレクタを含まない BMP の 1 文字で 2 セルを占める。
     fn wide_run(&mut self, _x: i32, _y: i32, _font: Font, _color: u32, _text: &str) -> bool {
         false
@@ -866,13 +874,50 @@ pub(crate) fn wide_glyph(ch: u32) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RunKind {
     Text,
+    Narrow,
     Wide,
     Fill(char),
     Braille,
 }
 
+// 対象は独立した文字だけ。結合文字や異体字セレクタを含むセル、
+// 絵文字と図形で描く罫線や点字は従来の経路に残す。
+fn narrow_glyph(text: &str) -> bool {
+    let Some(c) = text.chars().next() else {
+        return false;
+    };
+    c.len_utf8() == text.len()
+        && matches!(c as u32,
+        0xc0..=0x24f | 0x370..=0x52f | 0x1e00..=0x1fff |
+        0x2010..=0x2027 | 0x2190..=0x2193 | 0x2212 | 0x25cf | 0x2713 | 0x276f)
+}
+
+fn narrow_text(c: &mut impl Canvas, x: i32, y: i32, cw: i32, font: Font, ink: u32, text: &str) {
+    if c.narrow_run(x, y, font, ink, text) {
+        return;
+    }
+    // 書体にない文字を含む場合も前後の ASCII のまとまりは維持する。
+    let mut start = 0;
+    let mut col = 0;
+    for (byte, ch) in text.char_indices().filter(|(_, ch)| !ch.is_ascii()) {
+        if start < byte {
+            ascii_text(c, x + col * cw, y, cw, font, ink, &text[start..byte]);
+            col += (byte - start) as i32;
+        }
+        start = byte + ch.len_utf8();
+        c.text(x + col * cw, y, font, ink, &text[byte..start]);
+        col += 1;
+    }
+    if start < text.len() {
+        ascii_text(c, x + col * cw, y, cw, font, ink, &text[start..]);
+    }
+}
+
 struct CellRun {
     bytes: [u8; 3 * MAX_RUN],
+    byte_len: usize,
+    #[cfg(test)]
+    group_narrow: bool,
     start: usize,
     len: usize,
     kind: RunKind,
@@ -898,6 +943,9 @@ impl CellRun {
     ) {
         let kind = match (cells, text.as_bytes()) {
             (1, [b' '..=b'~']) => Some(RunKind::Text),
+            #[cfg(test)]
+            (1, [_, _] | [_, _, _]) if !self.group_narrow && narrow_glyph(text) => None,
+            (1, [_, _] | [_, _, _]) if narrow_glyph(text) => Some(RunKind::Text),
             (1, [_, _, _]) => match text.chars().next() {
                 Some('\u{2800}'..='\u{28ff}') => Some(RunKind::Braille),
                 Some(ch @ ('─' | '█' | '░'..='▓')) => Some(RunKind::Fill(ch)),
@@ -923,6 +971,7 @@ impl CellRun {
         }
         if self.len == 0 {
             self.start = col;
+            self.byte_len = 0;
             self.kind = kind;
             self.style = style;
             self.selected = selected;
@@ -932,8 +981,9 @@ impl CellRun {
             RunKind::Braille => self.braille.push_str(text),
             RunKind::Fill(_) if self.len > 0 => {}
             _ => {
-                let offset = self.len * text.len();
-                self.bytes[offset..offset + text.len()].copy_from_slice(text.as_bytes());
+                let end = self.byte_len + text.len();
+                self.bytes[self.byte_len..end].copy_from_slice(text.as_bytes());
+                self.byte_len = end;
             }
         }
         self.len += 1;
@@ -952,10 +1002,15 @@ impl CellRun {
             }
             RunKind::Fill(_) => 3,
             RunKind::Wide => self.len * 3,
-            RunKind::Text => self.len,
+            RunKind::Text | RunKind::Narrow => self.byte_len,
         };
         let text = std::str::from_utf8(&self.bytes[..end]).expect("セル単位の UTF-8");
-        draw(self.start, self.cells(), self.style, text, self.kind);
+        let kind = if self.kind == RunKind::Text && self.len != end {
+            RunKind::Narrow
+        } else {
+            self.kind
+        };
+        draw(self.start, self.cells(), self.style, text, kind);
         self.len = 0;
     }
 }
@@ -990,6 +1045,9 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
     let (cw, lh) = (app.font.cell_width(), app.font.line_height());
     let mut run = CellRun {
         bytes: [0; 3 * MAX_RUN],
+        byte_len: 0,
+        #[cfg(test)]
+        group_narrow: c.group_narrow(),
         start: 0,
         len: 0,
         kind: RunKind::Text,
@@ -1118,6 +1176,8 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                         }
                     } else if kind == RunKind::Wide {
                         wide_text(c, x, y, cw, font, fg, text);
+                    } else if kind == RunKind::Narrow {
+                        narrow_text(c, x, y, cw, font, fg, text);
                     } else if text == "─" {
                         c.rect(x, y + lh / 2, width, 1, 0, fg);
                     } else if cells > 1 && matches!(text, "█" | "░" | "▒" | "▓") {
@@ -2432,6 +2492,7 @@ mod tests {
 
     #[derive(Default)]
     struct Grid {
+        narrow: Vec<String>,
         braille: Vec<usize>,
         cw: i32,
         calls: usize,
@@ -2440,6 +2501,10 @@ mod tests {
         rects: Vec<(i32, i32, i32, i32, u32)>,
     }
     impl Canvas for Grid {
+        fn narrow_run(&mut self, _: i32, _: i32, _: Font, _: u32, text: &str) -> bool {
+            self.narrow.push(text.to_owned());
+            false
+        }
         fn braille_run(&mut self, _: [i32; 4], _: u32, text: &str) -> bool {
             self.braille.push(text.chars().count());
             false
@@ -3598,6 +3663,25 @@ mod tests {
                 .collect();
             assert_eq!(widths, [400, 200, 128, 140]);
             assert!(c.glyphs.iter().any(|item| item.4 == "x"));
+        }
+    }
+
+    #[test]
+    fn narrow_runs_stop_at_clusters_selectors_styles_and_cell_limits() {
+        let mut a = crate::app::tests::app();
+        a.tab_mut().term = hayatty_vt::Terminal::new(256, 3, Default::default());
+        let prefix = "éaΩ→".repeat(MAX_RUN / 4);
+        a.tab_mut()
+            .term
+            .feed(format!("{prefix}Жоe\u{301}✓\u{fe0e}✓\u{fe0f}ギリシャ●\x1b[1m✓").as_bytes());
+        let mut grid = Grid::default();
+        terminal_rows(&a, &mut grid, 0..1);
+        assert_eq!(grid.narrow, [prefix, "Жо".into(), "●".into(), "✓".into()]);
+        for cluster in ["e\u{301}", "✓\u{fe0e}", "✓\u{fe0f}"] {
+            assert!(
+                grid.glyphs.iter().any(|item| item.4 == cluster),
+                "{cluster}"
+            );
         }
     }
 

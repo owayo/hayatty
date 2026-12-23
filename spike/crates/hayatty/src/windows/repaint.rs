@@ -977,6 +977,39 @@ mod tests {
     }
 
     #[test]
+    fn narrow_glyphs_match_individual_cells_across_scales_and_styles() {
+        let mut a = app();
+        a.resize(1080, 520);
+        let samples = [
+            "café déjà größer señal",
+            "Καλημέρα κόσμε",
+            "Привет, мир!",
+            "● ✓ → … • ❯",
+            "ø ←┌ é\u{301} e\u{301} ⇓ ✓\u{fe0e} ✈\u{fe0f} \u{378}▞⣿",
+        ];
+        for (case, line) in samples.into_iter().enumerate() {
+            let t = &mut a.tab_mut().term;
+            t.feed(b"\x1b[H\x1b[2J");
+            for sgr in ["0", "1", "3", "1;3", "32;44", "1;34", "4;35"] {
+                t.feed(format!("\x1b[{sgr}m{}\x1b[0m\r\n", line.repeat(3)).as_bytes());
+            }
+            t.feed(format!("\x1b[10;{}HéΩ", t.cols() - 1).as_bytes());
+            a.selection = Some(crate::app::Selection::Drag((4, 3), (5, 8)));
+            for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+                let grouped = pixels(&a, dpi, None);
+                let expected = sequential_pixels(&a, dpi);
+                let width = (a.width as f32 * dpi) as usize;
+                let diff = grouped
+                    .iter()
+                    .zip(&expected)
+                    .position(|(a, b)| a != b)
+                    .map(|i| (i % width, i / width));
+                assert_eq!(diff, None, "case={case} dpi={dpi}");
+            }
+        }
+    }
+
+    #[test]
     fn grouped_history_and_unselected_rows_keep_the_same_pixels() {
         use crate::app::{Selection, Target};
         let mut a = app();
