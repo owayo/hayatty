@@ -108,6 +108,8 @@ mod cell_cache;
 mod font_warmup;
 #[path = "windows/frames.rs"]
 mod frames;
+#[path = "windows/mark.rs"]
+mod mark;
 #[path = "windows/mixed.rs"]
 mod mixed;
 #[path = "windows/narrow.rs"]
@@ -241,6 +243,7 @@ struct GdiFonts {
     fonts: [HFONT; 10],
     italics: Italics,
     symbol: Option<HFONT>,
+    mark: std::cell::OnceCell<Option<mark::MarkFace>>,
     terminal_metrics: [Option<FontMetrics>; 4],
     ascii: [std::cell::OnceCell<[u16; 95]>; 2],
 }
@@ -263,6 +266,7 @@ struct Surface<'a> {
     fonts: &'a mut [HFONT; 10],
     italics: &'a Italics,
     symbol: &'a mut Option<HFONT>,
+    mark: &'a std::cell::OnceCell<Option<mark::MarkFace>>,
     cell: (i32, i32),
     terminal_metrics: &'a mut [Option<FontMetrics>; 4],
     ascii: &'a [std::cell::OnceCell<[u16; 95]>; 2],
@@ -520,6 +524,7 @@ impl<'a> Surface<'a> {
             cyrillic: std::cell::OnceCell::new(),
             origin: (0, 0),
             symbol: &mut set.symbol,
+            mark: &set.mark,
             cell: (ui.cell_width(), ui.line_height()),
             terminal_metrics: &mut set.terminal_metrics,
             ascii: &set.ascii,
@@ -571,6 +576,7 @@ impl GdiFonts {
             sizes,
             names: names.map(str::to_owned),
             symbol: None,
+            mark: Default::default(),
             terminal_metrics: [None; 4],
             italics: Default::default(),
             ascii: Default::default(),
@@ -1448,6 +1454,9 @@ impl Canvas for Surface<'_> {
                 RoundRect(self.dc, l, t, right, bottom, self.px(r * 2), self.px(r * 2));
             }
         }
+    }
+    fn mark(&mut self, area: [i32; 3], color: u32, mark: char) -> Option<i32> {
+        self.draw_mark(area, color, mark)
     }
     fn title_text(&mut self, x: i32, font: Font, size: i32, color: u32, text: &str) {
         let Some(reference) = text.chars().next() else {

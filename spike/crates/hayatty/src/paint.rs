@@ -234,6 +234,11 @@ pub trait Canvas {
         self.rect(x, y, w, h, 1, ink);
     }
     fn text(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str);
+    /// 名前の先頭の記号が UI の書体では小さすぎるとき、`[x, y, 使える幅]` に大文字の高さで描いて
+    /// 幅を返す。`None` なら、名前の続きと一緒に UI の書体で描く。
+    fn mark(&mut self, _area: [i32; 3], _color: u32, _mark: char) -> Option<i32> {
+        None
+    }
     /// `area` の中だけに描く。セルをはみ出す字形の跡を残さず、1 セルだけを戻せる。
     fn clipped(&mut self, _area: [i32; 4], draw: impl FnOnce(&mut Self)) {
         draw(self);
@@ -664,17 +669,21 @@ fn draw_tabs(
         }
         let label = t.display_name();
         let bell = t.term.has_bell() || app.notices.unread((ws.id, t.id));
-        let name = names.fit_name(c, &label, width - name_left - if bell { 52 } else { 36 });
+        let ink = if active { ui.fg } else { ui.muted };
+        let mut left = x + name_left;
+        let end = x + width - if bell { 52 } else { 36 };
+        let mut name = &*label;
+        if let Some((mark, rest)) = split_mark(name)
+            && let Some(advance) = c.mark([left, BAR + 10, end - left], ink, mark)
+        {
+            left += advance;
+            name = rest;
+        }
+        let name = names.fit_name(c, name, end - left);
         if bell {
             draw_bell(c, x + width - 48, BAR + 13, ui.warning);
         }
-        c.text(
-            x + name_left,
-            BAR + 10,
-            Font::Body,
-            if active { ui.fg } else { ui.muted },
-            name,
-        );
+        c.text(left, BAR + 10, Font::Body, ink, name);
         if hover || active {
             c.text(
                 x + width - 25,
@@ -694,6 +703,19 @@ fn draw_tabs(
         x += width;
     }
 }
+// アプリは処理中などの状態を、名前の先頭の記号で伝える。等幅の書体はこの記号を半角の
+// 小さな字形で持つことがあるので、名前と分けて大きさをそろえる。
+fn split_mark(name: &str) -> Option<(char, &str)> {
+    let mut chars = name.chars();
+    let mark = chars.next().filter(|ch| {
+        matches!(ch, '\u{2300}'..='\u{23ff}' | '\u{25a0}'..='\u{27bf}'
+            | '\u{2800}'..='\u{28ff}' | '\u{2b00}'..='\u{2bff}')
+    })?;
+    let rest = chars.as_str();
+    // 異体字セレクタや結合文字が続く記号は、1 文字だけを取り出すと形が変わる。
+    (!rest.starts_with(|ch| hayatty_vt::width::char_width(ch) == 0)).then_some((mark, rest))
+}
+
 // 省略する名前があるときだけ、同じ描画中の候補と書記素の境界を使い回す。
 #[derive(Default)]
 struct NameBuffer {
@@ -3424,6 +3446,60 @@ mod tests {
         draw(&app, &mut grid);
         assert!(!grid.rects.contains(&tab_bell));
         assert!(!grid.rects.contains(&workspace_bell));
+    }
+
+    #[test]
+    fn a_mark_at_the_start_of_a_tab_name_leaves_the_rest_to_the_ui_font() {
+        #[derive(Default)]
+        struct Marks {
+            small: bool,
+            marks: Vec<(i32, i32, char)>,
+            names: Vec<(i32, String)>,
+        }
+        impl Canvas for Marks {
+            fn mark(&mut self, [x, _, room]: [i32; 3], _: u32, mark: char) -> Option<i32> {
+                self.marks.push((x, room, mark));
+                self.small.then_some(14)
+            }
+            fn text(&mut self, x: i32, _: i32, font: Font, _: u32, text: &str) {
+                if font == Font::Body {
+                    self.names.push((x, text.into()));
+                }
+            }
+            fn text_width(&self, _: Font, text: &str) -> i32 {
+                7 * text.chars().count() as i32
+            }
+            fn rect(&mut self, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32) {}
+            fn ui_icon(&mut self, _: i32, _: i32, _: UiIcon, _: bool) {}
+        }
+        let mut a = crate::app::tests::app();
+        let _tx = crate::app::tests::connect_output(a.tab_mut());
+        let slot = a.workspace().active;
+        let x = a.header_x(slot) + 38;
+        let end = a.header_x(slot + 1) - 36;
+        let mut draw = |title: &str, small| {
+            let title = format!("\x1b]2;{title}\x07");
+            a.tab_mut().term.feed(title.as_bytes());
+            let mut c = Marks {
+                small,
+                ..Default::default()
+            };
+            headers(&a, &mut c, slot..slot + 1);
+            c
+        };
+        let c = draw("◐ Build", true);
+        assert_eq!(c.marks, [(x, end - x, '◐')]);
+        assert_eq!(c.names, [(x + 14, " Build".to_owned())]);
+        // A font with a large enough mark draws the whole name at once.
+        let c = draw("◐ Build", false);
+        assert_eq!(c.names, [(x, "◐ Build".to_owned())]);
+        let c = draw(&format!("⠋{}", "a".repeat(80)), true);
+        let (left, name) = &c.names[0];
+        assert!(name.ends_with('…'));
+        assert!((end - 7..=end).contains(&(left + c.text_width(Font::Body, name))));
+        for title in ["Build ◐", "日本語", "─ rule", "✳\u{fe0f} emoji", "🔔 bell"] {
+            assert!(draw(title, true).marks.is_empty(), "{title:?}");
+        }
     }
 
     #[test]

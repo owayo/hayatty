@@ -519,6 +519,7 @@ struct FontSet {
     clusters: RefCell<clusters::ClusterCache>,
     italics: [OnceCell<Box<ItalicFace>>; 4],
     measures: [OnceCell<Attributes>; 8],
+    mark: OnceCell<mark::MarkFace>,
 }
 
 impl FontSet {
@@ -739,6 +740,7 @@ impl FontSet {
             sizes,
             bundled,
             measures: Default::default(),
+            mark: OnceCell::new(),
             japanese,
             terminal_offsets,
             baseline,
@@ -967,6 +969,8 @@ impl UnderlineMask {
 
 #[path = "macos/corners.rs"]
 mod corners;
+#[path = "macos/mark.rs"]
+mod mark;
 
 struct AppKitSurface<'a> {
     corners: corners::Masks,
@@ -1413,6 +1417,9 @@ impl Canvas for AppKitSurface<'_> {
             r as f64,
         )
         .fill();
+    }
+    fn mark(&mut self, area: [i32; 3], color: u32, mark: char) -> Option<i32> {
+        self.draw_mark(area, color, mark)
     }
     fn text(&mut self, x: i32, y: i32, font: Font, col: u32, text: &str) {
         self.flush_ascii();
@@ -3300,7 +3307,7 @@ mod tests {
         });
     }
 
-    fn test_fonts() -> Rc<FontSet> {
+    pub(super) fn test_fonts() -> Rc<FontSet> {
         fonts_at(13, 13.)
     }
 
@@ -3338,11 +3345,12 @@ mod tests {
             clusters: Default::default(),
             italics: Default::default(),
             measures: Default::default(),
+            mark: OnceCell::new(),
         })
     }
 
     // 画面外の画像へ描く。画像の倍率は変換行列にある。
-    fn surface<'a>(
+    pub(super) fn surface<'a>(
         settings: &'a crate::preferences::Fonts,
         fonts: &Rc<FontSet>,
     ) -> AppKitSurface<'a> {
@@ -3351,7 +3359,7 @@ mod tests {
         AppKitSurface::with_fonts(settings, fonts.clone(), scale as f32)
     }
 
-    fn bitmap(w: usize, h: usize, scale: usize, draw: impl FnOnce()) -> Vec<[u8; 3]> {
+    pub(super) fn bitmap(w: usize, h: usize, scale: usize, draw: impl FnOnce()) -> Vec<[u8; 3]> {
         scaled_bitmap(w, h, scale as f64, draw)
     }
 
