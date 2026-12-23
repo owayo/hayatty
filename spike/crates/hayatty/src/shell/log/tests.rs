@@ -51,6 +51,7 @@ fn drains_both_streams_in_pipe_order_through_the_unterminated_tail() {
     let (bytes, status) = collect(&shell);
     assert_eq!(status, "Exit 7");
     assert!(bytes == format!("{first}{second}{last}").as_bytes());
+    drop(shell);
 
     fs::write(dir.join("first"), "start\n").unwrap();
     fs::write(dir.join("second"), "\x1b[32m日本語\x1b[0m\r\n").unwrap();
@@ -72,10 +73,34 @@ fn drains_both_streams_in_pipe_order_through_the_unterminated_tail() {
         hayatty_vt::Color::indexed(2)
     );
     assert!(!app.tab().shell_launch().is_log());
+    drop(app);
     for file in ["first", "second", "last"] {
         fs::remove_file(dir.join(file)).unwrap();
     }
-    fs::remove_dir(dir).unwrap();
+    remove_log_dir(&dir).unwrap();
+}
+
+fn remove_log_dir(dir: &std::path::Path) -> io::Result<()> {
+    // A background process can briefly retain the working directory after
+    // the log has ended. Retry only that sharing violation, never the test.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        let start = Instant::now();
+        loop {
+            match fs::remove_dir(dir) {
+                Err(e)
+                    if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+                        && start.elapsed() < TIMEOUT =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    fs::remove_dir(dir)
 }
 
 // Use the test binary twice so READY comes from the grandchild after it

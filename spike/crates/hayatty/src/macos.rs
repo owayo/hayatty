@@ -722,12 +722,20 @@ impl UnderlineMask {
     const PERIOD: i32 = 42;
     const WIDTH: i32 = Self::PERIOD * 24;
 
-    fn new(kind: hayatty_vt::style::Underline, unit: i32) -> Option<Self> {
+    fn new(context: &CGContext, kind: hayatty_vt::style::Underline, unit: i32) -> Option<Self> {
         use objc2_core_graphics::{
             CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace,
         };
-        let width = Self::WIDTH * unit;
-        let height = 3 * unit;
+        // AppKit のウィンドウでは補間なしを指定しても、マスクを拡大すると輪郭がぼやける。
+        // 描画先の画素数で画像を作る。等倍・2 倍以外の変換では直接矩形を塗る。
+        let t = CGContext::user_space_to_device_space_transform(Some(context));
+        let pixel_unit = match (t.a.abs(), t.b, t.c, t.d.abs()) {
+            (1., 0., 0., 1.) => unit,
+            (2., 0., 0., 2.) => unit * 2,
+            _ => return None,
+        };
+        let width = Self::WIDTH * pixel_unit;
+        let height = 3 * pixel_unit;
         let space = CGColorSpace::new_device_gray()?;
         // SAFETY: 1 ピクセル 1 バイトのグレー画像。記憶領域は Core Graphics が確保する。
         let bitmap = unsafe {
@@ -748,8 +756,8 @@ impl UnderlineMask {
         paint::underline_batches(
             kind,
             0,
-            [0, 0, width, 16 * unit],
-            |x, y, w, h| rect(x, 15 * unit - y - h, w, h),
+            [0, 0, width, 16 * pixel_unit],
+            |x, y, w, h| rect(x, 15 * pixel_unit - y - h, w, h),
             |rects| {
                 // SAFETY: スライスの長さと矩形の個数が一致する。
                 unsafe { CGContext::fill_rects(cg, rects.as_ptr(), rects.len()) };
@@ -1140,7 +1148,7 @@ impl Canvas for AppKitSurface<'_> {
                 .as_ref()
                 .is_none_or(|m| (m.kind, m.unit) != (kind, unit))
             {
-                self.underline = UnderlineMask::new(kind, unit);
+                self.underline = UnderlineMask::new(&pass.context, kind, unit);
             }
             if let Some(mask) = &self.underline {
                 mask.draw(pass, origin, bounds);
@@ -3573,6 +3581,36 @@ mod tests {
                         "scale {scale}, history {history}"
                     );
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn underline_masks_follow_the_device_scale_of_each_frame() {
+        use hayatty_vt::style::Underline::{Curly, Dashed, Dotted};
+        use objc2_core_graphics::CGImage;
+
+        autoreleasepool(|_| {
+            let app = crate::app::tests::app();
+            let fonts = test_fonts();
+            // 画面外では補間なしで拡大されるため、描画結果だけでは解像度の不足を検出できない。
+            for scale in [1, 2, 1] {
+                bitmap(128 * scale, 32 * scale, scale, || {
+                    let mut c = AppKitSurface::with_fonts(&app.font, fonts.clone());
+                    for unit in [1, 2] {
+                        let bounds = [0, 0, 64 * unit, 16 * unit];
+                        for kind in [Curly, Dotted, Dashed] {
+                            c.underline_pattern(kind, 0, bounds, 0xcc2233);
+                            let mask = c.underline.as_ref().unwrap();
+                            let pixels = unit as usize * scale;
+                            assert_eq!(
+                                CGImage::width(Some(&mask.image)),
+                                UnderlineMask::WIDTH as usize * pixels
+                            );
+                            assert_eq!(CGImage::height(Some(&mask.image)), 3 * pixels);
+                        }
+                    }
+                });
             }
         });
     }
