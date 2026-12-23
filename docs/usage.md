@@ -56,6 +56,8 @@ The log tab is read-only. Standard input returns EOF. Standard output and standa
 
 Open **Settings → Fonts** to choose a UI font and size (default 14), separate Japanese and Latin terminal fonts, and a shared terminal size (default 13). Type part of a font name and click a result or use the arrow keys and Enter. The preview and the terminal update immediately.
 
+On Mac, the **Downloads** links below the preview open the Fira Code and Symbols Nerd Font Mono pages in your default browser. Reopen Hayatty after installing a new version.
+
 Windows prefers BIZ UDGothic for Japanese and Cascadia Mono for Latin letters and digits. The respective fallbacks are Yu Gothic and Consolas. On Mac, Japanese uses the system fallback. Latin text uses the installed copy of Fira Code first, then the bundled copy, with Menlo as a fallback.
 
 When an editor requests italics (SGR 3), characters keep their cell widths. Italics can be combined with bold. SGR 23 turns off italics, SGR 22 clears bold and dim, and SGR 0 resets all formatting.

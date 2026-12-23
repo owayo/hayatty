@@ -131,6 +131,31 @@ pub const FONT_FIELDS: [(FontTarget, i32, i32); 3] = [
     (FontTarget::Japanese, TERMINAL_FONT_Y + 42, 376),
     (FontTarget::Latin, TERMINAL_FONT_Y + 84, 376),
 ];
+#[cfg(target_os = "macos")]
+pub const FONT_LINK_ROW: std::ops::Range<i32> = 319..341;
+#[cfg(target_os = "macos")]
+#[derive(Debug, PartialEq)]
+pub struct FontLink {
+    pub left: i32,
+    pub width: i32,
+    pub label: &'static str,
+    pub url: &'static str,
+}
+#[cfg(target_os = "macos")]
+pub static FONT_LINKS: [FontLink; 2] = [
+    FontLink {
+        left: 118,
+        width: 114,
+        label: "Fira Code",
+        url: "https://github.com/tonsky/FiraCode/releases/latest",
+    },
+    FontLink {
+        left: 240,
+        width: 236,
+        label: "Symbols Nerd Font Mono",
+        url: "https://github.com/ryanoasis/nerd-fonts/tree/master/patched-fonts/NerdFontsSymbolsOnly",
+    },
+];
 pub const FONT_MENU_Y: i32 = 137;
 pub const FONT_MENU_ROW: i32 = 26;
 pub const THEME_Y: i32 = 99;
@@ -725,6 +750,8 @@ pub enum Target {
     Palette(Control),
     Emoji(crate::emoji::Item),
     Fonts(FontTarget),
+    #[cfg(target_os = "macos")]
+    FontLink(&'static FontLink),
     CloseFonts,
     ResetTerminalFonts,
     Family(usize),
@@ -748,6 +775,8 @@ pub enum Target {
 pub enum Action {
     Resize(i32, i32),
     CopyMcp(McpButton),
+    #[cfg(target_os = "macos")]
+    OpenFontPage(&'static str),
     Copy(Part),
     #[cfg(windows)]
     Associate(usize, bool),
@@ -2195,6 +2224,13 @@ impl App {
                 }
             }
             if self.page == Page::Fonts {
+                #[cfg(target_os = "macos")]
+                if FONT_LINK_ROW.contains(&(y - sy)) {
+                    return FONT_LINKS
+                        .iter()
+                        .find(|link| (link.left..link.left + link.width).contains(&dx))
+                        .map_or(Target::None, Target::FontLink);
+                }
                 for (target, top, width) in FONT_FIELDS {
                     if (top..top + 36).contains(&(y - sy)) && (100..100 + width).contains(&dx) {
                         return Target::Fonts(target);
@@ -2479,6 +2515,17 @@ impl App {
             }
             Target::Palette(control) => self.edit_color(control, x - self.settings_origin().0),
             Target::Fonts(target) => self.font.open(target),
+            #[cfg(target_os = "macos")]
+            Target::FontLink(link) => {
+                self.message = Some(
+                    tr!(
+                        "インストールしたら Hayatty を開き直してください",
+                        "Reopen Hayatty after installing the font."
+                    )
+                    .into(),
+                );
+                return Action::OpenFontPage(link.url);
+            }
             Target::CloseFonts => {
                 self.marked.clear();
                 self.font.menu = None;
