@@ -96,6 +96,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_click_leaves_only_the_changed_row_to_repaint() {
+        use crate::app::{MouseModifiers, PAD, TOP, tests::app};
+        for alternate in [false, true] {
+            for alt in [false, true] {
+                for copy in [true, false] {
+                    let mut a = app();
+                    a.copy_on_select = copy;
+                    let mut damage = OutputDamage::default();
+                    if alternate {
+                        a.tab_mut().term.feed(b"\x1b[?1049h");
+                    }
+                    a.tab_mut().term.feed(b"\x1b[3;2Hhello");
+                    let x = a.left() + PAD + 2;
+                    a.local_click(
+                        x,
+                        TOP + 2,
+                        1,
+                        MouseModifiers {
+                            alt,
+                            ..Default::default()
+                        },
+                    );
+                    assert!(a.selection.is_some());
+                    assert!(!a.finish_selection());
+                    assert!(a.selection.is_none());
+                    damage.presented(&mut a, 1.);
+                    a.tab_mut().term.feed(b"x");
+                    assert_eq!(damage.rows(&a, 1.), Some(2..3));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cursor_shape_only_repaints_the_cursor_row() {
         let mut a = crate::app::tests::app();
         let mut damage = OutputDamage::default();

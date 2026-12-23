@@ -600,11 +600,15 @@ mod tests {
     fn capture_loss_stops_the_drag_without_copying() {
         let mut a = drag_app();
         let x = a.left() + PAD;
+        a.click(x, TOP);
+        a.cancel_drag();
+        assert!(a.selection.is_none());
         a.click(x, a.grid_bottom() - 1);
         a.drag(x, TOP - 1);
         assert!(a.wants_selection_scroll());
         a.cancel_drag();
         assert!(!a.selection_scroll_tick());
+        assert!(a.text_range().is_some());
         assert!(!a.finish_selection());
     }
 
