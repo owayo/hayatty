@@ -1,18 +1,24 @@
 #include <CoreServices/CoreServices.h>
 #include <dispatch/dispatch.h>
+#include <stdbool.h>
 
-extern void hayatty_git_changed(void *context);
+extern void hayatty_git_changed(void *context, bool invalid);
 
 static void changed(ConstFSEventStreamRef stream, void *context, size_t count,
                     void *paths, const FSEventStreamEventFlags flags[],
                     const FSEventStreamEventId ids[]) {
     // Directory-level events suffice. No path or file content reaches the UI.
     (void)stream;
-    (void)count;
     (void)paths;
-    (void)flags;
     (void)ids;
-    hayatty_git_changed(context);
+    bool invalid = false;
+    for (size_t i = 0; i < count; i++) {
+        if (flags[i] & (kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagUnmount)) {
+            invalid = true;
+            break;
+        }
+    }
+    hayatty_git_changed(context, invalid);
 }
 
 FSEventStreamRef hayatty_watch_git(const char *path, const void *info,

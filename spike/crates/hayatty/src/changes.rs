@@ -145,6 +145,8 @@ fn run_git<T>(
         .ok()?;
     #[cfg(feature = "measure-ui")]
     crate::measure::git_started();
+    #[cfg(test)]
+    tests::GIT_STARTS.set(tests::GIT_STARTS.get() + 1);
     let result = child.stdout.take().and_then(parse);
     let status = child.wait().ok()?;
     Some((status.success(), result?))
@@ -183,30 +185,66 @@ struct RemoteKey {
     branch: String,
 }
 
+#[derive(Debug, PartialEq)]
+enum Inspection {
+    Skipped,
+    Read(Option<Repository>),
+}
+
 #[derive(Default)]
 struct Monitor {
     target: Option<Arc<Request>>,
     roots: Vec<PathBuf>,
     watches: Vec<watch::Watch>,
+    common_known: bool,
     remote: Option<(RemoteKey, Option<&'static str>)>,
 }
 
 impl Monitor {
-    fn inspect(&mut self, request: &Arc<Request>, shared: &Arc<Shared>) -> Option<Repository> {
+    // FindFirstChangeNotification may not report deletion of the watched root.
+    // Keep these metadata checks on the Git thread, outside the shared lock.
+    fn can_skip_prompt(&self, request: &Arc<Request>) -> bool {
+        self.common_known
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(t, request))
+            && self.watches.len() == self.roots.len()
+            && self.watches.iter().all(watch::Watch::quiet)
+            && request.path.is_dir()
+            && self
+                .roots
+                .iter()
+                .all(|root| *root == request.path || root.is_dir())
+    }
+
+    fn inspect(
+        &mut self,
+        request: &Arc<Request>,
+        shared: &Arc<Shared>,
+        trigger: Trigger,
+    ) -> Inspection {
+        if trigger == Trigger::Prompt && self.can_skip_prompt(request) {
+            return Inspection::Skipped;
+        }
+        watch::rearm(&mut self.watches);
         let value = read_status(request, |root, branch| {
             let dot = root.join(".git");
             // A linked worktree stores HEAD and index in the common repo's
             // worktrees directory. Ask Git for the location only in that case.
-            let linked = dot.is_file();
+            let metadata = dot.metadata().ok();
+            let linked = metadata.as_ref().is_some_and(|m| m.is_file());
             let common = if linked {
-                git(
+                let common = git(
                     &request.path,
                     &["rev-parse", "--path-format=absolute", "--git-common-dir"],
                 )
                 .map(PathBuf::from)
-                .filter(|p| local_path(p))
-                .unwrap_or(dot)
+                .filter(|p| local_path(p));
+                self.common_known = common.is_some();
+                common.unwrap_or(dot)
             } else {
+                self.common_known = metadata.is_some_and(|m| m.is_dir());
                 dot
             };
             let mut roots = vec![root.to_owned()];
@@ -214,7 +252,7 @@ impl Monitor {
                 roots.push(common.clone());
             }
             if self.roots != roots
-                || self.watches.is_empty()
+                || self.watches.len() != roots.len()
                 || !self
                     .target
                     .as_ref()
@@ -256,7 +294,7 @@ impl Monitor {
         if value.is_none() {
             *self = Self::default();
         }
-        value
+        Inspection::Read(value)
     }
 }
 
@@ -337,12 +375,27 @@ fn read_status(
 }
 
 const FILE_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_FILE_INTERVAL: Duration = Duration::from_secs(30);
 const MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trigger {
+    Refresh,
+    Prompt,
+    Files,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Check {
+    at: Instant,
+    trigger: Trigger,
+}
 
 // 通知が重なっても、今のタブについて次に調べる時刻と最後の結果だけを持つ。
 struct Schedule {
     target: Option<Arc<Request>>,
-    due: Option<Instant>,
+    due: Option<Check>,
+    file_interval: Duration,
     earliest: Option<Instant>,
     next_file: Option<Instant>,
     result: Option<Repository>,
@@ -356,6 +409,7 @@ impl Schedule {
         Self {
             target: None,
             due: None,
+            file_interval: FILE_INTERVAL,
             earliest: None,
             next_file: None,
             result: None,
@@ -366,8 +420,28 @@ impl Schedule {
     }
 
     fn refresh(&mut self, now: Instant) {
-        self.due =
-            (self.visible && self.target.is_some()).then(|| self.earliest.unwrap_or(now).max(now));
+        self.due = (self.visible && self.target.is_some()).then(|| Check {
+            at: self.earliest.unwrap_or(now).max(now),
+            trigger: Trigger::Refresh,
+        });
+    }
+
+    fn prompt(&mut self, now: Instant) {
+        if let Some(check) = &mut self.due {
+            if check.trigger == Trigger::Files {
+                check.trigger = Trigger::Refresh;
+                check.at = check.at.min(self.earliest.unwrap_or(now).max(now));
+            }
+            return;
+        }
+        self.refresh(now);
+        if let Some(check) = &mut self.due
+            && self.earliest.is_some()
+        {
+            check.trigger = Trigger::Prompt;
+            // FSEvents can deliver the command's writes after its prompt.
+            self.next_file = None;
+        }
     }
 
     fn retarget(&mut self, target: Option<Arc<Request>>, now: Instant) {
@@ -375,6 +449,7 @@ impl Schedule {
         self.result = None;
         self.earliest = None;
         self.next_file = None;
+        self.file_interval = FILE_INTERVAL;
         self.refresh(now);
     }
 
@@ -388,14 +463,22 @@ impl Schedule {
     fn files_changed(&mut self, request: &Arc<Request>, now: Instant) {
         if self.visible
             && !self.closed
-            && self.due.is_none()
             && self
                 .target
                 .as_ref()
                 .is_some_and(|t| Arc::ptr_eq(t, request))
         {
+            if let Some(check) = &mut self.due {
+                if check.trigger == Trigger::Prompt {
+                    check.trigger = Trigger::Refresh;
+                }
+                return;
+            }
             let due = now + MIN_INTERVAL;
-            self.due = Some(self.next_file.unwrap_or(due).max(due));
+            self.due = Some(Check {
+                at: self.next_file.unwrap_or(due).max(due),
+                trigger: Trigger::Files,
+            });
         }
     }
 
@@ -403,6 +486,7 @@ impl Schedule {
         &mut self,
         request: &Arc<Request>,
         value: Option<Repository>,
+        trigger: Trigger,
         now: Instant,
     ) -> bool {
         // 同じパスへ戻っても、その間にタブが入れ替われば古い結果を捨てる。
@@ -415,15 +499,30 @@ impl Schedule {
         {
             return false;
         }
+        let changed = self.result != value;
+        self.file_interval = if trigger == Trigger::Files && !changed {
+            (self.file_interval * 2).min(MAX_FILE_INTERVAL)
+        } else {
+            FILE_INTERVAL
+        };
         self.earliest = Some(now + MIN_INTERVAL);
-        self.next_file = Some(now + FILE_INTERVAL);
-        // Keep one pending notification received while Git was running.
-        self.due = self.due.map(|due| due.max(now + MIN_INTERVAL));
-        if self.result == value {
-            return false;
+        self.next_file = Some(now + self.file_interval);
+        // Apply the new interval to a file event received while Git was running.
+        if let Some(check) = &mut self.due {
+            check.at = now
+                + match check.trigger {
+                    Trigger::Files => self.file_interval,
+                    Trigger::Prompt => {
+                        self.next_file = None;
+                        MIN_INTERVAL
+                    }
+                    Trigger::Refresh => MIN_INTERVAL,
+                };
         }
-        self.result = value;
-        true
+        if changed {
+            self.result = value;
+        }
+        changed
     }
 }
 
@@ -468,7 +567,7 @@ impl Shared {
                 state = self.changed.wait(state).unwrap();
                 continue;
             };
-            let delay = due.saturating_duration_since(Instant::now());
+            let delay = due.at.saturating_duration_since(Instant::now());
             if !delay.is_zero() {
                 state = self.changed.wait_timeout(state, delay).unwrap().0;
                 continue;
@@ -478,11 +577,11 @@ impl Shared {
                 continue;
             };
             drop(state);
-            #[cfg(windows)]
-            watch::rearm(&mut monitor.watches);
-            let value = monitor.inspect(&request, &self);
+            let inspection = monitor.inspect(&request, &self, due.trigger);
             state = self.state.lock().unwrap();
-            if state.complete(&request, value, Instant::now()) {
+            if let Inspection::Read(value) = inspection
+                && state.complete(&request, value, due.trigger, Instant::now())
+            {
                 self.ready.store(true, Ordering::Release);
                 drop(state);
                 wake();
@@ -573,12 +672,7 @@ impl Tracker {
             self.shared.ready.store(false, Ordering::Relaxed);
             self.schedule(|state| state.retarget(target, Instant::now()));
         } else if refresh {
-            self.schedule(|state| {
-                let now = Instant::now();
-                if state.visible && state.due.is_none_or(|due| due > now) {
-                    state.refresh(now);
-                }
-            });
+            self.schedule(|state| state.prompt(Instant::now()));
         }
         // 通常の PTY 通知はロックを取らない。
         if self.shared.ready.load(Ordering::Acquire) {
@@ -603,6 +697,11 @@ impl Drop for Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Count actual process starts only on the thread running the synthetic check.
+    thread_local! {
+        pub(super) static GIT_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     #[test]
     fn remote_labels_use_only_known_hosts() {
@@ -648,11 +747,25 @@ mod tests {
             diff: true,
         };
         std::fs::create_dir_all(&request.path).unwrap();
-        assert!(read(&request).is_none());
+        let mut monitor = Monitor::default();
+        let tracker = Tracker::new(Arc::new(|| {}));
+        let initial = Arc::new(Request {
+            path: request.path.clone(),
+            diff: request.diff,
+        });
+        assert_eq!(
+            monitor.inspect(&initial, &tracker.shared, Trigger::Refresh),
+            Inspection::Read(None)
+        );
 
         git(&repo, &["init", "-b", "feature/日本語"]).unwrap();
         std::fs::write(request.path.join("HEAD"), "untracked").unwrap();
-        let unborn = read(&request).unwrap();
+        let Inspection::Read(Some(unborn)) =
+            monitor.inspect(&initial, &tracker.shared, Trigger::Prompt)
+        else {
+            panic!("the prompt after git init must find the new repository");
+        };
+        drop(monitor);
         assert_eq!(unborn.name, "テスト project");
         assert_eq!(unborn.host, None);
         assert_eq!(unborn.branch, "feature/日本語");
@@ -750,7 +863,51 @@ mod tests {
         assert_eq!(linked.name, "Work");
         assert_eq!(linked.host, Some("github.com"));
         assert_eq!(linked.changes, Some(Changes::default()));
+        check_linked_worktree_prompts(request, linked);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn check_linked_worktree_prompts(request: Request, linked: Repository) {
+        let tracker = Tracker::new(Arc::new(|| {}));
+        let mut monitor = Monitor::default();
+        let linked_dir = Arc::new(request);
+        assert!(!monitor.can_skip_prompt(&linked_dir));
+        let mut s = Schedule::new();
+        let now = Instant::now();
+        s.retarget(Some(linked_dir.clone()), now);
+        let first = s.due.take().unwrap();
+        let initial = monitor.inspect(&linked_dir, &tracker.shared, first.trigger);
+        assert_eq!(initial, Inspection::Read(Some(linked.clone())));
+        assert_eq!(monitor.roots.len(), 2);
+        s.complete(&linked_dir, Some(linked), first.trigger, now);
+        let starts = GIT_STARTS.get();
+        for i in 1..=10 {
+            s.prompt(now + Duration::from_secs(i));
+            let check = s.due.take().unwrap();
+            assert_eq!(
+                monitor.inspect(&linked_dir, &tracker.shared, check.trigger),
+                Inspection::Skipped
+            );
+        }
+        assert_eq!(GIT_STARTS.get(), starts);
+        assert!(!monitor.can_skip_prompt(&Arc::new(Request {
+            path: linked_dir.path.clone(),
+            diff: false,
+        })));
+        // A partial watch must not suppress a prompt, even if the worktree is healthy.
+        monitor.watches.pop();
+        assert!(!monitor.can_skip_prompt(&linked_dir));
+        assert!(matches!(
+            monitor.inspect(&linked_dir, &tracker.shared, Trigger::Prompt),
+            Inspection::Read(Some(_))
+        ));
+        assert!(GIT_STARTS.get() > starts);
+        assert!(monitor.can_skip_prompt(&linked_dir));
+        std::fs::remove_dir_all(&linked_dir.path).unwrap();
+        assert_eq!(
+            monitor.inspect(&linked_dir, &tracker.shared, Trigger::Prompt),
+            Inspection::Read(None)
+        );
     }
 
     #[test]
@@ -807,15 +964,16 @@ mod tests {
         s.due.take();
         s.retarget(Some(request("Home")), now);
         s.retarget(Some(latest.clone()), now);
-        assert!(!s.complete(&old, Some(sample()), now));
+        assert!(!s.complete(&old, Some(sample()), Trigger::Refresh, now));
         assert!(s.result.is_none());
-        assert_eq!(s.due.take(), Some(now));
-        assert!(s.complete(&latest, Some(sample()), now));
+        assert_eq!(s.due.take().unwrap().at, now);
+        assert!(s.complete(&latest, Some(sample()), Trigger::Refresh, now));
         assert_eq!(s.due, None);
         s.files_changed(&old, now);
         assert_eq!(s.due, None);
-        assert!(!s.complete(&latest, Some(sample()), now + FILE_INTERVAL));
+        assert!(!s.complete(&latest, Some(sample()), Trigger::Files, now + FILE_INTERVAL));
         s.retarget(None, now);
+        assert_eq!(s.file_interval, FILE_INTERVAL);
         assert_eq!(s.due, None);
         assert!(s.result.is_none());
     }
@@ -828,26 +986,100 @@ mod tests {
         s.retarget(Some(dir.clone()), now);
         s.due.take();
         for _ in 0..1000 {
-            s.refresh(now);
+            s.prompt(now);
         }
-        assert!(s.complete(&dir, Some(sample()), now));
+        assert!(s.complete(&dir, Some(sample()), Trigger::Refresh, now));
         for ms in 1..250 {
-            s.refresh(now + Duration::from_millis(ms));
-            assert_eq!(s.due, Some(now + MIN_INTERVAL));
+            s.prompt(now + Duration::from_millis(ms));
+            assert_eq!(s.due.unwrap().at, now + MIN_INTERVAL);
         }
         s.focus(false, now);
-        assert_eq!(s.due.take(), Some(now + MIN_INTERVAL));
-        assert!(!s.complete(&dir, Some(sample()), now + MIN_INTERVAL));
+        let check = s.due.take().unwrap();
+        assert_eq!(check.at, now + MIN_INTERVAL);
+        assert!(!s.complete(&dir, Some(sample()), check.trigger, check.at));
         assert_eq!(s.due, None);
         for _ in 0..100 {
             s.files_changed(&dir, now + MIN_INTERVAL);
         }
-        assert_eq!(s.due.take(), Some(now + MIN_INTERVAL + FILE_INTERVAL));
+        assert_eq!(s.due.take().unwrap().at, now + MIN_INTERVAL + FILE_INTERVAL);
         let later = now + FILE_INTERVAL + Duration::from_secs(1);
         s.focus(true, later);
-        assert_eq!(s.due.take(), Some(later));
-        assert!(s.complete(&dir, None, later));
+        assert_eq!(s.due.take().unwrap().at, later);
+        assert!(s.complete(&dir, None, Trigger::Refresh, later));
         assert_eq!(s.due, None);
+    }
+
+    #[test]
+    fn unchanged_notifications_back_off_but_never_start_an_idle_poll() {
+        let mut s = Schedule::new();
+        let dir = request("Work");
+        let mut now = Instant::now();
+        s.retarget(Some(dir.clone()), now);
+        let first = s.due.take().unwrap();
+        assert!(s.complete(&dir, Some(sample()), first.trigger, now));
+        for seconds in [2, 4, 8, 16, 30, 30] {
+            assert_eq!(s.due, None);
+            for ms in (0..seconds * 1000).step_by(50) {
+                s.files_changed(&dir, now + Duration::from_millis(ms));
+            }
+            let check = s.due.take().unwrap();
+            now += Duration::from_secs(seconds);
+            assert_eq!(check.at, now);
+            assert_eq!(check.trigger, Trigger::Files);
+            // macOS can report another change before the Git process exits.
+            s.files_changed(&dir, now);
+            assert!(!s.complete(&dir, Some(sample()), check.trigger, now));
+            assert_eq!(s.due.take().unwrap().at, now + s.file_interval);
+        }
+        let changed = Repository {
+            branch: "other".into(),
+            ..sample()
+        };
+        s.files_changed(&dir, now);
+        let check = s.due.take().unwrap();
+        assert!(s.complete(&dir, Some(changed), check.trigger, check.at));
+        assert_eq!(s.file_interval, FILE_INTERVAL);
+        assert_eq!(s.due, None);
+    }
+
+    #[test]
+    fn prompt_and_focus_expedite_a_pending_change_and_reset_the_delay() {
+        let mut s = Schedule::new();
+        let dir = request("Work");
+        let mut now = Instant::now();
+        s.retarget(Some(dir.clone()), now);
+        s.due.take();
+        assert!(s.complete(&dir, Some(sample()), Trigger::Refresh, now));
+        for prompt in [true, false] {
+            s.files_changed(&dir, now);
+            let check = s.due.take().unwrap();
+            now = check.at;
+            assert!(!s.complete(&dir, Some(sample()), check.trigger, now));
+            assert_eq!(s.file_interval, FILE_INTERVAL * 2);
+            s.files_changed(&dir, now);
+            if prompt {
+                s.prompt(now);
+                s.prompt(now);
+            } else {
+                s.focus(false, now);
+                s.focus(true, now);
+            }
+            let expedited = s.due.take().unwrap();
+            assert_eq!(expedited.at, now + MIN_INTERVAL);
+            assert_eq!(expedited.trigger, Trigger::Refresh);
+            now = expedited.at;
+            assert!(!s.complete(&dir, Some(sample()), expedited.trigger, now));
+            assert_eq!(s.file_interval, FILE_INTERVAL);
+            assert_eq!(s.due, None);
+        }
+        // The file notification may reach us just after the prompt.
+        s.prompt(now);
+        s.files_changed(&dir, now);
+        assert_eq!(s.due.take().unwrap().trigger, Trigger::Refresh);
+        s.prompt(now);
+        assert_eq!(s.due.take().unwrap().trigger, Trigger::Prompt);
+        s.files_changed(&dir, now + MIN_INTERVAL);
+        assert_eq!(s.due.take().unwrap().at, now + 2 * MIN_INTERVAL);
     }
 
     #[test]
