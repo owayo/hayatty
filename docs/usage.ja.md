@@ -40,7 +40,7 @@ Windows では、Hayatty のアイコンの横に閉じる対象と実行中の�
 
 タイトルバー左側にはアプリアイコン、サイドバーの開閉ボタン、「設定」が並びます。アイコンをクリックすると、実行中の Hayatty のバージョンが表示されます。「設定」のどのタブでも、画面上部で同じバージョンを確認できます。コマンドラインでは `hayatty --version` を使います。
 
-「一般」の「シングルウィンドウモード」は初期状態でオンです。Windows で「Hayatty で開く」を選んだときや再度起動したときは、同じ設定フォルダを使うウィンドウにワークスペースが増えます。Mac で実行ファイルをもう一度起動すると、最後に使ったウィンドウにワークスペースが増えます。Mac でシェルからフォルダを開くには `/Applications/Hayatty.app/Contents/MacOS/hayatty --directory "$PWD"` を実行します。設定がオフなら別ウィンドウが開きます。Mac で Dock のアイコンをクリックすると、選択中のタブがあるウィンドウに戻ります。「先頭タブと同じフォルダならタブで開く」をオンにすると、条件に合うワークスペースにタブが加わります。複数ある場合は選択中のワークスペースが優先です。
+「一般」の「シングルウィンドウモード」は初期状態でオンです。Windows で「Hayatty で開く」を選んだときや再度起動したときは、同じ設定フォルダを使うウィンドウにワークスペースが増えます。Mac で実行ファイルをもう一度起動すると、最後に使ったウィンドウにワークスペースが増えます。Mac でシェルからフォルダを開くには `/Applications/Hayatty.app/Contents/MacOS/hayatty --directory "$PWD"` を実行します。設定がオフなら別ウィンドウが開きます。Mac で Dock のアイコンをクリックすると、選択中のタブがあるウィンドウに戻ります。「先頭タブと同じフォルダならタブで開く」をオンにすると、条件に合うワークスペースにタブが加わります。複数ある場合は選択中のワークスペースが優先です。Mac の AppleScript の `open workspace` にもこの 2 つの設定が適用されます。
 
 「起動時に前回のワークスペースを復元」をオンにすると、ワークスペースとタブの名前や並び順が元に戻ります。絵文字、作業フォルダ、どのタブを選んでいたかも引き継ぎます。初期状態はオフです。起動時にシェルを開くのは選択中のタブだけです。他のタブでは初めて選ぶか、AppleScript でコマンドを送るときに新しいシェルを開きます。コマンドや出力は保存しません。バッチファイルは別のウィンドウで開きます。
 
@@ -272,10 +272,12 @@ AI が想定したホストとコマンド全文が表示されます。「コ�
 
 Hayatty.app をインストールして一度開きます。使えるコマンドは [AppleScript の辞書](../packaging/Hayatty.sdef) にあります。`list workspaces` と `list tabs workspace ID w` で ID を取得し、`select workspace w` と `select tab t workspace ID w` で切り替えます。タブの ID はワークスペースごとに割り当てます。`do script` は実行の完了を待たずに戻ります。zsh 連携時は `read output` で直近のコマンドの出力を実行中でも取得できます。
 
+`open workspace` の `working folder` にはフォルダの絶対パスを指定します。`--directory` と同じく、シングルウィンドウモードと先頭タブのフォルダ照合が両方オンで、一致するワークスペースがあるときにタブを追加します。それ以外は新しいワークスペースを作ります。戻り値は選択されたワークスペースの ID です。開いたタブの ID は `current tab ID` で取得できます。常に新しいワークスペースを作るには `create workspace` を使います。
+
 ```applescript
 tell application id "dev.owayo.hayatty"
-    set w to create workspace working folder "/tmp"
-    set t to create tab workspace ID w working folder "/tmp"
+    set w to open workspace working folder "/tmp"
+    set t to current tab ID workspace ID w
     do script "pwd" workspace ID w tab ID t
     repeat 100 times
         delay 0.1
