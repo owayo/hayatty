@@ -69,7 +69,7 @@ impl History {
         }
     }
 
-    fn slide(&self, app: &App, dpi: f32) -> Option<Slide> {
+    fn slide(&self, app: &App) -> Option<Slide> {
         let rows = app.tab().term.rows();
         let old = &self.positions;
         if old.len() != rows || app.hovered_link().is_some() || matches!(app.hover, Target::More(_))
@@ -85,7 +85,6 @@ impl History {
         let shift = dest as isize - source as isize;
         let length = rows - source.max(dest);
         if shift == 0
-            || (shift as f32 * app.font.line_height() as f32 * dpi).fract() != 0.
             || !app
                 .tab()
                 .visible_rows()
@@ -112,7 +111,7 @@ struct Slide {
 }
 
 impl Slide {
-    fn find(previous: &[u16], app: &App, dpi: f32) -> Option<Self> {
+    fn find(previous: &[u16], app: &App) -> Option<Self> {
         let term = &app.tab().term;
         let rows = term.rows();
         if rows != previous.len() || matches!(app.hover, Target::More(_)) {
@@ -131,14 +130,10 @@ impl Slide {
         } else {
             (start + down..end, down as isize)
         };
-        // A fractional translation can change glyph origins even if the
-        // outer rectangle happens to round to the right height.
-        if (shift as f32 * app.font.line_height() as f32 * dpi).fract() != 0.
-            || !target.clone().all(|r| {
-                r.checked_add_signed(-shift)
-                    .is_some_and(|src| previous[src] == app.display_row_id(r))
-            })
-        {
+        if !target.clone().all(|r| {
+            r.checked_add_signed(-shift)
+                .is_some_and(|src| previous[src] == app.display_row_id(r))
+        }) {
             return None;
         }
         Some(Self {
@@ -149,7 +144,7 @@ impl Slide {
     }
 
     fn pixels(&self, app: &App, dpi: f32) -> i32 {
-        (self.shift as f32 * app.font.line_height() as f32 * dpi).round() as i32
+        self.shift as i32 * RowGrid::new(app.font.line_height(), dpi).pixels()
     }
 
     fn move_window(&self, hwnd: HWND, app: &App, dpi: f32) -> bool {
@@ -201,11 +196,12 @@ impl Band {
     fn new(app: &App, dpi: f32, rows: Range<usize>) -> Self {
         let px = |n: i32| (n as f32 * dpi).round() as i32;
         let y = logical_rows(app, &rows);
+        let grid = RowGrid::new(app.font.line_height(), dpi);
         let rect = RECT {
             left: px(app.left()),
-            top: px(y.start),
+            top: grid.device(y.start),
             right: px(app.width),
-            bottom: px(y.end),
+            bottom: grid.device(y.end),
         };
         Self {
             rows,
@@ -443,7 +439,6 @@ impl Repaint {
     fn changes(
         &self,
         app: &App,
-        dpi: f32,
         band: &Band,
         emoji: Option<&mut EmojiRenderer>,
         apply: impl FnOnce(&Slide) -> bool,
@@ -478,7 +473,7 @@ impl Repaint {
                 && !app.holding_frame()
                 && self.damage.scroll == Some(app.display_scroll())
                 && !(0..term.rows()).any(|row| app.display_dirty(row)))
-            .then(|| self.history.slide(app, dpi))
+            .then(|| self.history.slide(app))
             .flatten()
             .filter(apply);
             let Some(slide) = slide else {
@@ -518,7 +513,7 @@ impl Repaint {
             return None;
         }
         let slide = if self.damage.scroll != Some(app.display_scroll()) {
-            let slide = Slide::find(&self.previous, app, dpi);
+            let slide = Slide::find(&self.previous, app);
             let Some(slide) = slide.filter(|_| self.damage.scroll.is_some()).filter(apply) else {
                 visit(band.rows.clone());
                 return None;
@@ -597,7 +592,6 @@ impl Repaint {
         let mut changed = false;
         let shift = self.changes(
             app,
-            dpi,
             &band,
             emoji,
             |s| self.pending.is_none() && s.move_window(hwnd, app, dpi),
@@ -635,6 +629,7 @@ impl Repaint {
     // カーソルの範囲。端数の倍率でも、塗る側と同じ丸め方をする。
     fn cursor_cell(app: &App, dpi: f32) -> Option<Band> {
         let px = |n: i32| (n as f32 * dpi).round() as i32;
+        let grid = RowGrid::new(app.font.line_height(), dpi);
         let [x, y, w, h] = paint::Cursor::new(app)?.area;
         let row = app.display_cursor().0.0;
         Some(Band {
@@ -642,9 +637,9 @@ impl Repaint {
             part: Section::Rows,
             rect: RECT {
                 left: px(x),
-                top: px(y),
+                top: grid.device(y),
                 right: px(x + w),
-                bottom: px(y + h),
+                bottom: grid.device(y + h),
             },
         })
     }
@@ -853,7 +848,7 @@ impl Repaint {
                 unsafe { BitBlt(dst, r.left, r.top, w, h, dst, r.left, from, SRCCOPY) != 0 }
             };
             let emoji = resources.emoji.as_deref_mut();
-            self.changes(app, dpi, band, emoji, slide, |rows| parts.push(rows));
+            self.changes(app, band, emoji, slide, |rows| parts.push(rows));
             for strip in Band::strips(app, dpi, self.bars(app)) {
                 self.copy(dst, resources, app, dpi, strip.rect, Some(&strip));
             }
@@ -916,6 +911,7 @@ fn draw_surface(
         } else if let Some(band) = band {
             canvas.origin = (band.rect.left, band.rect.top);
             let height = app.font.line_height();
+            canvas.rows(Some(height));
             canvas.rect(
                 app.left(),
                 TOP + band.rows.start as i32 * height,
@@ -1045,7 +1041,7 @@ mod tests {
         a.tab_mut().term.feed(line);
         let band = repaint.band(&a, 1.).unwrap();
         let mut rows = Vec::new();
-        let slide = repaint.changes(&a, 1., &band, None, |_| true, |r| rows.extend(r));
+        let slide = repaint.changes(&a, &band, None, |_| true, |r| rows.extend(r));
         assert_eq!(slide.unwrap().shift, -1);
         assert!(rows.contains(&3) && rows.contains(&4));
         assert!(!rows.contains(&2));
@@ -1067,7 +1063,6 @@ mod tests {
         let mut attempted = false;
         let slide = repaint.changes(
             &a,
-            1.,
             &band,
             resources.emoji.as_deref_mut(),
             |_| {
@@ -1169,8 +1164,7 @@ mod tests {
                 bars.status |= repaint.commands.actions != a.block().is_some();
                 apply_strips(&a, dpi, &mut screen, w, bars);
                 let mut parts = Vec::new();
-                let slide =
-                    repaint.changes(&a, dpi, &band, None, |_| true, |rows| parts.push(rows));
+                let slide = repaint.changes(&a, &band, None, |_| true, |rows| parts.push(rows));
                 apply_updates(
                     &a,
                     dpi,
@@ -1201,9 +1195,7 @@ mod tests {
         repaint.presented(&mut a, 1.);
         a.scroll(false, 3);
         let band = repaint.band(&a, 1.).unwrap();
-        let slide = repaint
-            .changes(&a, 1., &band, None, |_| true, |_| {})
-            .unwrap();
+        let slide = repaint.changes(&a, &band, None, |_| true, |_| {}).unwrap();
         assert_eq!(slide.shift, 3);
         repaint.pending = Some(Pending {
             band,
@@ -1217,7 +1209,6 @@ mod tests {
             repaint
                 .changes(
                     &a,
-                    1.,
                     &band,
                     None,
                     |_| panic!("already moved"),
@@ -1246,7 +1237,6 @@ mod tests {
                 repaint
                     .changes(
                         a,
-                        1.,
                         &band,
                         None,
                         |_| panic!("unexpected transfer"),
@@ -1336,8 +1326,7 @@ mod tests {
                 titles += usize::from(bars.title);
                 apply_strips(&a, dpi, &mut screen, w, bars);
                 let mut parts = Vec::new();
-                let slide =
-                    repaint.changes(&a, dpi, &band, None, |_| true, |rows| parts.push(rows));
+                let slide = repaint.changes(&a, &band, None, |_| true, |rows| parts.push(rows));
                 slides += usize::from(slide.is_some());
                 apply_updates(
                     &a,
@@ -1355,9 +1344,7 @@ mod tests {
                 repaint.presented(&mut a, dpi);
             }
             assert!(titles >= 2);
-            if dpi == 1. {
-                assert!(slides >= 6);
-            }
+            assert!(slides >= 6);
             assert!(repaint.history.positions.is_empty());
         }
     }
@@ -1379,7 +1366,7 @@ mod tests {
                 assert_eq!(a.selection.is_some(), clicks != 1);
                 let band = repaint.band(&a, dpi).unwrap();
                 let mut parts = Vec::new();
-                let slide = repaint.changes(&a, dpi, &band, None, |_| false, |r| parts.push(r));
+                let slide = repaint.changes(&a, &band, None, |_| false, |r| parts.push(r));
                 assert!(!parts.is_empty());
                 apply_updates(
                     &a,
@@ -1445,7 +1432,7 @@ mod tests {
                     let band = repaint.band(&a, dpi).unwrap();
                     let mut parts = Vec::new();
                     let slide =
-                        repaint.changes(&a, dpi, &band, None, |_| false, |rows| parts.push(rows));
+                        repaint.changes(&a, &band, None, |_| false, |rows| parts.push(rows));
                     if step == 0 {
                         assert_eq!(parts.len(), 1);
                         assert_eq!(parts[0], 5..6);
@@ -1524,7 +1511,7 @@ mod tests {
                     assert!(a.handle_wake());
                     let band = repaint.band(&a, dpi).unwrap();
                     let mut parts = Vec::new();
-                    let slide = repaint.changes(&a, dpi, &band, None, |_| true, |r| parts.push(r));
+                    let slide = repaint.changes(&a, &band, None, |_| true, |r| parts.push(r));
                     if dpi == 1. {
                         let painted: usize = parts.iter().map(Range::len).sum();
                         assert_eq!(slide.is_some(), output.contains('\n'));
@@ -1551,7 +1538,7 @@ mod tests {
         let w = band.rect.right as usize;
         apply_strips(a, dpi, screen, w, repaint.bars(a));
         let mut parts = Vec::new();
-        let slide = repaint.changes(a, dpi, &band, None, |_| true, |rows| parts.push(rows));
+        let slide = repaint.changes(a, &band, None, |_| true, |rows| parts.push(rows));
         let mut resources = RenderResources::default();
         apply_updates(a, dpi, screen, &band, slide, parts, &mut resources);
         let expected = pixels(a, dpi, None);
@@ -1818,7 +1805,7 @@ mod tests {
                 let full = pixels(&a, dpi, None);
                 if let Some(band) = repaint.band(&a, dpi) {
                     let mut parts = Vec::new();
-                    let slide = repaint.changes(&a, dpi, &band, None, |_| true, |r| parts.push(r));
+                    let slide = repaint.changes(&a, &band, None, |_| true, |r| parts.push(r));
                     if step == 0 {
                         assert_eq!(parts, [0..1, 19..20]);
                     }
@@ -1946,7 +1933,7 @@ mod tests {
             }
         }
         let mut parts = Vec::new();
-        let slide = repaint.changes(a, dpi, &band, None, |_| true, |r| parts.push(r));
+        let slide = repaint.changes(a, &band, None, |_| true, |r| parts.push(r));
         let slid = slide.is_some();
         let resources = &mut RenderResources::default();
         apply_updates(a, dpi, screen, &band, slide, parts, resources);
@@ -1961,15 +1948,22 @@ mod tests {
     fn an_image_keeps_its_pixels_while_its_top_leaves_the_window() {
         use crate::images::tests::{placeholders, transmit};
         const ROWS: usize = 8;
-        // 125% と 175% では、窓の外に出た上端がちょうど半画素の位置に来る。
-        let mut halves = 0;
-        for dpi in [1., 1.25, 1.5, 1.75] {
+        for (size, dpi) in [
+            (13, 1.),
+            (13, 1.25),
+            (15, 1.25),
+            (13, 1.5),
+            (13, 1.75),
+            (11, 1.75),
+        ] {
             let mut a = app();
+            a.font.terminal_size = size;
             a.set_display_scale(dpi);
             let _tx = connect_output(a.tab_mut());
-            let lh = a.font.line_height();
-            let size = |cells: i32| (cells as f32 * dpi).round() as usize;
-            let (w, h) = (size(4 * a.font.cell_width()), size(ROWS as i32 * lh));
+            // 縮小せずに置ける大きさにする。
+            let w = (4. * a.font.cell_width() as f32 * dpi).round() as usize;
+            let grid = RowGrid::new(a.font.line_height(), dpi);
+            let h = ROWS * grid.pixels() as usize;
             // 縦に 1 画素ずれても分かるように、1 段ごとに色を変える。
             let line = |y: usize| [y as u8, (y * 7) as u8, (y * 31) as u8, 255].repeat(w);
             let data: Vec<_> = (0..h).flat_map(line).collect();
@@ -1977,22 +1971,70 @@ mod tests {
             a.tab_mut().term.feed(&image);
             a.tab_mut().term.feed(b"\x1b[?25l\x1b[H");
             a.tab_mut().term.feed(placeholders(1, 4, ROWS).as_bytes());
-            let whole = |rows: &usize| (*rows as f32 * lh as f32 * dpi).fract() == 0.;
-            let rows = (1..=4).find(whole).unwrap();
             let mut repaint = Repaint::default();
             let mut screen = pixels(&a, dpi, None);
+            let (width, top) = ((a.width as f32 * dpi).round(), grid.device(TOP) as usize);
+            let column = ((a.left() + PAD + 1) as f32 * dpi).round() as usize;
+            for y in 0..h {
+                let [r, g, b] = [y as u8, (y * 7) as u8, (y * 31) as u8].map(u32::from);
+                let pixel = screen[(top + y) * width as usize + column] & 0xffffff;
+                assert_eq!(pixel, r << 16 | g << 8 | b, "size {size}, dpi {dpi}, {y}");
+            }
             repaint.presented(&mut a, dpi);
-            for step in 1..=(ROWS - 1) / rows {
-                a.tab_mut().term.feed(format!("\x1b[{rows}S").as_bytes());
+            for step in 1..ROWS {
+                a.tab_mut().term.feed(b"\x1b[S");
                 assert_eq!(
                     follow(&mut a, dpi, &mut repaint, &mut screen, step),
-                    Some(true)
+                    Some(true),
+                    "size {size}, dpi {dpi}"
                 );
-                let top = (TOP - (step * rows) as i32 * lh) as f32 * dpi;
-                halves += usize::from(top < 0. && top.fract() == -0.5);
             }
         }
-        assert!(halves > 0);
+    }
+
+    #[test]
+    fn every_size_and_scale_scrolls_by_moving_pixels() {
+        // Text, rules, blocks, corners, braille, underlines and wide cells.
+        let lines = [
+            "\x1b[32mINFO\x1b[0m 日本語 text \x1b[4munder\x1b[0m",
+            "┏━━┳━━┓ ╔══╗ ╭──╮ \x1b[44mbackground\x1b[0m",
+            "┃ab┃cd┃ ║ef║ │gh│ ▁▂▃▄▅▆▇█ ░▒▓",
+            "┗━━┻━━┛ ╚══╝ ╰──╯ \x1b[31m⣀⣤⣶⣿\x1b[0m e\u{301}",
+        ];
+        for size in 10..=24 {
+            for dpi in [1., 106. / 96., 1.25, 1.5, 1.75, 2.] {
+                let mut a = app();
+                a.font.terminal_size = size;
+                a.set_display_scale(dpi);
+                a.resize(672, 480);
+                let tx = connect_output(a.tab_mut());
+                tx.send(Output::from_bytes(lines.join("\r\n").repeat(9).as_bytes()))
+                    .unwrap();
+                assert!(a.handle_wake());
+                let mut repaint = Repaint::default();
+                let mut resources = RenderResources::default();
+                let mut screen = pixels(&a, dpi, None);
+                repaint.presented(&mut a, dpi);
+                for (step, line) in lines.iter().enumerate() {
+                    let output = format!("\r\n{line}");
+                    tx.send(Output::from_bytes(output.as_bytes())).unwrap();
+                    assert!(a.handle_wake());
+                    let label = format!("size {size}, dpi {dpi}, step {step}");
+                    let band = repaint.band(&a, dpi).unwrap();
+                    let mut parts = Vec::new();
+                    let slide = repaint.changes(&a, &band, None, |_| true, |r| parts.push(r));
+                    assert!(slide.is_some(), "{label}");
+                    let painted: usize = parts.iter().map(Range::len).sum();
+                    assert!(painted <= 4, "{label}: {parts:?}");
+                    apply_updates(&a, dpi, &mut screen, &band, slide, parts, &mut resources);
+                    let full = pixels(&a, dpi, None);
+                    let w = band.rect.right as usize;
+                    let mismatch = screen.iter().zip(full).position(|(a, b)| *a != b);
+                    assert_eq!(mismatch.map(|i| (i % w, i / w)), None, "{label}");
+                    repaint.presented(&mut a, dpi);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2029,9 +2071,9 @@ mod tests {
                     a.tab_mut().term.feed(region.as_bytes());
                     let band = repaint.band(&a, dpi).unwrap();
                     let mut parts = Vec::new();
-                    let slide = repaint.changes(&a, dpi, &band, None, |_| true, |r| parts.push(r));
+                    let slide = repaint.changes(&a, &band, None, |_| true, |r| parts.push(r));
                     let label = format!("{dpi}, {chosen:?}, {top}..{bottom}, {motion:?}");
-                    assert!(slide.is_some() || dpi == 1.5, "{label}");
+                    assert!(slide.is_some(), "{label}");
                     apply_updates(&a, dpi, &mut screen, &band, slide, parts, &mut resources);
                     let full = pixels(&a, dpi, None);
                     let w = band.rect.right as usize;
@@ -2081,7 +2123,7 @@ mod tests {
                     a.tab_mut().term.feed(bytes.as_bytes());
                     let band = repaint.band(&a, 1.).unwrap();
                     let mut parts = Vec::new();
-                    let slide = repaint.changes(&a, 1., &band, None, |_| true, |r| parts.push(r));
+                    let slide = repaint.changes(&a, &band, None, |_| true, |r| parts.push(r));
                     assert!(slide.is_some(), "{bytes:?}");
                     let count = parts.iter().map(Range::len).sum::<usize>();
                     // The marks of a command that moved, or stayed while others moved, add rows.
@@ -2125,7 +2167,6 @@ mod tests {
             let mut parts = Vec::new();
             let slide = repaint.changes(
                 &a,
-                1.,
                 &band,
                 resources.emoji.as_deref_mut(),
                 |_| true,
@@ -2170,7 +2211,6 @@ mod tests {
                 let mut parts = Vec::new();
                 let slide = repaint.changes(
                     &a,
-                    dpi,
                     &band,
                     resources.emoji.as_deref_mut(),
                     |_| true,
@@ -2230,7 +2270,7 @@ mod tests {
             repaint.cursor = Repaint::cursor_cell(&a, 1.);
             let band = repaint.band(&a, 1.).unwrap();
             let mut rows = Vec::new();
-            repaint.changes(&a, 1., &band, None, |_| true, |r| rows.extend(r));
+            repaint.changes(&a, &band, None, |_| true, |r| rows.extend(r));
             assert_eq!(rows, [5, 8], "{selected}");
         }
     }
@@ -2296,7 +2336,7 @@ mod tests {
                     a.tab_mut().term.feed(b"\x1b[3;12Hz");
                     let band = repaint.band(&a, dpi).unwrap();
                     let mut rows = Vec::new();
-                    repaint.changes(&a, dpi, &band, None, |_| true, |r| rows.extend(r));
+                    repaint.changes(&a, &band, None, |_| true, |r| rows.extend(r));
                     assert_eq!(rows, [2], "{label}");
                 }
             }
@@ -2390,8 +2430,8 @@ mod tests {
     ) -> Vec<u32> {
         let (w, h) = band.map_or(
             (
-                (a.width as f32 * dpi) as i32,
-                (a.height as f32 * dpi) as i32,
+                (a.width as f32 * dpi).round() as i32,
+                (a.height as f32 * dpi).round() as i32,
             ),
             |b| (b.rect.right - b.rect.left, b.rect.bottom - b.rect.top),
         );
@@ -2761,7 +2801,7 @@ mod tests {
             return None;
         };
         let mut count = 0;
-        repaint.changes(a, dpi, &band, None, |_| true, |rows| count += rows.len());
+        repaint.changes(a, &band, None, |_| true, |rows| count += rows.len());
         update_headers(a, dpi, repaint, screen, label);
         Some(count)
     }

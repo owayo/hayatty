@@ -12,6 +12,7 @@ mod path_drop;
 mod reorder;
 mod repaint;
 mod resize;
+mod row_grid;
 mod scrollback;
 mod search;
 mod selection;
@@ -36,6 +37,8 @@ pub(crate) use path_drop::{DroppedPaths, FileDropTarget};
 pub(crate) use repaint::OutputDamage;
 #[cfg(target_os = "macos")]
 pub(crate) use repaint::PointerDamage;
+#[cfg(any(windows, test))]
+pub(crate) use row_grid::RowGrid;
 use search::{HistorySearch, SearchAction};
 pub(crate) use selection::{Selection, damage::Highlight};
 use std::borrow::Cow;
@@ -242,21 +245,21 @@ fn configure_colors(term: &mut Terminal, appearance: Appearance) {
 struct GridMetrics {
     left: i32,
     width: i32,
-    height: i32,
+    height: row_grid::RowGrid,
     scale: f32,
 }
 
 impl GridMetrics {
     fn apply(&self, term: &mut Terminal) {
-        // GDI と同じく、グリッドの両端をピクセル座標に変換してから差を取る。
+        // 幅は GDI と同じく、両端をピクセル座標に変換してから差を取る。行の高さは一定である。
         let px = |n: i32| (n as f32 * self.scale).round() as u32;
         let grid_px = (
             px(self.left + self.width * term.cols() as i32) - px(self.left),
-            px(TOP + self.height * term.rows() as i32) - px(TOP),
+            self.height.pixels() as u32 * term.rows() as u32,
         );
         let config = hayatty_vt::ReplyConfig {
             cell_width_px: px(self.width) as u16,
-            cell_height_px: px(self.height) as u16,
+            cell_height_px: self.height.pixels() as u16,
             grid_px,
             ..*term.reply_config()
         };
@@ -1146,14 +1149,16 @@ impl App {
     fn grid_for(&self, width: i32, height: i32) -> (usize, usize) {
         (
             ((width - self.left() - 2 * PAD) / self.font.cell_width()).clamp(8, 1000) as usize,
-            ((height - GRID_VERTICAL_INSETS) / self.font.line_height()).clamp(2, 500) as usize,
+            self.row_grid()
+                .rows_above(height - BOTTOM - BOTTOM_PADDING)
+                .clamp(2, 500) as usize,
         )
     }
     fn grid_metrics(&self) -> GridMetrics {
         GridMetrics {
             left: self.left() + PAD,
             width: self.font.cell_width(),
-            height: self.font.line_height(),
+            height: self.row_grid(),
             scale: self.display_scale,
         }
     }
@@ -1169,10 +1174,8 @@ impl App {
             return;
         }
         self.display_scale = scale;
-        let metrics = self.grid_metrics();
-        for tab in self.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
-            metrics.apply(&mut tab.term);
-        }
+        // 行の高さを画素の整数にそろえるので、同じ大きさでも入る行数が変わる。
+        self.resize(self.width, self.height);
     }
     fn grid_bottom(&self) -> i32 {
         TOP + self.tab().term.rows() as i32 * self.font.line_height()
@@ -1187,24 +1190,40 @@ impl App {
         let ws = &mut self.spaces[self.current];
         &mut ws.tabs[ws.active]
     }
+    /// Where typed text appears, in the coordinates of the window.
     pub fn cursor(&self) -> (i32, i32) {
+        self.field_cursor().unwrap_or_else(|| {
+            let (x, y) = self.cursor_cell();
+            (x, self.window_y(y))
+        })
+    }
+
+    /// The cell of the terminal cursor, in the coordinates of the rows.
+    pub(crate) fn cursor_cell(&self) -> (i32, i32) {
+        let ((r, c), _) = self.display_cursor();
+        (
+            self.left() + PAD + c as i32 * self.font.cell_width(),
+            TOP + r as i32 * self.font.line_height(),
+        )
+    }
+
+    /// The caret of the field that takes the input instead of the terminal.
+    pub(crate) fn field_cursor(&self) -> Option<(i32, i32)> {
         if self.font.menu.is_some() {
             let (x, y) = self.settings_origin();
-            return (x + 110, y + UI_FONT_Y);
+            return Some((x + 110, y + UI_FONT_Y));
         }
         if let Some(edit) = &self.rename {
             if edit.picker.is_some() {
                 let (x, y) = crate::emoji::Picker::origin(self.width, self.height);
-                return (x + 33, y + 16);
+                return Some((x + 33, y + 16));
             }
             let (x, y) = edit.origin(self.width, self.height);
-            return edit.input_origin(x, y);
+            return Some(edit.input_origin(x, y));
         }
-        if let Some(cursor) = self.search_cursor() {
-            return cursor;
-        }
-        if let Some(f) = &self.tab().filter {
-            return (
+        self.search_cursor().or_else(|| {
+            let f = self.tab().filter.as_ref()?;
+            Some((
                 self.left()
                     + 26
                     + (f.query
@@ -1214,13 +1233,8 @@ impl App {
                         * self.font.cell_width())
                     .min(self.width - self.left() - 190),
                 TOP + 32,
-            );
-        }
-        let ((r, c), _) = self.display_cursor();
-        (
-            self.left() + PAD + c as i32 * self.font.cell_width(),
-            TOP + r as i32 * self.font.line_height(),
-        )
+            ))
+        })
     }
     pub(crate) fn header_x(&self, slot: usize) -> i32 {
         self.left() + 4 + self.tab_width() * slot as i32
@@ -3541,14 +3555,15 @@ pub(crate) mod tests {
         a.resize(a.left() + 2 * PAD + 720, GRID_VERTICAL_INSETS + 180);
         a.set_display_scale(1.25);
         // The grid is 900 px wide, even though one 11.25 px cell reports 11 px.
+        // A 22.5 px row takes 23 px, so 225 px leave room for nine of them.
         assert_eq!(
             size_replies(&mut a.tab_mut().term),
-            b"\x1b[6;23;11t\x1b[4;225;900t\x1b[8;10;80t"
+            b"\x1b[6;23;11t\x1b[4;207;900t\x1b[8;9;80t"
         );
         a.resize(a.left() + 2 * PAD + 720 + 36, GRID_VERTICAL_INSETS + 180);
         assert_eq!(
             size_replies(&mut a.tab_mut().term),
-            b"\x1b[6;23;11t\x1b[4;225;945t\x1b[8;10;84t"
+            b"\x1b[6;23;11t\x1b[4;207;945t\x1b[8;9;84t"
         );
     }
 

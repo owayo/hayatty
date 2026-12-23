@@ -220,6 +220,9 @@ pub trait Canvas {
     }
     fn text_width(&self, font: Font, text: &str) -> i32;
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32);
+    /// Place the following shapes in terminal rows of this logical height, which take
+    /// a whole number of device pixels. `None` returns to the rest of the window.
+    fn rows(&mut self, _height: Option<i32>) {}
     /// Fill the strokes of a box drawing character. Only a horizontal rule can
     /// span several cells. Return `false` for any other character.
     fn box_drawing(&mut self, ch: char, cell: [i32; 4], cells: usize, ink: u32) -> bool {
@@ -1214,6 +1217,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
     let selection = app.range().or_else(|| app.search_range());
     let rectangle = app.rectangle_columns().is_some();
     let (cw, lh) = (app.font.cell_width(), app.font.line_height());
+    c.rows(Some(lh));
     let mut run = CellRun {
         bytes: [0; 3 * MAX_RUN],
         byte_len: 0,
@@ -1477,6 +1481,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
             cursor.draw(app, c);
         }
     }
+    c.rows(None);
 }
 
 /// 入力カーソル。本文と一緒に描くときも、点滅のために切り離して描くときも同じ画素にする。
@@ -1493,10 +1498,15 @@ impl Cursor {
     pub(crate) fn new(app: &App) -> Option<Self> {
         let ((row, col), shape) = app.display_cursor();
         let shape = shape?;
-        let (_, y) = app.cursor();
-        if !app.focused || shape == CursorShape::Bar {
-            return Some(Self::thin(app, app.cursor()));
+        // ほかの欄に入力している間は、端末のカーソルを出さない。
+        if app.field_cursor().is_some() {
+            return None;
         }
+        let at = app.cursor_cell();
+        if !app.focused || shape == CursorShape::Bar {
+            return Some(Self::thin(app, at));
+        }
+        let y = at.1;
         // 全角文字の右半分にいるときも、文字全体に重ねる。
         let (cw, lh) = (app.font.cell_width(), app.font.line_height());
         let (cells, _, extra) = app.display_row(row);
@@ -1616,7 +1626,10 @@ fn terminal_images(app: &App, c: &mut impl Canvas, rows: std::ops::Range<usize>)
     };
     let (cw, lh) = (app.font.cell_width(), app.font.line_height());
     let scale = app.display_scale();
-    let px = |n: i32| f64::from(n) * f64::from(scale);
+    let cell = (
+        f64::from(cw) * f64::from(scale),
+        f64::from(app.row_grid().pixels()),
+    );
     let mut cache = app.images.borrow_mut();
     cache.begin();
     for strip in image_strips(app, rows) {
@@ -1628,7 +1641,7 @@ fn terminal_images(app: &App, c: &mut impl Canvas, rows: std::ops::Range<usize>)
             .image_click
             .as_ref()
             .is_some_and(|click| click.native(image, strip.placement, place));
-        let fit = Fit::new(image, place, (px(cw), px(lh)), native);
+        let fit = Fit::new(image, place, cell, native);
         let Some(bitmap) = cache.get(image, fit.size, app.waker()) else {
             continue;
         };
@@ -1764,7 +1777,7 @@ fn draw_preedit(app: &App, c: &mut impl Canvas, mut row: usize, mut col: usize) 
     ui.fg = palette.foreground(ui.fg);
     ui.base = palette.background(ui.base);
     let mut text = app.marked.as_str();
-    let mut caret = app.cursor();
+    let mut caret = app.cursor_cell();
     while row < rows && !text.is_empty() {
         // 最終行では下に折り返せないので、収まらない分だけ開始位置を左に寄せる。
         let limit = if row + 1 == rows {
@@ -2888,18 +2901,20 @@ pub(crate) fn assert_solid_command_lines(app: &App, pixels: &[impl PartialEq], s
     let width = px(app.width);
     let line = px(app.left() + 6)..px(app.left() + 8);
     let height = app.font.line_height();
+    let grid = crate::app::RowGrid::new(height, scale);
+    let y = |n: i32| grid.device(n) as usize;
     for (row, block) in app.visible_blocks().enumerate() {
         if block.is_none() {
             continue;
         }
         let top = TOP + row as i32 * height;
-        let center = px(top + height / 2) * width + line.start;
+        let center = y(top + height / 2) * width + line.start;
         let ink = &pixels[center];
         assert!(
             ink != &pixels[center - 1],
             "missing line at row {row}, scale {scale}"
         );
-        for y in px(top)..px(top + height) {
+        for y in y(top)..y(top + height) {
             let span = &pixels[y * width + line.start..y * width + line.end];
             assert!(
                 span.iter().all(|pixel| pixel == ink),
@@ -3744,6 +3759,28 @@ mod tests {
         a.tab_mut().term.feed(b"\x1b[?25h\x1b[6 q");
         assert_eq!(rect(&a), bar);
         assert_eq!(a.tab().term.row_text(0), "語");
+    }
+
+    #[test]
+    fn fields_that_take_the_input_hide_the_terminal_cursor() {
+        for shape in ["2", "4", "6"] {
+            let mut a = crate::app::tests::app();
+            let _tx = crate::app::tests::connect_output(a.tab_mut());
+            a.focused = true;
+            a.tab_mut().term.feed(format!("\x1b[{shape} q").as_bytes());
+            let shown = |a: &App| {
+                let mut grid = Grid::default();
+                terminal_rows(a, &mut grid, 0..1);
+                !grid.rects.is_empty()
+            };
+            assert!(shown(&a));
+            assert_eq!(a.cursor(), a.cursor_cell());
+            a.begin_rename(crate::app::Target::Workspace(0));
+            assert_ne!(a.cursor(), a.cursor_cell());
+            assert!(!shown(&a), "shape {shape}");
+            a.finish_rename(false);
+            assert!(shown(&a));
+        }
     }
 
     #[test]

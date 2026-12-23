@@ -192,7 +192,8 @@ impl Surface<'_> {
                 direction: corner.index(),
                 cell: [w, h],
                 quarter_scale: scale as i32,
-                phase: [x, y].map(|pos| (pos.rem_euclid(4) * scale as i32).rem_euclid(4)),
+                phase: [x, if self.rows.is_some() { 0 } else { y }]
+                    .map(|pos| (pos.rem_euclid(4) * scale as i32).rem_euclid(4)),
             }),
         };
         let dc = self.dc;
@@ -216,6 +217,8 @@ impl Surface<'_> {
                 );
             }
             let samples = if s.dpi > 1. { 2 } else { 1 };
+            // A terminal row starts on a whole pixel, so its phase is zero.
+            let shift = if s.rows.is_some() { y } else { 0 };
             let edge = |pos: i32, i: usize, start: i32| {
                 ((pos as f32 + i as f32 / samples as f32) * s.dpi).round() as i32 - s.px(start)
             };
@@ -223,9 +226,9 @@ impl Surface<'_> {
                 if alpha > 0 {
                     fill(
                         edge(corner.x, dx, x),
-                        edge(corner.y, dy, y),
+                        edge(corner.y - shift, dy, y - shift),
                         edge(corner.x, dx + 1, x),
-                        edge(corner.y, dy + 1, y),
+                        edge(corner.y - shift, dy + 1, y - shift),
                         u32::from(alpha),
                     );
                 }

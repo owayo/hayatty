@@ -98,7 +98,7 @@ mod tests {
             );
             let band = repaint.band(&a, 1.).unwrap();
             let mut rows = Vec::new();
-            let slide = repaint.changes(&a, 1., &band, None, |_| true, |r| rows.extend(r));
+            let slide = repaint.changes(&a, &band, None, |_| true, |r| rows.extend(r));
             assert_eq!(slide.unwrap().shift, -1);
             assert_eq!(rows, [0, 11, 12, 13]);
             repaint.presented(&mut a, 1.);
