@@ -93,7 +93,7 @@ Open **System Settings** → [**Privacy & Security**](https://support.apple.com/
 | Tab progress | See the progress of tools that send OSC 9;4 next to the tab name. |
 | Window size | Click the columns × rows display in the status bar to resize the window. Save frequently used sizes as presets. |
 | Copy and filter | Select commands or output. The controls stay at the top while you scroll through long output. Open **⋮** to preview the visible part of a command’s output before sharing it over MCP. Copying a wrapped line preserves the original text. |
-| Git status | The active tab’s repository and branch appear at the bottom and the number of added and deleted lines at the top. If Git fetches from `github.com` or `gitlab.com`, the host appears beside the repository name. |
+| Git status | The active tab’s repository and branch appear at the bottom and the number of added and deleted lines at the top. The host Git fetches from, such as `github.com`, appears beside the repository name. |
 | [MCP sharing](docs/usage.md#share-a-tab-over-mcp) | Share a tab’s current screen or a fixed selection with an AI client. Copy the Codex or Claude Code configuration from **Settings → MCP**. Right-click a tab and choose **MCP connection…** to grant read access and optionally allow command input or `Enter` for that connection. |
 
 ## Performance compared with Ghostty on macOS

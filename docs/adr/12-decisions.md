@@ -632,7 +632,13 @@ macOS ではウィンドウが他の画面に覆われたときなどに届く[�
 
 通常のブランチでは [git rev-parse](https://git-scm.com/docs/git-rev-parse) でリポジトリのルートと参照名を一緒に読む。初回コミット前はルートだけが出力されるので、ブランチ名を別に調べる。ブランチを離れている場合は短いコミット ID を取得する。
 
-既定の取得元は [git ls-remote --get-url](https://git-scm.com/docs/git-ls-remote) で調べる。通信せずに、ブランチごとのリモート設定と `insteadOf` による URL の書き換えを反映できる。URL には認証情報が含まれることがあるため、画面に渡すのは `github.com` または `gitlab.com` の固定文字列だけとする。SSH 用の `ssh.github.com` と `altssh.gitlab.com` もそれぞれのサービスのドメイン名にそろえる。判別できない場合や表示幅が足りない場合はホスト名を省く。
+既定の取得元は [git ls-remote --get-url](https://git-scm.com/docs/git-ls-remote) で調べる。通信せずに、ブランチごとのリモート設定と `insteadOf` による URL の書き換えを反映できる。URL には認証情報が含まれることがあるため、画面に渡すのはホスト名だけとし、ユーザー名、パスワード、ポート番号、パスは捨てる。SSH 用の `ssh.github.com` と `altssh.gitlab.com` は、それぞれのサービスのドメイン名にそろえる。取得元がローカルのフォルダの場合や表示幅が足りない場合は省く。
+
+当初は `github.com` と `gitlab.com` だけを表示していた。セルフマネージドの GitLab では何も出ず、取得元のないリポジトリと見分けられないため、どのホスト名もそのまま表示する形に改めた。名前に `gitlab` を含むかどうかでサービスを推測すると、含まないサーバーを見落とし、GitLab.com につなぐ SSH の別名も取り違える。利用者がホスト名を登録する方法では、登録するまで何も出ない。そのまま表示すれば推測も設定もいらない。画面を共有すると非公開のホスト名も相手に見えるが、リポジトリ名やブランチ名と同じ扱いとする。
+
+SSH の別名は書かれたとおりに表示する。`ssh -G` で接続先を調べると、SSH の設定の `Match exec` に書かれたコマンドまで実行してしまう。
+
+ホスト名は色でも見分けられるようにする。`github.com` は紫、名前に `gitlab` を含むものはオレンジ、それ以外はテーマの控えめな文字色で描く。文字は実際のホスト名のままなので、名前からの推測が外れても変わるのは色だけで済む。紫とオレンジは暗い配色用と明るい配色用に分け、標準のテーマではステータスバーの背景とのコントラスト比を 4.5:1 以上にする。明るい配色では、github.com が文字に使う `#8250df` と GitLab の `#fc6d26` を、この比に届くまで暗くした。カスタムの配色では、背景の明るさに合う組を使う。
 
 [GitHub](https://brand.github.com/foundations/logo#legal) と [GitLab](https://handbook.gitlab.com/handbook/marketing/brand-experience/trademark-guidelines/) はロゴの使用条件を定めている。各社のロゴは同梱せず、[既存の Octicons](../development.ja.md#アプリアイコン) のリポジトリアイコンとホスト名を併記する。
 

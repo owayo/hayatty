@@ -5013,7 +5013,7 @@ pub(crate) mod tests {
         #[derive(Default)]
         struct Bar {
             icons: Vec<UiIcon>,
-            labels: Vec<(i32, String, i32)>,
+            labels: Vec<(i32, String, i32, u32)>,
         }
         impl Canvas for Bar {
             fn rect(&mut self, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32) {}
@@ -5025,10 +5025,10 @@ pub(crate) mod tests {
                     .map(|c| if c.is_ascii() { 8 } else { 16 })
                     .sum()
             }
-            fn text(&mut self, x: i32, y: i32, font: Font, _: u32, text: &str) {
+            fn text(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str) {
                 if y >= 600 - BOTTOM {
-                    self.labels
-                        .push((x, text.to_owned(), x + self.text_width(font, text)));
+                    let end = x + self.text_width(font, text);
+                    self.labels.push((x, text.to_owned(), end, color));
                 }
             }
         }
@@ -5036,7 +5036,7 @@ pub(crate) mod tests {
         a.font.size = 18;
         a.changes.value = Some(crate::changes::Repository {
             name: "日本語のリポジトリ".into(),
-            host: Some("github.com"),
+            host: Some("gitlab.example.org".into()),
             branch: "feature/ステータス表示".into(),
             changes: None,
         });
@@ -5056,16 +5056,21 @@ pub(crate) mod tests {
                 assert!(bar.labels.last().unwrap().2 <= width);
                 if width == 1280 {
                     assert_eq!(bar.labels[0].1, "日本語のリポジトリ");
-                    assert_eq!(bar.labels[1].1, "github.com");
+                    assert_eq!(bar.labels[1].1, "gitlab.example.org");
+                    assert_eq!(bar.labels[1].3, a.colors().gitlab);
                     assert_eq!(bar.labels[2].1, "feature/ステータス表示");
                 } else if width == 580 {
-                    assert!(!bar.labels.iter().any(|(_, text, _)| text == "github.com"));
-                    a.changes.value.as_mut().unwrap().host = None;
+                    let host = a.changes.value.as_mut().unwrap().host.take();
+                    assert!(
+                        !bar.labels
+                            .iter()
+                            .any(|label| Some(&label.1) == host.as_ref())
+                    );
                     let mut plain = Bar::default();
                     draw(&a, &mut plain);
                     plain.labels.sort_by_key(|label| label.0);
                     assert_eq!(plain.labels, bar.labels);
-                    a.changes.value.as_mut().unwrap().host = Some("github.com");
+                    a.changes.value.as_mut().unwrap().host = host;
                 }
                 assert_eq!(a.status_actions().count(), [0, 3, 1][mode]);
                 for (x, _, target) in a.status_actions() {
