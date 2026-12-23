@@ -2,7 +2,12 @@
 <!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
 <dictionary title="Hayatty">
   <suite name="Hayatty Suite" code="Hyty" description="Control workspaces, tabs and shells.">
-    <command name="create workspace" code="HytyNewW" description="Create and select a workspace, then bring its window to the front. Returns its ID.">
+    <command name="open workspace" code="HytyOpnW" description="Open a folder in a new tab if single window mode and folder matching are enabled and the first tab matches. Otherwise create a workspace. Bring the window to the front and return the selected workspace ID.">
+      <cocoa class="HayattyScriptCommand"/>
+      <parameter name="working folder" code="Wdir" type="text" optional="no" description="Absolute POSIX path."/>
+      <result type="integer"/>
+    </command>
+    <command name="create workspace" code="HytyNewW" description="Always create and select a new workspace, then bring its window to the front. Returns its ID.">
       <cocoa class="HayattyScriptCommand"/>
       <parameter name="working folder" code="Wdir" type="text" optional="yes" description="Absolute POSIX path."/>
       <result type="integer"/>

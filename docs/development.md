@@ -257,7 +257,7 @@ This prints the command list without starting a recording. Recordings may contai
 
 ### Check AppleScript
 
-Run [the AppleScript check](../scripts/check-applescript.applescript) with `osascript scripts/check-applescript.applescript` from the repository root. It brings Hayatty to the front and compares the workspace IDs before and after `activate`. It then creates a workspace and a tab, activates Hayatty again, and checks the selection, navigation, working directory and command output. It leaves the test workspace open.
+Run [the AppleScript check](../scripts/check-applescript.applescript) with `osascript scripts/check-applescript.applescript` from the repository root. It brings Hayatty to the front and compares the workspace IDs before and after `activate`. It then creates a workspace and a tab, activates Hayatty again, and checks the selection, navigation, working directory and command output. It reopens `/tmp` as `/private/tmp` and checks the ID returned by `open workspace` against the current selection. Append `tab` to the command when both single-window mode and first-tab folder matching are on, or `workspace` when either is off, to verify the expected behavior. The script leaves one or two test workspaces open.
 
 ### Microsoft Store MSIX
 

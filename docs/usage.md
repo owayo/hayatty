@@ -40,7 +40,7 @@ If the requested size is below the window minimum or exceeds the available scree
 
 The app icon, sidebar toggle and Settings sit at the top left of the title bar. Click the app icon to see which version of Hayatty is running. The same version appears at the top of every Settings tab. From the command line, run `hayatty --version`.
 
-In **General**, single-window mode is on by default. On Windows, launching Hayatty again or choosing **Open with Hayatty** in Explorer adds a workspace to a window using the same settings directory. On Mac, launching the executable again adds a workspace to the last active window. On Mac, run `/Applications/Hayatty.app/Contents/MacOS/hayatty --directory "$PWD"` to open the current directory in the last active Hayatty window. Turning single-window mode off opens a separate window. On Mac, clicking the Dock icon brings the window with the selected tab to the front. Enable **Open as tab if first tab’s folder matches** to add a tab when the requested directory matches a workspace’s first tab. The active workspace takes priority.
+In **General**, single-window mode is on by default. On Windows, launching Hayatty again or choosing **Open with Hayatty** in Explorer adds a workspace to a window using the same settings directory. On Mac, launching the executable again adds a workspace to the last active window. On Mac, run `/Applications/Hayatty.app/Contents/MacOS/hayatty --directory "$PWD"` to open the current directory in the last active Hayatty window. Turning single-window mode off opens a separate window. On Mac, clicking the Dock icon brings the window with the selected tab to the front. Enable **Open as tab if first tab’s folder matches** to add a tab when the requested directory matches a workspace’s first tab. The active workspace takes priority. On Mac, AppleScript’s `open workspace` also follows these two settings.
 
 Enable **Restore workspaces on startup** to restore workspace and tab names, order, emoji, directories and selections. It starts off. Only the selected tab starts a shell at launch. Other tabs start a fresh shell when you first select them or send them a command via AppleScript. Hayatty saves neither commands nor output. A batch file opens separately.
 
@@ -270,10 +270,12 @@ Creating or selecting a workspace or tab brings its window to the front and acti
 
 Install Hayatty.app and open it once. The [scripting dictionary](../packaging/Hayatty.sdef) lists the commands. Use `list workspaces` and `list tabs workspace ID w` to find IDs. Use `select workspace w` and `select tab t workspace ID w` to switch. Tab IDs are local to each workspace. `do script` returns immediately. With zsh integration, `read output` returns the latest command’s output as it arrives.
 
+Use `open workspace` with an absolute `working folder` path to follow the same settings as `--directory`. With both options enabled and a matching first tab, Hayatty adds a tab to that workspace. Otherwise it creates a workspace. The command returns the selected workspace ID. Use `current tab ID` to find the new tab. `create workspace` always creates a separate workspace.
+
 ```applescript
 tell application id "dev.owayo.hayatty"
-    set w to create workspace working folder "/tmp"
-    set t to create tab workspace ID w working folder "/tmp"
+    set w to open workspace working folder "/tmp"
+    set t to current tab ID workspace ID w
     do script "pwd" workspace ID w tab ID t
     repeat 100 times
         delay 0.1

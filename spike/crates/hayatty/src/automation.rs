@@ -22,10 +22,7 @@ pub enum Reply {
     Text(String),
 }
 
-fn launch(path: Option<String>) -> Result<Launch, &'static str> {
-    let Some(path) = path else {
-        return Ok(Launch::shell());
-    };
+fn launch(path: String) -> Result<Launch, &'static str> {
     if !std::path::Path::new(&path).is_absolute() {
         return Err(tr!(
             "作業フォルダは絶対パスで指定してください。",
@@ -41,6 +38,15 @@ fn launch(path: Option<String>) -> Result<Launch, &'static str> {
 }
 
 pub fn execute(app: &mut App, event: &[u8; 4], args: Arguments) -> Result<Reply, &'static str> {
+    // reopen synchronizes shell output before matching the first tab's directory.
+    if event == b"OpnW" {
+        let path = args.path.ok_or(tr!(
+            "作業フォルダを指定してください。",
+            "Specify a working directory."
+        ))?;
+        app.reopen(launch(path)?);
+        return Ok(Reply::Selected(app.workspace().id));
+    }
     app.sync_output();
     let ws = match args.workspace {
         None => app.current,
@@ -68,14 +74,16 @@ pub fn execute(app: &mut App, event: &[u8; 4], args: Arguments) -> Result<Reply,
             space.tabs[tab].dir.to_string_lossy().into_owned(),
         )),
         b"NewW" => {
-            app.new_space(launch(args.path)?);
+            app.new_space(match args.path {
+                Some(path) => launch(path)?,
+                None => Launch::shell(),
+            });
             Ok(Reply::Selected(app.workspace().id))
         }
         b"NewT" => {
-            let shell = if args.path.is_some() {
-                launch(args.path)?
-            } else {
-                space.tab().shell_launch()
+            let shell = match args.path {
+                Some(path) => launch(path)?,
+                None => space.tab().shell_launch(),
             };
             app.current = ws;
             app.open(shell);
@@ -157,7 +165,8 @@ mod tests {
     fn dictionary_and_dispatch_cover_the_same_codes() {
         let xml = include_str!("../../../../packaging/Hayatty.sdef");
         let codes = [
-            "NewW", "NewT", "SelW", "SelT", "LstW", "LstT", "CurW", "CurT", "Exec", "Read", "Path",
+            "OpnW", "NewW", "NewT", "SelW", "SelT", "LstW", "LstT", "CurW", "CurT", "Exec", "Read",
+            "Path",
         ];
         let commands: Vec<_> = xml.split("<command ").skip(1).collect();
         assert_eq!(commands.len(), codes.len());
@@ -171,6 +180,52 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    #[test]
+    fn open_workspace_requires_an_absolute_directory() {
+        let mut app = crate::app::tests::app();
+        let file = std::env::current_exe().unwrap();
+        for path in [
+            None,
+            Some(String::new()),
+            Some("relative".into()),
+            Some(file.to_string_lossy().into_owned()),
+        ] {
+            let args = Arguments {
+                path,
+                ..Default::default()
+            };
+            assert!(execute(&mut app, b"OpnW", args).is_err());
+        }
+        assert_eq!(app.spaces.len(), 2);
+        assert_eq!(app.workspace().id, 1);
+        assert_eq!(app.workspace().tabs.len(), 2);
+    }
+
+    #[test]
+    fn open_reveals_the_new_tab_and_create_always_adds_a_workspace() {
+        let mut app = crate::app::tests::app();
+        let dir = std::env::temp_dir();
+        let folder = || Arguments {
+            path: Some(dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        app.open_settings();
+        let Ok(Reply::Selected(id)) = execute(&mut app, b"OpnW", folder()) else {
+            panic!("open workspace did not select a workspace");
+        };
+        assert!(!app.settings);
+        assert_eq!(app.spaces.len(), 3);
+        assert_eq!(app.workspace().id, id);
+        assert_eq!(app.tab().dir, dir);
+        let target = Arguments {
+            workspace: Some(id),
+            ..Default::default()
+        };
+        assert_eq!(execute(&mut app, b"CurT", target), Ok(Reply::Id(1)));
+        assert_eq!(execute(&mut app, b"NewW", folder()), Ok(Reply::Selected(4)));
+        assert_eq!(app.spaces.len(), 4);
     }
 
     #[test]

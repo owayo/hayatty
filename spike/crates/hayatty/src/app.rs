@@ -1187,9 +1187,11 @@ impl App {
         if self.settings {
             self.open_settings();
         }
-        let config = preferences::snapshot();
-        if read_from(&config, Setting::SingleWindow)
-            && read_from(&config, Setting::MatchFolder)
+        self.reopen_with_config(launch, &preferences::snapshot());
+    }
+    fn reopen_with_config(&mut self, launch: Launch, config: &toml_edit::DocumentMut) {
+        if read_from(config, Setting::SingleWindow)
+            && read_from(config, Setting::MatchFolder)
             && let Some(i) = self.matching_space(&launch.dir)
         {
             self.current = i;
@@ -4527,6 +4529,41 @@ pub(crate) mod tests {
         assert_eq!(a.matching_space(&dir), Some(0));
         a.current = 1;
         assert_eq!(a.matching_space(&dir), Some(1));
+    }
+    #[test]
+    fn reopening_a_matching_directory_adds_a_tab_only_with_both_settings_enabled() {
+        let dir = std::env::temp_dir();
+        for (single, matching) in [(true, true), (true, false), (false, true)] {
+            let mut a = app();
+            a.spaces[1].tabs[0].dir = dir.clone();
+            let mut config = toml_edit::DocumentMut::new();
+            config["single-window"] = toml_edit::value(single);
+            config["match-first-tab-folder"] = toml_edit::value(matching);
+            a.reopen_with_config(Launch::directory(dir.clone()).unwrap(), &config);
+            assert_eq!(a.tab().dir, dir);
+            if single && matching {
+                assert_eq!(a.spaces.len(), 2);
+                assert_eq!(a.workspace().id, 2);
+                assert_eq!(a.workspace().tabs.len(), 2);
+                assert_eq!(a.tab().id, 2);
+            } else {
+                assert_eq!(a.spaces.len(), 3);
+                assert_eq!(a.workspace().id, 3);
+                assert_eq!(a.workspace().tabs.len(), 1);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn matching_a_symlink_prefers_the_current_workspace_over_an_exact_path() {
+        let mut a = app();
+        a.spaces[0].tabs[0].dir = "/private/tmp".into();
+        a.spaces[1].tabs[0].dir = "/tmp".into();
+        a.current = 1;
+        assert_eq!(
+            a.matching_space(std::path::Path::new("/private/tmp")),
+            Some(1)
+        );
     }
     #[test]
     fn settings_and_toggle_stay_on_left_even_without_sidebar() {

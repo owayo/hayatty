@@ -264,7 +264,7 @@ mise exec -- cargo run --locked --manifest-path spike/Cargo.toml -p hayatty-rec 
 
 ### AppleScript の確認
 
-リポジトリのルートで `osascript scripts/check-applescript.applescript` を実行すると、[確認用スクリプト](../scripts/check-applescript.applescript) が Hayatty を前面に出し、`activate` の前後でワークスペースの ID 一覧が一致することを確かめます。続けてワークスペースとタブを作り、再度前面に出した後の選択状態、切り替え、作業フォルダ、コマンド出力を確認します。確認用のワークスペースは画面に残ります。
+リポジトリのルートで `osascript scripts/check-applescript.applescript` を実行すると、[確認用スクリプト](../scripts/check-applescript.applescript) が Hayatty を前面に出し、`activate` の前後でワークスペースの ID 一覧が一致することを確かめます。続けてワークスペースとタブを作り、再度前面に出した後の選択状態、切り替え、作業フォルダ、コマンド出力を確認します。`/tmp` を `/private/tmp` として開き直し、`open workspace` が返す ID と実際に選択されたタブを照合します。シングルウィンドウモードと先頭タブのフォルダ照合を両方オンにしたときはコマンドの末尾に `tab` を、どちらかをオフにしたときは `workspace` を付けると、設定どおりに開くかも確認できます。確認用のワークスペースが 1～2 個残ります。
 
 ### Microsoft Store 用の MSIX
 
