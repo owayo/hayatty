@@ -1586,9 +1586,15 @@ fn clipboard(hwnd: HWND, copy: bool, part: Option<Part>) {
         }
         return;
     }
+    if let Some(text) = read_clipboard(hwnd) {
+        paste_text(hwnd, text);
+    }
+}
+
+fn read_clipboard(hwnd: HWND) -> Option<String> {
     unsafe {
         if OpenClipboard(hwnd) == 0 {
-            return;
+            return None;
         }
         let mut text = None;
         {
@@ -1604,11 +1610,14 @@ fn clipboard(hwnd: HWND, copy: bool, part: Option<Part>) {
             }
         }
         CloseClipboard();
-        // 入力モードの確認中も、他のアプリがクリップボードを使えるようにする。
-        let result = text.and_then(|text| with_app(|a| a.paste(&text)));
-        if let Some(PasteResult::Confirm(pending)) = result {
-            confirm_paste(hwnd, pending);
-        }
+        text
+    }
+}
+
+fn paste_text(hwnd: HWND, text: String) {
+    // 確認ダイアログを出す前にクリップボードと元の文字列を解放する。
+    if let Some(PasteResult::Confirm(pending)) = with_app(move |a| a.paste(&text)) {
+        confirm_paste(hwnd, pending);
     }
 }
 
@@ -2041,6 +2050,30 @@ fn order_shortcut(a: &mut App, k: u16, mods: KeyModifiers) -> bool {
     true
 }
 
+fn history_paste_text(
+    msg: &MSG,
+    mods: KeyModifiers,
+    down: impl Fn(u16) -> bool,
+    read: impl FnOnce(HWND) -> Option<String>,
+) -> Option<String> {
+    // Win+V の履歴から届いたかを V のスキャンコード（ビット 16〜23）で推定する。
+    // 他の合成入力でも 0 になり得るため、Ctrl だけを伴う初回の押下に限る。
+    if msg.message != WM_KEYDOWN
+        || msg.wParam != usize::from(VK_V)
+        || !mods.ctrl
+        || mods.shift
+        || mods.alt
+        || (msg.lParam >> 16) & 0xff != 0
+        || msg.lParam & (1 << 30) != 0
+        || down(VK_LWIN)
+        || down(VK_RWIN)
+    {
+        return None;
+    }
+    // 画像などを Ctrl+V で読み込むアプリにはキーをそのまま渡す。
+    read(msg.hwnd).filter(|text| !text.is_empty())
+}
+
 fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
     let hwnd = msg.hwnd;
     let k = msg.wParam as u16;
@@ -2157,9 +2190,13 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
         clipboard(hwnd, k == VK_C, alt.then_some(Part::Output));
         return true;
     }
+    let mods = KeyModifiers { shift, alt, ctrl };
+    if let Some(text) = history_paste_text(msg, mods, down, read_clipboard) {
+        paste_text(hwnd, text);
+        return true;
+    }
     let mut scroll = false;
     let action = with_app(|a| {
-        let mods = KeyModifiers { shift, alt, ctrl };
         if order_shortcut(a, k, mods) {
             update_drag_timer(hwnd, a);
             return Some(Action::None);
@@ -3241,6 +3278,60 @@ pub fn fonts(target: FontTarget) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_paste_only_reads_text_for_an_initial_scanless_ctrl_v() {
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let msg = MSG {
+            message: WM_KEYDOWN,
+            wParam: VK_V.into(),
+            lParam: 1,
+            ..Default::default()
+        };
+        let read = |_| Some(String::from("履歴 📋\r\n次の行"));
+        assert_eq!(
+            history_paste_text(&msg, ctrl, |_| false, read).as_deref(),
+            Some("履歴 📋\r\n次の行")
+        );
+        // 画像のみ、読み取り失敗、空文字ならアプリが Ctrl+V を受け取る。
+        for text in [None, Some(String::new())] {
+            assert!(history_paste_text(&msg, ctrl, |_| false, |_| text).is_none());
+        }
+
+        let unexpected = |_| -> Option<String> { panic!("unexpected clipboard read") };
+        for (message, key, lparam) in [
+            (WM_KEYDOWN, VK_V, 1 | (47 << 16)),
+            (WM_KEYDOWN, VK_V, 1 | (128 << 16)),
+            (WM_KEYDOWN, VK_V, 1 | (1 << 30)),
+            (WM_KEYDOWN, VK_C, 1),
+            (WM_SYSKEYDOWN, VK_V, 1),
+            (WM_KEYUP, VK_V, 1),
+        ] {
+            let event = MSG {
+                message,
+                wParam: key.into(),
+                lParam: lparam,
+                ..msg
+            };
+            assert!(history_paste_text(&event, ctrl, |_| false, unexpected).is_none());
+        }
+        for mods in [
+            KeyModifiers::default(),
+            KeyModifiers { alt: true, ..ctrl },
+            KeyModifiers {
+                shift: true,
+                ..ctrl
+            },
+        ] {
+            assert!(history_paste_text(&msg, mods, |_| false, unexpected).is_none());
+        }
+        for win in [VK_LWIN, VK_RWIN] {
+            assert!(history_paste_text(&msg, ctrl, |k| k == win, unexpected).is_none());
+        }
+    }
 
     #[test]
     fn moving_does_not_steal_the_existing_switch_shortcuts() {

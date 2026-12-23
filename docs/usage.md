@@ -167,6 +167,7 @@ Hayatty keeps the latest notification per tab, up to 32 per window. Closing a ta
 | Toggle sidebar | `Ctrl` + `Shift` + `B` | `⌘` + `B` |
 | Settings | `Ctrl` + `Shift` + `,` | `⌘` + `,` |
 | Copy or paste | `Ctrl` + `Shift` + `C` / `Ctrl` + `Shift` + `V` | `⌘` + `C` / `⌘` + `V` |
+| Paste text from clipboard history | Press `Win` + `V` and choose an item | — |
 | Copy output | `Ctrl` + `Alt` + `Shift` + `C` | `⌥` + `⇧` + `⌘` + `C` |
 | Open the command menu | `Ctrl` + `Shift` + `O` | `⇧` + `⌘` + `O` |
 | Find in tab history | `Ctrl` + `Shift` + `F` | `⌘` + `F` |
@@ -180,6 +181,8 @@ Workspace and tab shortcuts follow [cmux](https://cmux.com/docs/keyboard-shortcu
 When Codex CLI shows `⇧← to answer`, press `Shift` + `←` to open the answer field and `Shift` + `→` to return to the prompt. Apps that enable extended keyboard input can distinguish `Shift` + `Enter` from `Enter`. By default, both send Enter.
 
 On a Japanese JIS keyboard on macOS, press `¥` for a backslash (`\`) and `Option` + `¥` for a yen sign.
+
+On Windows, choosing text from clipboard history with `Win` + `V` follows the usual paste rules. Pressing `Ctrl` + `V` on your keyboard sends the key to the terminal app. Hayatty identifies clipboard history by a zero scan code for `V`. Remote control tools that send the same code can also trigger a paste.
 
 When the receiving app has bracketed paste turned off, a pasted newline can run a command. Hayatty removes the trailing newline from a single line and asks for confirmation before pasting multiple lines. On Windows, Hayatty takes the same precautions when VT input is off or its status is unknown.
 
