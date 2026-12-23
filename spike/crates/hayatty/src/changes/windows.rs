@@ -6,7 +6,7 @@ use std::os::windows::{
     io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
 use windows_sys::Win32::{
-    Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
+    Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Storage::FileSystem::*,
     System::Threading::{
         CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
@@ -31,7 +31,9 @@ pub(super) fn signal(shared: &Shared) {
 
 pub(super) struct Watch(HANDLE);
 impl Watch {
-    pub(super) fn new(path: &Path, _: &Arc<Shared>, _: &Arc<Request>) -> Option<Self> {
+    pub(super) fn new(path: &Path, shared: &Arc<Shared>, _: &Arc<Request>) -> Option<Self> {
+        // Without the UI event, the monitor cannot wait on directory handles.
+        shared.signal.as_ref()?;
         let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
         let filter = FILE_NOTIFY_CHANGE_FILE_NAME
             | FILE_NOTIFY_CHANGE_DIR_NAME
@@ -42,6 +44,11 @@ impl Watch {
         (handle != INVALID_HANDLE_VALUE && !handle.is_null())
             .then_some(handle)
             .map(Self)
+    }
+
+    pub(super) fn quiet(&self) -> bool {
+        // The UI signal can win the wait when a file changes at the same time.
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_TIMEOUT }
     }
 }
 
@@ -73,6 +80,10 @@ pub(super) fn wait(event: &OwnedHandle, watches: &mut Vec<Watch>) -> bool {
 
 pub(super) fn rearm(watches: &mut Vec<Watch>) {
     watches.retain(|watch| unsafe {
-        WaitForSingleObject(watch.0, 0) != WAIT_OBJECT_0 || FindNextChangeNotification(watch.0) != 0
+        match WaitForSingleObject(watch.0, 0) {
+            WAIT_TIMEOUT => true,
+            WAIT_OBJECT_0 => FindNextChangeNotification(watch.0) != 0,
+            _ => false,
+        }
     });
 }
