@@ -222,6 +222,7 @@ enum Image {
     #[default]
     Blank,
     Block(char, u32),
+    Braille(char, u32),
     Cached(usize),
     Pending(usize),
 }
@@ -307,9 +308,10 @@ impl Plan {
                 _ if hidden => Image::Blank,
                 '\u{1}'..='\u{1f}' | '\u{7f}' => return None,
                 '▀'..='▟' if !wide => Image::Block(ch, fg),
-                // Box rules, braille, emoji and clusters use specialised
-                // drawing paths. A partial row is never copied.
-                '\u{2500}'..='\u{259f}' | '\u{2800}'..='\u{28ff}' | '\u{10000}'.. => return None,
+                '\u{2800}'..='\u{28ff}' if !wide => Image::Braille(ch, fg),
+                // Box rules, emoji and clusters use specialised drawing
+                // paths. A partial row is never copied.
+                '\u{2500}'..='\u{259f}' | '\u{10000}'.. => return None,
                 '\u{2300}'..='\u{27ff}' if wide => return None,
                 _ => self.image(
                     s.cells,
@@ -339,6 +341,31 @@ impl Plan {
         }
         Some(())
     }
+}
+
+// Compare whole blocks, which the compiler turns into vector instructions.
+// Stopping at the first different pixel would test them one at a time.
+fn all_equal(pixels: &[u32], color: u32) -> bool {
+    pixels
+        .chunks(64)
+        .all(|block| block.iter().fold(0, |diff, &p| diff | (p ^ color)) == 0)
+}
+
+fn fill_dots(
+    dst: &mut [u32],
+    stride: usize,
+    (dpi, origin): (f32, (i32, i32)),
+    cell: [i32; 4],
+    ch: char,
+    ink: u32,
+) {
+    let px = |n: i32, origin: i32| ((n as f32 * dpi).round() as i32 - origin) as usize;
+    paint::braille_dots(cell, ch.encode_utf8(&mut [0; 4]), |x, y, dot| {
+        let columns = px(x, origin.0)..px(x + dot, origin.0);
+        for row in px(y, origin.1)..px(y + dot, origin.1) {
+            dst[row * stride..][columns.clone()].fill(ink);
+        }
+    });
 }
 
 impl Surface<'_> {
@@ -400,10 +427,8 @@ impl Surface<'_> {
         if plan.glyphs != 0 && placements.iter().any(|p| p.bg == colors.base) {
             for row in top..bottom {
                 let at = row as usize * stride;
-                if dst[at + left as usize..at + right as usize]
-                    .iter()
-                    .any(|&p| p != colors.base)
-                {
+                let row = &dst[at + left as usize..at + right as usize];
+                if !all_equal(row, colors.base) {
                     return None;
                 }
             }
@@ -416,7 +441,7 @@ impl Surface<'_> {
         };
         for &p in placements {
             match p.image {
-                Image::Blank | Image::Block(..) => {
+                Image::Blank | Image::Block(..) | Image::Braille(..) => {
                     if p.bg != colors.base {
                         fill(dst, p.left, top, p.right, bottom, p.bg);
                     }
@@ -431,6 +456,8 @@ impl Surface<'_> {
                                 ink,
                             );
                         });
+                    } else if let Image::Braille(ch, fg) = p.image {
+                        fill_dots(dst, stride, (dpi, origin), [p.x, y, cw, lh], ch, fg);
                     }
                 }
                 Image::Pending(i) | Image::Cached(i) => {
@@ -594,6 +621,7 @@ mod tests {
             "한국어 价格 ｶﾀｶﾅ ①★∞\u{e0b0}".repeat(3),
             "\x1b[2;7m▁▂▃▄▅▆▇█▀▐▊▍▕░▒▓▖▘▙▚▛▜▝▞▟".repeat(2),
             "\x1b[4;58;5;5munder \x1b[24;44m語 \x1b[0m   ".repeat(5),
+            "CPU \x1b[32m⣀⣤\x1b[33m⣶⣿\x1b[1;31;44m⢸⡇\x1b[0;7m⠛⠉\x1b[0m 42% ".repeat(4),
             "abc\x1b[3mfj\x1b[0;44mZ\x1b[0me\u{301}😀 か\u{3099}".repeat(3),
             "\x1b[4:3mwave\x1b[0;9mstrike\x1b[0;53moverline".repeat(2),
             "https://example.org/long-link".to_owned(),
@@ -604,7 +632,7 @@ mod tests {
         }
         let mut resources = RenderResources::default();
         for dpi in [1., 1.25, 1.5, 1.75, 2.] {
-            for rows in [0..8, 0..8, 2..4, 6..8, 0..8] {
+            for rows in [0..9, 0..9, 2..4, 4..7, 7..9, 0..9] {
                 let direct = render(
                     &a,
                     dpi,
@@ -624,11 +652,37 @@ mod tests {
             a.update_hover(
                 Target::Screen,
                 a.left() + PAD + 1,
-                TOP + 7 * a.font.line_height() + 1,
+                TOP + 8 * a.font.line_height() + 1,
             );
-            let direct = render(&a, dpi, 0..8, &mut RenderResources::default(), false);
-            assert!(render(&a, dpi, 0..8, &mut resources, true) == direct);
+            let direct = render(&a, dpi, 0..9, &mut RenderResources::default(), false);
+            assert!(render(&a, dpi, 0..9, &mut resources, true) == direct);
             a.selection = None;
+        }
+    }
+
+    #[test]
+    fn braille_pixels_match_gdi_batches_and_single_dots() {
+        for history in [false, true] {
+            let runs = paint::braille_fixture(false, history);
+            let single = paint::braille_fixture(true, history);
+            for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+                for rows in [0..runs.tab().term.rows(), 1..3] {
+                    let draw = |a: &App, cached| {
+                        let mut resources = RenderResources::default();
+                        render(a, dpi, rows.clone(), &mut resources, cached)
+                    };
+                    let expected = draw(&single, false);
+                    for (name, pixels) in [
+                        ("batches", draw(&runs, false)),
+                        ("pixels", draw(&runs, true)),
+                    ] {
+                        assert!(
+                            pixels == expected,
+                            "{name}, history {history}, {dpi}, {rows:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 
