@@ -13,6 +13,61 @@ fn rows_of(t: &Terminal) -> Vec<String> {
 }
 
 #[test]
+fn wide_character_needs_two_columns_when_autowrap_is_off() {
+    for chunk in [1, usize::MAX] {
+        for prior in ["1234567", "12345678", "123456字"] {
+            let mut t = term(8, 3);
+            t.feed(b"\x1b[?7l");
+            t.feed(prior.as_bytes());
+            t.clear_dirty_rows();
+            for part in "日\x1b[3b\x1b[6n".as_bytes().chunks(chunk) {
+                t.feed(part);
+            }
+            assert_eq!(t.take_replies(), b"\x1b[1;8R");
+            assert!(t.take_dirty_rows().is_empty());
+            assert!(!t.pending_wrap());
+            assert_eq!(t.row_text(0), prior);
+            assert_eq!(
+                t.extract_text(t.text_pos_of(0, 0), t.text_pos_of(1, 0)),
+                format!("{prior}\n")
+            );
+            t.feed(b"X");
+            assert_eq!(
+                t.row_text(0),
+                if prior.ends_with('字') {
+                    "123456 X"
+                } else {
+                    "1234567X"
+                }
+            );
+        }
+        let mut t = term(8, 3);
+        for part in "\x1b[?7l123456日\u{3099}本".as_bytes().chunks(chunk) {
+            t.feed(part);
+        }
+        assert_eq!(t.row_text(0), "123456日\u{3099}");
+        assert_eq!(t.cursor(), (0, 7));
+        t.feed("\x1b[?7h本".as_bytes());
+        assert_eq!(t.cursor(), (1, 2));
+        assert_eq!(t.row_text(1), "本");
+    }
+}
+
+#[test]
+fn discarded_wide_character_does_not_break_an_existing_wrap() {
+    let mut t = term(8, 3);
+    t.feed("1234567日本\x1b[1;8H\x1b[?7l".as_bytes());
+    t.clear_dirty_rows();
+    t.feed("字".as_bytes());
+    assert!(t.take_dirty_rows().is_empty());
+    assert_eq!(t.row_cells(0)[7].kind(), WidthKind::WrapPad);
+    assert_eq!(
+        t.extract_text(t.text_pos_of(0, 0), t.text_pos_of(1, 4)),
+        "1234567日本"
+    );
+}
+
+#[test]
 fn insert_characters_shifts_the_rest_of_the_line() {
     let mut t = term(10, 3);
     t.feed(b"abcdef\x1b[1;3H\x1b[2@");

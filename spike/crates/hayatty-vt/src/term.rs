@@ -932,7 +932,8 @@ impl Terminal {
                 }
                 self.wrap_to_next_row();
             } else {
-                self.col = cols - 2;
+                // 残りは 1 セル。折り返せないときは左隣にも右端にも書かない。
+                return;
             }
         }
         let phys = self.cur_phys;
