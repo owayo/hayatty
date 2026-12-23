@@ -188,6 +188,27 @@ When the receiving app has bracketed paste turned off, a pasted newline can run 
 
 On Windows you can use another tab while Hayatty checks the input mode. Keys typed in the original tab wait for the paste decision. If a different tab or input field is active when the check finishes, Hayatty cancels the paste.
 
+## See images you paste into Claude Code
+
+On Mac, a smaller version of each image you paste into Claude Code appears in the conversation and scrolls with it. This needs Claude Code 2.1.346 or later in [fullscreen rendering](https://code.claude.com/docs/en/fullscreen). If you start `claude` from zsh, there is nothing to set up.
+
+With only an image on the clipboard, press `⌘` + `V` to paste it into Claude Code. Claude Code reads the image from the clipboard itself, so this does not work when Claude Code runs on a remote host over SSH.
+
+Images do not appear automatically when you start Claude Code in these ways:
+
+- From a shell other than zsh or on a remote host over SSH
+- From a function or script whose name does not start with `claude`
+
+In those cases, tell Claude Code that the terminal can show images:
+
+```sh
+CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1 CLAUDE_CODE_IMAGE_THUMBNAILS=1 claude
+```
+
+Leave these variables out inside tmux or GNU screen, where you may see empty boxes instead of images. To hide the images, set `CLAUDE_CODE_IMAGE_THUMBNAILS=0`.
+
+Hayatty shows still images (PNG, RGB and RGBA) that apps place with the Unicode placeholders of the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/#unicode-placeholders). It does not support images placed at arbitrary positions or Sixel.
+
 ## Use the mouse in terminal apps
 
 When you enable mouse support in Vim or tmux, **Mouse on** appears in the bottom right. Hayatty sends clicks, wheel events and drags as requested by the app. Hold `Shift` before dragging to select text in Hayatty or hold `Shift` and right-click a command to open its menu. Hayatty keeps pointer positions local while you browse scrollback or filter output.

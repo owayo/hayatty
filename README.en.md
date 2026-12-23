@@ -89,6 +89,7 @@ Open **System Settings** → [**Privacy & Security**](https://support.apple.com/
 | Working directory | New tabs inherit the selected tab’s working directory. Mac also supports shells that send OSC 7. |
 | Line drawing | Table borders drawn with DEC Special Graphics stay intact when you copy them. |
 | Cursor | Blinks while waiting and lights up as soon as you press a key or output arrives. Editors can select a block, underline or bar, blinking or steady, with DECSCUSR. |
+| [Image previews](docs/usage.md#see-images-you-paste-into-claude-code) | On Mac, see a smaller version of the images you paste into Claude Code, right in the conversation. |
 | Tab titles | Tabs show the title set by the app with OSC 0 or 2. A name you set takes precedence. |
 | Tab progress | See the progress of tools that send OSC 9;4 next to the tab name. |
 | Window size | Click the columns × rows display in the status bar to resize the window. Save frequently used sizes as presets. |

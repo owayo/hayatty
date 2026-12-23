@@ -190,6 +190,27 @@ Windows では、`Win` + `V` で履歴から選んだ文字列も通常の貼り
 
 Windows では、入力モードを調べている間も別のタブを操作できます。貼り付けと同じタブで続けて打ったキーは、確認が済んでから送ります。送信前に別のタブや入力欄に移っていた場合は、貼り付けを取り消します。
 
+## Claude Code に貼った画像を見る
+
+Mac 版では、Claude Code に貼った画像の縮小版が会話の中に出ます。画像は会話と一緒にスクロールします。Claude Code 2.1.346 以降を[全画面表示](https://code.claude.com/docs/en/fullscreen)で使っているときに出ます。zsh から `claude` を起動していれば、設定は要りません。
+
+画像だけをコピーした状態で `⌘` + `V` を押すと、Claude Code に画像を貼れます。クリップボードの画像は Claude Code が読むので、SSH の接続先で動かしている Claude Code には貼れません。
+
+次のような起動のしかたでは、画像は自動では出ません。
+
+- zsh 以外のシェルや、SSH の接続先で起動する
+- 名前が `claude` で始まらない関数やスクリプトから起動する
+
+その場合は、画像を表示できることを Claude Code に伝えて起動します。
+
+```sh
+CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1 CLAUDE_CODE_IMAGE_THUMBNAILS=1 claude
+```
+
+tmux や GNU screen の中では、これらの変数を付けないでください。画像の代わりに空の枠が出ることがあります。画像を出したくないときは `CLAUDE_CODE_IMAGE_THUMBNAILS=0` を設定します。
+
+表示できるのは、[Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/#unicode-placeholders) の Unicode プレースホルダーで置く静止画（PNG、RGB、RGBA）です。画面の好きな位置に画像を置く方式と Sixel には対応していません。
+
 ## 端末内のアプリをマウスで操作する
 
 Vim や tmux でマウス操作を有効にすると、右下に「マウス送信中」と表示されます。アプリが要求したクリック、ホイール、ドラッグが端末に届きます。Hayatty で文字を選ぶときは、`Shift` を押してからドラッグします。`Shift` を押したまま右クリックすると、コマンドのメニューを開けます。履歴を読んでいる間や出力を絞り込んでいる間は、アプリに位置を送りません。
