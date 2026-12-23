@@ -2476,6 +2476,26 @@ mod tests {
     }
 
     #[test]
+    fn box_drawing_matches_cells_drawn_apart_in_every_path() {
+        let rows = [
+            "┏━━━━━━┳━━━━━━━━┓ ╔═════╦═════╗",
+            "┃ Name ┃ Value  ┃ ║ one ║ two ║",
+            "┡━━━━━━╇━━━━━━━━┩ ╠═════╬═════╣",
+            "│ \x1b[1mbold\x1b[0m │ 0001   │ ╟─────╫─────╢",
+            "├──────┼────────┤ ╚═════╩═════╝",
+            "└──────┴────────┘ ╒══╤══╕ ╓──╥──╖",
+            "\x1b[44m┄┄┄┅┅┅┈┈┈┉┉┉╌╌╌╍╍╍\x1b[0m ╞══╪══╡ ╟──╫──╢",
+            "\x1b[7m━━━╸╺━━━╴╶━╼╾━\x1b[0m\x1b[2m┆┇┊┋╎╏\x1b[0m ╘══╧══╛ ╙──╨──╜",
+            "\x1b[4m━━═══\x1b[0m ╱╲╳ ┍┑┕┙┎┒┖┚ ╽╿╹╻ 罫線━━╋━━",
+        ];
+        let mut a = app();
+        a.tab_mut().term.feed(rows.join("\r\n").as_bytes());
+        a.selection = Some(crate::app::Selection::Drag((7, 4), (7, 9)));
+        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+            assert!(pixels(&a, dpi, None) == sequential_pixels(&a, dpi), "{dpi}");
+        }
+    }
+    #[test]
     fn horizontal_rules_match_separate_cells_at_fractional_scales() {
         for history in [false, true] {
             let grouped = crate::paint::rule_fixture(false, history);

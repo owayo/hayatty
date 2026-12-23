@@ -11,6 +11,7 @@ use hayatty_vt::{
 };
 use std::sync::Arc;
 
+pub(crate) mod box_drawing;
 pub(crate) mod rounded;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -219,6 +220,18 @@ pub trait Canvas {
     }
     fn text_width(&self, font: Font, text: &str) -> i32;
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32);
+    /// Fill the strokes of a box drawing character. Only a horizontal rule can
+    /// span several cells. Return `false` for any other character.
+    fn box_drawing(&mut self, ch: char, cell: [i32; 4], cells: usize, ink: u32) -> bool {
+        let [x, y, w, h] = cell;
+        let axes = |i| {
+            [
+                box_drawing::Axis::new(x + i as i32 * w, w, w, |n| n),
+                box_drawing::Axis::new(y, h, w, |n| n),
+            ]
+        };
+        box_drawing::draw(ch, cells, axes, |x, y, w, h| self.rect(x, y, w, h, 0, ink))
+    }
     fn rounded_corner(&mut self, _corner: rounded::Corner, _ink: u32) -> bool {
         false
     }
@@ -837,39 +850,15 @@ fn terminal_text(
 ) {
     let (ink, background) = colors;
     let (w, h) = (app.font.cell_width(), app.font.line_height());
-    let (mx, my) = (w / 2, h / 2);
     match text {
-        "─" => c.rect(x, y + my, w, 1, 0, ink),
-        "│" => c.rect(x + mx, y, 1, h, 0, ink),
         "╭" | "╮" | "╰" | "╯" => rounded::draw(c, [x, y, w, h], text, colors),
-        "┌" | "┐" | "└" | "┘" | "├" | "┤" | "┬" | "┴" | "┼" => {
-            let left = if matches!(text, "┌" | "└" | "├") {
-                mx
-            } else {
-                0
-            };
-            let right = if matches!(text, "┐" | "┘" | "┤") {
-                mx + 1
-            } else {
-                w
-            };
-            let top = if matches!(text, "┌" | "┐" | "┬") {
-                my
-            } else {
-                0
-            };
-            let bottom = if matches!(text, "└" | "┘" | "┴") {
-                my + 1
-            } else {
-                h
-            };
-            c.rect(x + left, y + my, right - left, 1, 0, ink);
-            c.rect(x + mx, y + top, 1, bottom - top, 0, ink);
-        }
         _ => {
             let Some(ch) = text.chars().next() else {
                 return;
             };
+            if text.len() == 3 && box_drawing::paint(c, ch, [x, y, w, h], 1, ink) {
+                return;
+            }
             if ('▀'..='▟').contains(&ch) && text.len() == 3 {
                 return block_element(ch, x, y, w, h, colors, |x, y, w, h, color| {
                     c.rect(x, y, w, h, 0, color)
@@ -1125,7 +1114,8 @@ impl CellRun {
             (1, [_, _] | [_, _, _]) if narrow_glyph(text) => Some(RunKind::Text),
             (1, [_, _, _]) => match text.chars().next() {
                 Some('\u{2800}'..='\u{28ff}') => Some(RunKind::Braille),
-                Some(ch @ ('─' | '█' | '░'..='▓')) => Some(RunKind::Fill(ch)),
+                Some(ch @ ('█' | '░'..='▓')) => Some(RunKind::Fill(ch)),
+                Some(ch) if box_drawing::horizontal(ch) => Some(RunKind::Fill(ch)),
                 _ => None,
             },
             (2, [_, _, _]) if text.chars().next().is_some_and(|ch| wide_glyph(ch as u32)) => {
@@ -1138,7 +1128,11 @@ impl CellRun {
             draw(col, cells, style, text, RunKind::Text);
             return;
         };
-        if (self.len == MAX_RUN && !matches!(self.kind, RunKind::Fill('─') | RunKind::Braille))
+        let unbounded = match self.kind {
+            RunKind::Fill(ch) => box_drawing::horizontal(ch),
+            kind => kind == RunKind::Braille,
+        };
+        if (self.len == MAX_RUN && !unbounded)
             || self.kind != kind
             || self.start + self.cells() != col
             || self.style != style
@@ -1361,8 +1355,10 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                         wide_text(c, x, y, cw, font, fg, text);
                     } else if kind == RunKind::Narrow {
                         narrow_text(c, x, y, cw, font, fg, text);
-                    } else if text == "─" {
-                        c.rect(x, y + lh / 2, width, 1, 0, fg);
+                    } else if let Some(ch @ '─'..='╿') = text.chars().next()
+                        && text.len() == 3
+                        && box_drawing::paint(c, ch, [x, y, cw, lh], cells, fg)
+                    {
                     } else if cells > 1 && matches!(text, "█" | "░" | "▒" | "▓") {
                         block_element(
                             text.chars().next().unwrap(),

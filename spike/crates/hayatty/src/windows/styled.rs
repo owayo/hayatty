@@ -2,19 +2,22 @@
 //! Complete the plan before drawing, so an unsupported cell falls back cleanly.
 use super::*;
 use hayatty_vt::{Cell, Color, Style, style::attr};
+use paint::box_drawing;
 
 const LIMIT: usize = 4 * paint::MAX_RUN;
-const HORIZONTAL: u64 = '─' as u64;
-const VERTICAL: u64 = '│' as u64;
+
+fn rule(content: u64) -> bool {
+    box_drawing::handles(content as u32)
+}
 
 pub(super) fn candidate(head: &[Cell], styles: &[Style]) -> bool {
     head.iter().any(|cell| {
-        matches!(
-            cell.0 & Cell::CONTENT_MASK,
-            HORIZONTAL | VERTICAL | 0x400..=0x45f
-        ) || styles
-            .get(cell.style() as usize)
-            .is_some_and(|s| s.attrs == attr::BOLD || s.bg != Color::DEFAULT)
+        let content = cell.0 & Cell::CONTENT_MASK;
+        rule(content)
+            || matches!(content, 0x400..=0x45f)
+            || styles
+                .get(cell.style() as usize)
+                .is_some_and(|s| s.attrs == attr::BOLD || s.bg != Color::DEFAULT)
     })
 }
 
@@ -103,8 +106,9 @@ impl Surface<'_> {
             let font = if heavy { Font::Bold } else { Font::Mono } as usize;
             let next = self.x(x + (col as i32 + 1) * cw);
             let ch = cell.0 & Cell::CONTENT_MASK;
-            if matches!(ch, 0 | 32 | HORIZONTAL | VERTICAL) {
-                rules |= matches!(ch, HORIZONTAL | VERTICAL);
+            let line = rule(ch);
+            if line || matches!(ch, 0 | 32) {
+                rules |= line;
                 left = next;
                 continue;
             }
@@ -173,19 +177,22 @@ impl Surface<'_> {
                 let cell = cells[col];
                 let start = x + col as i32 * cw;
                 col += 1;
+                let content = cell.0 & Cell::CONTENT_MASK;
+                if !rule(content) {
+                    continue;
+                }
                 let ink = colors
                     .palette
                     .resolve(styles[cell.style() as usize].fg, colors.fg);
-                match cell.0 & Cell::CONTENT_MASK {
-                    HORIZONTAL => {
-                        while col < cells.len() && cells[col] == cell {
-                            col += 1;
-                        }
-                        self.rect(start, y + lh / 2, x + col as i32 * cw - start, 1, 0, ink);
-                    }
-                    VERTICAL => self.rect(start + cw / 2, y, 1, lh, 0, ink),
-                    _ => {}
+                let Some(ch) = char::from_u32(content as u32) else {
+                    continue;
+                };
+                let mut count = 1;
+                while box_drawing::horizontal(ch) && cells.get(col) == Some(&cell) {
+                    col += 1;
+                    count += 1;
                 }
+                box_drawing::paint(self, ch, [start, y, cw, lh], count, ink);
             }
         }
         for i in 0..count {
