@@ -261,3 +261,87 @@ fn wrapped_match_keeps_its_cell_after_background_reflow() {
     assert_eq!(a.tab().history_anchor, Some(anchor));
     assert_eq!(a.tab().history.row_text(0), "target-tai");
 }
+
+#[test]
+fn extending_a_miss_reuses_only_fully_checked_history_lines() {
+    let mut a = fixture(20, 2, &format!("old\r\n{}live", "日本語\r\n".repeat(5000)));
+    a.toggle_history_search();
+    a.write("q");
+    a.search_tick(false);
+    let search = a.search.as_ref().unwrap();
+    let remaining = search.scan.as_ref().unwrap().line;
+    let missed = search.missed_from;
+    assert_eq!(missed, (remaining + 1).min(search.screen));
+    a.write("z");
+    assert_eq!(a.search.as_ref().unwrap().missed_from, missed);
+    settle(&mut a);
+    let first = a.tab().term.history().first_id();
+    assert_eq!(a.search.as_ref().unwrap().missed_from, first);
+    a.write("x");
+    assert_eq!(a.search.as_ref().unwrap().missed_from, first);
+    // Two ticks cover both live rows even when each exhausts the deadline.
+    // Their 2 x 2048 line budget cannot cover the full 5000-line history.
+    a.search_tick(false);
+    a.search_tick(false);
+    assert!(!a.search.as_ref().unwrap().pending());
+    assert!(a.search_hit().is_none());
+
+    // A shorter query must also see matches in the previously skipped range.
+    a.write("\x08");
+    assert_eq!(
+        a.search.as_ref().unwrap().missed_from,
+        a.tab().term.first_screen_line_id()
+    );
+}
+
+#[test]
+fn extending_a_hit_rechecks_its_line_and_searches_older_lines() {
+    let mut a = fixture(24, 2, "abc\r\nab a\r\n日本語\r\n1\r\n2");
+    a.toggle_history_search();
+    a.write("a");
+    settle(&mut a);
+    assert_eq!(a.search_hit().unwrap().0.cell, 3);
+    a.write("b");
+    assert_eq!(a.search.as_ref().unwrap().missed_from, 2);
+    settle(&mut a);
+    assert_eq!(a.copy(), "ab");
+    a.write("c");
+    settle(&mut a);
+    assert_eq!(a.copy(), "abc");
+    a.write("\x08");
+    settle(&mut a);
+    assert_eq!(a.search_hit().unwrap().0.line, 1);
+}
+
+#[test]
+fn a_composing_suffix_or_kana_toggle_can_create_an_earlier_match() {
+    let mut a = fixture(20, 2, "が\r\nガ\r\n1\r\n2");
+    a.toggle_history_search();
+    a.write("か");
+    settle(&mut a);
+    assert!(a.search_hit().is_none());
+    a.write("\u{3099}");
+    settle(&mut a);
+    assert_eq!(a.copy(), "が");
+    a.search_action(SearchAction::Kana);
+    settle(&mut a);
+    assert_eq!(a.copy(), "ガ");
+}
+
+#[test]
+fn output_and_eviction_during_an_extended_scan_do_not_hide_new_matches() {
+    let mut a = fixture(16, 2, &"行\r\n".repeat(5000));
+    a.toggle_history_search();
+    a.write("q");
+    a.search_tick(false);
+    a.write("z");
+    a.tab_mut().term.feed(b"\r\nqzx\r\nmore\r\nlast");
+    a.search_tick(true);
+    settle(&mut a);
+    assert_eq!(a.copy(), "qz");
+    a.write("x");
+    a.tab_mut().term.feed(b"\x1b[3J\r\nQZX");
+    a.search_tick(true);
+    settle(&mut a);
+    assert_eq!(a.copy(), "QZX");
+}
