@@ -1737,7 +1737,7 @@ struct OutputBand {
 
 impl OutputBand {
     fn eligible(app: &App) -> bool {
-        !app.holding_frame() && app.tab().selected.is_none() && !app.font.symbols.maps_ascii()
+        app.tab().selected.is_none() && !app.font.symbols.maps_ascii()
     }
 
     fn new(app: &App, damage: &MacDamage, scale: f32, fonts: &FontSet) -> Option<Self> {
@@ -1891,7 +1891,7 @@ fn request_output_frame(view: &View, request: FrameRequest) {
             let app = view.ivars().try_borrow().ok()?;
             DAMAGE.with_borrow(|damage| {
                 // A stream that scrolls every frame never needs font lookup.
-                if damage.output.scroll != Some(app.tab().term.scroll_generation()) {
+                if damage.output.scroll != Some(app.display_scroll()) {
                     return None;
                 }
                 OutputBand::new(
@@ -1949,7 +1949,6 @@ fn process_output(timer: bool) {
             return;
         };
         let echo = app.awaiting_echo();
-        let held = app.holding_frame();
         let repaint = app.output_event(timer, |delay| {
             DispatchTime::try_from(delay).is_ok_and(|when| {
                 DispatchQueue::main()
@@ -1961,9 +1960,6 @@ fn process_output(timer: bool) {
         let attention = app.take_attention();
         drop(app);
         if repaint {
-            if held || timer {
-                DAMAGE.with_borrow_mut(|damage| *damage = MacDamage::default());
-            }
             let request = if echo {
                 FrameRequest::Echo
             } else if timer {
@@ -4369,13 +4365,17 @@ mod tests {
         assert!(band(&a).is_none());
         a.chrome_dirty = false;
         assert!(band(&a).is_some());
-        tx.send(Output::from_bytes(b"\x1b[?2026hpartial")).unwrap();
+        // Text inside a hold stays out of the band until the hold ends.
+        tx.send(Output::from_bytes(b"\x1b[?2026h\x1b[8;1Hhidden"))
+            .unwrap();
         a.handle_wake();
-        assert!(a.holding_frame() && band(&a).is_none());
+        assert!(a.holding_frame());
+        assert_eq!(band(&a).unwrap().rows, 0..1);
         damage.output.presented(&mut a, 1.);
         tx.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
         a.handle_wake();
-        assert!(OutputBand::new(&a, &damage, 1., &fonts).is_none());
+        let released = OutputBand::new(&a, &damage, 1., &fonts).unwrap();
+        assert_eq!(released.rows, 0..8);
         damage.output.presented(&mut a, 1.);
         a.tab_mut().term.feed(b"\x1b[20;1H\r\n\x1b[H");
         assert!(OutputBand::new(&a, &damage, 1., &fonts).is_none());

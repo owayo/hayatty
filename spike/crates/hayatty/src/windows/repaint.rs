@@ -118,11 +118,12 @@ impl Slide {
         if rows != previous.len() || matches!(app.hover, Target::More(_)) {
             return None;
         }
-        let changed = |&r: &usize| term.row_id(r) != previous[r];
+        let changed = |&r: &usize| app.display_row_id(r) != previous[r];
         let start = (0..rows).find(changed)?;
         let end = (start..rows).rfind(changed)? + 1;
         let area = start..end;
-        let source = area.clone().find(|&r| previous[r] == term.row_id(start))?;
+        let first = app.display_row_id(start);
+        let source = area.clone().find(|&r| previous[r] == first)?;
         let up = source - start;
         let down = area.len() - up;
         let (target, shift) = if up <= down {
@@ -135,7 +136,7 @@ impl Slide {
         if (shift as f32 * app.font.line_height() as f32 * dpi).fract() != 0.
             || !target.clone().all(|r| {
                 r.checked_add_signed(-shift)
-                    .is_some_and(|src| previous[src] == term.row_id(r))
+                    .is_some_and(|src| previous[src] == app.display_row_id(r))
             })
         {
             return None;
@@ -335,10 +336,10 @@ struct Commands {
 
 impl Commands {
     fn current(app: &App) -> Self {
-        let tab = app.tab();
+        let (first, last) = app.display_commands();
         Self {
-            first: tab.term.commands().front().map(|c| c.prompt),
-            last: tab.command_state(),
+            first,
+            last,
             actions: app.block().is_some(),
         }
     }
@@ -349,6 +350,10 @@ impl Commands {
         let after = Self::current(app);
         if self == &after || tab.term.alternate_screen() {
             return rows;
+        }
+        if app.holding_frame() {
+            // The terminal may already hold commands that are not displayed.
+            return 0;
         }
         let commands = tab.term.commands();
         let Some(mut prompt) = after.first else {
@@ -471,8 +476,8 @@ impl Repaint {
                 && app.selection.is_none()
                 && app.search_range().is_none()
                 && !app.holding_frame()
-                && self.damage.scroll == Some(term.scroll_generation())
-                && !(0..term.rows()).any(|row| term.row_meta(row).is_dirty()))
+                && self.damage.scroll == Some(app.display_scroll())
+                && !(0..term.rows()).any(|row| app.display_dirty(row)))
             .then(|| self.history.slide(app, dpi))
             .flatten()
             .filter(apply);
@@ -495,7 +500,7 @@ impl Repaint {
         }
         let current = Highlight::new(app);
         if history != 0 {
-            if self.damage.scroll != Some(term.scroll_generation()) || app.holding_frame() {
+            if self.damage.scroll != Some(app.display_scroll()) || app.holding_frame() {
                 visit(band.rows.clone());
                 return None;
             }
@@ -506,18 +511,15 @@ impl Repaint {
                         || pointer.row_changed(row, row)
                         // 出力の描画を待つ間に変わった、カーソルの点灯と消灯も含める。
                         || self.cursor.as_ref().is_some_and(|cell| cell.rows.contains(&row))
-                        || (row >= history && term.row_meta(row - history).is_dirty())
+                        || (row >= history && app.display_dirty(row - history))
                 },
                 &mut visit,
             );
             return None;
         }
-        let slide = if self.damage.scroll != Some(term.scroll_generation()) || app.holding_frame() {
-            let Some(slide) = (self.damage.scroll.is_some() && !app.holding_frame())
-                .then(|| Slide::find(&self.previous, app, dpi))
-                .flatten()
-                .filter(apply)
-            else {
+        let slide = if self.damage.scroll != Some(app.display_scroll()) {
+            let slide = Slide::find(&self.previous, app, dpi);
+            let Some(slide) = slide.filter(|_| self.damage.scroll.is_some()).filter(apply) else {
                 visit(band.rows.clone());
                 return None;
             };
@@ -550,9 +552,9 @@ impl Repaint {
                 while marks.next_if(|&row| row < r).is_some() {}
                 r >= guides
                     || marks.peek() == Some(&r)
-                    || (cursor && (r == old_cursor || r == term.cursor().0))
+                    || (cursor && (r == old_cursor || r == app.display_cursor().0.0))
                     || self.cursor.as_ref().is_some_and(|cell| cell.rows.contains(&r))
-                    || term.row_meta(r).is_dirty()
+                    || app.display_dirty(r)
                     // 画素と一緒に移った強調が、いまの強調と食い違う行を直す。
                     || Highlight::changed(self.highlight, current, r, moved)
                     // The pointer stays put when identical links scroll past it.
@@ -730,7 +732,7 @@ impl Repaint {
         let term = &app.tab().term;
         self.previous.clear();
         self.previous
-            .extend((0..term.rows()).map(|r| term.row_id(r)));
+            .extend((0..term.rows()).map(|r| app.display_row_id(r)));
         self.highlight = Highlight::new(app);
         self.history.presented(app);
         self.commands = Commands::current(app);
@@ -2347,13 +2349,17 @@ mod tests {
         a.marked = "変換".into();
         assert!(repaint.band(&a, 1.0).is_none());
         a.marked.clear();
-        tx.send(Output::from_bytes(b"\x1b[?2026hhidden")).unwrap();
+        // A hold still shows the scroll before it, but not the text inside.
+        tx.send(Output::from_bytes(b"\x1b[?2026hhidden\x1b[20;1H"))
+            .unwrap();
         a.handle_wake();
-        assert!(repaint.band(&a, 1.0).is_none());
+        assert_eq!(repaint.band(&a, 1.0).unwrap().rows, 0..20);
         repaint.presented(&mut a, 1.0);
-        tx.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
+        assert_eq!(repaint.band(&a, 1.0).unwrap().rows, 19..20);
+        tx.send(Output::from_bytes(b"\x1b[5;1Hmore\x1b[20;1H\x1b[?2026l"))
+            .unwrap();
         a.handle_wake();
-        assert!(repaint.band(&a, 1.0).is_none());
+        assert_eq!(repaint.band(&a, 1.0).unwrap().rows, 4..20);
         repaint.presented(&mut a, 1.0);
         a.resize(1200, 800);
         assert!(repaint.band(&a, 1.0).is_none());
@@ -2720,49 +2726,131 @@ mod tests {
         }
     }
 
-    #[test]
-    fn synchronized_alternate_frames_match_full_paint_through_release() {
-        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
-            let mut a = app();
-            let tx = connect_output(a.tab_mut());
-            let mut repaint = Repaint::default();
-            repaint.presented(&mut a, dpi);
-            a.tab_mut().term.feed(b"\x1b[?1049h");
-            assert!(repaint.band(&a, dpi).is_none());
-            repaint.presented(&mut a, dpi);
-            let mut screen = pixels(&a, dpi, None);
+    // Apply the pending changes as WM_PAINT does. Return the number of rows, or
+    // `None` after a full paint.
+    fn update_window(
+        a: &mut App,
+        dpi: f32,
+        repaint: &mut Repaint,
+        screen: &mut Vec<u32>,
+        label: &str,
+    ) -> Option<usize> {
+        let Some(band) = repaint.band(a, dpi) else {
+            *screen = pixels(a, dpi, None);
+            repaint.presented(a, dpi);
+            return None;
+        };
+        let mut count = 0;
+        repaint.changes(a, dpi, &band, None, |_| true, |rows| count += rows.len());
+        update_headers(a, dpi, repaint, screen, label);
+        Some(count)
+    }
 
-            // 直前に確定した行と、保留中に書き換えた行を別々にする。
-            for (output, held) in [
-                ("\x1b[2;1Hfirst\x1b[?2026h\x1b[12;1H\x1b[31m日本語", true),
-                ("\x1b[?2026l\x1b[?2026h\x1b[19;1Hlast\x1b[1;1H", true),
-                ("\x1b[?2026l", false),
-            ] {
-                tx.send(Output::from_bytes(output.as_bytes())).unwrap();
-                a.handle_wake();
-                assert_eq!(a.holding_frame(), held);
-                let band = repaint.band(&a, dpi).unwrap();
-                assert_eq!(band.rows, 0..a.tab().term.rows());
-                let r = band.rect;
-                let strip = pixels(&a, dpi, Some(&band));
-                let width = (r.right - r.left) as usize;
-                for (row, src) in screen
-                    .chunks_mut(r.right as usize)
-                    .skip(r.top as usize)
-                    .zip(strip.chunks_exact(width))
-                {
-                    row[r.left as usize..].copy_from_slice(src);
-                }
-                assert!(screen == pixels(&a, dpi, None), "dpi {dpi}, held {held}");
-                repaint.presented(&mut a, dpi);
+    #[test]
+    fn synchronized_frames_repaint_only_the_rows_that_differ() {
+        // As Ink does: hide the cursor, erase every line and write it again.
+        let frame = |mark: char| {
+            let mut bytes = "\x1b[?25l\x1b[?2026h".to_owned() + &"\x1b[2K\x1b[1A".repeat(12);
+            for line in 0..12 {
+                let mark = if line == 9 { mark } else { ' ' };
+                bytes += &format!("\x1b[2K\x1b[G\x1b[32m{line:02}\x1b[0m e\u{301}日本 {mark}\r\n");
             }
-            a.tab_mut().term.feed(b"echo");
-            assert_eq!(repaint.band(&a, dpi).unwrap().rows, 0..1);
-            a.tab_mut().term.feed(b"\x1b[?1049l");
-            assert!(repaint.band(&a, dpi).is_none());
+            bytes + "\x1b[?2026l\x1b[?25h"
+        };
+        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+            for alternate in [false, true] {
+                let mut a = app();
+                let tx = connect_output(a.tab_mut());
+                if alternate {
+                    a.tab_mut().term.feed(b"\x1b[?1049h");
+                }
+                let intro = "\x1b]133;A\x07$ \x1b]133;B\x07agent\r\n\x1b]133;C\x07".to_owned();
+                a.tab_mut().term.feed(intro.as_bytes());
+                a.tab_mut().term.feed(&b"log\r\n".repeat(20));
+                a.tab_mut().term.feed(frame('|').as_bytes());
+                let mut repaint = Repaint::default();
+                let mut screen = pixels(&a, dpi, None);
+                repaint.presented(&mut a, dpi);
+                for mark in ['/', '-', '\\'] {
+                    let bytes = frame(mark);
+                    let (first, last) = bytes.split_at(120);
+                    for (part, held) in [(first, true), (last, false)] {
+                        tx.send(Output::from_bytes(part.as_bytes())).unwrap();
+                        assert!(a.handle_wake());
+                        assert_eq!(a.holding_frame(), held);
+                        a.extend_held_frame();
+                        let label = format!("{dpi}, {alternate}, {mark:?}, held {held}");
+                        let rows = update_window(&mut a, dpi, &mut repaint, &mut screen, &label);
+                        // The cursor row, then the row with the new mark as well.
+                        assert_eq!(rows, Some(if held { 1 } else { 2 }), "{label}");
+                    }
+                }
+            }
         }
     }
 
+    #[test]
+    fn random_synchronized_output_matches_full_paint_at_any_split() {
+        const PARTS: [&str; 24] = [
+            "\x1b[?2026h",
+            "\x1b[?2026h",
+            "\x1b[?2026l",
+            "\x1b[?2026l",
+            "\x1b[?25l",
+            "\x1b[?25h",
+            "\r\n",
+            "\r\nline\r\n",
+            "plain text",
+            "\x1b[31m赤い文字\x1b[0m",
+            "e\u{301}か\u{3099}",
+            "\x1b[2K\x1b[1A\x1b[2K\x1b[G",
+            "\x1b[H",
+            "\x1b[5;3H",
+            "\x1b[9;1Hsame",
+            "\x1b[K",
+            "\x1b[J",
+            "\x1b[2;8r\x1b[8;1H\r\n\x1b[r",
+            "\x1b[3;1H\x1b[L",
+            "\x1b[3;1H\x1b[M",
+            "\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07",
+            "\x1b]133;D;0\x07",
+            "\x1b]133;D;1\x07",
+            "\x1b[44m\x1b[2K\x1b[0m",
+        ];
+        for seed in 1..=6u64 {
+            let dpi = if seed % 2 == 0 { 1. } else { 1.5 };
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut next = |limit: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % limit as u64) as usize
+            };
+            let mut a = app();
+            a.resize(640, 320);
+            let tx = connect_output(a.tab_mut());
+            let mut repaint = Repaint::default();
+            let mut screen = pixels(&a, dpi, None);
+            repaint.presented(&mut a, dpi);
+            let mut log = Vec::new();
+            for step in 0..60 {
+                let bytes: String = (0..=next(6)).map(|_| PARTS[next(PARTS.len())]).collect();
+                let split = next(bytes.len() + 1);
+                for part in [&bytes.as_bytes()[..split], &bytes.as_bytes()[split..]] {
+                    log.push(String::from_utf8_lossy(part).into_owned());
+                    tx.send(Output::from_bytes(part)).unwrap();
+                    // A paint can also be skipped until the next output.
+                    if a.handle_wake() && next(4) != 0 {
+                        let label = format!(
+                            "seed {seed}, step {step}, {:?}",
+                            &log[log.len().saturating_sub(6)..]
+                        );
+                        update_window(&mut a, dpi, &mut repaint, &mut screen, &label);
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn surrounding_changes_still_force_full_paint_during_a_hold() {
         let mut a = app();
