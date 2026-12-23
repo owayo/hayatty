@@ -479,6 +479,9 @@ fn sheared(base: &CTFont) -> CFRetained<CTFont> {
     }
 }
 
+#[path = "macos/wide_ink.rs"]
+mod wide_ink;
+
 struct ItalicFace {
     font: CFRetained<CTFont>,
     ascii: OnceCell<AsciiGlyphs>,
@@ -492,6 +495,7 @@ struct FontSet {
     terminal_offsets: [f64; 4],
     baseline: f64,
     ascii: [OnceCell<AsciiGlyphs>; 2],
+    wide_ink: RefCell<wide_ink::WideInkCache>,
     italics: [OnceCell<Box<ItalicFace>>; 4],
     measures: [OnceCell<Attributes>; 8],
 }
@@ -536,9 +540,9 @@ impl FontSet {
     fn with_wide_glyphs(
         &self,
         font: Font,
-        symbols: &crate::symbol_fonts::SymbolFonts,
+        settings: &crate::preferences::Fonts,
         text: &str,
-        draw: impl FnOnce(&CTFont, &mut [u16]),
+        draw: impl FnOnce(&CTFont, &mut [u16], wide_ink::Ink),
     ) -> bool {
         let base = font.upright() as usize;
         let slot = base - Font::Mono as usize;
@@ -550,13 +554,22 @@ impl FontSet {
                 .as_ref()
                 .map_or(&self.fonts[base], |jp| &jp[slot])
         };
-        draw_wide(face, symbols, text, |resolved, glyphs| {
+        draw_wide(face, &settings.symbols, text, |resolved, glyphs| {
             // Preserve the glyph IDs of a fallback which lost the italic trait.
-            if font.italic() && !std::ptr::eq(resolved, face.as_ref()) {
-                draw(&sheared(resolved), glyphs)
+            let tilted;
+            let resolved = if font.italic() && !std::ptr::eq(resolved, face.as_ref()) {
+                tilted = sheared(resolved);
+                &*tilted
             } else {
-                draw(resolved, glyphs)
-            }
+                resolved
+            };
+            let ink = self.wide_ink.borrow_mut().measure(
+                resolved,
+                glyphs,
+                self.baseline,
+                settings.line_height(),
+            );
+            draw(resolved, glyphs, ink);
         })
     }
 
@@ -636,6 +649,7 @@ impl FontSet {
             terminal_offsets,
             baseline,
             ascii: Default::default(),
+            wide_ink: Default::default(),
             italics: Default::default(),
             fonts: [
                 make(name, size),
@@ -1027,13 +1041,10 @@ impl Canvas for AppKitSurface<'_> {
             return true;
         }
         let set = Rc::clone(&self.set);
-        set.with_wide_glyphs(font, &self.settings.symbols, text, |font, glyphs| {
+        set.with_wide_glyphs(font, self.settings, text, |font, glyphs, ink| {
             // Cache hits in this frame already contributed their bounds.
-            let bounds = glyph_bounds(font, glyphs);
-            self.overhang = self.overhang.and_then(|prior| {
-                overhang(prior, bounds, set.baseline, self.settings.line_height())
-            });
-            let left = bounds.origin.x < 0.;
+            self.overhang = ink.include(self.overhang);
+            let left = ink.extends_left;
             if left {
                 self.flush_ascii();
             }
@@ -1384,15 +1395,8 @@ impl Canvas for InkCheck<'_> {
             return true;
         }
         self.fonts
-            .with_wide_glyphs(font, &self.settings.symbols, text, |face, glyphs| {
-                self.extra = self.extra.and_then(|prior| {
-                    overhang(
-                        prior,
-                        glyph_bounds(face, glyphs),
-                        self.fonts.baseline,
-                        self.settings.line_height(),
-                    )
-                });
+            .with_wide_glyphs(font, self.settings, text, |_, _, ink| {
+                self.extra = ink.include(self.extra);
             })
     }
 }
@@ -3043,6 +3047,7 @@ mod tests {
                 .map(|font| baseline - layout.defaultBaselineOffsetForFont(font)),
             baseline,
             ascii: Default::default(),
+            wide_ink: Default::default(),
             italics: Default::default(),
             measures: Default::default(),
         })
@@ -3275,11 +3280,14 @@ mod tests {
                     "\x1b[2J\x1b[H日\x1b[3;1Hgjy_│\x1b[4;1HOLD\x1b[5;1HABC語\x1b[7;1H".as_bytes(),
                 );
                 let (mut screen, mut measured) = pixels(&a, None);
+                let long_run = format!("\x1b[4;1H\x1b[1m{}", "日本語".repeat(11));
                 let mut full = true;
                 for bytes in [
                     "\x1b[4;1H\x1b[1;4;9;44mQgj\x1b[0m\x1b[6;1H",
                     "\x1b[4;1H\x1b[3mf\x1b[1mjj\x1b[0;44mX\x1b[0m",
                     "\x1b[4;1H\x1b[3m東京\x1b[0m┌─┐",
+                    long_run.as_str(),
+                    "東京\x1b[0m",
                     "\x1b[4;1H\x1b[K",
                     "\x1b[5;1H",
                     "\x1b[12;1Hclock",
@@ -3410,6 +3418,53 @@ mod tests {
                         assert!(pixels(&a).0 == dark, "{label}");
                         a.tab_mut().term.feed(b"\x1b[?25h");
                     }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn long_wide_runs_reuse_the_damage_check_and_match_core_text() {
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            let settings = crate::preferences::Fonts::defaults();
+            let text = "日本語".repeat(11);
+            for font in [Font::Mono, Font::Bold, Font::Italic, Font::BoldItalic] {
+                let mut check = InkCheck {
+                    fonts: &fonts,
+                    settings: &settings,
+                    extra: Some(0),
+                };
+                assert!(check.wide_run(0, 0, font, 0, &text));
+                let measured = fonts.wide_ink.borrow().measured;
+                assert!(measured > 0);
+                for scale in [1, 2] {
+                    let (w, h) = (720 * scale, 32 * scale);
+                    let actual = bitmap(w, h, scale, || {
+                        let mut c = AppKitSurface::with_fonts(&settings, fonts.clone());
+                        assert!(c.wide_run(4, 4, font, 0xffffff, &text));
+                        assert_eq!(c.overhang, check.extra);
+                    });
+                    let reference = bitmap(w, h, scale, || {
+                        let mut pass = GlyphPass::current().unwrap();
+                        let draw = |face: &CTFont, glyphs: &mut [u16], ink: wide_ink::Ink| {
+                            let bounds = glyph_bounds(face, glyphs);
+                            let extra = overhang(0, bounds, fonts.baseline, settings.line_height());
+                            assert_eq!(check.extra, extra);
+                            assert_eq!(ink.extends_left, bounds.origin.x < 0.);
+                            draw_glyphs(
+                                face,
+                                &mut pass,
+                                NSPoint::new(4., 4. + fonts.baseline),
+                                settings.cell_width() * 2,
+                                &rgb(0xffffff),
+                                glyphs,
+                            );
+                        };
+                        assert!(fonts.with_wide_glyphs(font, &settings, &text, draw));
+                    });
+                    assert!(actual == reference, "scale {scale}");
+                    assert_eq!(fonts.wide_ink.borrow().measured, measured);
                 }
             }
         });
