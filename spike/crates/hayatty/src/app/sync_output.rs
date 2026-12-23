@@ -322,6 +322,27 @@ mod tests {
     };
 
     #[test]
+    fn a_click_keeps_the_command_and_hides_partial_output_without_a_keypress() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        a.tab_mut()
+            .term
+            .feed(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07");
+        let prompt = a.tab().term.commands()[0].prompt;
+        a.click(a.left() + PAD + 1, TOP + 1);
+        assert!(!a.finish_selection());
+        assert_eq!(a.tab().selected, Some(prompt));
+        tx.send(Output::from_bytes(b"\x1b[?2026hhalf")).unwrap();
+        a.output_event(false, |_| true);
+        assert!(a.holding_frame());
+        assert_eq!(a.display_cursor().0, (1, 0));
+        tx.send(Output::from_bytes(b" done\x1b[?2026l")).unwrap();
+        assert!(a.output_event(false, |_| panic!()));
+        assert!(!a.holding_frame());
+        assert_eq!(a.display_cursor().0, (1, 9));
+    }
+
+    #[test]
     fn dense_queries_in_one_pty_batch_keep_all_replies() {
         let mut a = app();
         let (input, keys) = std::sync::mpsc::channel();

@@ -1341,7 +1341,7 @@ impl App {
         self.focused = focused;
         if !focused {
             self.links = Default::default();
-            self.selecting = false;
+            self.end_selection_drag();
         }
         self.changes.set_window_focus(focused);
         self.read_visible_notification();
@@ -2524,13 +2524,24 @@ impl App {
         }
         self.move_drag(x, y)
     }
+    // クリックだけなら選択は残さない。空の選択があると部分描画と同期出力が止まる。
+    fn end_selection_drag(&mut self) -> bool {
+        if !std::mem::take(&mut self.selecting) {
+            return false;
+        }
+        if self.text_range().is_none() {
+            self.selection = None;
+            return false;
+        }
+        true
+    }
+
     // ボタンを離したときに一度だけコピーする。選択なしで通常のコピーを
     // 呼ぶと、直近のコマンドと出力がクリップボードに入ってしまう。
     pub fn finish_selection(&mut self) -> bool {
         self.clear_expired_drag();
-        std::mem::take(&mut self.selecting)
+        self.end_selection_drag()
             && self.copy_on_select
-            && self.text_range().is_some()
             && self.rename.is_none()
             && !self.settings
             && !self.filtering()
@@ -2541,7 +2552,7 @@ impl App {
         if self.reporting_drag() {
             self.stop_mouse();
         }
-        self.selecting = false;
+        self.end_selection_drag();
     }
     pub fn copy(&mut self) -> String {
         if let Some(editor) = &self.rename {
@@ -2611,7 +2622,7 @@ impl App {
         self.close_search();
         self.grid_picker = None;
         self.stop_mouse();
-        self.selecting = false;
+        self.end_selection_drag();
         self.mcp_panel = None;
         self.settings = !self.settings;
         self.editor = None;
