@@ -2394,6 +2394,28 @@ fn overlays(app: &App, c: &mut impl Canvas) {
         }
     }
 }
+
+// Match terminal_line's advance for each grapheme. Once a grapheme is
+// clipped, no earlier part of the input can be shown beside that suffix.
+fn filter_tail(text: &str, mut available: usize) -> (&str, usize) {
+    use unicode_segmentation::UnicodeSegmentation;
+    if available == 0 {
+        return ("", 0);
+    }
+    let mut start = text.len();
+    for (i, cluster) in text.grapheme_indices(true).rev() {
+        let cells = usize::from(hayatty_vt::width::char_width(
+            cluster.chars().next().unwrap(),
+        ));
+        if cells > available {
+            return (&text[start..], 0);
+        }
+        available -= cells;
+        start = i;
+    }
+    (text, available)
+}
+
 fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
     let ui = app.colors();
     let left = app.left();
@@ -2411,16 +2433,12 @@ fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
     c.text(w - 34, TOP, Font::Strong, ui.fg, "×");
     c.rect(x, TOP + 28, w - x - 128, 32, 6, ui.hover);
     let limit = ((w - x - 148) / app.font.cell_width()).max(0) as usize;
-    let mut start = f.query.len();
-    let mut used = 0;
-    for (i, ch) in f.query.char_indices().rev() {
-        used += hayatty_vt::width::char_width(ch) as usize;
-        if used > limit {
-            break;
-        }
-        start = i;
-    }
-    let text = &f.query[start..];
+    let (marked, available) = filter_tail(&app.marked, limit);
+    let text = if f.query.len() <= available {
+        f.query.as_str()
+    } else {
+        filter_tail(&f.query, available).0
+    };
     if text.is_empty() && app.marked.is_empty() {
         c.text(
             x + 14,
@@ -2432,8 +2450,11 @@ fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
     }
     let text_y = TOP + 28 + (32 - app.font.line_height()) / 2;
     let cx = terminal_line(app, c, x + 9, text_y, (ui.fg, ui.hover), text);
-    c.rect(cx, TOP + 34, 2, 20, 1, ui.accent);
-    terminal_line(app, c, cx + 2, text_y, (ui.accent, ui.hover), &app.marked);
+    // An inactive filter keeps its caret at the end of the committed query.
+    let marked_x = if app.focused { cx } else { cx + 2 };
+    let end = terminal_line(app, c, marked_x, text_y, (ui.accent, ui.hover), marked);
+    let caret = if app.focused { end } else { cx };
+    c.rect(caret, TOP + 34, 2, 20, 1, ui.accent);
     for (dx, label, on) in [(118, "Aa", f.case), (70, tr!("除外", "Omit"), f.exclude)] {
         c.rect(
             w - dx,
@@ -3912,6 +3933,117 @@ mod tests {
         };
         terminal(&a, &mut c);
         assert_eq!(c.glyphs.last().unwrap().0, x + 8 * cw);
+    }
+
+    #[test]
+    fn history_search_caret_follows_visible_preedit_but_ime_anchor_stays_put() {
+        let mut a = crate::app::tests::app();
+        a.toggle_history_search();
+        a.write("ab");
+        let anchor = a.cursor();
+        let draw = |a: &App| {
+            let mut grid = Grid::default();
+            a.draw_search(&mut grid);
+            grid
+        };
+        let y = BAR + 10;
+        let accent = a.colors().accent;
+        for marked in ["", "へ", "へんかん"] {
+            a.marked = marked.into();
+            let grid = draw(&a);
+            let text = grid.glyphs.iter().find(|g| g.4 == "ab").unwrap();
+            let x = text.0 + grid.text_width(Font::Body, "ab");
+            if !marked.is_empty() {
+                assert!(
+                    grid.glyphs
+                        .iter()
+                        .any(|g| g.0 == x && g.3 == accent && g.4 == marked)
+                );
+            }
+            let caret = x + grid.text_width(Font::Body, marked);
+            assert!(grid.rects.contains(&(caret, y, 2, 20, accent)));
+            assert_eq!(a.cursor(), anchor);
+        }
+
+        a.marked = format!("{}へんかん", "あ".repeat(1000));
+        let grid = draw(&a);
+        let field = grid
+            .rects
+            .iter()
+            .find(|r| r.3 == 31 && r.4 == a.colors().base)
+            .unwrap();
+        let preedit = grid
+            .glyphs
+            .iter()
+            .find(|g| g.4.ends_with("へんかん"))
+            .unwrap();
+        let caret = preedit.0 + grid.text_width(Font::Body, &preedit.4);
+        assert!(caret + 2 <= field.0 + field.2);
+        assert!(grid.rects.contains(&(caret, y, 2, 20, accent)));
+        assert_eq!(a.cursor(), anchor);
+        a.focused = false;
+        assert!(!draw(&a).rects.iter().any(|r| r.2 == 2 && r.3 == 20));
+    }
+
+    #[test]
+    fn filter_caret_follows_preedit_and_keeps_whole_graphemes_in_view() {
+        let mut a = crate::app::tests::app();
+        a.tab_mut()
+            .term
+            .feed(b"\x1b]133;A\x07$ \x1b]133;B\x07one\r\n\x1b]133;C\x07abc\r\n\x1b]133;D;0\x07");
+        a.toggle_filter();
+        a.write("ab");
+        let cw = a.font.cell_width();
+        let left = a.left() + PAD;
+        let x = left + 9;
+        let draw = |a: &App| {
+            let mut grid = Grid::default();
+            filtered(a, &mut grid, a.tab().filter.as_ref().unwrap());
+            grid
+        };
+        let accent = a.colors().accent;
+        let anchor = a.cursor();
+        for (marked, cells) in [("", 0), ("へ", 2), ("へんかん", 8)] {
+            a.marked = marked.into();
+            let grid = draw(&a);
+            if cells > 0 {
+                assert!(
+                    grid.glyphs
+                        .iter()
+                        .any(|g| g.0 == x + 2 * cw && g.3 == accent && g.4 == "へ")
+                );
+            }
+            let caret = x + (2 + cells) * cw;
+            assert!(grid.rects.contains(&(caret, TOP + 34, 2, 20, accent)));
+            assert_eq!(a.cursor(), anchor);
+        }
+
+        // The field has six cells. The emoji and the combining mark each
+        // belong to a single grapheme, just as in terminal_line.
+        a.resize(left + 148 + 6 * cw, a.height);
+        a.marked = format!("{}👩‍💻か\u{3099}ん", "あ".repeat(1000));
+        let grid = draw(&a);
+        let y = TOP + 28 + (32 - a.font.line_height()) / 2;
+        let shown: Vec<_> = grid
+            .glyphs
+            .iter()
+            .filter(|g| g.2 == Font::Mono as usize && g.1 == y)
+            .map(|g| (g.0, g.4.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [(x, "👩‍💻"), (x + 2 * cw, "か\u{3099}"), (x + 4 * cw, "ん")]
+        );
+        assert!(grid.rects.contains(&(x + 6 * cw, TOP + 34, 2, 20, accent)));
+        a.focused = false;
+        a.marked = "へ".into();
+        let grid = draw(&a);
+        assert!(grid.rects.contains(&(x + 2 * cw, TOP + 34, 2, 20, accent)));
+        assert!(
+            grid.glyphs
+                .iter()
+                .any(|g| g.0 == x + 2 * cw + 2 && g.4 == "へ")
+        );
     }
 
     #[test]
