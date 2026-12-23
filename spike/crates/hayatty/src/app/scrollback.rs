@@ -135,6 +135,44 @@ mod tests {
     }
 
     #[test]
+    fn a_background_filter_prunes_shared_evictions_when_selected() {
+        let mut a = app();
+        let t = &mut a.tab_mut().term;
+        *t = Terminal::new(
+            32,
+            4,
+            HistoryConfig {
+                block_bytes: 512,
+                ..Default::default()
+            },
+        );
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
+        t.feed(&b"long-running command\r\n".repeat(1200));
+        let command = t.commands()[0].clone();
+        a.toggle_filter();
+        let initial = a.tab().filter.as_ref().unwrap().total;
+        a.select_tab(0);
+        a.scrollback.total = a
+            .spaces
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .map(|t| t.term.history().shared_budget_bytes())
+            .sum::<usize>()
+            - 1;
+        assert!(!a.enforce_scrollback());
+        assert!(a.spaces[0].tabs[1].filter.as_ref().unwrap().pending);
+        a.select_tab(1);
+        let tab = a.tab_mut();
+        let f = tab.filter.as_ref().unwrap();
+        assert!(!f.pending);
+        assert!(f.total < initial);
+        assert_eq!(
+            f.result(),
+            crate::blocks::extract(&mut tab.term, &command, crate::blocks::Part::Output)
+        );
+    }
+
+    #[test]
     fn largest_history_loses_oldest_block_and_reanchors_the_view() {
         let mut a = app();
         let t = &mut a.tab_mut().term;

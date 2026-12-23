@@ -2330,7 +2330,9 @@ impl Terminal {
         Some(out)
     }
 
-    fn visit_text(
+    /// コピー対象を履歴の各行と画面の断片に分けて渡す。第 1 引数は直前に改行が必要かを表す。
+    /// コールバックが None を返すと読み出しを止める。
+    pub fn visit_text(
         &mut self,
         start: TextPos,
         end: TextPos,
