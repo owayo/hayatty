@@ -1469,8 +1469,19 @@ mod tests {
 
     #[test]
     fn tab_headers_match_full_paint_alone_and_with_input() {
-        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+        // Without the monospaced font Windows substitutes one, and the marks still match.
+        let scales = [1., 1.25, 1.5, 1.75, 2.];
+        for (dpi, (font, title)) in scales.into_iter().flat_map(|dpi| {
+            [
+                (crate::preferences::DEFAULT_FONT, "日本語の長い見出し"),
+                ("Cascadia Mono", "◐ 日本語の長い見出し"),
+                ("BIZ UDGothic", "⠋ Build"),
+            ]
+            .map(|case| (dpi, case))
+        }) {
+            let title = format!("\x1b]2;{title}\x07");
             let mut a = app();
+            a.font.family = font.into();
             let fg = connect_output(a.tab_mut());
             let bg = connect_output(&mut a.spaces[0].tabs[0]);
             a.hover = Target::Close(0);
@@ -1481,7 +1492,7 @@ mod tests {
                 ("\x1b]9;4;1;100\x07", ""),
                 ("\x1b]9;4;1;5\x07", "\x1b[3;1Hx"),
                 ("\x1b]9;4;0\x07", "\x1b]9;4;3\x07"),
-                ("\x1b]2;日本語の長い見出し\x07", "\x1b[6;1Hy"),
+                (title.as_str(), "\x1b[6;1Hy"),
             ] {
                 bg.send(Output::from_bytes(update.as_bytes())).unwrap();
                 assert!(a.handle_wake());
