@@ -22,6 +22,10 @@
 </p>
 
 <p align="center">
+  <a href="https://apps.microsoft.com/detail/9n071wjwh4v2"><img src="https://get.microsoft.com/images/ja%20dark.svg" alt="Microsoft Store からダウンロード"></a>
+</p>
+
+<p align="center">
   <a href="README.md">日本語</a> |
   <a href="README.en.md">English</a>
 </p>
@@ -33,6 +37,49 @@ Hayattyの名前は、**疾風（はやて）** と端末を表す **tty** に�
 <p align="center">
   <img src="docs/images/screenshot-windows.png" width="800" alt="Windows 版 Hayatty。左側に3つのワークスペースが並び、「ライブラリ」の PowerShell タブには5件のテストがすべて成功したと表示されています。">
 </p>
+
+## 動作環境
+
+- Windows 11（x64）
+- macOS 14 以降（Apple Silicon 搭載 Mac）
+
+## インストール
+
+Windows 版は [Microsoft Store](https://apps.microsoft.com/detail/9n071wjwh4v2) からインストールできます。
+
+Apple Silicon 搭載の Mac では [Homebrew](https://github.com/owayo/homebrew-hayatty) でもインストールできます。
+
+```sh
+brew install --cask owayo/hayatty/hayatty
+```
+
+Mac 版は Apple の公証を受けていないため、初回起動時に [macOS の警告](https://support.apple.com/ja-jp/102445) が出ることがあります。
+
+### GitHub Releases からダウンロード
+
+[GitHub Releases](https://github.com/owayo/hayatty/releases/latest) の **Assets** から、お使いの OS に合うインストーラーをダウンロードします。
+
+| OS | ファイル | インストールと起動 |
+|---|---|---|
+| Windows | `hayatty-<バージョン>-windows-x64-setup.exe` | インストーラーを実行し、スタートメニューから「Hayatty」を開きます。 |
+| macOS（推奨） | `hayatty-<バージョン>-macos-arm64.dmg` | DMG を開き、Hayatty を「アプリケーション」へドラッグします。 |
+| macOS | `hayatty-<バージョン>-macos-arm64.pkg` | パッケージを開いて画面の案内に従い、「アプリケーション」から「Hayatty」を開きます。 |
+
+`<バージョン>` は先頭の `v` を除いたリリース番号です。ポータブル版の ZIP（Windows）と tar.gz（macOS）も配布しています。各ファイルの SHA-256 は `SHA256SUMS-<バージョン>.txt` で確認できます。
+
+Mac で更新するときは、作業を保存して Hayatty を終了してからアプリを入れ替えてください。
+
+Windows で[ソースから更新](docs/development.ja.md)する場合、`install.bat` は更新先の Hayatty と MCP 中継を自動で終了します。先に作業を保存し、別のターミナルから実行してください。
+
+### Mac のフォント
+
+Mac 版には [Fira Code](https://github.com/tonsky/FiraCode/releases/latest) の通常体と太字、プロンプトのアイコンに使う [Symbols Nerd Font Mono](https://github.com/ryanoasis/nerd-fonts/tree/master/patched-fonts/NerdFontsSymbolsOnly) が入っています。どちらも追加のインストールは不要です。
+
+設定で選んだ書体や Mac にインストールした書体が優先されます。英数字の既定は Fira Code です。以前の表示に戻したい場合は「設定」→「フォント」で Menlo を選べます。
+
+### macOS のアクセス権
+
+「システム設定」→[「プライバシーとセキュリティ」](https://support.apple.com/ja-jp/guide/mac-help/mchl211c911f/mac)→ **フルディスクアクセス** で Hayatty をオンにしてください。
 
 ## 機能
 
@@ -138,47 +185,6 @@ Hayatty のメモリ使用量は Ghostty に比べて、待機時は約 35% 少�
 同梱版のメモリ使用量は OS 標準版に比べて、待機時は 2.96 MiB、連続出力後は 3.18 MiB 多くなりました。
 
 [3 構成の計測手順](docs/development.ja.md#windows-のコマンドプロンプトと比べる) · [各試行の実測値（`e26b5d0`）](docs/benchmarks/cmd-conpty-2026-12-21.json) · [計測スクリプト](scripts/compare-cmd.ps1)
-
-## 動作環境
-
-- Windows 11（x64）
-- macOS 14 以降（Apple Silicon 搭載 Mac）
-
-## インストール
-
-Apple Silicon 搭載の Mac では [Homebrew](https://github.com/owayo/homebrew-hayatty) でもインストールできます。
-
-```sh
-brew install --cask owayo/hayatty/hayatty
-```
-
-Mac 版は Apple の公証を受けていないため、初回起動時に [macOS の警告](https://support.apple.com/ja-jp/102445) が出ることがあります。
-
-### GitHub Releases からダウンロード
-
-[GitHub Releases](https://github.com/owayo/hayatty/releases/latest) の **Assets** から、お使いの OS に合うインストーラーをダウンロードします。
-
-| OS | ファイル | インストールと起動 |
-|---|---|---|
-| Windows | `hayatty-<バージョン>-windows-x64-setup.exe` | インストーラーを実行し、スタートメニューから「Hayatty」を開きます。 |
-| macOS（推奨） | `hayatty-<バージョン>-macos-arm64.dmg` | DMG を開き、Hayatty を「アプリケーション」へドラッグします。 |
-| macOS | `hayatty-<バージョン>-macos-arm64.pkg` | パッケージを開いて画面の案内に従い、「アプリケーション」から「Hayatty」を開きます。 |
-
-`<バージョン>` は先頭の `v` を除いたリリース番号です。ポータブル版の ZIP（Windows）と tar.gz（macOS）も配布しています。各ファイルの SHA-256 は `SHA256SUMS-<バージョン>.txt` で確認できます。
-
-Mac で更新するときは、作業を保存して Hayatty を終了してからアプリを入れ替えてください。
-
-Windows で[ソースから更新](docs/development.ja.md)する場合、`install.bat` は更新先の Hayatty と MCP 中継を自動で終了します。先に作業を保存し、別のターミナルから実行してください。
-
-### Mac のフォント
-
-Mac 版には [Fira Code](https://github.com/tonsky/FiraCode/releases/latest) の通常体と太字、プロンプトのアイコンに使う [Symbols Nerd Font Mono](https://github.com/ryanoasis/nerd-fonts/tree/master/patched-fonts/NerdFontsSymbolsOnly) が入っています。どちらも追加のインストールは不要です。
-
-設定で選んだ書体や Mac にインストールした書体が優先されます。英数字の既定は Fira Code です。以前の表示に戻したい場合は「設定」→「フォント」で Menlo を選べます。
-
-### macOS のアクセス権
-
-「システム設定」→[「プライバシーとセキュリティ」](https://support.apple.com/ja-jp/guide/mac-help/mchl211c911f/mac)→ **フルディスクアクセス** で Hayatty をオンにしてください。
 
 ## 使い方
 
