@@ -183,7 +183,7 @@ impl MouseMode {
     }
 }
 
-/// DECSCUSR で選ぶ形状。点滅指定も同じ形で静止表示する。
+/// DECSCUSR で選ぶ形状。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CursorShape {
     #[default]
@@ -198,6 +198,13 @@ pub struct Modes {
     /// 行指定と位置報告の原点をスクロール領域の上端にする（DECOM）。
     pub origin: bool,
     pub cursor_shape: CursorShape,
+    /// DECSCUSR で選んだ点滅。既定の形に戻すと `None` になり、利用者の設定に従う。
+    pub cursor_blink: Option<bool>,
+    /// 点滅の要求（`?12`）。解除は要求の取り下げで、点灯に固定するものではない。
+    ///
+    /// xterm の terminfo は、カーソルを普通の状態に戻す cnorm で `?12l` を送る。点灯の指定と
+    /// 解釈すると、ncurses でカーソルを隠すアプリを終えた後に点滅が止まったままになる。
+    pub blink_requested: bool,
     /// カーソルを表示する（DECTCEM、`?25`）。
     pub cursor_visible: bool,
     /// 矢印キーを、アプリケーション用の符号で送る（DECCKM、`?1`）。
@@ -223,6 +230,8 @@ impl Default for Modes {
         Modes {
             origin: false,
             cursor_shape: CursorShape::default(),
+            cursor_blink: None,
+            blink_requested: false,
             cursor_visible: true,
             app_cursor_keys: false,
             alternate_scroll: false,
@@ -243,6 +252,8 @@ pub struct ReplyConfig {
     pub foreground: (u8, u8, u8),
     pub background: (u8, u8, u8),
     pub cursor: (u8, u8, u8),
+    /// 描画の側がカーソルの点滅を許すか。偽なら、アプリが求めても点灯したままと答える。
+    pub cursor_blink: bool,
     /// 暗い配色か。
     pub dark: bool,
     /// セル 1 つの大きさ（ピクセル）。
@@ -259,6 +270,7 @@ impl Default for ReplyConfig {
             foreground: (0xD0, 0xD0, 0xD0),
             background: (0x1E, 0x1E, 0x1E),
             cursor: (0xD0, 0xD0, 0xD0),
+            cursor_blink: true,
             dark: true,
             cell_width_px: 8,
             cell_height_px: 16,
@@ -547,6 +559,12 @@ impl Terminal {
 
     pub fn reply_config(&self) -> &ReplyConfig {
         &self.reply_config
+    }
+
+    /// 描画の側の設定とアプリの指定を合わせて、カーソルを点滅させるか。
+    pub fn cursor_blinks(&self) -> bool {
+        self.reply_config.cursor_blink
+            && (self.modes.blink_requested || self.modes.cursor_blink.unwrap_or(true))
     }
 
     /// 一時色を解除したときに戻る ANSI 16 色。全タブで同じ表を共有できる。
@@ -1401,10 +1419,16 @@ impl Terminal {
         // DECSTBM や DECOM の通常の切り替えはカーソルを動かす。
         self.region_top = 0;
         self.region_bot = self.rows - 1;
-        self.modes.origin = false;
-        self.modes.cursor_visible = true;
-        self.modes.app_cursor_keys = false;
-        self.modes.app_keypad = false;
+        self.modes = Modes {
+            cursor_shape: CursorShape::default(),
+            cursor_blink: None,
+            blink_requested: false,
+            origin: false,
+            cursor_visible: true,
+            app_cursor_keys: false,
+            app_keypad: false,
+            ..self.modes
+        };
         self.pending_wrap = false;
         self.charsets = Charsets::default();
         self.cur_style = Style {

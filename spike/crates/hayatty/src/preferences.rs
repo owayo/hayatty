@@ -14,6 +14,7 @@ pub enum Setting {
     ClipboardWrite,
     Sidebar,
     Git,
+    CursorBlink,
     Case,
     CopyOnSelect,
     CopyPrompt,
@@ -73,6 +74,10 @@ pub const SETTINGS: &[(Setting, crate::language::Label)] = &[
             "タイトルバーに Git の追加・削除行数を表示",
             "Show Git line changes in title bar"
         ),
+    ),
+    (
+        Setting::CursorBlink,
+        label!("カーソルを点滅させる", "Blink the cursor"),
     ),
     (
         Setting::Case,
@@ -173,7 +178,7 @@ impl Setting {
             | Self::Restore
             | Self::Confirm
             | Self::ClipboardWrite => Page::General,
-            Self::Sidebar | Self::Git => Page::Appearance,
+            Self::Sidebar | Self::Git | Self::CursorBlink => Page::Appearance,
             Self::Case
             | Self::CopyOnSelect
             | Self::CopyPrompt
@@ -217,6 +222,7 @@ fn key_name(key: Setting) -> Option<&'static str> {
         Setting::Confirm => "confirm-workspace-close",
         Setting::Sidebar => "show-sidebar",
         Setting::Git => "show-git-diff",
+        Setting::CursorBlink => "cursor-blink",
         Setting::Case => "case-sensitive",
         Setting::CopyOnSelect => "copy-on-select",
         Setting::ClipboardWrite => "clipboard-write",

@@ -9,7 +9,7 @@ use hayatty_vt::{
     style::{Underline, attr},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Font {
     Body,
     Strong,
@@ -209,6 +209,10 @@ pub trait Canvas {
         self.rect(x, y, w, h, 1, ink);
     }
     fn text(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str);
+    /// `area` の中だけに描く。セルをはみ出す字形の跡を残さず、1 セルだけを戻せる。
+    fn clipped(&mut self, _area: [i32; 4], draw: impl FnOnce(&mut Self)) {
+        draw(self);
+    }
     // 文字色や書体ごとにまとめられない行は、左から連続するセルを描く。
     #[cfg(windows)]
     fn grouped_row(
@@ -1294,7 +1298,8 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
         }
     }
     let ((row, col), shape) = app.display_cursor();
-    if let Some(shape) = shape
+    if shape.is_some()
+        && !app.omit_cursor
         && !app.searching()
         && rows.contains(&row)
         && tab.history.rows.is_empty()
@@ -1304,59 +1309,102 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
             && app.rename.is_none()
             && app.font.menu.is_none()
             && tab.filter.is_none();
-        let (x, y) = if composing {
-            draw_preedit(app, c, row, col)
+        let cursor = if composing {
+            let end = draw_preedit(app, c, row, col);
+            Some(Cursor::thin(app, end))
         } else {
-            app.cursor()
+            Cursor::new(app)
         };
-        let color = palette.cursor(ui.accent);
-        if !app.focused {
-            c.rect(x, y + lh - 2, cw, 2, 0, palette.cursor(ui.muted));
-        } else if composing || shape == CursorShape::Bar {
-            c.rect(x, y + 1, 2, lh - 2, 0, color);
-        } else {
-            // 行のまとめ描きを維持し、最後にカーソルの下の 1 文字だけを描き直す。
-            let (cells, _, extra) = app.display_row(row);
-            let edge = cells
-                .get(col)
-                .is_some_and(|cell| cell.kind() == WidthKind::WideRight);
-            let start = col.saturating_sub(usize::from(edge));
-            let cell = cells.get(start).copied().unwrap_or_default();
-            let x = x0 + start as i32 * cw;
-            let width = if cell.kind() == WidthKind::WideLeft {
-                cw * 2
-            } else {
-                cw
-            };
-            if shape == CursorShape::Underline {
-                c.rect(x, y + lh - 2, width, 2, 0, color);
-                return;
-            }
-            c.rect(x, y, width, lh, 0, color);
-            let style = styles
-                .get(cell.style() as usize)
-                .copied()
-                .unwrap_or_default();
-            if style.attrs & attr::HIDDEN != 0 {
-                return;
-            }
-            let mut buf = [0; 4];
-            let text = cell_text(cell, extra, &mut buf);
-            let ink = if crate::theme::brightness(color) < 128 {
-                0xffffff
-            } else {
-                0
-            };
-            terminal_text(
-                app,
-                c,
-                x,
-                y,
-                Font::terminal(style.attrs),
-                (ink, color),
-                text,
-            );
+        if let Some(cursor) = cursor {
+            cursor.draw(app, c);
         }
+    }
+}
+
+/// 入力カーソル。本文と一緒に描くときも、点滅のために切り離して描くときも同じ画素にする。
+#[derive(Clone, PartialEq)]
+pub(crate) struct Cursor {
+    /// 塗る範囲。下の文字も、この外には描かない。
+    pub(crate) area: [i32; 4],
+    pub(crate) color: u32,
+    /// ブロックで隠れる文字と書体。空白の上では None。
+    pub(crate) glyph: Option<(String, Font)>,
+}
+
+impl Cursor {
+    pub(crate) fn new(app: &App) -> Option<Self> {
+        let ((row, col), shape) = app.display_cursor();
+        let shape = shape?;
+        let (_, y) = app.cursor();
+        if !app.focused || shape == CursorShape::Bar {
+            return Some(Self::thin(app, app.cursor()));
+        }
+        // 全角文字の右半分にいるときも、文字全体に重ねる。
+        let (cw, lh) = (app.font.cell_width(), app.font.line_height());
+        let (cells, _, extra) = app.display_row(row);
+        let edge = cells
+            .get(col)
+            .is_some_and(|cell| cell.kind() == WidthKind::WideRight);
+        let start = col.saturating_sub(usize::from(edge));
+        let cell = cells.get(start).copied().unwrap_or_default();
+        let x = app.left() + PAD + start as i32 * cw;
+        let width = if cell.kind() == WidthKind::WideLeft {
+            cw * 2
+        } else {
+            cw
+        };
+        let color = app.display_palette().cursor(app.colors().accent);
+        if shape == CursorShape::Underline {
+            return Some(Self {
+                area: [x, y + lh - 2, width, 2],
+                color,
+                glyph: None,
+            });
+        }
+        let attrs = app
+            .display_styles()
+            .get(cell.style() as usize)
+            .map_or(0, |style| style.attrs);
+        let mut buf = [0; 4];
+        let text = cell_text(cell, extra, &mut buf);
+        let visible = attrs & attr::HIDDEN == 0 && !matches!(text, "" | " ");
+        Some(Self {
+            area: [x, y, width, lh],
+            color,
+            glyph: visible.then(|| (text.to_owned(), Font::terminal(attrs))),
+        })
+    }
+
+    // 縦棒。フォーカスがない間は下線にする。
+    fn thin(app: &App, (x, y): (i32, i32)) -> Self {
+        let (cw, lh) = (app.font.cell_width(), app.font.line_height());
+        let (area, color) = if app.focused {
+            ([x, y + 1, 2, lh - 2], app.colors().accent)
+        } else {
+            ([x, y + lh - 2, cw, 2], app.colors().muted)
+        };
+        Self {
+            area,
+            color: app.display_palette().cursor(color),
+            glyph: None,
+        }
+    }
+
+    /// 行のまとめ描きを維持し、最後にカーソルの下の 1 文字だけを描き直す。
+    pub(crate) fn draw<C: Canvas>(&self, app: &App, c: &mut C) {
+        let [x, y, w, h] = self.area;
+        c.rect(x, y, w, h, 0, self.color);
+        let Some((text, font)) = &self.glyph else {
+            return;
+        };
+        let ink = if crate::theme::brightness(self.color) < 128 {
+            0xffffff
+        } else {
+            0
+        };
+        c.clipped(self.area, |c| {
+            terminal_text(app, c, x, y, *font, (ink, self.color), text);
+        });
     }
 }
 
@@ -2114,6 +2162,10 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 Setting::BundledConpty => Some(tr!(
                     "大量の出力をより速く処理できます。次のシェルから有効です。",
                     "Faster heavy output. Applies to new shells."
+                )),
+                Setting::CursorBlink => Some(tr!(
+                    "しばらく操作しないと、点灯したまま止まります。",
+                    "Stays lit after a while without activity."
                 )),
                 Setting::Case => Some(tr!(
                     "コマンド出力のフィルタに適用します。",

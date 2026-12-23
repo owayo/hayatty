@@ -88,6 +88,7 @@ restore-workspaces = false
 bundled-conpty = false # Windows
 copy-on-select = true
 clipboard-write = true
+cursor-blink = true
 ```
 
 On Mac, Hayatty looks up missing private-use symbols, such as the Apple and folder icons in shell prompts, in the order set by `terminal-symbol-fonts`. The defaults are Symbols Nerd Font Mono and MesloLGS NF when installed. Hayatty loads the bundled Symbols Nerd Font Mono only for missing symbols. To draw specific characters with a dedicated font, map a single code point or an inclusive range as shown below. Use fonts installed on your Mac and reopen the app after editing.
@@ -104,6 +105,12 @@ Under **Theme**, choose Dark, Blue, Plum or Light. **Custom** lets you set the b
 Themes change the interface and the terminal’s default background and text. Colors set explicitly by commands stay the same.
 
 When an editor queries the terminal, Hayatty reports the saved theme’s text, background and cursor colors and its light or dark setting. Previewing changes keeps the previous replies. The Windows system version of ConPTY can intercept color queries. If your editor misses them, enable bundled ConPTY under **Windows** and start a new shell.
+
+The terminal cursor blinks while it waits for input. Pressing a key or receiving output lights it up right away. After a while with neither, it stops blinking and stays lit. To keep it lit all the time, turn off **Settings → Theme → Blink the cursor**.
+
+On Mac, the cursor changes every 0.6 seconds and stops after about 15 seconds. It stays lit if you choose **Prefer non-blinking cursor** in the system’s accessibility settings. On Windows, the blink rate and the time before it stops follow the system settings. Hayatty picks up changes when you switch back to its window.
+
+Terminal apps can select a steady cursor with sequences such as `CSI 2 SP q`, where SP is a single space. `CSI 0 SP q` returns to your setting. With the setting off, the cursor stays lit even if an app asks it to blink.
 
 The right side shows added and deleted lines for the repository in the active tab’s working directory. Counts compare tracked files with `HEAD`, including staged edits and excluding untracked files.
 

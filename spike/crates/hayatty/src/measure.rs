@@ -139,6 +139,7 @@ struct Counts {
     git: u64,
     full_paints: u64,
     header_updates: u64,
+    blinks: u64,
 }
 
 impl Counts {
@@ -148,6 +149,7 @@ impl Counts {
             "paint_ms": (self.paint_time - before.paint_time).as_secs_f64() * 1000.,
             "output_notifications": self.notifications - before.notifications,
             "git_children": self.git - before.git,
+            "blinks": self.blinks - before.blinks,
         });
         if headers::active() {
             events["full_paints"] = json!(self.full_paints - before.full_paints);
@@ -353,6 +355,13 @@ pub fn git_started() {
     }
 }
 
+/// The cursor appeared or disappeared without a repaint of the text.
+pub fn blinked() {
+    if active() {
+        samples().counts.blinks += 1;
+    }
+}
+
 pub fn notification() {
     if active() {
         samples().counts.notifications += 1;
@@ -444,6 +453,20 @@ pub fn drive(post: impl Fn(Option<u8>) + Send + 'static) {
             post(None);
         });
     }
+}
+
+fn quiet(seconds: u64) -> Option<Value> {
+    let before = samples().counts;
+    let (cpu, wakes) = platform::usage()?;
+    let start = Instant::now();
+    thread::sleep(Duration::from_secs(seconds));
+    let elapsed = start.elapsed().as_secs_f64();
+    let (cpu_end, wake_end) = platform::usage()?;
+    Some(json!({
+        "seconds": elapsed, "cpu_ms": cpu_end - cpu, "wakes": wake_end - wakes,
+        "source": if cfg!(windows) {"GetMessageW + MsgWaitForMultipleObjectsEx"} else {"ri_interrupt_wkups"},
+        "wakes_per_s": (wake_end - wakes) as f64 / elapsed, "events": samples().counts.delta(before)
+    }))
 }
 
 fn typing_trial(post: &impl Fn(Option<u8>), pause_ms: impl Fn(usize) -> u64) -> Option<Value> {
@@ -588,15 +611,12 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     let after = wait(|s| s.end_painted)?;
     let burst_s = start.elapsed().as_secs_f64();
     let burst_draw = distribution(samples().burst_paints.take()?);
-    // Let the paint buffer and history timers expire before the idle sample.
+    // Let the paint buffer and history timers expire before the idle samples.
     thread::sleep(Duration::from_secs(2));
-    let idle = samples().counts;
-    let (cpu, wakes) = platform::usage()?;
-    let start = Instant::now();
-    thread::sleep(Duration::from_secs(10));
-    let elapsed = start.elapsed().as_secs_f64();
-    let (cpu_end, wake_end) = platform::usage()?;
-    let idle_events = samples().counts.delta(idle);
+    let blink = quiet(10)?;
+    // The cursor rests about 15 seconds after the last output.
+    thread::sleep(Duration::from_secs(5));
+    let idle = quiet(10)?;
     let mut report = json!({
         "schema": 1,
         "os": env::consts::OS, "arch": env::consts::ARCH, "version": crate::version(),
@@ -609,9 +629,7 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
         "output": { "lines": BURST, "seconds": burst_s, "draw_ms": burst_draw,
             "paints_per_s": (after.paints - before.paints) as f64 / burst_s,
             "events": after.delta(before) },
-        "idle": { "seconds": elapsed, "cpu_ms": cpu_end - cpu, "wakes": wake_end - wakes,
-            "source": if cfg!(windows) {"GetMessageW + MsgWaitForMultipleObjectsEx"} else {"ri_interrupt_wkups"},
-            "wakes_per_s": (wake_end - wakes) as f64 / elapsed, "events": idle_events }
+        "blink": blink, "idle": idle
     });
     if env::var_os("HAYATTY_MEASURE_SPLIT").is_some() {
         report["split_echo"] = json!(true);
@@ -843,6 +861,7 @@ mod tests {
             paints: 1,
             git: 3,
             notifications: 2,
+            blinks: 4,
             paint_time: Duration::from_millis(10),
             ..Counts::default()
         };
@@ -853,7 +872,7 @@ mod tests {
         };
         assert_eq!(
             idle.delta(start),
-            json!({"paints":1, "git_children":0, "output_notifications":0, "paint_ms":1.0})
+            json!({"paints":1, "git_children":0, "output_notifications":0, "paint_ms":1.0, "blinks":0})
         );
     }
 }

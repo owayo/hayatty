@@ -30,6 +30,13 @@ impl Headers {
 }
 
 type CommandState = (TextPos, Option<TextPos>, Option<i32>);
+// 桁、形、点滅。どれかが変われば、文字が同じでもカーソルの行を描き直す。
+type CursorState = (usize, Option<hayatty_vt::CursorShape>, bool);
+
+fn cursor_state(app: &App) -> CursorState {
+    let ((_, col), shape) = app.display_cursor();
+    (col, shape, app.display_blinks())
+}
 
 impl Tab {
     pub(crate) fn command_state(&self) -> Option<CommandState> {
@@ -175,15 +182,14 @@ impl View {
 pub(crate) struct OutputDamage {
     view: Option<View>,
     pub(crate) cursor: usize,
-    cursor_state: (usize, Option<hayatty_vt::CursorShape>),
+    cursor_state: CursorState,
     pub(crate) scroll: Option<u64>,
 }
 
 impl OutputDamage {
     #[cfg(windows)]
     pub(crate) fn cursor_moved(&self, app: &App) -> bool {
-        let ((row, col), shape) = app.display_cursor();
-        self.cursor != row || self.cursor_state != (col, shape)
+        self.cursor != app.display_cursor().0.0 || self.cursor_state != cursor_state(app)
     }
 
     pub(crate) fn rows(&self, app: &App, dpi: f32) -> Option<Range<usize>> {
@@ -206,11 +212,12 @@ impl OutputDamage {
                     rows.end = rows.end.max(row + 1);
                 }
             }
-            if app.headers.0 != 0 && !dirty && self.cursor == cursor {
-                let ((_, col), shape) = app.display_cursor();
-                if self.cursor_state == (col, shape) {
-                    return Some(0..0);
-                }
+            if app.headers.0 != 0
+                && !dirty
+                && self.cursor == cursor
+                && self.cursor_state == cursor_state(app)
+            {
+                return Some(0..0);
             }
         }
         Some(rows)
@@ -219,8 +226,7 @@ impl OutputDamage {
     pub(crate) fn presented(&mut self, app: &mut App, dpi: f32) {
         self.view = View::current(app, dpi);
         self.cursor = app.tab().term.cursor().0;
-        let ((_, col), shape) = app.display_cursor();
-        self.cursor_state = (col, shape);
+        self.cursor_state = cursor_state(app);
         app.headers = Headers::default();
         self.scroll = (!app.holding_frame()).then(|| app.tab().term.scroll_generation());
         app.chrome_dirty = false;
@@ -242,6 +248,34 @@ mod tests {
         }
         assert!(!h.mark(64));
         assert_eq!(h.ranges().collect::<Vec<_>>(), [1..3, 4..5, 63..64]);
+    }
+
+    #[test]
+    fn a_header_alone_never_hides_a_change_of_the_cursor() {
+        let mut a = app();
+        let _tx = connect_output(a.tab_mut());
+        let bg = connect_output(&mut a.spaces[0].tabs[0]);
+        a.tab_mut().term.feed(b"\x1b[4;3H");
+        let mut damage = OutputDamage::default();
+        damage.presented(&mut a, 1.);
+        for (i, (cursor, rows)) in [
+            ("", 0..0),
+            ("\x1b[2 q", 3..4),
+            ("\x1b[2 q", 0..0),
+            ("\x1b[?12h", 3..4),
+            ("\x1b[?12h", 0..0),
+            ("\x1b[?25l", 3..4),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let progress = format!("\x1b]9;4;1;{}\x07", i + 1);
+            bg.send(Output::from_bytes(progress.as_bytes())).unwrap();
+            assert!(a.handle_wake());
+            a.tab_mut().term.feed(cursor.as_bytes());
+            assert_eq!(damage.rows(&a, 1.), Some(rows), "{i} {cursor:?}");
+            damage.presented(&mut a, 1.);
+        }
     }
 
     #[test]

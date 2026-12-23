@@ -193,6 +193,105 @@ fn screen_mode_reports_track_each_number_independently() {
     check(&mut t, [2; 4]);
 }
 
+/// DECRQM の `?12` と DECRQSS の ` q` の答え。どちらも画面で見えている状態を返す。
+fn cursor_reports(t: &mut Terminal) -> (bool, u8) {
+    let reply = ask(t, "\x1b[?12$p\x1bP$q q\x1b\\");
+    let (mode, style) = reply
+        .strip_prefix("\x1b[?12;")
+        .and_then(|rest| rest.strip_suffix(" q\x1b\\"))
+        .and_then(|rest| rest.split_once("$y\x1bP1$r"))
+        .unwrap_or_else(|| panic!("{reply:?}"));
+    assert_eq!(mode == "1", t.cursor_blinks(), "{reply:?}");
+    (mode == "1", style.parse().unwrap())
+}
+
+#[test]
+fn cursor_blinking_follows_the_last_request() {
+    // xterm の terminfo の cnorm と cvvis。
+    const NORMAL: &str = "\x1b[?12l\x1b[?25h";
+    const VERY_VISIBLE: &str = "\x1b[?12;25h";
+    let mut t = term();
+    for (input, blinks, style) in [
+        ("", true, 5),
+        // ncurses のアプリが終わるときの cnorm で、既定の点滅を止めない。
+        (NORMAL, true, 5),
+        ("\x1b[1 q", true, 1),
+        ("\x1b[2 q", false, 2),
+        (NORMAL, false, 2),
+        // ?12 は DECSCUSR の点灯より優先し、取り下げると元の指定に戻る。
+        (VERY_VISIBLE, true, 1),
+        (NORMAL, false, 2),
+        // 後から届いた DECSCUSR は、残っていた ?12 の要求も置き換える。
+        (VERY_VISIBLE, true, 1),
+        ("\x1b[4 q", false, 4),
+        ("\x1b[3 q", true, 3),
+        ("\x1b[6 q", false, 6),
+        ("\x1b[7 q", false, 6),
+        ("\x1b[3;5 q", false, 6),
+        ("\x1b[5 q", true, 5),
+        ("\x1b[2 q\x1b[0 q", true, 5),
+        ("\x1b[2 q\x1b[ q", true, 5),
+        // ソフトリセットと完全リセットは、形も点滅も既定に戻す。
+        ("\x1b[2 q\x1b[!p", true, 5),
+        ("\x1b[4 q\x1bc", true, 5),
+    ] {
+        for byte in input.bytes() {
+            t.feed(&[byte]);
+        }
+        assert_eq!(cursor_reports(&mut t), (blinks, style), "{input:?}");
+        // 見え方を答えた後も、カーソルを隠したかどうかは別に保つ。
+        assert!(t.modes().cursor_visible);
+    }
+}
+
+#[test]
+fn a_steady_cursor_setting_overrides_every_blink_request() {
+    let mut t = term();
+    let blinking = *t.reply_config();
+    let steady = ReplyConfig {
+        cursor_blink: false,
+        ..blinking
+    };
+    t.set_reply_config(steady);
+    assert!(!t.has_replies());
+    for (input, style) in [
+        ("", 6),
+        ("\x1b[1 q", 2),
+        ("\x1b[3 q", 4),
+        ("\x1b[?12h", 4),
+        ("\x1b[5 q", 6),
+    ] {
+        t.feed(input.as_bytes());
+        assert_eq!(cursor_reports(&mut t), (false, style), "{input:?}");
+    }
+    // 設定を戻すと、その間に受け取った指定がそのまま効く。
+    t.set_reply_config(blinking);
+    assert_eq!(cursor_reports(&mut t), (true, 5));
+}
+
+#[test]
+fn saved_blink_mode_restores_the_request_without_forcing_the_default() {
+    let mut t = term();
+    // 保存した時点では要求が無い。戻した後も、DECSCUSR の点灯の指定が効く。
+    t.feed(b"\x1b[?12s\x1b[?12h\x1b[?12r\x1b[2 q");
+    assert_eq!(cursor_reports(&mut t), (false, 2));
+    t.feed(b"\x1b[?12h\x1b[?12s\x1b[?12l");
+    assert_eq!(cursor_reports(&mut t), (false, 2));
+    t.feed(b"\x1b[?12r");
+    assert_eq!(cursor_reports(&mut t), (true, 1));
+}
+
+#[test]
+fn cursor_style_queries_survive_every_split() {
+    let query = b"\x1b[4 q\x1bP$q q\x1b\\";
+    for split in 0..query.len() {
+        let mut t = term();
+        t.feed(&query[..split]);
+        t.feed(&query[split..]);
+        assert_eq!(t.take_replies(), b"\x1bP1$r4 q\x1b\\", "{split}");
+    }
+}
+
 #[test]
 fn mode_reports_tell_what_the_core_really_tracks() {
     let mut t = term();
@@ -352,6 +451,7 @@ fn colour_queries_are_answered_with_the_terminator_that_was_used() {
         foreground: (0x10, 0x20, 0x30),
         background: (0xFF, 0xFE, 0xFD),
         cursor: (1, 2, 3),
+        cursor_blink: true,
         dark: false,
         cell_width_px: 9,
         cell_height_px: 20,
@@ -504,7 +604,7 @@ fn setting_queries_during_sync_keep_order_and_respect_reply_limits() {
 fn unsupported_setting_queries_never_echo_input() {
     let mut t = term();
     assert_eq!(ask(&mut t, "\x1bP$qx\x1b\\"), "\x1bP0$r\x1b\\");
-    assert_eq!(ask(&mut t, "\x1bP$q q\x1b\\"), "\x1bP0$r\x1b\\");
+    assert_eq!(ask(&mut t, "\x1bP$q\"q\x1b\\"), "\x1bP0$r\x1b\\");
     assert_eq!(
         ask(&mut t, "\x1bP+q544e;636f\x1b\\"),
         "\x1bP0+r\x1b\\\x1bP0+r\x1b\\"
@@ -524,7 +624,17 @@ fn unsupported_setting_queries_never_echo_input() {
         ),
         1
     );
-    for input in ["\x1bP$q", "\x1bP1$qm", "\x1bP$qmm", "\x1bP$qmr"] {
+    for input in [
+        "\x1bP$q",
+        "\x1bP1$qm",
+        "\x1bP$qmm",
+        "\x1bP$qmr",
+        "\x1bP$q ",
+        "\x1bP$qq",
+        "\x1bP$q  q",
+        "\x1bP$q qq",
+        "\x1bP$qm q",
+    ] {
         for byte in input.bytes() {
             t.feed(&[byte]);
         }

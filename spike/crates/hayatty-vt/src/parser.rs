@@ -164,7 +164,7 @@ impl Termcap {
     }
 }
 
-/// DECRQSS は引数のないヘッダーに続く 1 バイトだけを受け付ける。
+/// DECRQSS は引数のないヘッダーに続く `m`、`r`、` q` だけを受け付ける。
 /// XTGETTCAP はセミコロンで区切られた名前ごとに判定する。
 #[derive(Clone, Copy)]
 enum StringPart {
@@ -173,6 +173,9 @@ enum StringPart {
     Setting,
     Sgr,
     Margins,
+    /// ` q` の空白まで読んだ。
+    CursorHead,
+    Cursor,
     Termcap(Termcap),
     Skip,
 }
@@ -927,6 +930,10 @@ impl Terminal {
                         self.pext.string_part = match (self.pext.string_part, &input[i..i + len]) {
                             (StringPart::Setting, b"m") => StringPart::Sgr,
                             (StringPart::Setting, b"r") => StringPart::Margins,
+                            (StringPart::Setting, b" ") => StringPart::CursorHead,
+                            (StringPart::Setting, b" q") | (StringPart::CursorHead, b"q") => {
+                                StringPart::Cursor
+                            }
                             (StringPart::Termcap(mut names), bytes) => {
                                 names.push(bytes);
                                 StringPart::Termcap(names)
@@ -1259,6 +1266,8 @@ impl Terminal {
             1 => flag(self.modes.app_cursor_keys),
             6 => flag(self.modes.origin),
             7 => flag(self.autowrap),
+            // Vim はこの値を読み、終了時に同じ状態へ戻す。要求の有無ではなく見えている状態を返す。
+            12 => flag(self.cursor_blinks()),
             25 => flag(self.modes.cursor_visible),
             66 => flag(self.modes.app_keypad),
             1000 | 1002 | 1003 => flag(mouse_tracking_mode(mode) == Some(self.mouse.tracking)),
@@ -1505,6 +1514,16 @@ impl Terminal {
             StringPart::Margins => {
                 let (top, bottom) = self.scroll_region();
                 write!(out, "\x1bP1$r{};{}r\x1b\\", top + 1, bottom + 1)
+            }
+            StringPart::Cursor => {
+                use crate::CursorShape;
+                let steady = match self.modes.cursor_shape {
+                    CursorShape::Block => 2,
+                    CursorShape::Underline => 4,
+                    CursorShape::Bar => 6,
+                };
+                let style = steady - u8::from(self.cursor_blinks());
+                write!(out, "\x1bP1$r{style} q\x1b\\")
             }
             _ => {
                 return match self.reply(b"\x1bP0$r\x1b\\") {
@@ -1873,6 +1892,8 @@ impl Terminal {
                     5 | 6 => CursorShape::Bar,
                     _ => return Outcome::Unsupported,
                 };
+                self.modes.cursor_blink = (mode != 0).then_some(mode % 2 == 1);
+                self.modes.blink_requested = false;
                 Outcome::Executed
             }
             _ => Outcome::Unsupported,
@@ -1882,8 +1903,8 @@ impl Terminal {
     /// XTSAVE / XTRESTORE。保存先はモード番号の大きさにかかわらず一定にする。
     fn save_or_restore_modes(&mut self, params: &[u16], restore: bool) -> Outcome {
         const MODES: &[u16] = &[
-            1, 6, 7, 25, 45, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1047, 1048, 1049, 2004,
-            2026, 2027, 2031,
+            1, 6, 7, 12, 25, 45, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1047, 1048, 1049,
+            2004, 2026, 2027, 2031,
         ];
         const {
             assert!(MODES.len() * 2 <= u64::BITS as usize);
@@ -1904,7 +1925,11 @@ impl Terminal {
                     self.set_private_mode(mode, value == 1)
                 });
             } else {
-                let value = u64::from(self.private_mode_state(mode));
+                let value = match mode {
+                    // 問い合わせには実際の点滅を返すが、保存するのは要求の有無だけにする。
+                    12 => 2 - u64::from(self.modes.blink_requested),
+                    _ => u64::from(self.private_mode_state(mode)),
+                };
                 debug_assert!(matches!(value, 1 | 2));
                 self.pext.saved_modes = (self.pext.saved_modes & !(3 << shift)) | (value << shift);
                 seen.add(Outcome::Executed);
@@ -1965,6 +1990,7 @@ impl Terminal {
                     self.pending_wrap = false;
                 }
             }
+            12 => self.modes.blink_requested = on,
             25 => self.modes.cursor_visible = on,
             // 逆折り返しは上で記録した設定を BS と CUB の時に読む。
             45 => {}
@@ -2029,8 +2055,8 @@ impl Terminal {
             2026 => self.modes.sync_output = on,
             2027 => self.modes.graphemes = on,
             2031 => self.modes.color_scheme_updates = on,
-            // カーソルの点滅、その他の座標形式、Windows のキー入力の形式。
-            12 | 1005 | 1015 | 1016 | 9001 => {
+            // その他の座標形式、Windows のキー入力の形式。
+            1005 | 1015 | 1016 | 9001 => {
                 return Outcome::Ignored;
             }
             // 画面の反転など。
