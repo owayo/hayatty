@@ -87,7 +87,7 @@ IME と ConPTY を早い段階に置くのは、ここが Windows 版の品質�
 
 - 本体が落ちてもセッションを生かす、PTY の常駐プロセス
 - WSL への直結（ConPTY を通さない接続）
-- 画像の表示（Kitty graphics、Sixel）
+- 位置を指定して置く画像とアニメーションの表示（Kitty graphics）、Sixel
 - キーボードだけの選択モード、正規表現での検索、ローマ字での日本語検索
 - 旧来の文字コード（Shift_JIS、EUC-JP）
 - アクセシビリティの拡充

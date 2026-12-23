@@ -67,6 +67,26 @@ fn push_sgr(rng: &mut Rng, out: &mut Vec<u8>) {
     out.extend_from_slice(s.as_bytes());
 }
 
+/// 画像の列。分割、途中での打ち切り、対応しない指示、画像の場所を表す文字を混ぜる。
+fn push_image(rng: &mut Rng, out: &mut Vec<u8>) {
+    let id = rng.range(1, 4);
+    let s = match rng.below(12) {
+        0 => format!("\x1b_Ga=T,U=1,i={id},f=24,s=2,v=1;AQIDBAUG\x1b\\"),
+        1 => format!("\x1b_Ga=t,i={id},f=24,s=2,v=1,m=1;AQID\x1b\\"),
+        2 => "\x1b_Gm=0;BAUG\x1b\\".to_string(),
+        3 => "\x1b_Gm=1,q=1;BA".to_string(),
+        4 => format!("\x1b_Ga=T,U=1,i={id},s=1,v=1;AQ*DBA\x1b\\"),
+        5 => format!("\x1b_Ga=p,U=1,i={id},p={},c=2,r=1\x1b\\", rng.below(3)),
+        6 => format!("\x1b_Ga=d,d={},i={id}\x1b\\", rng.pick(&['i', 'I', 'a'])),
+        7 => format!("\x1b_Ga=q,i={id},e=T,U=1,c=2\x1b\\"),
+        8 => format!("\x1b_Ga=q,i={id},s=1,v=1,f=24;AAAA\x1b\\"),
+        9 => format!("\x1b_Ga=T,i={id},f=100;iVBORw0K\x1b\\"),
+        10 => "\x1b_G\x1b\\\x1b_Gx\x1b\\\x1b_".to_string(),
+        _ => format!("\x1b[38;5;{id}m\u{10eeee}\u{305}\u{305}\u{10eeee}\u{1d244}\x1b[m"),
+    };
+    out.extend_from_slice(s.as_bytes());
+}
+
 /// 文字、制御文字、エスケープシーケンス、壊れた入力を混ぜたバイト列を作る。
 fn random_stream(rng: &mut Rng, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len + 6000);
@@ -241,6 +261,7 @@ fn random_stream(rng: &mut Rng, len: usize) -> Vec<u8> {
                 b"\x1b[?7h"
             }),
             93 => out.extend_from_slice(if rng.chance(50) { b"\x1b7" } else { b"\x1b8" }),
+            94 if rng.chance(60) => push_image(rng, &mut out),
             94 => out.extend_from_slice("👨\u{200D}👩\u{200D}👧☀\u{FE0F}e\u{0301}".as_bytes()),
             95 => {
                 for _ in 0..rng.range(1, 4) {

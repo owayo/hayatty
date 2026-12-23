@@ -189,6 +189,8 @@ mod win {
         let Some((input, output)) = vt_handles(report) else {
             return 4;
         };
+        // 文字を含む問い合わせも、書いたとおりに届ける。
+        set_code_pages(65001, 65001);
         for (i, text) in args[1..].iter().enumerate() {
             let Some(bytes) = unhex(text) else { return 2 };
             report.kv(&format!("q{i}.query"), text);

@@ -97,6 +97,7 @@ struct TabUpdate {
     progress_changed: bool,
     title_changed: bool,
     history_changed: bool,
+    images_grew: bool,
     prompt: bool,
     directory_changed: bool,
     repaint: bool,
@@ -342,6 +343,7 @@ impl Tab {
         let active = display.is_some();
         let had_bell = self.term.has_bell();
         let progress = self.progress();
+        let images = self.term.image_bytes();
         let previous_first = self.term.history().first_id();
         let installed = self.term.history_mut().install_ready();
         let evicted = installed && self.term.history().first_id() != previous_first;
@@ -427,6 +429,7 @@ impl Tab {
                     }
                     self.term.cancel_sync_output();
                     self.term.cancel_clipboard_transfer();
+                    self.term.cancel_image_transfer();
                     self.term.clear_title();
                     self.share = None;
                     self.status = Some(status);
@@ -448,6 +451,7 @@ impl Tab {
         }
         update.bell_changed = had_bell != self.term.has_bell();
         update.progress_changed = progress != self.progress();
+        update.images_grew = self.term.image_bytes() > images;
         update.history_changed = installed || pushed != self.term.history().stats().pushed_rows;
         if update.received && (update.prompt || self.shell.is_none()) {
             self.term.history_mut().trim();
@@ -990,6 +994,8 @@ pub struct App {
     background_cursor: usize,
     input_wakes_left: u8,
     presentation: Presentation,
+    // 描くときに復号する。端末が画像を持たなければ空のまま。
+    pub(crate) images: std::cell::RefCell<crate::images::Cache>,
     pub(crate) chrome_dirty: bool,
     #[cfg(windows)]
     pub(crate) reading_dirty: bool,
@@ -1096,6 +1102,7 @@ impl App {
             background_cursor: 0,
             input_wakes_left: 0,
             presentation: Presentation::default(),
+            images: Default::default(),
             chrome_dirty: true,
             #[cfg(windows)]
             reading_dirty: false,
@@ -1135,6 +1142,13 @@ impl App {
             height: self.font.line_height(),
             scale: self.display_scale,
         }
+    }
+    pub(crate) fn display_scale(&self) -> f32 {
+        self.display_scale
+    }
+    /// 別のスレッドから、表示に関わる変化を知らせる口。
+    pub(crate) fn waker(&self) -> &Wake {
+        &self.wake
     }
     pub fn set_display_scale(&mut self, scale: f32) {
         if self.display_scale == scale {
@@ -1775,6 +1789,7 @@ impl App {
         let mut repaint = expired || foreground.repaint || header;
         let mut more = foreground.full_batch;
         let mut history_changed = foreground.history_changed;
+        let mut images_grew = foreground.images_grew;
         if foreground.directory_changed && ws.active == 0 {
             self.directory_emojis.apply(&mut ws.emoji, &tab.dir);
         }
@@ -1852,11 +1867,23 @@ impl App {
                 }
                 repaint |= changed || header;
                 history_changed |= background.history_changed;
+                images_grew |= background.images_grew;
                 more |= background.full_batch;
             }
         }
         if history_changed {
             repaint |= self.enforce_scrollback();
+        }
+        if images_grew {
+            let tabs = self.spaces.iter_mut().flat_map(|ws| &mut ws.tabs);
+            // 前面のタブに届いた画像は、出力の処理で描き直しを頼んである。
+            repaint |=
+                crate::images::limit_total(&mut tabs.map(|tab| &mut tab.term).collect::<Vec<_>>());
+        }
+        if self.images.get_mut().collect() {
+            // 端末の行は変わらないので、画像のある行だけを選ばずに全体を描き直す。
+            self.chrome_dirty = true;
+            repaint = true;
         }
         if foreground.received || history_changed {
             repaint |= self.clear_expired_drag();
@@ -1979,6 +2006,18 @@ impl App {
             && self.menu.is_none()
             && self.grid_picker.is_none()
             && self.mcp_panel.is_none()
+    }
+    /// 画像しかないペーストボードを貼り付けるときに呼ぶ。端末は画像を渡せないので、貼り付けの操作が
+    /// あったことだけを、中身のない貼り付けで伝える。画像を扱うアプリは自分で読みに行く。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn paste_image(&mut self) {
+        let tab = self.tab();
+        if self.terminal_input_active()
+            && tab.term.modes().bracketed_paste
+            && !tab.shell.as_ref().is_some_and(Shell::is_log)
+        {
+            self.write_terminal(PtyBytes::copy(b"\x1b[200~\x1b[201~"));
+        }
     }
     pub fn paste(&mut self, text: &str) -> PasteResult {
         if self.mcp_panel.is_some() {
@@ -3318,7 +3357,7 @@ pub(crate) mod tests {
     pub(crate) fn app() -> App {
         app_with_wake(Arc::new(|| {}))
     }
-    fn app_with_wake(wake: Wake) -> App {
+    pub(crate) fn app_with_wake(wake: Wake) -> App {
         let mut app = App::empty(1000, 600, wake);
         app.show_git = false;
         app.sidebar = true;
@@ -4107,6 +4146,26 @@ pub(crate) mod tests {
         a.paste("a\nb\0👩‍💻");
         a.write(b"\x7f");
         assert_eq!(a.tab().filter.as_ref().unwrap().query, "ab");
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pasting_an_image_only_reports_the_paste_to_apps_that_asked_for_it() {
+        let mut a = app();
+        let (input, keys) = std::sync::mpsc::channel();
+        let (_, output) = std::sync::mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        a.paste_image();
+        assert!(keys.try_recv().is_err());
+        a.tab_mut().term.feed(b"\x1b[?2004h");
+        a.paste_image();
+        let Input::Write(bytes) = keys.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(bytes.as_slice(), b"\x1b[200~\x1b[201~");
+        a.settings = true;
+        a.paste_image();
         assert!(keys.try_recv().is_err());
     }
 

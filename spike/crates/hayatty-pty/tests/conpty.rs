@@ -145,6 +145,25 @@ fn numbered_lines_all_arrive_when_the_child_exits_at_once() {
 }
 
 #[test]
+fn only_the_bundled_host_passes_image_data_to_the_terminal() {
+    // 画像のデータ（APC）と、画像を置く文字。前景色が画像の番号、結合文字が行と列を表す。
+    let data = "\x1b_Ga=T,U=1,q=2,i=4343848,c=2,r=1,f=24,s=1,v=1;AQID\x1b\\";
+    let cells = "\x1b[38;2;66;72;40m\u{10eeee}\u{305}\u{305}\u{10eeee}\u{305}\u{30d}";
+    let sent = format!("{data}{cells}");
+    let hex: String = sent.bytes().map(|b| format!("{b:02x}")).collect();
+    for backend in backends() {
+        let name = backend.name();
+        let run = run_child(&backend, "image", &["query", "200", &hex], false);
+        assert_eq!(run.finished.exit_code, Some(0), "{name}");
+        let output = String::from_utf8_lossy(&run.output);
+        match name {
+            "inbox" => assert!(!output.contains("a=T,U=1"), "{name}: {output:?}"),
+            _ => assert!(output.contains(&sent), "{name}: {output:?}"),
+        }
+    }
+}
+
+#[test]
 fn closing_while_reading_reaches_the_end_without_release() {
     for backend in backends() {
         let run = run_child(&backend, "norelease", &["lines", "500"], true);

@@ -9,11 +9,62 @@ unset HAYATTY_ZDOTDIR
 autoload -Uz add-zsh-hook
 _hayatty_precmd() {
   local code=$?
+  (( $#_hayatty_images )) && _hayatty_withdraw_images
   printf '\033]133;D;%s\a\033]133;A;cwd=%s\a' "$code" "$PWD"
   local mark=$'%{\033]133;B\a%}'
   [[ "$PROMPT" == *"$mark" ]] || PROMPT+="$mark"
 }
-_hayatty_preexec() { printf '\033]133;C\a' }
+_hayatty_preexec() {
+  printf '\033]133;C\a'
+  [[ $3 != *claude* ]] || _hayatty_offer_images "$3"
+}
+# Claude Code previews images only in terminals it knows by name, unless told that the
+# terminal can draw them and that previews are wanted. Say so for a direct launch only: the
+# claim would be false for whatever runs in tmux, or in another terminal started from this
+# shell.
+typeset -ga _hayatty_images=()
+_hayatty_offer_images() {
+  emulate -L zsh
+  (( $+TMUX || $+STY )) && return
+  _hayatty_starts_claude "$1" || return
+  local name
+  for name in CLAUDE_CODE_FORCE_TERMINAL_IMAGES CLAUDE_CODE_IMAGE_THUMBNAILS; do
+    # The user's own value wins, even one that this very line sets.
+    [[ -v $name || $1 == *$name* ]] && continue
+    export $name=1
+    _hayatty_images+=($name)
+  done
+}
+_hayatty_withdraw_images() {
+  emulate -L zsh
+  local name
+  for name in $_hayatty_images; do
+    # Leave a value that a function on the line has exported.
+    [[ ${(P)name} == 1 ]] && unset $name
+  done
+  _hayatty_images=()
+}
+_hayatty_starts_claude() {
+  emulate -L zsh -o extendedglob
+  local word
+  local -i start=1 found=0
+  for word in ${(z)1[1,4096]}; do
+    case $word in
+      (';'|';;'|'&&'|'||'|'|'|'|&'|'&'|'&|'|'&!'|'('|'{'|'!'|if|then|elif|else|while|until|do|time)
+        start=1; continue ;;
+    esac
+    (( start )) || continue
+    word=${(Q)word}
+    [[ $word == [[:alpha:]_][[:alnum:]_]#=* ]] && continue
+    case ${word:t} in
+      (tmux|screen|zellij) return 1 ;;
+      (claude|claude[-_.]*) found=1 start=0 ;;
+      (command|exec|env|nohup|noglob|nocorrect|caffeinate|-*) ;;
+      (*) start=0 ;;
+    esac
+  done
+  (( found ))
+}
 add-zsh-hook precmd _hayatty_precmd
 add-zsh-hook preexec _hayatty_preexec
 

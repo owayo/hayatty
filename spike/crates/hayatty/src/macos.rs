@@ -1,6 +1,7 @@
 use crate::automation::{self, Arguments, Reply};
 use crate::{
     app::*,
+    images::Bitmap,
     paint::{self, Canvas, Font, UiIcon},
     preferences::FontTarget,
     shell::Launch,
@@ -19,9 +20,9 @@ use objc2_app_kit::{
     NSFontAttributeName, NSFontCharacterSetAttribute, NSFontDescriptor, NSFontManager,
     NSFontTraitMask, NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSLayoutManager,
     NSMenu, NSMenuItem, NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL,
-    NSPasteboardTypeString, NSStringDrawing, NSTextInputClient, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask as Mask,
-    NSWorkspace,
+    NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSStringDrawing,
+    NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask as Mask, NSWorkspace,
 };
 use objc2_core_foundation::{CFRange, CFRetained, CFString, Type};
 use objc2_core_graphics::CGContext;
@@ -751,6 +752,54 @@ impl WideEntry {
     }
 }
 
+/// 画素を写さずに Core Graphics の画像にする。画像が残っている間は、画素も残す。
+fn image_of(bitmap: &Arc<Bitmap>) -> Option<CFRetained<objc2_core_graphics::CGImage>> {
+    use objc2_core_graphics::{
+        CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage,
+        CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+    };
+    use std::ffi::c_void;
+    // SAFETY: Core Graphics は、下で渡した参照を 1 回だけ返す。
+    unsafe extern "C-unwind" fn release(info: *mut c_void, _: NonNull<c_void>, _: usize) {
+        drop(unsafe { Arc::from_raw(info.cast::<Bitmap>()) });
+    }
+    let (width, height) = (bitmap.width as usize, bitmap.height as usize);
+    let alpha = if bitmap.opaque {
+        CGImageAlphaInfo::NoneSkipFirst
+    } else {
+        CGImageAlphaInfo::PremultipliedFirst
+    };
+    let owner = Arc::into_raw(bitmap.clone());
+    // SAFETY: provider は owner の参照を持つので、画素は provider より先に消えない。
+    // 画素は 1 行 width * 4 バイトで height 行ある。
+    unsafe {
+        let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB));
+        let pixels = &bitmap.pixels;
+        let Some(provider) = CGDataProvider::with_data(
+            owner.cast_mut().cast(),
+            pixels.as_ptr().cast(),
+            pixels.len(),
+            Some(release),
+        ) else {
+            drop(Arc::from_raw(owner));
+            return None;
+        };
+        CGImage::new(
+            width,
+            height,
+            8,
+            32,
+            width * 4,
+            space.as_deref(),
+            CGBitmapInfo(alpha.0 | CGImageByteOrderInfo::Order32Little.0),
+            Some(&provider),
+            std::ptr::null(),
+            false,
+            CGColorRenderingIntent::RenderingIntentDefault,
+        )
+    }
+}
+
 // 長い波線を繰り返し描くとき、細かな矩形の塗りをフレーム内で共有する。
 // 色は塗るときに決める。画像は 1 種類だけ保持し、描画完了時に解放する。
 struct UnderlineMask {
@@ -922,6 +971,28 @@ impl Drop for AppKitSurface<'_> {
 }
 impl Canvas for AppKitSurface<'_> {
     const SINGLE_GLYPH_RUNS: bool = true;
+    const IMAGES: bool = true;
+
+    fn image(&mut self, part: &paint::ImagePart<'_>) {
+        use objc2_core_graphics::CGInterpolationQuality;
+        self.flush_ascii();
+        let (Some(pass), Some(image)) = (&mut self.pass, image_of(part.bitmap)) else {
+            return;
+        };
+        let points = |px: i32| f64::from(px) / f64::from(part.scale);
+        let size = NSSize::new(points(part.bitmap.width), points(part.bitmap.height));
+        let left = f64::from(part.frame.0) + points(part.offset.0);
+        let top = f64::from(part.frame.1) + points(part.offset.1);
+        let [x, y, w, h] = part.cells;
+        // GlyphPass は上下を反転しているので、画像は正しい向きになる。
+        let cg = Some(pass.begin());
+        CGContext::save_g_state(cg);
+        CGContext::clip_to_rect(cg, rect(x, -y - h, w, h));
+        CGContext::set_interpolation_quality(cg, CGInterpolationQuality::None);
+        let area = NSRect::new(NSPoint::new(left, -top - size.height), size);
+        CGContext::draw_image(cg, area, Some(&image));
+        CGContext::restore_g_state(cg);
+    }
 
     fn clipped(&mut self, [x, y, w, h]: [i32; 4], draw: impl FnOnce(&mut Self)) {
         fn settle(surface: &mut AppKitSurface<'_>) {
@@ -1336,6 +1407,15 @@ impl Canvas for AppKitSurface<'_> {
         // SAFETY: the retained dictionary above holds the font and color for this run.
         unsafe { string.drawAtPoint_withAttributes(NSPoint::new(x as f64, top), Some(attrs)) };
     }
+}
+
+/// 画像があるか。種類だけを調べ、中身は読まない。
+fn offers_image(board: &NSPasteboard) -> bool {
+    // SAFETY: AppKit が公開する定数。
+    let types = unsafe { [NSPasteboardTypePNG, NSPasteboardTypeTIFF] };
+    board
+        .availableTypeFromArray(&NSArray::from_slice(&types))
+        .is_some()
 }
 
 fn text_of(value: &AnyObject) -> String {
@@ -2526,8 +2606,11 @@ impl View {
                 "c" if option && shift => action = Action::Copy(Part::Output),
                 "c" => self.copy(a.copy()),
                 "v" => {
-                    if let Some(s) = NSPasteboard::generalPasteboard()
-                        .stringForType(unsafe { NSPasteboardTypeString })
+                    let board = NSPasteboard::generalPasteboard();
+                    let text = board.stringForType(unsafe { NSPasteboardTypeString });
+                    if text.is_none() && offers_image(&board) {
+                        a.paste_image();
+                    } else if let Some(s) = text
                         && let PasteResult::Confirm(pending) = a.paste(&s.to_string())
                     {
                         drop(a);
@@ -3130,6 +3213,98 @@ mod tests {
             .collect();
         NSGraphicsContext::restoreGraphicsState_class();
         result
+    }
+
+    #[test]
+    fn images_are_copied_pixel_for_pixel_at_every_scale() {
+        use crate::images::tests::{placeholders, transmit};
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            for scale in [1, 2] {
+                let mut a = crate::app::tests::app();
+                a.set_display_scale(scale as f32);
+                let (cw, lh) = (a.font.cell_width(), a.font.line_height());
+                let left = ((a.left() + PAD + 5 * cw) * scale) as usize;
+                let top = ((TOP + 2 * lh) * scale) as usize;
+                let (width, height) = ((a.width * scale) as usize, (a.height * scale) as usize);
+                let draw = |a: &App, partial: bool| {
+                    bitmap(width, height, scale as usize, || {
+                        let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                        c.rect(0, 0, a.width, a.height, 0, a.colors().base);
+                        let rows = 0..a.tab().term.rows();
+                        if partial {
+                            for row in rows {
+                                paint::terminal_rows(a, &mut c, row..row + 1);
+                            }
+                        } else {
+                            paint::terminal_rows(a, &mut c, rows);
+                        }
+                    })
+                };
+                let term = &mut a.tab_mut().term;
+                term.feed(b"\x1b[?25l\x1b[2;1Habove\x1b[3;1Hleft\x1b[3;10Hright\x1b[6;6Hbelow");
+                let plain = draw(&a, false);
+                let [_, r, g, b] = a.colors().base.to_be_bytes();
+                let (w, h) = ((4 * cw * scale) as usize, (3 * lh * scale) as usize);
+                a.tab_mut().term.feed(b"\x1b[3;6H");
+                a.tab_mut().term.feed(placeholders(1, 4, 3).as_bytes());
+                for solid in [255, 0] {
+                    // 枠とちょうど同じ大きさ。隣り合う画素の色も濃さも変える。
+                    let color = |i: usize| {
+                        let i = i as u32;
+                        [
+                            i as u8,
+                            (i / 256) as u8,
+                            (i * 7) as u8,
+                            solid | (i * 5) as u8,
+                        ]
+                    };
+                    let data: Vec<_> = (0..w * h).flat_map(color).collect();
+                    let image = transmit(&format!("i=1,c=4,r=3,f=32,s={w},v={h}"), &data);
+                    a.tab_mut().term.feed(&image);
+                    let full = draw(&a, false);
+                    assert!(full == draw(&a, true), "{scale} {solid}");
+                    for (i, (got, before)) in full.iter().zip(&plain).enumerate() {
+                        let (x, y) = (i % width, i / width);
+                        let at = format!("倍率 {scale}、濃さ {solid}: {x},{y}");
+                        if !(left..left + w).contains(&x) || !(top..top + h).contains(&y) {
+                            assert_eq!(got, before, "{at}");
+                            continue;
+                        }
+                        let [ir, ig, ib, alpha] = color((y - top) * w + x - left);
+                        let blend = |over: u8, under: u8| {
+                            let alpha = u32::from(alpha);
+                            (u32::from(over) * alpha + u32::from(under) * (255 - alpha)) / 255
+                        };
+                        let want = [blend(ir, r), blend(ig, g), blend(ib, b)];
+                        assert!(
+                            got.iter()
+                                .zip(want)
+                                .all(|(&a, b)| u32::from(a).abs_diff(b) <= 2),
+                            "{at} {got:?} {want:?}"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn only_image_types_on_the_pasteboard_count_as_an_image() {
+        // 利用者のペーストボードには触れず、この試験だけのものを使う。
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        assert!(!offers_image(&board));
+        for kind in unsafe { [NSPasteboardTypePNG, NSPasteboardTypeTIFF] } {
+            board.clearContents();
+            assert!(board.setData_forType(Some(&NSData::with_bytes(b"x")), kind));
+            assert!(offers_image(&board));
+        }
+        board.clearContents();
+        let text = ns_string!("text");
+        assert!(board.setString_forType(text, unsafe { NSPasteboardTypeString }));
+        assert!(!offers_image(&board));
+        // SAFETY: 引数のない、NSPasteboard の公開メソッド。
+        let () = unsafe { msg_send![&board, releaseGlobally] };
     }
 
     #[test]

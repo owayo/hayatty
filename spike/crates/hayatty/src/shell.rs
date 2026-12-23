@@ -1267,6 +1267,74 @@ fn zsh_steps_keep_quoted_paths_and_escaped_spaces_together() {
     );
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn zsh_offers_images_only_to_a_direct_launch_of_claude_code() {
+    let check = concat!(
+        include_str!("integration.zsh"),
+        r#"
+        both=(CLAUDE_CODE_FORCE_TERMINAL_IMAGES CLAUDE_CODE_IMAGE_THUMBNAILS)
+        run() {
+            _hayatty_preexec "$1" "$1" "$1" >/dev/null
+            print -r -- "$(printenv $both[1]) $(printenv $both[2])"
+        }
+        wrong() { print -r -- "$1"; exit 1; }
+        for line in claude '~/bin/claude -c "a b"' '"$HOME/x/claude-work.sh"' 'cd x && claude' \
+            'A=1 B="x y" env -i C=2 claude' 'command claude | tee log' '(cd x; exec claude)' \
+            $'cd x\nclaude' 'if true; then claude; fi' 'nohup claude &'; do
+            [[ $(run "$line") == '1 1' ]] || wrong "$line"
+        done
+        for line in '' ls 'echo claude' 'vim ~/.claude/settings.json' 'cat claude.md' './claude/run.sh' \
+            claudette 'ssh host claude' 'A=/bin/claude ls' 'echo "open claude' \
+            'tmux new claude' 'exec tmux new claude' 'claude; tmux attach' 'screen claude'; do
+            [[ $(run "$line") == ' ' ]] || wrong "$line"
+        done
+        # Only the process started from this line sees it.
+        run claude >/dev/null
+        _hayatty_precmd >/dev/null
+        [[ $(printenv $both) == '' ]] || wrong unset
+        # The user's own value always wins, and does not affect the other one.
+        for value in 0 1; do
+            for i in 1 2; do
+                run "export $both[i]=$value; claude" >/dev/null
+                export $both[i]=$value
+                _hayatty_precmd >/dev/null
+                expected=(1 1)
+                expected[i]=$value
+                [[ $(run claude) == "$expected" ]] || wrong "$both[i]=$value"
+                run claude >/dev/null
+                _hayatty_precmd >/dev/null
+                [[ $(printenv $both[i]) == $value && -z $(printenv $both[3-i]) ]] || wrong "$both[i] kept"
+                unset $both[i]
+            done
+        done
+        # Options set in .zshrc change neither the offer nor its end.
+        setopt ksh_arrays sh_word_split no_unset
+        _hayatty_preexec claude claude claude >/dev/null
+        [[ $CLAUDE_CODE_FORCE_TERMINAL_IMAGES$CLAUDE_CODE_IMAGE_THUMBNAILS == 11 ]] || wrong options
+        _hayatty_precmd >/dev/null
+        unsetopt ksh_arrays sh_word_split
+        setopt unset
+        [[ $(printenv $both) == '' ]] || wrong options
+        TMUX=x
+        [[ $(run claude) == ' ' ]] || wrong tmux
+        "#
+    );
+    let output = std::process::Command::new("/bin/zsh")
+        .args(["-fc", check])
+        .env("HAYATTY_ZDOTDIR", "/dev/null")
+        .env_remove("CLAUDE_CODE_FORCE_TERMINAL_IMAGES")
+        .env_remove("CLAUDE_CODE_IMAGE_THUMBNAILS")
+        .env_remove("TMUX")
+        .env_remove("STY")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+}
+
 #[cfg(target_os = "macos")]
 struct ZshStartup(PathBuf);
 #[cfg(target_os = "macos")]

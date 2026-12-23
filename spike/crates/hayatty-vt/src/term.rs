@@ -10,6 +10,7 @@ use crate::audit::{AuditRecord, Unhandled};
 use crate::bulk;
 use crate::cell::{Cell, WidthKind};
 use crate::clusters::{Cluster, Clusters};
+use crate::graphics::Placeholder;
 use crate::history::{History, HistoryConfig, OpenLine};
 use crate::palette::Palette;
 use crate::parser::{Parser, ParserExt};
@@ -396,6 +397,8 @@ pub struct Terminal {
     pub(crate) mouse: MouseMode,
     pub(crate) charsets: Charsets,
     tabs: tabs::TabStops,
+    /// 画像を受け取るまでは作らない。
+    pub(crate) graphics: Option<Box<crate::graphics::Graphics>>,
 }
 
 impl Terminal {
@@ -453,6 +456,7 @@ impl Terminal {
             mouse: MouseMode::default(),
             charsets: Charsets::default(),
             tabs: tabs::TabStops::default(),
+            graphics: None,
         }
     }
 
@@ -1458,6 +1462,7 @@ impl Terminal {
         self.leave_alt_screen();
         self.off = None;
         self.hist.clear();
+        self.graphics = None;
         self.hyperlinks = None;
         self.cur_style = Style::default();
         self.sync_style();
@@ -2388,7 +2393,12 @@ impl Terminal {
                 } else {
                     wrap::slice_with_clusters(text, ascii, from, to, clusters)
                 };
-                visit(id > first && !continued, piece)
+                let newline = id > first && !continued;
+                if ascii {
+                    visit(newline, piece)
+                } else {
+                    visit(newline, &Placeholder::blank(piece))
+                }
             };
         self.hist
             .try_for_each_line(first..screen.min(end.line.saturating_add(1)), |line| {
@@ -2537,6 +2547,9 @@ impl Terminal {
                 )
             });
             let _ = writeln!(s, "{}", line.unwrap_or_default());
+        }
+        if let Some(g) = &self.graphics {
+            g.dump(&mut s);
         }
         s
     }

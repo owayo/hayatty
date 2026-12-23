@@ -58,6 +58,10 @@ impl Terminal {
         self.text_pos_of(row, col)
     }
     pub(crate) fn shell_mark(&mut self, data: &[u8]) -> bool {
+        // 画像を送っていたアプリが途中で終わり、シェルへ戻った。
+        if matches!(data, [b'A' | b'D', ..]) {
+            self.cancel_image_transfer();
+        }
         if self.alternate_screen() {
             return false;
         }

@@ -1,68 +1,26 @@
 //! OSC 52 is write-only. Decode as the PTY delivers bytes, keeping at most
 //! three encoded bytes across reads. No strings are published before BEL/ST.
-use crate::{Outcome, Terminal};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use crate::{Outcome, Terminal, payload::Decoder};
 
 const LIMIT: usize = 1024 * 1024;
 
 #[derive(Default)]
 struct Transfer {
     bytes: Vec<u8>,
-    tail: [u8; 4],
-    used: usize,
-    padded: bool,
+    decoder: Decoder,
 }
 
 impl Transfer {
-    fn decode(&mut self, block: &[u8]) -> Result<(), Outcome> {
-        if self.padded {
-            return Err(Outcome::Malformed);
-        }
-        // The last quartet can include two padding characters.
-        let estimate = block.len() / 4 * 3;
-        if estimate > LIMIT + 2 - self.bytes.len() {
-            return Err(Outcome::Dropped);
-        }
-        if self.bytes.len() + estimate > self.bytes.capacity() && self.bytes.capacity() > LIMIT / 2
-        {
-            self.bytes.reserve_exact(LIMIT + 2 - self.bytes.len());
-        }
-        STANDARD
-            .decode_vec(block, &mut self.bytes)
-            .map_err(|_| Outcome::Malformed)?;
-        self.padded = block.last() == Some(&b'=');
-        if self.bytes.len() > LIMIT {
-            return Err(Outcome::Dropped);
-        }
-        Ok(())
-    }
-
-    fn push(&mut self, mut data: &[u8]) -> Result<(), Outcome> {
-        if self.used != 0 {
-            let n = (4 - self.used).min(data.len());
-            self.tail[self.used..self.used + n].copy_from_slice(&data[..n]);
-            self.used += n;
-            if self.used < 4 {
-                return Ok(());
-            }
-            let block = self.tail;
-            self.decode(&block)?;
-            data = &data[n..];
-        }
-        let (whole, tail) = data.split_at(data.len() / 4 * 4);
-        if !whole.is_empty() {
-            self.decode(whole)?;
-        }
-        self.tail[..tail.len()].copy_from_slice(tail);
-        self.used = tail.len();
-        Ok(())
+    fn push(&mut self, data: &[u8]) -> Result<(), Outcome> {
+        self.decoder.push(data, &mut self.bytes, LIMIT)
     }
 
     fn finish(self) -> Result<String, Outcome> {
-        if self.used == 1 && self.tail[0] == b'?' && self.bytes.is_empty() {
+        let pending = self.decoder.pending();
+        if pending == b"?" && self.bytes.is_empty() {
             return Err(Outcome::Ignored);
         }
-        if self.used != 0 || self.bytes.is_empty() || self.bytes.contains(&0) {
+        if !pending.is_empty() || self.bytes.is_empty() || self.bytes.contains(&0) {
             return Err(Outcome::Malformed);
         }
         String::from_utf8(self.bytes).map_err(|_| Outcome::Malformed)
@@ -160,6 +118,7 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
 
     fn terminal() -> Terminal {
         let mut t = Terminal::new(40, 4, Default::default());

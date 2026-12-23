@@ -1578,6 +1578,150 @@ mod tests {
     }
 
     #[test]
+    fn images_match_their_source_and_follow_partial_repaints() {
+        use crate::images::tests::{placeholders, transmit};
+        for dpi in [1., 1.25, 1.5, 2.] {
+            let mut a = app();
+            a.set_display_scale(dpi);
+            let _tx = connect_output(a.tab_mut());
+            a.tab_mut().term.feed(&b"line\r\n".repeat(60));
+            let px = |n: i32| (n as f32 * dpi).round() as i32;
+            let (cw, lh) = (a.font.cell_width(), a.font.line_height());
+            let (x, y) = (a.left() + PAD + 5 * cw, TOP + 2 * lh);
+            let (left, top) = (px(x), px(y));
+            // 枠とちょうど同じ大きさにして、1 画素ずつ比べる。
+            let (w, h) = (px(4 * cw), px(3 * lh));
+            let right = px(x + 4 * cw).min(left + w);
+            let bottom = px(y + 3 * lh).min(top + h);
+            let width = px(a.width);
+            for solid in [255, 0] {
+                a.tab_mut().term.feed(b"\x1b[H\x1b[2J\x1b[?25l");
+                let plain = pixels(&a, dpi, None);
+                let color = |i: i32| {
+                    let i = i as u32;
+                    [
+                        i as u8,
+                        (i / 256) as u8,
+                        (i * 7) as u8,
+                        solid | (i * 5) as u8,
+                    ]
+                };
+                let data: Vec<_> = (0..w * h).flat_map(color).collect();
+                let image = transmit(&format!("i=1,c=4,r=3,f=32,s={w},v={h}"), &data);
+                a.tab_mut().term.feed(&image);
+                a.tab_mut().term.feed(b"\x1b[3;6H");
+                a.tab_mut().term.feed(placeholders(1, 4, 3).as_bytes());
+                let full = pixels(&a, dpi, None);
+                for (i, (&got, &before)) in full.iter().zip(&plain).enumerate() {
+                    let (x, y) = (i as i32 % width, i as i32 / width);
+                    let at = format!("dpi {dpi}, alpha {solid}, ({x}, {y})");
+                    if !(left..right).contains(&x) || !(top..bottom).contains(&y) {
+                        assert_eq!(got, before, "{at}");
+                        continue;
+                    }
+                    let [r, g, b, alpha] = color((y - top) * w + x - left).map(u32::from);
+                    for (over, shift) in [(r, 16), (g, 8), (b, 0)] {
+                        let under = before >> shift & 255;
+                        let want = (over * alpha + under * (255 - alpha)) / 255;
+                        assert!((got >> shift & 255).abs_diff(want) <= 2, "{at} {got:06x}");
+                    }
+                }
+            }
+
+            // 部分描画と、画素の転送を重ねても、全体を描いた結果と同じになる。
+            let mut repaint = Repaint::default();
+            let mut screen = pixels(&a, dpi, None);
+            repaint.presented(&mut a, dpi);
+            let mut slides = 0;
+            for step in 0..8 {
+                match step {
+                    0 => a.tab_mut().term.feed(b"\x1b[4;7HX"),
+                    1 => a.tab_mut().term.feed(b"\x1b[20;1H\r\nnext"),
+                    2 => a.tab_mut().term.feed(b"\x1b[2;1H\x1b[M"),
+                    3 | 4 => a.scroll(false, 3),
+                    5 => a.scroll(false, -2),
+                    6 => a.scroll(false, i32::MIN),
+                    _ => a.tab_mut().term.feed(b"\x1b_Ga=d,d=I,i=1,q=2\x1b\\"),
+                }
+                let Some(slid) = follow(&mut a, dpi, &mut repaint, &mut screen, step) else {
+                    assert_eq!(step, 7);
+                    break;
+                };
+                slides += usize::from(slid);
+            }
+            assert!(dpi != 1. || slides >= 3);
+        }
+    }
+
+    /// 描き直す所だけを `screen` に反映し、全体を描いた結果と比べる。画素を転送したら true を返す。
+    fn follow(
+        a: &mut App,
+        dpi: f32,
+        repaint: &mut Repaint,
+        screen: &mut [u32],
+        step: usize,
+    ) -> Option<bool> {
+        let width = (a.width as f32 * dpi).round() as i32;
+        let full = pixels(a, dpi, None);
+        let band = repaint.band(a, dpi)?;
+        for strip in Band::strips(a, dpi, repaint.history.bars(a)) {
+            let r = strip.rect;
+            for y in r.top..r.bottom {
+                let row = (y * width + r.left) as usize..(y * width + r.right) as usize;
+                screen[row.clone()].copy_from_slice(&full[row]);
+            }
+        }
+        let mut parts = Vec::new();
+        let slide = repaint.changes(a, dpi, &band, None, |_| true, |r| parts.push(r));
+        let slid = slide.is_some();
+        let resources = &mut RenderResources::default();
+        apply_updates(a, dpi, screen, &band, slide, parts, resources);
+        let wrong = screen.iter().zip(&full).position(|(a, b)| a != b);
+        let at = wrong.map(|i| (i as i32 % width, i as i32 / width));
+        assert!(at.is_none(), "dpi {dpi}, step {step}, {at:?}");
+        repaint.presented(a, dpi);
+        Some(slid)
+    }
+
+    #[test]
+    fn an_image_keeps_its_pixels_while_its_top_leaves_the_window() {
+        use crate::images::tests::{placeholders, transmit};
+        const ROWS: usize = 8;
+        // 125% と 175% では、窓の外に出た上端がちょうど半画素の位置に来る。
+        let mut halves = 0;
+        for dpi in [1., 1.25, 1.5, 1.75] {
+            let mut a = app();
+            a.set_display_scale(dpi);
+            let _tx = connect_output(a.tab_mut());
+            let lh = a.font.line_height();
+            let size = |cells: i32| (cells as f32 * dpi).round() as usize;
+            let (w, h) = (size(4 * a.font.cell_width()), size(ROWS as i32 * lh));
+            // 縦に 1 画素ずれても分かるように、1 段ごとに色を変える。
+            let line = |y: usize| [y as u8, (y * 7) as u8, (y * 31) as u8, 255].repeat(w);
+            let data: Vec<_> = (0..h).flat_map(line).collect();
+            let image = transmit(&format!("i=1,c=4,r={ROWS},f=32,s={w},v={h}"), &data);
+            a.tab_mut().term.feed(&image);
+            a.tab_mut().term.feed(b"\x1b[?25l\x1b[H");
+            a.tab_mut().term.feed(placeholders(1, 4, ROWS).as_bytes());
+            let whole = |rows: &usize| (*rows as f32 * lh as f32 * dpi).fract() == 0.;
+            let rows = (1..=4).find(whole).unwrap();
+            let mut repaint = Repaint::default();
+            let mut screen = pixels(&a, dpi, None);
+            repaint.presented(&mut a, dpi);
+            for step in 1..=(ROWS - 1) / rows {
+                a.tab_mut().term.feed(format!("\x1b[{rows}S").as_bytes());
+                assert_eq!(
+                    follow(&mut a, dpi, &mut repaint, &mut screen, step),
+                    Some(true)
+                );
+                let top = (TOP - (step * rows) as i32 * lh) as f32 * dpi;
+                halves += usize::from(top < 0. && top.fract() == -0.5);
+            }
+        }
+        assert!(halves > 0);
+    }
+
+    #[test]
     fn command_marks_only_restrict_scrolling_on_the_primary_screen() {
         for finished in [false, true] {
             let mut a = app();
