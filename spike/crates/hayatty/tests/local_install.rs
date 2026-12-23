@@ -107,7 +107,24 @@ fn installs_updates_and_removes_only_the_managed_binary() {
         #[cfg(windows)]
         assert_eq!(fs::read(&bin).unwrap(), fs::read(CLI).unwrap());
         #[cfg(target_os = "macos")]
-        assert!(app.join("Contents/Resources/app.icns").is_file());
+        {
+            let resources = app.join("Contents/Resources");
+            assert!(resources.join("app.icns").is_file());
+            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../assets/fonts");
+            for file in [
+                "FiraCode-Regular.ttf",
+                "FiraCode-Bold.ttf",
+                "SymbolsNerdFontMono-Regular.ttf",
+                "NOTICES.txt",
+                "SHA256SUMS",
+            ] {
+                let bundled = fs::read(resources.join("fonts").join(file)).unwrap();
+                assert!(
+                    !bundled.is_empty() && bundled == fs::read(source.join(file)).unwrap(),
+                    "{file}"
+                );
+            }
+        }
         run("verify", true);
     }
     #[cfg(windows)]

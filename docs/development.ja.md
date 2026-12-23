@@ -328,7 +328,9 @@ Windows では `hayatty.exe` にアイコンを埋め込み、Mac では `Hayatt
 
 ## フォントとデータの出典
 
-Hayatty のコードには [MIT ライセンス](../LICENSE)を適用します。UI の初期書体は Windows が Yu Gothic UI、Mac がシステム標準です。Windows の端末では英数字に Cascadia Mono（未導入時は Consolas）、日本語に BIZ UDゴシック（未導入時は游ゴシック）を使います。等幅フォントにない記号は Segoe UI Symbol で補います。Mac の端末では英数字に Fira Code Regular を使い、未インストール時は Menlo を使います。
+Hayatty のコードには [MIT ライセンス](../LICENSE)を適用します。UI の初期書体は Windows が Yu Gothic UI、Mac がシステム標準です。Windows の端末では英数字に Cascadia Mono（未導入時は Consolas）、日本語に BIZ UDゴシック（未導入時は游ゴシック）を使います。等幅フォントにない記号は Segoe UI Symbol で補います。Mac 版には Fira Code の通常体と太字、Symbols Nerd Font Mono を同梱します。インストール済みの書体が優先です。アプリの外で実行ファイルだけを使う場合は同梱書体を読みません。Fira Code を使えない場合は Menlo に戻ります。
+
+[フォントの取得元とライセンス](../assets/fonts/NOTICES.txt)と [SHA-256](../assets/fonts/SHA256SUMS) はアプリ内の `Contents/Resources/fonts` にも入ります。パッケージ作成時に 3 ファイルのハッシュを照合します。
 
 絵文字は Windows の Segoe UI Emoji、Mac の Apple Color Emoji で描画します。検索には [Unicode CLDR](https://github.com/unicode-org/cldr-json)、[Emojibase](https://github.com/milesj/emojibase)、[emoji-ja](https://github.com/yagays/emoji-ja)、[emojilib](https://github.com/muan/emojilib)、[Mozc](https://github.com/google/mozc) のデータを使っています。各辞書の利用条件は [LICENSE](../LICENSE) を参照してください。
 

@@ -10,9 +10,27 @@ use objc2_foundation::{
 use std::{cell::OnceCell, ops::RangeInclusive};
 use toml_edit::DocumentMut;
 
+type CachedFace = OnceCell<Option<(Retained<NSFont>, Retained<NSCharacterSet>)>>;
+
+fn covering(
+    face: &CachedFace,
+    ch: char,
+    load: impl FnOnce(f64) -> Option<Retained<NSFont>>,
+) -> Option<&NSFont> {
+    let (font, coverage) = face
+        .get_or_init(|| {
+            // One reference size. Drawing scales the outline to the current terminal cell.
+            let font = load(16.0)?;
+            let coverage = font.coveredCharacterSet();
+            Some((font, coverage))
+        })
+        .as_ref()?;
+    coverage.longCharacterIsMember(ch as u32).then_some(font)
+}
+
 struct NamedFont {
     name: String,
-    face: OnceCell<Option<(Retained<NSFont>, Retained<NSCharacterSet>)>>,
+    face: CachedFace,
 }
 
 impl NamedFont {
@@ -24,16 +42,9 @@ impl NamedFont {
     }
 
     fn covering(&self, ch: char) -> Option<&NSFont> {
-        let (font, coverage) = self
-            .face
-            .get_or_init(|| {
-                // Use one reference size. Drawing scales the outline to the current terminal cell.
-                let font = NSFont::fontWithName_size(&NSString::from_str(&self.name), 16.0)?;
-                let coverage = font.coveredCharacterSet();
-                Some((font, coverage))
-            })
-            .as_ref()?;
-        coverage.longCharacterIsMember(ch as u32).then_some(font)
+        covering(&self.face, ch, |size| {
+            NSFont::fontWithName_size(&NSString::from_str(&self.name), size)
+        })
     }
 }
 
@@ -54,6 +65,7 @@ fn codepoints(key: &str) -> Option<RangeInclusive<char>> {
 pub struct SymbolFonts {
     mappings: Vec<(RangeInclusive<char>, NamedFont)>,
     fallbacks: Vec<NamedFont>,
+    bundled: CachedFace,
 }
 
 impl SymbolFonts {
@@ -85,6 +97,7 @@ impl SymbolFonts {
         Self {
             mappings,
             fallbacks,
+            bundled: OnceCell::new(),
         }
     }
 
@@ -104,7 +117,10 @@ impl SymbolFonts {
         {
             return None;
         }
-        self.fallbacks.iter().find_map(|face| face.covering(ch))
+        self.fallbacks
+            .iter()
+            .find_map(|face| face.covering(ch))
+            .or_else(|| covering(&self.bundled, ch, crate::platform::bundled_fonts::symbols))
     }
 }
 
@@ -147,6 +163,59 @@ mod tests {
         assert_eq!(codepoints("U+F179"), Some('\u{f179}'..='\u{f179}'));
         for invalid in ["U+F07C-U+E0B0", "U+110000", "U+D800", "not-a-range"] {
             assert!(codepoints(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn only_missing_private_use_glyphs_open_the_bundle() {
+        let doc = r#"terminal-symbol-fonts = []"#.parse().unwrap();
+        let fonts = SymbolFonts::from_config(&doc);
+        let primary = NSFont::fontWithName_size(&NSString::from_str("Menlo"), 13.0).unwrap();
+        assert!(fonts.for_char('A', &primary, false).is_none());
+        assert!(fonts.for_char('\u{e0b0}', &primary, true).is_none());
+        assert!(fonts.bundled.get().is_none());
+        // No bundled face in a bare test executable. Cache the failed attempt too.
+        assert!(fonts.for_char('\u{10fffd}', &primary, false).is_none());
+        assert!(fonts.bundled.get().is_some_and(Option::is_none));
+        assert!(covering(&fonts.bundled, '\u{ee9c}', |_| panic!("retried")).is_none());
+    }
+
+    #[test]
+    fn a_private_glyph_in_the_primary_or_configured_face_skips_the_bundle() {
+        let doc = r#"terminal-symbol-fonts = ["Test Face"]"#.parse().unwrap();
+        let fonts = SymbolFonts::from_config(&doc);
+        let primary = NSFont::fontWithName_size(&NSString::from_str("Menlo"), 13.0).unwrap();
+        let ch = '\u{ee9c}';
+        let configured = covering(
+            &fonts.fallbacks[0].face,
+            ch,
+            crate::platform::bundled_fonts::test_symbols,
+        )
+        .unwrap();
+        assert!(fonts.for_char(ch, configured, false).is_none());
+        assert!(std::ptr::eq(
+            fonts.for_char(ch, &primary, false).unwrap(),
+            configured
+        ));
+        assert!(fonts.bundled.get().is_none());
+    }
+
+    #[test]
+    fn symbols_outside_the_configured_faces_reuse_the_bundled_face() {
+        let doc = r#"terminal-symbol-fonts = ["Menlo"]"#.parse().unwrap();
+        let fonts = SymbolFonts::from_config(&doc);
+        let primary = NSFont::fontWithName_size(&NSString::from_str("Menlo"), 13.0).unwrap();
+        let face = covering(
+            &fonts.bundled,
+            '\u{ee9c}',
+            crate::platform::bundled_fonts::test_symbols,
+        )
+        .unwrap();
+        for ch in ['\u{ee9c}', '\u{f035b}'] {
+            assert!(std::ptr::eq(
+                fonts.for_char(ch, &primary, false).unwrap(),
+                face
+            ));
         }
     }
 

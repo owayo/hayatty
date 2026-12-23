@@ -170,11 +170,11 @@ Mac で更新するときは、作業を保存して Hayatty を終了してか�
 
 Windows で[ソースから更新](docs/development.ja.md)する場合、`install.bat` は更新先の Hayatty と MCP 中継を自動で終了します。先に作業を保存し、別のターミナルから実行してください。
 
-### Mac の推奨フォント
+### Mac のフォント
 
-Mac では [Fira Code](https://github.com/tonsky/FiraCode/releases/latest) のインストールをおすすめします。既定の設定では、端末の英数字に Fira Code Regular を使います。未インストールの場合は Menlo を使います。
+Mac 版には [Fira Code](https://github.com/tonsky/FiraCode/releases/latest) の通常体と太字、プロンプトのアイコンに使う [Symbols Nerd Font Mono](https://github.com/ryanoasis/nerd-fonts/tree/master/patched-fonts/NerdFontsSymbolsOnly) が入っています。どちらも追加のインストールは不要です。
 
-Homebrew をお使いの場合は `brew install --cask font-fira-code` でインストールできます。Hayatty を起動中なら、インストール後に開き直してください。
+設定で選んだ書体や Mac にインストールした書体が優先されます。英数字の既定は Fira Code です。以前の表示に戻したい場合は「設定」→「フォント」で Menlo を選べます。
 
 ### macOS のアクセス権
 

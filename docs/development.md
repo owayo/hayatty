@@ -323,7 +323,9 @@ These documents are in Japanese.
 
 ## Fonts and data sources
 
-Hayatty uses the [MIT license](../LICENSE). The default UI font is Yu Gothic UI on Windows and the system font on macOS. The Windows terminal uses Cascadia Mono with Consolas as a fallback. It uses BIZ UDGothic or Yu Gothic for Japanese and Segoe UI Symbol for missing symbols. The Mac terminal prefers Fira Code Regular for Latin text and falls back to Menlo.
+Hayatty uses the [MIT license](../LICENSE). The default UI font is Yu Gothic UI on Windows and the system font on macOS. The Windows terminal uses Cascadia Mono with Consolas as a fallback. It uses BIZ UDGothic or Yu Gothic for Japanese and Segoe UI Symbol for missing symbols. The Mac app includes Fira Code Regular and Bold and Symbols Nerd Font Mono. Installed fonts take precedence. A standalone executable outside the app bundle skips the bundled fonts. If Fira Code is unavailable, Hayatty uses Menlo.
+
+The packager checks all three font files and places the [sources and licenses](../assets/fonts/NOTICES.txt) and [SHA-256 digests](../assets/fonts/SHA256SUMS) in `Contents/Resources/fonts` alongside them.
 
 Hayatty renders emoji with Segoe UI Emoji on Windows and Apple Color Emoji on Mac. Search uses data from [Unicode CLDR](https://github.com/unicode-org/cldr-json), [Emojibase](https://github.com/milesj/emojibase), [emoji-ja](https://github.com/yagays/emoji-ja), [emojilib](https://github.com/muan/emojilib) and [Mozc](https://github.com/google/mozc). See [LICENSE](../LICENSE) for their terms.
 
