@@ -697,6 +697,8 @@ pub fn offscreen(app: &mut App) {
             "bold",
             "diff-color",
             "diff-japanese",
+            "kana-decomposed",
+            "kana-composed",
             "half-block",
             "hangul",
             #[cfg(windows)]
@@ -738,6 +740,8 @@ pub fn offscreen(app: &mut App) {
                 "diff-japanese" => format!("\x1b[48;5;22m{}\x1b[0m", "日本語 text ".repeat(width / 12)),
                 "half-block" => (0..width).map(|i| format!("\x1b[38;5;{};48;5;{}m▀", 16 + i % 216, 16 + (i * 7) % 216)).collect::<String>() + "\x1b[0m",
                 "hangul" => "한국어 텍스트 ".repeat(width / 14),
+                "kana-decomposed" => "-rw-r--r--  1 sample staff  156 Dec 10 11:50 フ\u{309a}ロシ\u{3099}ェクトの一覧.txt".into(),
+                "kana-composed" => "-rw-r--r--  1 sample staff  156 Dec 10 11:50 プロジェクトの一覧.txt".into(),
                 "bold" => "\x1b[1mabcd\x1b[22mefgh".repeat(width / 8),
                 "italic" => format!("\x1b[3m{}\x1b[0m", "a".repeat(width)),
                 "bold-italic" => format!("\x1b[1;3m{}\x1b[0m", "a".repeat(width)),

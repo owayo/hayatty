@@ -755,6 +755,27 @@ mod tests {
     }
 
     #[test]
+    fn decomposed_kana_use_the_same_pixels_as_precomposed_kana() {
+        let mut a = app();
+        a.resize(980, 400);
+        let mut resources = RenderResources::default();
+        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut draw = |line: &str| {
+                let t = &mut a.tab_mut().term;
+                t.feed(b"\x1b[2J\x1b[H\x1b[0m");
+                t.feed(line.repeat(4).as_bytes());
+                t.feed(b"\x1b[1;5H");
+                render(&a, dpi, 0..2, &mut resources, true)
+            };
+            let composed = draw("\x1b[44m日本がぎぐ パプペポ\x1b[0m ");
+            let decomposed = draw(
+                "\x1b[44m日本か\u{3099}き\u{3099}く\u{3099} ハ\u{309a}フ\u{309a}ヘ\u{309a}ホ\u{309a}\x1b[0m ",
+            );
+            assert!(composed == decomposed, "scale {dpi}");
+        }
+    }
+
+    #[test]
     fn ascii_and_short_echoes_keep_the_device_bitmap() {
         let mut a = app();
         a.resize(880, 400);
