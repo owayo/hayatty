@@ -570,6 +570,61 @@ fn erase_saved_lines_is_local_to_the_active_screen() {
 }
 
 #[test]
+fn soft_reset_changes_only_future_output_and_preserves_the_screen() {
+    use hayatty_vt::style::attr;
+    for chunk in [1, usize::MAX] {
+        let mut t = term(8, 4);
+        t.feed(b"old\r\n1\r\n2\r\n3\r\n4");
+        t.feed(b"\x1b[2;3r\x1b[?6;1;66;2004h\x1b[?25l\x1b[2;2HA\x1b[1;31mB\x1b7\x1b(0");
+        let before = rows_of(&t);
+        assert_eq!(t.cursor(), (2, 3));
+        t.clear_dirty_rows();
+        for part in b"\x1b[!p\x1b[?25$p\x1b[?1$p\x1b[?6$p\x1b[?66$p\x1b[6n".chunks(chunk) {
+            t.feed(part);
+        }
+        assert_eq!(
+            t.take_replies(),
+            b"\x1b[?25;1$y\x1b[?1;2$y\x1b[?6;2$y\x1b[?66;2$y\x1b[3;4R"
+        );
+        assert_eq!(t.cursor(), (2, 3));
+        assert!(t.take_dirty_rows().is_empty());
+        assert_eq!(rows_of(&t), before);
+        assert_eq!(t.history_mut().line_text(0).as_deref(), Some("old"));
+        assert!(t.modes().bracketed_paste);
+        t.feed(b"Cq");
+        assert_eq!(t.row_text(2), "3ABCq");
+        let style = |col: usize| t.style_of(t.row_cells(2)[col]);
+        assert_eq!(style(2).attrs, attr::BOLD);
+        assert_eq!(style(2).fg, Color::indexed(1));
+        assert_eq!(style(3), style(1));
+        t.feed(b"\n");
+        assert_eq!(t.cursor(), (3, 5));
+        t.feed(b"\x1b8");
+        assert_eq!(t.cursor(), (0, 0));
+        t.feed(b"\x1bc");
+        assert_eq!(t.history().line_count(), 0);
+        assert_eq!(rows_of(&t), ["", "", "", ""]);
+    }
+}
+
+#[test]
+fn soft_reset_on_alternate_screen_keeps_the_primary_save_slot() {
+    let mut t = term(8, 4);
+    t.feed(b"shell\x1b[?1049h\x1b[Habcdefgh\x1b7");
+    assert!(t.pending_wrap());
+    t.feed(b"\x1b[!p");
+    assert!(t.alternate_screen());
+    assert!(!t.pending_wrap());
+    assert_eq!(t.cursor(), (0, 7));
+    assert_eq!(t.row_text(0), "abcdefgh");
+    t.feed(b"\x1b8");
+    assert_eq!(t.cursor(), (0, 0));
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(t.cursor(), (0, 5));
+    assert_eq!(t.row_text(0), "shell");
+}
+
+#[test]
 fn a_full_reset_clears_the_history() {
     let mut t = term(10, 3);
     for i in 0..10 {
