@@ -802,7 +802,11 @@ impl UnderlineMask {
     }
 }
 
+#[path = "macos/corners.rs"]
+mod corners;
+
 struct AppKitSurface<'a> {
+    corners: corners::Masks,
     settings: &'a crate::preferences::Fonts,
     set: Rc<FontSet>,
     pass: Option<GlyphPass>,
@@ -833,6 +837,7 @@ impl<'a> AppKitSurface<'a> {
             settings,
             set,
             pass: GlyphPass::current(),
+            corners: corners::Masks::default(),
             underline: None,
             colors: FrameColors::default(),
             inks: Default::default(),
@@ -910,6 +915,20 @@ impl Canvas for AppKitSurface<'_> {
     #[cfg(test)]
     fn group_narrow(&self) -> bool {
         !self.immediate
+    }
+    fn rounded_corner(&mut self, corner: paint::rounded::Corner, ink: u32) -> bool {
+        self.flush_ascii();
+        let Some(pass) = &mut self.pass else {
+            return false;
+        };
+        self.colors.get(ink).setFill();
+        if !self.corners.draw(pass, corner) {
+            return false;
+        }
+        for [x, y, w, h] in corner.arms() {
+            self.rect(x, y, w, h, 0, ink);
+        }
+        true
     }
     fn narrow_run(&mut self, x: i32, y: i32, font: Font, ink: u32, text: &str) -> bool {
         if self.pass.is_none() {
@@ -3550,6 +3569,24 @@ mod tests {
         damage.output.presented(&mut a, 1.);
         a.tab_mut().term.feed("e\u{301}語".as_bytes());
         assert!(OutputBand::new(&a, &damage, 1., &fonts).is_none());
+    }
+
+    #[test]
+    fn rounded_corners_join_straight_rules_at_both_scales() {
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            paint::rounded::tests::check(|a, scale, separate| {
+                bitmap(
+                    a.width as usize * scale,
+                    a.height as usize * scale,
+                    scale,
+                    || {
+                        let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                        paint::rounded::tests::draw(a, &mut c, separate);
+                    },
+                )
+            });
+        });
     }
 
     #[test]

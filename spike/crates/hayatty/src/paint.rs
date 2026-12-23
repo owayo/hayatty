@@ -9,6 +9,8 @@ use hayatty_vt::{
     style::{Underline, attr},
 };
 
+pub(crate) mod rounded;
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Font {
     Body,
@@ -197,6 +199,9 @@ pub trait Canvas {
     }
     fn text_width(&self, font: Font, text: &str) -> i32;
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32);
+    fn rounded_corner(&mut self, _corner: rounded::Corner, _ink: u32) -> bool {
+        false
+    }
     fn braille_run(&mut self, _cell: [i32; 4], _ink: u32, _text: &str) -> bool {
         false
     }
@@ -752,6 +757,7 @@ fn terminal_text(
     match text {
         "─" => c.rect(x, y + my, w, 1, 0, ink),
         "│" => c.rect(x + mx, y, 1, h, 0, ink),
+        "╭" | "╮" | "╰" | "╯" => rounded::draw(c, [x, y, w, h], text, colors),
         "┌" | "┐" | "└" | "┘" | "├" | "┤" | "┬" | "┴" | "┼" => {
             let left = if matches!(text, "┌" | "└" | "├") {
                 mx
@@ -4277,7 +4283,7 @@ mod tests {
             let widths: Vec<_> = c
                 .rects
                 .iter()
-                .filter(|r| r.3 == 1)
+                .filter(|r| r.3 == 1 && r.2 >= cw)
                 .map(|r| r.2 / cw)
                 .collect();
             assert_eq!(widths, [400, 200, 128, 140]);
