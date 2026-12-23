@@ -735,28 +735,9 @@ impl Connection {
 
     #[cfg(windows)]
     fn await_room_reply(&self, deadline: Instant) -> io::Result<()> {
-        use std::os::windows::io::{AsHandle, AsRawHandle};
-        use std::ptr::null_mut;
-        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-        let handle = self.stream.as_handle().as_raw_handle();
         let mut delay = Duration::from_millis(2);
         while Instant::now() < deadline {
-            let mut available = 0;
-            // SAFETY: the borrowed pipe stays open. Only available is written.
-            if unsafe {
-                PeekNamedPipe(
-                    handle,
-                    null_mut(),
-                    0,
-                    null_mut(),
-                    &mut available,
-                    null_mut(),
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if available > 0 {
+            if pipe_available(&self.stream)? > 0 {
                 return Ok(());
             }
             thread::sleep(delay);
@@ -773,9 +754,19 @@ impl Connection {
                 return Err(ErrorKind::TimedOut.into());
             }
             match self.stream.write(&rest[..rest.len().min(1024)]) {
+                // A nonblocking Windows byte pipe can accept zero bytes when
+                // full. Keep the original deadline and retry only the unwritten tail.
+                #[cfg(windows)]
+                Ok(0) => {
+                    pipe_available(&self.stream)?;
+                    retry(deadline)?;
+                }
+                #[cfg(not(windows))]
                 Ok(0) => return Err(ErrorKind::WriteZero.into()),
                 Ok(n) => rest = &rest[n..],
-                Err(e) if pending(&e) => retry(deadline)?,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    retry(deadline)?;
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -792,36 +783,41 @@ impl Connection {
     }
 }
 
+#[cfg(windows)]
+fn pipe_available(stream: &Stream) -> io::Result<u32> {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    let mut available = 0;
+    // SAFETY: the borrowed pipe stays open. Only available is written.
+    let ok = unsafe {
+        PeekNamedPipe(
+            stream.as_handle().as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut available,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(available)
+    }
+}
+
 struct SocketReader<'a>(&'a Stream);
 
 impl Read for SocketReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.0.read(buf)?;
         #[cfg(windows)]
-        if n == 0 && !buf.is_empty() {
-            use std::{
-                os::windows::io::{AsHandle, AsRawHandle},
-                ptr::null_mut,
-            };
-            use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-
-            // interprocess maps both ERROR_NO_DATA and a broken pipe to EOF.
-            // A successful peek means the pipe is still open. The caller will
-            // retry under its normal deadline, even if data just arrived.
-            // SAFETY: the stream owns the handle and all output pointers are optional.
-            let connected = unsafe {
-                PeekNamedPipe(
-                    self.0.as_handle().as_raw_handle(),
-                    null_mut(),
-                    0,
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
-                )
-            };
-            if connected != 0 {
-                return Err(ErrorKind::WouldBlock.into());
-            }
+        // interprocess maps both ERROR_NO_DATA and a broken pipe to EOF.
+        // A successful peek means the pipe is still open.
+        if n == 0 && !buf.is_empty() && pipe_available(self.0).is_ok() {
+            return Err(ErrorKind::WouldBlock.into());
         }
         Ok(n)
     }

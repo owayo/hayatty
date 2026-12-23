@@ -58,7 +58,7 @@ impl Agent {
                 }
             }))
             .unwrap();
-        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert_eq!(r["result"]["isError"], false, "{method}: {r}");
         serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     }
 
@@ -117,6 +117,24 @@ fn finish_join(agents: &mut [Agent]) {
             assert_eq!(event["event"], "joined", "late join must not replay text");
         }
     }
+}
+
+#[test]
+fn maximum_escaped_message_crosses_multiple_ipc_writes_once() {
+    let mut agents = vec![Agent::open(None)];
+    join(&mut agents);
+    // Each quote takes two bytes on the wire after JSON escaping.
+    let text = "\"".repeat(chat::BODY);
+    let sent = agents[0].call(
+        "room_send",
+        json!({"request_id":"full","to":"all","text":text}),
+    );
+    let received = agents[1].call("room_wait", json!({}));
+    assert_eq!(received["untrusted_text"], text);
+    assert_eq!(received["message_id"], sent["message_id"]);
+    agents[1].confirm_message(&received);
+    assert_eq!(agents[1].poll()["event"], "timeout");
+    assert_eq!(agents[0].poll()["event"], "timeout");
 }
 
 #[test]
