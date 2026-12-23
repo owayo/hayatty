@@ -11,7 +11,7 @@ use hayatty_vt::{HistoryConfig, Terminal};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, mpsc},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const SIZES: [(i32, i32); 2] = [(1120, 710), (2510, 1370)];
@@ -29,15 +29,18 @@ enum Scene {
     Region,
     /// The same log below an open search field, with a match on the screen.
     Search,
+    /// No output. The pointer crosses rows of links.
+    Hover,
 }
 
 impl Scene {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Log,
         Self::Shared,
         Self::Selection,
         Self::Region,
         Self::Search,
+        Self::Hover,
     ];
 
     fn name(self) -> &'static str {
@@ -47,6 +50,7 @@ impl Scene {
             Self::Selection => "selection",
             Self::Region => "region",
             Self::Search => "search",
+            Self::Hover => "hover",
         }
     }
 
@@ -81,10 +85,35 @@ impl Scene {
                 app.handle_wake();
                 assert!(app.search_range().is_some());
             }
+            Self::Hover => {
+                let term = &mut app.tab_mut().term;
+                for step in 0..term.rows() {
+                    let link =
+                        format!("\r\nsee https://example.invalid/{step} and ./src/{step}.rs:42");
+                    term.feed(link.as_bytes());
+                }
+            }
         }
     }
 
-    fn update(self, step: usize, rows: usize) -> String {
+    /// Change the state of the window as its event handlers do, and time that.
+    fn receive(self, app: &mut App, tx: &mpsc::Sender<Output>, step: usize) -> Duration {
+        let rows = app.tab().term.rows();
+        if self == Self::Hover {
+            let x = app.left() + PAD + 6 * app.font.cell_width();
+            let y = TOP + (step % rows) as i32 * app.font.line_height() + 1;
+            let start = Instant::now();
+            assert!(app.update_hover(app.hit(x, y), x, y));
+            return start.elapsed();
+        }
+        let bytes = self.output(2 * rows + step, rows);
+        tx.send(Output::from_bytes(bytes.as_bytes())).unwrap();
+        let start = Instant::now();
+        assert!(app.handle_wake());
+        start.elapsed()
+    }
+
+    fn output(self, step: usize, rows: usize) -> String {
         match self {
             Self::Region => {
                 let (bottom, spinner) = (rows - 8, rows - 6);
@@ -96,6 +125,7 @@ impl Scene {
         }
     }
 }
+
 fn line(step: usize) -> String {
     format!("\r\n\x1b[32m{step:06}\x1b[0m 更新 \x1b[36mmodule\x1b[0m done")
 }
@@ -141,11 +171,7 @@ fn sample(app: &mut App, scene: Scene, paint: &mut dyn FnMut(&mut App) -> Option
     // A search holds the view once its match reaches the top row.
     let updates = UPDATES.min(rows - 1);
     for step in 0..updates {
-        let bytes = scene.update(2 * rows + step, rows);
-        tx.send(Output::from_bytes(bytes.as_bytes())).unwrap();
-        let start = Instant::now();
-        assert!(app.handle_wake());
-        receive.push(start.elapsed());
+        receive.push(scene.receive(app, &tx, step));
         let start = Instant::now();
         let count = paint(app);
         draw.push(start.elapsed());
@@ -165,7 +191,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_scrolling_line_never_repaints_the_window() {
+    fn small_updates_never_repaint_the_window() {
         let mut app = crate::app::tests::app();
         for case in run(&mut app) {
             assert_eq!(case["full_paints"], 0, "{case}");

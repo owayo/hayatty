@@ -34,6 +34,8 @@ pub use mcp_panel::McpButton;
 pub use mouse::{MouseButton, MouseModifiers};
 pub(crate) use path_drop::{DroppedPaths, FileDropTarget};
 pub(crate) use repaint::OutputDamage;
+#[cfg(target_os = "macos")]
+pub(crate) use repaint::PointerDamage;
 use search::{HistorySearch, SearchAction};
 pub(crate) use selection::{Selection, damage::Highlight};
 use std::borrow::Cow;
@@ -1013,6 +1015,8 @@ pub struct App {
     #[cfg(windows)]
     pub(crate) reading_dirty: bool,
     pub(crate) headers: repaint::Headers,
+    /// What the last paint highlighted under the pointer.
+    pointed: repaint::Pointed,
     #[cfg(windows)]
     pub(crate) input_response: bool,
     #[cfg(windows)]
@@ -1122,6 +1126,7 @@ impl App {
             #[cfg(windows)]
             reading_dirty: false,
             headers: repaint::Headers::default(),
+            pointed: repaint::Pointed::default(),
             #[cfg(windows)]
             input_response: false,
             #[cfg(windows)]

@@ -1731,6 +1731,8 @@ impl MacDamage {
 struct OutputBand {
     area: NSRect,
     rows: std::ops::Range<usize>,
+    title: bool,
+    status: bool,
 }
 
 impl OutputBand {
@@ -1744,10 +1746,13 @@ impl OutputBand {
         if rows.len() >= count || !Self::eligible(app) {
             return None;
         }
+        let PointerDamage { title, status, .. } = app.pointer_damage();
         if rows.is_empty() {
             return Some(Self {
                 area: rect(0, 0, 0, 0),
                 rows,
+                title,
+                status,
             });
         }
         // 消す範囲と描く範囲には、前の字形と新しい字形の両方のはみ出しを含める。
@@ -1781,6 +1786,8 @@ impl OutputBand {
         Some(Self {
             area: rect(app.left(), y, app.width - app.left(), bottom - y),
             rows: rows.start - usize::from(before)..rows.end + usize::from(after),
+            title,
+            status,
         })
     }
 
@@ -1791,6 +1798,11 @@ impl OutputBand {
                 rect(x, BAR, right - x, 41)
             })
             .chain((!self.rows.is_empty()).then_some(self.area))
+            .chain(self.title.then(|| rect(0, 0, app.width, BAR)))
+            .chain(self.status.then(|| {
+                let left = app.left();
+                rect(left, app.height - BOTTOM, app.width - left, BOTTOM)
+            }))
     }
 
     fn bounds(&self, app: &App) -> Option<NSRect> {
@@ -1806,6 +1818,12 @@ impl OutputBand {
     fn draw(&self, app: &App, canvas: &mut impl Canvas) {
         for slots in app.dirty_headers() {
             paint::headers(app, canvas, slots);
+        }
+        if self.title {
+            paint::titlebar(app, canvas);
+        }
+        if self.status {
+            paint::status_bar(app, canvas);
         }
         if self.rows.is_empty() {
             return;
@@ -2291,20 +2309,23 @@ define_class!(
             if target==Target::Screen && app.wants_hover() {
                 app.mouse_moved(x,y,mouse_modifiers(event));
             }
-            if app.update_hover(target, x, y) {
-                self.setNeedsDisplay(true);
-            }
+            let changed = app.update_hover(target, x, y);
             if matches!(target, Target::FontLink(_)) || app.hovered_link().is_some() {
                 NSCursor::pointingHandCursor().set();
             } else {
                 NSCursor::arrowCursor().set();
             }
+            drop(app);
+            if changed {
+                request_output_frame(self, FrameRequest::Output);
+            }
         }
         #[unsafe(method(mouseExited:))]
         fn leave(&self, _event: &NSEvent) {
-            if self.ivars().borrow_mut().update_hover(Target::None, 0, 0) {
+            let changed = self.ivars().borrow_mut().update_hover(Target::None, 0, 0);
+            if changed {
                 NSCursor::arrowCursor().set();
-                self.setNeedsDisplay(true);
+                request_output_frame(self, FrameRequest::Output);
             }
         }
         #[unsafe(method(scrollWheel:))]
@@ -3683,6 +3704,65 @@ mod tests {
         });
     }
 
+    #[test]
+    fn pointer_moves_match_full_paint() {
+        use crate::{
+            app::tests::{app, connect_output},
+            shell::Output,
+        };
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            for scale in [1, 2] {
+                let mut a = app();
+                let tx = connect_output(a.tab_mut());
+                let text = "see https://example.invalid/one\r\nplain\r\n".repeat(4);
+                tx.send(Output::from_bytes(text.as_bytes())).unwrap();
+                assert!(a.handle_wake());
+                let mut damage = MacDamage::default();
+                let (w, h) = (a.width as usize * scale, a.height as usize * scale);
+                let pixels = |a: &App, band: Option<&OutputBand>| {
+                    bitmap(w, h, scale, || {
+                        let mut c = surface(&a.font, &fonts);
+                        match band {
+                            Some(band) => band.draw(a, &mut c),
+                            None => paint::draw(a, &mut c),
+                        }
+                    })
+                };
+                let mut screen = pixels(&a, None);
+                let x = a.left() + PAD + 6 * a.font.cell_width();
+                let y = |row: i32| TOP + row * a.font.line_height() + 1;
+                let rows = [y(0), y(2), y(3)];
+                for (step, (target, x, y)) in [
+                    (Target::Screen, x, rows[0]),
+                    (Target::Screen, x, rows[1]),
+                    (Target::Screen, x, rows[2]),
+                    (Target::Tab(0), 0, 0),
+                    (Target::Settings, 0, 0),
+                    (Target::GridSize, 0, 0),
+                    (Target::None, 0, 0),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    assert!(damage.presented(&mut a, scale as f32, vec![]));
+                    assert!(a.update_hover(target, x, y));
+                    let band = OutputBand::new(&a, &damage, scale as f32, &fonts).unwrap();
+                    let strip = pixels(&a, Some(&band));
+                    for r in band.regions(&a) {
+                        let x = r.origin.x as usize * scale;
+                        let y = r.origin.y as usize * scale;
+                        for row in y..y + r.size.height as usize * scale {
+                            let start = row * w + x;
+                            let range = start..start + r.size.width as usize * scale;
+                            screen[range.clone()].copy_from_slice(&strip[range]);
+                        }
+                    }
+                    assert!(screen == pixels(&a, None), "scale {scale}, step {step}");
+                }
+            }
+        });
+    }
     // 末尾の、はみ出さない行は省かれることがある。
     fn same_reach(a: &[Reach], b: &[Reach]) -> bool {
         let at = |rows: &[Reach], i| rows.get(i).copied().unwrap_or_default();

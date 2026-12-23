@@ -2,6 +2,7 @@
 //! output as it arrives, and never pass terminal text to a command interpreter.
 use super::{App, PAD, Point, TOP, Target};
 use hayatty_vt::{OSC_MAX_BYTES, style::attr};
+use std::rc::Rc;
 
 mod target;
 pub(crate) use target::Destination;
@@ -17,16 +18,20 @@ pub(crate) struct Link {
 
 #[derive(Default)]
 pub(super) struct Links {
-    hover: Option<Box<Link>>,
+    hover: Option<Rc<Link>>,
     last_cell: Option<Point>,
     pressed: Option<Box<Link>>,
 }
 
 impl App {
     pub(crate) fn hovered_link(&self) -> Option<&Link> {
+        self.shared_link().map(|link| &**link)
+    }
+
+    pub(super) fn shared_link(&self) -> Option<&Rc<Link>> {
         self.links
             .hover
-            .as_deref()
+            .as_ref()
             .filter(|_| self.hover == Target::Screen && self.terminal_input_active())
     }
 
@@ -38,7 +43,6 @@ impl App {
             let y = TOP + row as i32 * self.font.line_height();
             if self.hover != Target::Screen || self.link_at(x, y).as_ref() != Some(link) {
                 self.links.hover = None;
-                self.chrome_dirty = true;
             }
         }
     }
@@ -63,7 +67,7 @@ impl App {
         let changed = self.hover != target || self.links.hover.as_deref() != link.as_ref();
         if changed {
             self.hover = target;
-            self.links.hover = link.map(Box::new);
+            self.links.hover = link.map(Rc::new);
         }
         changed
     }
