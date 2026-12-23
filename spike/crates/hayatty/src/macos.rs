@@ -3509,6 +3509,8 @@ mod tests {
                     "\x1b[4;1H\x1b[1;4;9;44mQgj\x1b[0m\x1b[6;1H",
                     "\x1b[4;1H\x1b[3mf\x1b[1mjj\x1b[0;44mX\x1b[0m",
                     "\x1b[4;1H\x1b[3m東京\x1b[0m┌─┐",
+                    "\x1b[4;1Hか\u{3099}ハ\u{309a}日本語",
+                    "\x1b[5;1HX",
                     long_run.as_str(),
                     "東京\x1b[0m",
                     "\x1b[4;1H\x1b[K",

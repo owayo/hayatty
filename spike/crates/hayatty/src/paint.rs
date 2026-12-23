@@ -285,6 +285,37 @@ pub(crate) struct RowInk<'a> {
     pub palette: &'a hayatty_vt::Palette,
 }
 
+// 分解された仮名を含む行だけ描画用のコピーを作る。コピーや検索に使う
+// セルと書記素の表には触れず、合成できなければ通常の区間処理に戻す。
+#[cfg(windows)]
+fn grouped_kana(
+    c: &mut impl Canvas,
+    x: i32,
+    y: i32,
+    cells: &[hayatty_vt::Cell],
+    extra: &hayatty_vt::row::RowExtra,
+    styles: &[Style],
+    ink: RowInk<'_>,
+) -> bool {
+    use hayatty_vt::Cell;
+    if !(16..=4 * MAX_RUN).contains(&cells.len()) {
+        return false;
+    }
+    let mut composed = [Cell::EMPTY; 4 * MAX_RUN];
+    let row = &mut composed[..cells.len()];
+    row.copy_from_slice(cells);
+    for cell in row.iter_mut().filter(|cell| cell.is_cluster()) {
+        if cell.kind() != WidthKind::WideLeft {
+            return false;
+        }
+        let Some(ch) = composed_kana(extra.cluster(cell.codepoint())) else {
+            return false;
+        };
+        *cell = Cell(Cell::narrow(ch as u32, cell.style()).0 | Cell::WIDE_LEFT);
+    }
+    c.grouped_row(x, y, row, styles, ink)
+}
+
 // 履歴は書式を値で持つ。1 行だけ端末と同じセルに戻し、書式番号はこの行内で振る。
 // まとめ描きで扱える 4 組を超えたら、描く前に通常の区間処理に戻す。
 #[cfg(windows)]
@@ -340,9 +371,15 @@ fn grouped_history(
             let Some(ch) = text.chars().next() else {
                 return false;
             };
-            if text.len() != ch.len_utf8() {
+            let ch = if text.len() == ch.len_utf8() {
+                ch
+            } else if width == 2
+                && let Some(ch) = composed_kana(text)
+            {
+                ch
+            } else {
                 return false;
-            }
+            };
             let cell = Cell::narrow(ch as u32, index as u32);
             match width {
                 1 => cells[col] = cell,
@@ -887,6 +924,7 @@ fn terminal_line(
     // 結合文字が基底の ASCII と離れないように、書記素の境界で分ける。
     let mut start = 0;
     let mut clusters = text.grapheme_indices(true).peekable();
+    let mut buffer = [0; 3 * MAX_RUN];
     while let Some((i, cluster)) = clusters.next() {
         if matches!(cluster.as_bytes(), [b' '..=b'~']) {
             continue;
@@ -895,15 +933,41 @@ fn terminal_line(
             x = ascii(c, x, &text[start..i]);
         }
         start = i + cluster.len();
-        if wide_cluster(cluster) {
-            // 対象はすべて UTF-8 で 3 バイト。行の文字列をそのまま書体に渡す。
-            while start - i < 3 * MAX_RUN
-                && clusters.next_if(|(_, next)| wide_cluster(next)).is_some()
-            {
-                start += 3;
+        // 合成が必要になった区間だけコピーする。原文は書記素単位で進め、
+        // 描画用の長さは合成後の 1 字あたり 3 バイトで数える。
+        let mut copied = false;
+        let mut len = 0;
+        let mut append = |unit: &str| {
+            if len == buffer.len() {
+                return false;
             }
-            wide_text(c, x, y, cw, Font::Mono, colors.0, &text[i..start]);
-            x += 2 * cw * ((start - i) / 3) as i32;
+            if wide_cluster(unit) {
+                if copied {
+                    buffer[len..len + 3].copy_from_slice(unit.as_bytes());
+                }
+            } else if let Some(ch) = composed_kana(unit) {
+                if !copied {
+                    buffer[..len].copy_from_slice(&text.as_bytes()[i..i + len]);
+                    copied = true;
+                }
+                ch.encode_utf8(&mut buffer[len..]);
+            } else {
+                return false;
+            }
+            len += 3;
+            true
+        };
+        if append(cluster) {
+            while let Some((pos, next)) = clusters.next_if(|(_, next)| append(next)) {
+                start = pos + next.len();
+            }
+            let run = if copied {
+                std::str::from_utf8(&buffer[..len]).expect("composed kana are valid UTF-8")
+            } else {
+                &text[i..start]
+            };
+            wide_text(c, x, y, cw, Font::Mono, colors.0, run);
+            x += 2 * cw * (len / 3) as i32;
         } else {
             terminal_text(app, c, x, y, Font::Mono, colors, cluster);
             if let Some(base) = cluster.chars().next() {
@@ -912,6 +976,21 @@ fn terminal_line(
         }
     }
     ascii(c, x, &text[start..])
+}
+
+// 描画時だけ全角仮名と濁点・半濁点の組を 1 字にする。異体字セレクタや
+// ほかの結合文字が続く場合は書記素全体を元のまま描く。
+fn composed_kana(text: &str) -> Option<char> {
+    if text.len() != 6 {
+        return None;
+    }
+    let mut chars = text.chars();
+    match (chars.next()?, chars.next()?, chars.next()) {
+        (base, mark @ ('\u{3099}' | '\u{309a}'), None) => {
+            unicode_normalization::char::compose(base, mark)
+        }
+        _ => None,
+    }
 }
 
 fn wide_cluster(text: &str) -> bool {
@@ -1012,6 +1091,14 @@ impl CellRun {
         selected: bool,
         draw: &mut impl FnMut(usize, usize, Style, &str, RunKind),
     ) {
+        let mut buf = [0; 4];
+        let text = if cells == 2
+            && let Some(ch) = composed_kana(text)
+        {
+            ch.encode_utf8(&mut buf)
+        } else {
+            text
+        };
         let kind = match (cells, text.as_bytes()) {
             (1, [b' '..=b'~']) => Some(RunKind::Text),
             #[cfg(test)]
@@ -1185,8 +1272,13 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                 base: ui.base,
                 palette,
             };
-            let grouped = if let Some((cells, used, _)) = live {
-                c.grouped_row(x0, y, &cells[..used.min(cells.len())], styles, ink)
+            let grouped = if let Some((cells, used, extra)) = live {
+                let row = &cells[..used.min(cells.len())];
+                if let Some(extra) = extra {
+                    grouped_kana(c, x0, y, row, extra, styles, ink)
+                } else {
+                    c.grouped_row(x0, y, row, styles, ink)
+                }
             } else {
                 grouped_history(c, x0, y, &tab.history, row, ink)
             };
@@ -1452,7 +1544,19 @@ impl Cursor {
         };
         let ink = cursor_ink(self.color);
         c.clipped(self.area, |c| {
-            terminal_text(app, c, x, y, *font, (ink, self.color), text);
+            if let Some(ch) = composed_kana(text) {
+                wide_text(
+                    c,
+                    x,
+                    y,
+                    app.font.cell_width(),
+                    *font,
+                    ink,
+                    ch.encode_utf8(&mut [0; 4]),
+                );
+            } else {
+                terminal_text(app, c, x, y, *font, (ink, self.color), text);
+            }
         });
     }
 }
@@ -2877,7 +2981,12 @@ mod tests {
         let colors = (a.colors().fg, a.colors().base);
         c.rect(0, 0, a.width, a.height, 0, colors.1);
         for (row, line) in [
-            "日本語の出力を絞り込む。１２３",
+            // 両 OS の画素比較で、原文が分解形でも合成済みの字形と一致するか確かめる。
+            if separate {
+                "日本語の出力を絞り込む。１２３がパ"
+            } else {
+                "日本語の出力を絞り込む。１２３か\u{3099}ハ\u{309a}"
+            },
             "id=0123 日本語 42件の処理を完了",
             "箱─┼─罫線 ⣷⣯ e\u{301} あ\u{3099} かな",
             "東京✅🧑‍💻入力中 ｶﾀｶﾅ 𠮷",
@@ -3508,7 +3617,7 @@ mod tests {
         for (existing, marked, expected) in [
             ("\x1b[2mexample", "ほげ", ">ほげple"),
             ("ほげ後", "ふが", ">ふが後"),
-            ("ほげ後", "aか\u{3099}", ">aか\u{3099}後"),
+            ("ほげ後", "aか\u{3099}", ">aが後"),
         ] {
             a.tab_mut().term = hayatty_vt::Terminal::new(16, 2, Default::default());
             a.tab_mut()
@@ -3517,6 +3626,7 @@ mod tests {
             let original = draw(&a);
             a.marked = marked.into();
             assert_eq!(draw(&a), expected);
+            assert_eq!(a.marked, marked);
             a.marked.clear();
             assert_eq!(draw(&a), original);
             assert_eq!(a.tab().term.cursor(), (0, 1));
@@ -3731,7 +3841,7 @@ mod tests {
             let last = &c.glyphs[c.glyphs.len() - 2..];
             assert_eq!(
                 (last[0].0, last[0].1, last[0].4.as_str()),
-                (x, TOP + lh, "か\u{3099}")
+                (x, TOP + lh, "が")
             );
             assert_eq!(last[1].0, x + 2 * cw);
         }
@@ -4168,12 +4278,12 @@ mod tests {
                 ..Default::default()
             };
             terminal(a, &mut grid);
-            assert_eq!(grid.calls, 8);
+            assert_eq!(grid.calls, 7);
             for (i, g) in grid.glyphs.iter().enumerate() {
                 assert_eq!(g.0, a.left() + PAD + i as i32 * 2 * grid.cw);
             }
             assert_eq!(grid.glyphs[6].2, Font::Bold as usize);
-            assert_eq!(grid.glyphs[8].4, "か\u{3099}");
+            assert_eq!(grid.glyphs[8].4, "が");
             assert_eq!(grid.glyphs[10].4, "𠮷");
             assert!(
                 grid.rects
@@ -4185,6 +4295,38 @@ mod tests {
         a.spaces[0].tabs[1].term.feed(b"\r\n\r\n\r\n");
         a.scroll(false, 1);
         check(&mut a);
+    }
+
+    #[test]
+    fn painting_split_kana_preserves_original_selection_and_history() {
+        let mut a = crate::app::tests::app();
+        let t = &mut a.tab_mut().term;
+        *t = hayatty_vt::Terminal::new(24, 3, Default::default());
+        t.feed("日か".as_bytes());
+        t.feed("\u{3099}ハ\u{309a}本".as_bytes());
+        let check = |a: &mut App| {
+            a.selection = Some(crate::app::Selection::Drag((0, 2), (0, 6)));
+            for cw in [0, a.font.cell_width()] {
+                let mut grid = Grid {
+                    cw,
+                    ..Default::default()
+                };
+                terminal_rows(a, &mut grid, 0..1);
+                assert_eq!(grid.calls, if cw == 0 { 4 } else { 3 });
+                assert_eq!(grid.glyphs[1].4, "が");
+                assert_eq!(grid.glyphs[2].4, "パ");
+                assert_eq!(grid.glyphs[3].0, a.left() + PAD + 6 * a.font.cell_width());
+            }
+            assert_eq!(a.range(), Some(((0, 2), (0, 6))));
+            assert_eq!(a.copy(), "か\u{3099}ハ\u{309a}");
+        };
+        check(&mut a);
+        let original = "日か\u{3099}ハ\u{309a}本";
+        assert_eq!(a.tab().term.row_text(0), original);
+        a.tab_mut().term.feed(b"\r\n\r\n\r\n");
+        a.scroll(false, 1);
+        check(&mut a);
+        assert_eq!(a.tab().history.row_text(0), original);
     }
 
     #[test]
@@ -4363,10 +4505,7 @@ mod tests {
             .filter(|g| g.2 == Font::Mono as usize && g.1 == y)
             .map(|g| (g.0, g.4.as_str()))
             .collect();
-        assert_eq!(
-            shown,
-            [(x, "👩‍💻"), (x + 2 * cw, "か\u{3099}"), (x + 4 * cw, "ん")]
-        );
+        assert_eq!(shown, [(x, "👩‍💻"), (x + 2 * cw, "が"), (x + 4 * cw, "ん")]);
         assert!(grid.rects.contains(&(x + 6 * cw, TOP + 34, 2, 20, accent)));
         a.focused = false;
         a.marked = "へ".into();
@@ -4397,6 +4536,31 @@ mod tests {
         assert_eq!(grouped.calls, 8);
         assert_eq!(grouped.glyphs[2 * MAX_RUN + 1].4, "a\u{301}");
         assert_eq!(grouped.glyphs.last().unwrap().0, end - 2 * cw);
+    }
+
+    #[test]
+    fn filter_line_composes_kana_across_run_boundaries_without_splitting_other_clusters() {
+        let a = crate::app::tests::app();
+        let cw = a.font.cell_width();
+        let mut grouped = Grid {
+            cw,
+            ..Default::default()
+        };
+        let mut separate = Grid::default();
+        let prefix = "春".repeat(MAX_RUN - 1);
+        let suffix = "あ\u{3099}か\u{3099}\u{309a}か\u{3099}\u{fe00}e\u{301}";
+        let source = format!("{prefix}か\u{3099}ハ\u{309a}夏{suffix}");
+        let expected = format!("{prefix}がパ夏{suffix}");
+        let end = terminal_line(&a, &mut grouped, 7, 3, (1, 2), &source);
+        assert_eq!(
+            end,
+            terminal_line(&a, &mut separate, 7, 3, (1, 2), &expected)
+        );
+        assert_eq!(end, 7 + (2 * MAX_RUN + 11) as i32 * cw);
+        assert_eq!(grouped.calls, 6);
+        assert_eq!(grouped.glyphs, separate.glyphs);
+        assert_eq!(grouped.glyphs[MAX_RUN + 3].4, "か\u{3099}\u{309a}");
+        assert_eq!(grouped.glyphs[MAX_RUN + 4].4, "か\u{3099}\u{fe00}");
     }
 
     #[test]
