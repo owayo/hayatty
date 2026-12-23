@@ -161,7 +161,10 @@ pub(super) fn picture(
     let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(&cg, true);
     NSGraphicsContext::saveGraphicsState_class();
     NSGraphicsContext::setCurrentContext(Some(&graphics));
-    cursor.draw(app, &mut AppKitSurface::with_fonts(&app.font, fonts));
+    cursor.draw(
+        app,
+        &mut AppKitSurface::with_fonts(&app.font, fonts, scale as f32),
+    );
     NSGraphicsContext::restoreGraphicsState_class();
     Some(cg)
 }

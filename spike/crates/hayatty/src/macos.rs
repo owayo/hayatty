@@ -26,7 +26,7 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CFRange, CFRetained, CFString, Type};
 use objc2_core_graphics::CGContext;
-use objc2_core_text::CTFont;
+use objc2_core_text::{CTFont, CTFontSymbolicTraits};
 use objc2_foundation::{
     MainThreadMarker, NSAppleEventDescriptor as Descriptor, NSArray, NSAttributedString,
     NSCharacterSet, NSData, NSDictionary, NSNotification, NSNumber, NSObject, NSObjectProtocol,
@@ -238,25 +238,27 @@ struct AsciiGlyphs {
     ids: [u16; 95],
     // Minimum cell width for a glyph to stay inside its own column.
     min_width: [i32; 95],
-    bounds: Option<NSRect>,
+    // 行の外へはみ出す量。ほとんどの字形は 0 なので、横にも収まるものは inside で見分ける。
+    reach: [Reach; 95],
+    inside: [bool; 95],
 }
 
 impl AsciiGlyphs {
-    fn for_font(font: &CTFont) -> Self {
+    fn for_font(font: &CTFont, baseline: f64, height: i32) -> Self {
         let mut chars: [u16; 95] = std::array::from_fn(|i| b' ' as u16 + i as u16);
         let mut glyphs = [0; 95];
         map_glyphs(font, &mut chars, &mut glyphs);
         let mut bounds = [NSRect::default(); 95];
         // SAFETY: both buffers contain 95 entries for this exact font and size.
-        let union = unsafe {
+        unsafe {
             font.bounding_rects_for_glyphs(
                 objc2_core_text::CTFontOrientation::Horizontal,
                 NonNull::from(&mut glyphs).cast(),
                 bounds.as_mut_ptr(),
                 bounds.len() as _,
-            )
-        };
-        let min_width = std::array::from_fn(|i| {
+            );
+        }
+        let min_width: [i32; 95] = std::array::from_fn(|i| {
             let b = bounds[i];
             if glyphs[i] == 0 || b.origin.x < 0.0 {
                 i32::MAX
@@ -264,11 +266,26 @@ impl AsciiGlyphs {
                 (b.origin.x + b.size.width).ceil() as i32
             }
         });
+        // 書体にない文字はここでは描かれず、1 文字ずつの経路で測る。
+        let reach = std::array::from_fn(|i| match glyphs[i] {
+            0 => Reach::default(),
+            _ => Reach::new(bounds[i], baseline, height),
+        });
         Self {
             ids: glyphs,
-            bounds: (!glyphs.contains(&0)).then_some(union),
             min_width,
+            // 行の高さはセルの幅の 2 倍。
+            inside: std::array::from_fn(|i| {
+                min_width[i] <= height / 2 && reach[i] == Reach::default()
+            }),
+            reach,
         }
+    }
+
+    fn reach(&self, bytes: &[u8]) -> Reach {
+        bytes.iter().fold(Reach::default(), |reach, b| {
+            reach.join(self.reach[usize::from(b - b' ')])
+        })
     }
 
     fn draw(
@@ -305,9 +322,9 @@ fn map_glyphs(font: &CTFont, chars: &mut [u16], glyphs: &mut [u16]) -> bool {
     }
 }
 
-// CellRun only groups single BMP characters that each occupy two cells.
+// The run contains only single BMP characters, one glyph each.
 // Resolve the entire run before drawing so a failed lookup can fall back to AppKit.
-fn draw_wide(
+fn with_glyphs(
     face: &NSFont,
     symbols: &crate::symbol_fonts::SymbolFonts,
     text: &str,
@@ -464,7 +481,6 @@ impl FrameColors {
 // Core Text keeps the family, size and bold trait. If no italic face exists,
 // shear the original outline about its baseline without changing the grid.
 fn slanted(base: &CTFont) -> CFRetained<CTFont> {
-    use objc2_core_text::CTFontSymbolicTraits;
     let italic = CTFontSymbolicTraits::TraitItalic;
     // SAFETY: a null matrix preserves the source transform.
     unsafe { base.copy_with_symbolic_traits(0., std::ptr::null(), italic, italic) }
@@ -480,6 +496,8 @@ fn sheared(base: &CTFont) -> CFRetained<CTFont> {
     }
 }
 
+#[path = "macos/clusters.rs"]
+mod clusters;
 #[path = "macos/wide_ink.rs"]
 mod wide_ink;
 
@@ -498,6 +516,7 @@ struct FontSet {
     baseline: f64,
     ascii: [OnceCell<AsciiGlyphs>; 2],
     wide_ink: RefCell<wide_ink::WideInkCache>,
+    clusters: RefCell<clusters::ClusterCache>,
     italics: [OnceCell<Box<ItalicFace>>; 4],
     measures: [OnceCell<Attributes>; 8],
 }
@@ -556,7 +575,7 @@ impl FontSet {
                 .as_ref()
                 .map_or(&self.fonts[base], |jp| &jp[slot])
         };
-        draw_wide(face, &settings.symbols, text, |resolved, glyphs| {
+        with_glyphs(face, &settings.symbols, text, |resolved, glyphs| {
             // Preserve the glyph IDs of a fallback which lost the italic trait.
             let tilted;
             let resolved = if font.italic() && !std::ptr::eq(resolved, face.as_ref()) {
@@ -573,6 +592,70 @@ impl FontSet {
             );
             draw(resolved, glyphs, ink);
         })
+    }
+
+    // 端末の 1 文字を描く書体と、その番号、行の上端から AppKit に渡す位置までの差。
+    fn terminal_face(&self, font: Font, ch: char) -> (usize, &NSFont, f64) {
+        let mut index = font.upright() as usize;
+        let mut face: &NSFont = &self.fonts[index];
+        let mut slot = index - Font::Mono as usize;
+        if let Some(japanese) = &self.japanese
+            && (0x2e80..0x1f000).contains(&(ch as u32))
+            && !crate::symbol_fonts::private_use(ch)
+        {
+            face = &japanese[slot];
+            index = self.fonts.len() + slot;
+            slot += 2;
+        }
+        if font.italic() {
+            let italic = &self.italic(slot).font;
+            // A family can cover more characters in its upright face.
+            // Keep that face available before asking AppKit for fallback.
+            let mut units = [0; 2];
+            let chars = ch.encode_utf16(&mut units);
+            let mut ids = [0; 2];
+            let glyphs = &mut ids[..chars.len()];
+            if map_glyphs(italic, chars, glyphs) || !map_glyphs(face.as_ref(), chars, glyphs) {
+                face = (**italic).as_ref();
+                index += 4;
+            }
+        }
+        (index, face, self.terminal_offsets[slot])
+    }
+
+    // 最初の引数は terminal_face が返したもの。
+    fn cluster(
+        &self,
+        (index, face, offset): (usize, &NSFont, f64),
+        settings: &crate::preferences::Fonts,
+        scale: f32,
+        text: &str,
+    ) -> clusters::Cluster {
+        self.clusters
+            .borrow_mut()
+            .get(scale, index - Font::Mono as usize, text, || {
+                clusters::Cluster::resolve(
+                    face,
+                    &settings.symbols,
+                    text,
+                    offset,
+                    self.baseline,
+                    settings.line_height(),
+                    scale,
+                )
+            })
+    }
+
+    fn ascii_glyphs(&self, font: Font, height: i32) -> (&CTFont, &AsciiGlyphs) {
+        let slot = font.upright() as usize - Font::Mono as usize;
+        let (face, table): (&CTFont, _) = if font.italic() {
+            let italic = self.italic(slot);
+            (&italic.font, &italic.ascii)
+        } else {
+            ((*self.fonts[font as usize]).as_ref(), &self.ascii[slot])
+        };
+        let glyphs = table.get_or_init(|| AsciiGlyphs::for_font(face, self.baseline, height));
+        (face, glyphs)
     }
 
     fn italic(&self, slot: usize) -> &ItalicFace {
@@ -661,6 +744,7 @@ impl FontSet {
             baseline,
             ascii: Default::default(),
             wide_ink: Default::default(),
+            clusters: Default::default(),
             italics: Default::default(),
             fonts: [
                 make(name, size),
@@ -729,6 +813,7 @@ struct WideEntry {
     len: usize,
     font: CFRetained<CTFont>,
     glyphs: [u16; SHORT_WIDE],
+    reach: Reach,
     extends_left: bool,
 }
 
@@ -737,14 +822,15 @@ impl WideEntry {
         self.index == index && &self.text[..3 * self.len] == text.as_bytes()
     }
 
-    fn new(index: usize, text: &str, font: &CTFont, glyphs: &[u16], extends_left: bool) -> Self {
+    fn new(index: usize, text: &str, font: &CTFont, glyphs: &[u16], ink: &wide_ink::Ink) -> Self {
         let mut entry = Self {
             index,
             text: [0; 3 * SHORT_WIDE],
             len: glyphs.len(),
             font: font.retain(),
             glyphs: [0; SHORT_WIDE],
-            extends_left,
+            reach: ink.reach,
+            extends_left: ink.extends_left,
         };
         entry.text[..text.len()].copy_from_slice(text.as_bytes());
         entry.glyphs[..glyphs.len()].copy_from_slice(glyphs);
@@ -886,6 +972,8 @@ struct AppKitSurface<'a> {
     corners: corners::Masks,
     settings: &'a crate::preferences::Fonts,
     set: Rc<FontSet>,
+    // 描く先の倍率。ビューの描画では、変換行列に倍率が入らない。
+    scale: f32,
     pass: Option<GlyphPass>,
     underline: Option<UnderlineMask>,
     colors: FrameColors,
@@ -901,18 +989,19 @@ struct AppKitSurface<'a> {
     ascii: [OnceCell<Retained<NSString>>; 95],
     wide: [Option<WideEntry>; 4],
     next_wide: usize,
-    // Largest measured overhang, or None after unbounded AppKit text.
-    overhang: Option<i32>,
+    // 描いた行ごとの、字形のはみ出し。末尾の、はみ出さない行は省く。
+    reach: Vec<Reach>,
 }
 impl<'a> AppKitSurface<'a> {
-    fn new(settings: &'a crate::preferences::Fonts) -> Self {
-        Self::with_fonts(settings, FontSet::current(settings))
+    fn new(settings: &'a crate::preferences::Fonts, scale: f32) -> Self {
+        Self::with_fonts(settings, FontSet::current(settings), scale)
     }
 
-    fn with_fonts(settings: &'a crate::preferences::Fonts, set: Rc<FontSet>) -> Self {
+    fn with_fonts(settings: &'a crate::preferences::Fonts, set: Rc<FontSet>, scale: f32) -> Self {
         Self {
             settings,
             set,
+            scale,
             pass: GlyphPass::current(),
             corners: corners::Masks::default(),
             underline: None,
@@ -928,7 +1017,20 @@ impl<'a> AppKitSurface<'a> {
             ascii: std::array::from_fn(|_| OnceCell::new()),
             wide: Default::default(),
             next_wide: 0,
-            overhang: Some(0),
+            reach: Vec::new(),
+        }
+    }
+    // 行の上端が y の文字を描いたら、そのはみ出しを行の記録に足す。
+    fn note(&mut self, y: i32, reach: Reach) {
+        if reach == Reach::default() {
+            return;
+        }
+        let row = (y - TOP).div_euclid(self.settings.line_height());
+        if let Ok(row) = usize::try_from(row) {
+            if self.reach.len() <= row {
+                self.reach.resize(row + 1, Reach::default());
+            }
+            self.reach[row] = self.reach[row].join(reach);
         }
     }
     fn flush_ink(&mut self, slot: usize, index: usize, y: i32) {
@@ -1002,14 +1104,14 @@ impl Canvas for AppKitSurface<'_> {
             }
         }
         // 切り抜いた字形は行の外へ出ないので、はみ出しの記録に含めない。
-        let overhang = self.overhang;
+        let reach = std::mem::take(&mut self.reach);
         settle(self);
         NSGraphicsContext::saveGraphicsState_class();
         NSBezierPath::clipRect(rect(x, y, w, h));
         draw(self);
         settle(self);
         NSGraphicsContext::restoreGraphicsState_class();
-        self.overhang = overhang;
+        self.reach = reach;
     }
     #[cfg(test)]
     fn group_narrow(&self) -> bool {
@@ -1037,14 +1139,11 @@ impl Canvas for AppKitSurface<'_> {
         let set = Rc::clone(&self.set);
         let start = NSPoint::new(f64::from(x), f64::from(y) + set.baseline);
         set.with_narrow_glyphs(font, &self.settings.symbols, text, |face, glyphs| {
-            self.overhang = self.overhang.and_then(|prior| {
-                overhang(
-                    prior,
-                    glyph_bounds(face, glyphs),
-                    set.baseline,
-                    self.settings.line_height(),
-                )
-            });
+            let bounds = glyph_bounds(face, glyphs);
+            self.note(
+                y,
+                Reach::new(bounds, set.baseline, self.settings.line_height()),
+            );
             draw_glyphs(
                 face,
                 self.pass.as_mut().unwrap(),
@@ -1064,22 +1163,20 @@ impl Canvas for AppKitSurface<'_> {
             return false;
         }
         let index = font.upright() as usize;
-        let slot = index - Font::Mono as usize;
         let set = Rc::clone(&self.set);
-        let (face, table): (&CTFont, _) = if font.italic() {
-            let italic = set.italic(slot);
-            (&italic.font, &italic.ascii)
-        } else {
-            ((*set.fonts[index]).as_ref(), &set.ascii[slot])
-        };
-        let glyphs = table.get_or_init(|| AsciiGlyphs::for_font(face));
+        let (face, glyphs) = set.ascii_glyphs(font, self.settings.line_height());
         let cw = self.settings.cell_width();
         let baseline = f64::from(y) + set.baseline;
+        let inside = bytes.iter().all(|b| glyphs.inside[usize::from(b - b' ')]);
+        if !inside {
+            self.note(y, glyphs.reach(bytes));
+        }
         if font.italic()
             || bytes.len() >= paint::MAX_RUN / 2
-            || bytes
-                .iter()
-                .any(|b| glyphs.min_width[usize::from(b - b' ')] > cw)
+            || !inside
+                && bytes
+                    .iter()
+                    .any(|b| glyphs.min_width[usize::from(b - b' ')] > cw)
         {
             self.flush_ascii();
             return glyphs.draw(
@@ -1144,7 +1241,10 @@ impl Canvas for AppKitSurface<'_> {
                 .iter()
                 .position(|entry| entry.as_ref().is_some_and(|e| e.matches(index, text)))
         {
-            if self.wide[slot].as_ref().unwrap().extends_left {
+            let hit = self.wide[slot].as_ref().unwrap();
+            let (reach, left) = (hit.reach, hit.extends_left);
+            self.note(y, reach);
+            if left {
                 self.flush_ascii();
             }
             let hit = self.wide[slot].as_mut().unwrap();
@@ -1160,14 +1260,12 @@ impl Canvas for AppKitSurface<'_> {
         }
         let set = Rc::clone(&self.set);
         set.with_wide_glyphs(font, self.settings, text, |font, glyphs, ink| {
-            // Cache hits in this frame already contributed their bounds.
-            self.overhang = ink.include(self.overhang);
-            let left = ink.extends_left;
-            if left {
+            self.note(y, ink.reach);
+            if ink.extends_left {
                 self.flush_ascii();
             }
             if cacheable && text.len() == 3 * glyphs.len() {
-                self.wide[self.next_wide] = Some(WideEntry::new(index, text, font, glyphs, left));
+                self.wide[self.next_wide] = Some(WideEntry::new(index, text, font, glyphs, &ink));
                 self.next_wide = (self.next_wide + 1) % self.wide.len();
             }
             draw_glyphs(
@@ -1321,38 +1419,17 @@ impl Canvas for AppKitSurface<'_> {
         if let Some(pass) = &mut self.pass {
             pass.finish();
         }
+        let set = Rc::clone(&self.set);
         let mut index = font.upright() as usize;
-        let mut face: &NSFont = &self.set.fonts[index];
+        let mut face: &NSFont = &set.fonts[index];
         let mut top = f64::from(y + 1);
+        let mut area = None;
         if matches!(font.upright(), Font::Mono | Font::Bold)
             && let Some(ch) = text.chars().next()
         {
-            if !text.is_ascii() {
-                self.overhang = None;
-            }
-            let mut slot = index - Font::Mono as usize;
-            if let Some(japanese) = &self.set.japanese
-                && (0x2e80..0x1f000).contains(&(ch as u32))
-                && !crate::symbol_fonts::private_use(ch)
-            {
-                face = &japanese[slot];
-                index = self.set.fonts.len() + slot;
-                slot += 2;
-            }
-            top = f64::from(y) + self.set.terminal_offsets[slot];
-            if font.italic() {
-                let italic = &self.set.italic(slot).font;
-                // A family can cover more characters in its upright face.
-                // Keep that face available before asking AppKit for fallback.
-                let mut units = [0; 2];
-                let chars = ch.encode_utf16(&mut units);
-                let mut ids = [0; 2];
-                let glyphs = &mut ids[..chars.len()];
-                if map_glyphs(italic, chars, glyphs) || !map_glyphs(face.as_ref(), chars, glyphs) {
-                    face = (**italic).as_ref();
-                    index += 4;
-                }
-            }
+            let offset;
+            (index, face, offset) = set.terminal_face(font, ch);
+            top = f64::from(y) + offset;
             let separator = matches!(text, "\u{e0b0}" | "\u{e0b2}");
             if let Some(symbol) = self.settings.symbols.for_char(ch, face, separator) {
                 let width =
@@ -1380,6 +1457,20 @@ impl Canvas for AppKitSurface<'_> {
                 path.fill();
                 return;
             }
+            let cluster = set.cluster((index, face, offset), self.settings, self.scale, text);
+            self.note(y, cluster.reach);
+            if let Some((font, glyph)) = &cluster.glyph
+                && let Some(pass) = &mut self.pass
+            {
+                let origin = NSPoint::new(f64::from(x), f64::from(y) + set.baseline);
+                draw_glyphs(font, pass, origin, 0, self.colors.get(col), &mut [*glyph]);
+                return;
+            }
+            // AppKit に描かせる字形は、記録した範囲で切り抜く。記録より外の行へは決して出ない。
+            let Reach { above, below } = cluster.reach;
+            let height = self.settings.line_height();
+            let [above, below] = [above, below].map(i32::from);
+            area = Some(rect(x - PAD, y - above, 1 << 15, height + above + below));
         }
         let attrs = match &self.last_attributes {
             Some((i, color, attrs)) if *i == index && *color == col => attrs,
@@ -1404,8 +1495,17 @@ impl Canvas for AppKitSurface<'_> {
                 &other
             }
         };
+        let clipped = self.pass.as_ref().zip(area).map(|(pass, area)| {
+            let cg = Some(&*pass.context);
+            CGContext::save_g_state(cg);
+            CGContext::clip_to_rect(cg, area);
+            cg
+        });
         // SAFETY: the retained dictionary above holds the font and color for this run.
         unsafe { string.drawAtPoint_withAttributes(NSPoint::new(x as f64, top), Some(attrs)) };
+        if let Some(cg) = clipped {
+            CGContext::restore_g_state(cg);
+        }
     }
 }
 
@@ -1462,41 +1562,85 @@ fn wake() {
     DispatchQueue::main().exec_async(|| process_output(false));
 }
 
-fn overhang(prior: i32, bounds: NSRect, baseline: f64, height: i32) -> Option<i32> {
-    if bounds.origin.x < -f64::from(PAD) {
-        return None;
-    }
-    let above = bounds.origin.y + bounds.size.height - baseline;
-    let below = baseline - bounds.origin.y - f64::from(height);
-    let extra = prior.max(above.max(below).ceil() as i32 + 1);
-    (extra <= height / 2).then_some(extra)
+// 字形が行の上と下へはみ出す量 (ポイント)。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Reach {
+    above: u16,
+    below: u16,
 }
 
-// Only non-ASCII damage needs a dry pass. Reuse the painter's exact grouping:
-// a fallback can change when one character joins or leaves a run.
+impl Reach {
+    // 部分描画が描き直すのは、変わった行の前後 1 行まで。行の半分より遠くへ出る字形は、
+    // 描き直さない 2 行先の行と重なり得るので、見えている間は全体を描く。
+    const FAR: Self = Self {
+        above: u16::MAX,
+        below: u16::MAX,
+    };
+
+    // bounds は基線を原点とする字形の範囲。縁をぼかす分だけ 1 ポイント広く取る。
+    // 行の中に収まれば、負の値は 0 になる。
+    fn new(bounds: NSRect, baseline: f64, height: i32) -> Self {
+        let edge = |over: f64| (over.ceil() + 1.) as u16;
+        let reach = Self {
+            above: edge(bounds.origin.y + bounds.size.height - baseline),
+            below: edge(baseline - bounds.origin.y - f64::from(height)),
+        };
+        if bounds.origin.x < -f64::from(PAD) || reach.largest() > height / 2 {
+            return Self::FAR;
+        }
+        reach
+    }
+
+    fn join(self, other: Self) -> Self {
+        Self {
+            above: self.above.max(other.above),
+            below: self.below.max(other.below),
+        }
+    }
+
+    fn cut(self, limit: i32) -> Self {
+        let limit = limit as u16;
+        Self {
+            above: self.above.min(limit),
+            below: self.below.min(limit),
+        }
+    }
+
+    fn largest(self) -> i32 {
+        i32::from(self.above.max(self.below))
+    }
+}
+
+// 1 文字ずつ描く字形が行の上下へ出てよい量。先頭行の上にはタブまでの余白しかない。
+fn overhang_limit(height: i32) -> i32 {
+    (height / 2).min(TOP - BAR - 42)
+}
+
+// 変わった行を描く前に、新しい字形がどこまで出るかを調べる。文字の区切り方は描画と同じにする。
+// 1 文字が加わるか抜けるだけで、まとまり全体の書体が変わることがある。
 struct InkCheck<'a> {
     fonts: &'a FontSet,
     settings: &'a crate::preferences::Fonts,
-    extra: Option<i32>,
+    scale: f32,
+    reach: Reach,
+}
+impl InkCheck<'_> {
+    fn note(&mut self, reach: Reach) {
+        self.reach = self.reach.join(reach);
+    }
 }
 impl Canvas for InkCheck<'_> {
     const SINGLE_GLYPH_RUNS: bool = true;
     // Clipped ink never leaves its cell.
     fn clipped(&mut self, _: [i32; 4], _: impl FnOnce(&mut Self)) {}
     fn narrow_run(&mut self, _: i32, _: i32, font: Font, _: u32, text: &str) -> bool {
-        if self.extra.is_none() {
-            return true;
-        }
         self.fonts
             .with_narrow_glyphs(font, &self.settings.symbols, text, |face, glyphs| {
-                self.extra = self.extra.and_then(|prior| {
-                    overhang(
-                        prior,
-                        glyph_bounds(face, glyphs),
-                        self.fonts.baseline,
-                        self.settings.line_height(),
-                    )
-                });
+                self.note(Reach::new(
+                    glyph_bounds(face, glyphs),
+                    self.fonts.baseline,
+                    self.settings.line_height(),
+                ));
             })
     }
     fn ui_icon(&mut self, _: i32, _: i32, _: UiIcon, _: bool) {
@@ -1506,49 +1650,72 @@ impl Canvas for InkCheck<'_> {
         unreachable!()
     }
     fn rect(&mut self, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32) {}
-    fn ascii_run(&mut self, _: i32, _: i32, _: Font, _: u32, _: &[u8]) -> bool {
-        true
+    fn ascii_run(&mut self, _: i32, _: i32, font: Font, _: u32, bytes: &[u8]) -> bool {
+        let (_, glyphs) = self.fonts.ascii_glyphs(font, self.settings.line_height());
+        self.note(glyphs.reach(bytes));
+        // 書体にない文字を含むまとまりは、実際の描画と同じく 1 文字ずつ調べる。
+        bytes.iter().all(|b| glyphs.ids[usize::from(b - b' ')] != 0)
     }
     fn braille_run(&mut self, _: [i32; 4], _: u32, _: &str) -> bool {
         true
     }
-    fn text(&mut self, _: i32, _: i32, _: Font, _: u32, text: &str) {
-        if !text.is_ascii() {
-            self.extra = None;
+    fn text(&mut self, _: i32, _: i32, font: Font, _: u32, text: &str) {
+        let Some(ch) = text.chars().next() else {
+            return;
+        };
+        let place = self.fonts.terminal_face(font, ch);
+        // 割り当てた書体の記号と区切りの三角は、桁の中に収めて描く。
+        let separator = matches!(text, "\u{e0b0}" | "\u{e0b2}");
+        if separator || self.settings.symbols.for_char(ch, place.1, false).is_some() {
+            return;
         }
+        let cluster = self.fonts.cluster(place, self.settings, self.scale, text);
+        self.note(cluster.reach);
     }
     fn wide_run(&mut self, _: i32, _: i32, font: Font, _: u32, text: &str) -> bool {
-        if self.extra.is_none() {
-            return true;
-        }
         self.fonts
-            .with_wide_glyphs(font, self.settings, text, |_, _, ink| {
-                self.extra = ink.include(self.extra);
-            })
+            .with_wide_glyphs(font, self.settings, text, |_, _, ink| self.note(ink.reach))
     }
 }
 
 #[derive(Default)]
 struct MacDamage {
     output: OutputDamage,
-    overhang: i32,
+    // 表示している行ごとの、字形のはみ出し。末尾の、はみ出さない行は省く。
+    reach: Vec<Reach>,
 }
 
 impl MacDamage {
-    fn presented(&mut self, app: &mut App, scale: f32, full: bool, measured: Option<i32>) {
-        if let Some(extra) = measured
-            && OutputBand::eligible(app)
-        {
-            // A partial draw cannot discard the bounds of untouched rows.
-            self.overhang = if full {
-                extra
-            } else {
-                extra.max(self.overhang)
-            };
+    fn reach_of(&self, row: usize) -> Reach {
+        self.reach.get(row).copied().unwrap_or_default()
+    }
+
+    // 描き直す行の記録だけを空にして、描画面に渡す。ほかの行の記録は残る。
+    fn lend(&mut self, band: Option<&OutputBand>) -> Vec<Reach> {
+        let mut reach = std::mem::take(&mut self.reach);
+        match band {
+            Some(band) => reach
+                .iter_mut()
+                .take(band.rows.end)
+                .skip(band.rows.start)
+                .for_each(|row| *row = Reach::default()),
+            None => reach.clear(),
+        }
+        reach
+    }
+
+    // 描き終えた画面を記録する。隣の行より先へ出る字形があれば、記録せずに false を返す。
+    // 帯だけを描いていたなら、その字形は帯の縁で切れているので、全体を描き直す。
+    #[must_use]
+    fn presented(&mut self, app: &mut App, scale: f32, reach: Vec<Reach>) -> bool {
+        let near = !reach.contains(&Reach::FAR);
+        if near && OutputBand::eligible(app) {
+            self.reach = reach;
             self.output.presented(app, scale);
         } else {
             *self = Self::default();
         }
+        near
     }
 }
 
@@ -1565,7 +1732,6 @@ impl OutputBand {
     }
 
     fn new(app: &App, damage: &MacDamage, scale: f32, fonts: &FontSet) -> Option<Self> {
-        use hayatty_vt::row::row_flag;
         let rows = damage.output.rows(app, scale)?;
         let count = app.tab().term.rows();
         if rows.len() >= count || !Self::eligible(app) {
@@ -1577,65 +1743,37 @@ impl OutputBand {
                 rows,
             });
         }
-        // Include ink outside the cell on both the old and the new frame.
-        // The faces share a baseline. Round outwards for antialiasing.
+        // 消す範囲と描く範囲には、前の字形と新しい字形の両方のはみ出しを含める。
+        // 隣の行に関わるのは両端の行だけ。間の行の字形は、描くときに記録して確かめる。
         let height = app.font.line_height();
-        let mut extra = damage.overhang;
-        if rows.clone().any(|r| {
-            app.tab().term.row_meta(r).flags & (row_flag::NON_ASCII | row_flag::HAS_EXTRA) != 0
-        }) {
+        let edge = |row: usize| {
             let mut check = InkCheck {
                 fonts,
                 settings: &app.font,
-                extra: Some(extra),
+                scale,
+                reach: Reach::default(),
             };
-            paint::terminal_rows(app, &mut check, rows.clone());
-            extra = check.extra?;
-        }
-        let mut include = |b: NSRect| {
-            extra = overhang(extra, b, fonts.baseline, height)?;
-            Some(())
+            paint::terminal_rows(app, &mut check, row..row + 1);
+            (check.reach != Reach::FAR).then(|| damage.reach_of(row).join(check.reach))
         };
-        // Check only damaged rows for a newly needed italic face. Include
-        // cached faces too, so erasing italic text clears its previous ink.
-        let styles = app.display_styles();
-        if styles.len() > 1 && fonts.italics[..2].iter().any(|slot| slot.get().is_none()) {
-            for row in rows.clone() {
-                let (cells, used, _) = app.display_row(row);
-                for cell in &cells[..used.min(cells.len())] {
-                    let attrs = styles.get(cell.style() as usize)?.attrs;
-                    if attrs & hayatty_vt::style::attr::ITALIC != 0 {
-                        fonts.italic(usize::from(attrs & hayatty_vt::style::attr::BOLD != 0));
-                    }
-                }
-            }
-        }
-        for (i, font) in [Font::Mono, Font::Bold].into_iter().enumerate() {
-            let face: &CTFont = (*fonts.fonts[font as usize]).as_ref();
-            include(
-                fonts.ascii[i]
-                    .get_or_init(|| AsciiGlyphs::for_font(face))
-                    .bounds?,
-            )?;
-            if let Some(italic) = fonts.italics[i].get() {
-                include(
-                    italic
-                        .ascii
-                        .get_or_init(|| AsciiGlyphs::for_font(&italic.font))
-                        .bounds?,
-                )?;
-            }
-        }
-        let y = TOP + rows.start as i32 * height - extra;
-        let bottom = (TOP + rows.end as i32 * height + extra).min(app.height - BOTTOM);
+        let first = edge(rows.start)?;
+        let last = if rows.len() > 1 {
+            edge(rows.end - 1)?
+        } else {
+            first
+        };
+        let [above, below] = [first.above, last.below].map(i32::from);
+        let y = TOP + rows.start as i32 * height - above;
+        let bottom = (TOP + rows.end as i32 * height + below).min(app.height - BOTTOM);
         if y < BAR + 42 || bottom <= y {
             return None;
         }
-        // AppKit clips to area. Replay neighbours whose ink can enter it.
-        let margin = usize::from(extra > 0);
+        // AppKit clips to area. Replay a neighbour only if ink crosses the edge between them.
+        let before = rows.start > 0 && (above > 0 || damage.reach_of(rows.start - 1).below > 0);
+        let after = rows.end < count && (below > 0 || damage.reach_of(rows.end).above > 0);
         Some(Self {
             area: rect(app.left(), y, app.width - app.left(), bottom - y),
-            rows: rows.start.saturating_sub(margin)..(rows.end + margin).min(count),
+            rows: rows.start - usize::from(before)..rows.end + usize::from(after),
         })
     }
 
@@ -1666,15 +1804,16 @@ impl OutputBand {
         if self.rows.is_empty() {
             return;
         }
-        let area = self.area;
-        canvas.rect(
-            app.left(),
-            area.origin.y as i32,
-            area.size.width as i32,
-            area.size.height as i32,
-            0,
-            app.terminal_background(),
-        );
+        let (left, width) = (app.left(), self.area.size.width as i32);
+        let y = self.area.origin.y as i32;
+        let bottom = y + self.area.size.height as i32;
+        // 端末が変えた背景色は本文だけに付く。先頭行の上の余白は画面の地の色に戻す。
+        let top = y.max(TOP);
+        if y < top {
+            canvas.rect(left, y, width, top - y, 0, app.colors().base);
+        }
+        let background = app.terminal_background();
+        canvas.rect(left, top, width, bottom - top, 0, background);
         paint::terminal_rows(app, canvas, self.rows.clone());
     }
 }
@@ -2010,9 +2149,11 @@ define_class!(
             let complete = full || band.is_some();
             FRAMES.with_borrow_mut(|frames|frames.painting(begin,interval,complete));
             app.omit_cursor = cursor::prepare(self,&mut app,begin,full);
+            let scale = self.window().map(|window|window.backingScaleFactor() as f32);
             let measured = {
-                let mut canvas = AppKitSurface::new(&app.font);
-                if let Some(band) = band {
+                let mut canvas = AppKitSurface::new(&app.font,scale.unwrap_or(1.));
+                canvas.reach = DAMAGE.with_borrow_mut(|damage| damage.lend(band.as_ref()));
+                if let Some(band) = &band {
                     band.draw(&app,&mut canvas);
                     #[cfg(feature = "measure-ui")]
                     crate::measure::headers::rows_painted(&app, &band.rows);
@@ -2021,12 +2162,15 @@ define_class!(
                     #[cfg(feature = "measure-ui")]
                     crate::measure::headers::full_paint();
                 }
-                canvas.overhang
+                std::mem::take(&mut canvas.reach)
             };
             app.omit_cursor = false;
             DAMAGE.with_borrow_mut(|damage| {
-                if complete && let Some(window) = self.window() {
-                    damage.presented(&mut app,window.backingScaleFactor() as f32,full,measured);
+                if complete && let Some(scale) = scale {
+                    if !damage.presented(&mut app,scale,measured) {
+                        // 帯を戻すと、描画を求めた側が全体を描き直す。
+                        OUTPUT_BAND.set(band);
+                    }
                 } else {
                     *damage = MacDamage::default();
                 }
@@ -2997,7 +3141,7 @@ pub fn draw_samples(app: &App) -> (std::time::Duration, Vec<std::time::Duration>
     NSGraphicsContext::setCurrentContext(Some(&graphics));
     let result = crate::measure::timed(|| {
         autoreleasepool(|_| {
-            paint::draw(app, &mut AppKitSurface::new(&app.font));
+            paint::draw(app, &mut AppKitSurface::new(&app.font, 1.));
             CGContext::flush(Some(&cg));
         })
     });
@@ -3122,7 +3266,7 @@ mod tests {
             let symbols = crate::symbol_fonts::SymbolFonts::from_config(&config.parse().unwrap());
             let mut pass = GlyphPass::current().unwrap();
             let mut draw = |s: &str| {
-                draw_wide(&face, &symbols, s, |font, glyphs| {
+                with_glyphs(&face, &symbols, s, |font, glyphs| {
                     draw_glyphs(
                         font,
                         &mut pass,
@@ -3157,14 +3301,26 @@ mod tests {
     }
 
     fn test_fonts() -> Rc<FontSet> {
+        fonts_at(13, 13.)
+    }
+
+    // アプリと同じく、cell の大きさの行に基線を置く。size は字形だけの大きさ。
+    fn sized_fonts(cell: i32, size: i32) -> Rc<FontSet> {
+        let mut settings = crate::preferences::Fonts::defaults();
+        settings.terminal_size = cell;
+        let face = NSFont::fontWithName_size(ns_string!("Menlo"), f64::from(cell)).unwrap();
+        let height = f64::from(settings.line_height());
+        fonts_at(size, (height + face.ascender() + face.descender()) / 2.)
+    }
+
+    fn fonts_at(size: i32, baseline: f64) -> Rc<FontSet> {
         // FontManager is main-thread-only. Use explicit faces for this bitmap test.
-        let face = NSFont::fontWithName_size(ns_string!("Menlo"), 13.).unwrap();
-        let bold = NSFont::fontWithName_size(ns_string!("Menlo-Bold"), 13.).unwrap();
+        let face = NSFont::fontWithName_size(ns_string!("Menlo"), f64::from(size)).unwrap();
+        let bold = NSFont::fontWithName_size(ns_string!("Menlo-Bold"), f64::from(size)).unwrap();
         let layout = NSLayoutManager::new();
-        let baseline = 13.;
         Rc::new(FontSet {
             names: Default::default(),
-            sizes: [13; 2],
+            sizes: [size; 2],
             bundled: false,
             fonts: std::array::from_fn(|i| {
                 if i == Font::Bold as usize {
@@ -3179,9 +3335,20 @@ mod tests {
             baseline,
             ascii: Default::default(),
             wide_ink: Default::default(),
+            clusters: Default::default(),
             italics: Default::default(),
             measures: Default::default(),
         })
+    }
+
+    // 画面外の画像へ描く。画像の倍率は変換行列にある。
+    fn surface<'a>(
+        settings: &'a crate::preferences::Fonts,
+        fonts: &Rc<FontSet>,
+    ) -> AppKitSurface<'a> {
+        let graphics = NSGraphicsContext::currentContext().unwrap();
+        let scale = CGContext::ctm(Some(&graphics.CGContext())).a;
+        AppKitSurface::with_fonts(settings, fonts.clone(), scale as f32)
     }
 
     fn bitmap(w: usize, h: usize, scale: usize, draw: impl FnOnce()) -> Vec<[u8; 3]> {
@@ -3229,7 +3396,7 @@ mod tests {
                 let (width, height) = ((a.width * scale) as usize, (a.height * scale) as usize);
                 let draw = |a: &App, partial: bool| {
                     bitmap(width, height, scale as usize, || {
-                        let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                        let mut c = surface(&a.font, &fonts);
                         c.rect(0, 0, a.width, a.height, 0, a.colors().base);
                         let rows = 0..a.tab().term.rows();
                         if partial {
@@ -3317,7 +3484,7 @@ mod tests {
                     let h = a.height as usize * scale;
                     let pixels = |partial| {
                         bitmap(w, h, scale, || {
-                            let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                            let mut c = surface(&a.font, &fonts);
                             c.rect(0, 0, a.width, a.height, 0, a.colors().base);
                             let rows = 0..a.tab().term.rows();
                             if partial {
@@ -3359,7 +3526,7 @@ mod tests {
                 for scale in [1, 2] {
                     let render = |individual| {
                         bitmap(1000 * scale, 320 * scale, scale, || {
-                            let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                            let mut c = surface(&a.font, &fonts);
                             c.immediate = individual;
                             c.rect(0, 0, 1000, 320, 0, a.colors().base);
                             paint::terminal_rows(&a, &mut c, 0..10);
@@ -3394,7 +3561,7 @@ mod tests {
             let start = Instant::now();
             let interval = Duration::from_millis(16);
             for i in 0..100 {
-                damage.presented(&mut a, scale, i == 0, Some(0));
+                assert!(damage.presented(&mut a, scale, vec![]));
                 let now = start + Duration::from_millis(i * 100);
                 a.tab_mut().term.feed(format!("\r{i:02}").as_bytes());
                 assert!(frames.request(now, false, false, |_| panic!()));
@@ -3402,7 +3569,7 @@ mod tests {
                 assert!(band.rows.start >= 38 && band.rows.end == 40);
                 frames.painting(now, interval, true);
             }
-            damage.presented(&mut a, scale, false, Some(0));
+            assert!(damage.presented(&mut a, scale, vec![]));
             let now = start + Duration::from_millis(9900);
             a.tab_mut().term.feed(b"\r00");
             assert!(!frames.request(now, false, false, |delay| delay == interval));
@@ -3433,7 +3600,7 @@ mod tests {
                 let (w, h) = (a.width as usize * scale, a.height as usize * scale);
                 let pixels = |a: &App, band: Option<&OutputBand>| {
                     bitmap(w, h, scale, || {
-                        let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                        let mut c = surface(&a.font, &fonts);
                         if let Some(band) = band {
                             band.draw(a, &mut c);
                         } else {
@@ -3448,7 +3615,7 @@ mod tests {
                     ("\x1b]9;4;0\x07", false),
                     ("\x1b]2;東京\x07", true),
                 ] {
-                    damage.presented(&mut a, scale as f32, true, Some(0));
+                    assert!(damage.presented(&mut a, scale as f32, vec![]));
                     bg.send(Output::from_bytes(text.as_bytes())).unwrap();
                     assert!(a.handle_wake());
                     if input {
@@ -3474,6 +3641,12 @@ mod tests {
         });
     }
 
+    // 末尾の、はみ出さない行は省かれることがある。
+    fn same_reach(a: &[Reach], b: &[Reach]) -> bool {
+        let at = |rows: &[Reach], i| rows.get(i).copied().unwrap_or_default();
+        (0..a.len().max(b.len())).all(|i| at(a, i) == at(b, i))
+    }
+
     #[test]
     fn output_replays_damage_and_cursor_over_the_previous_frame() {
         autoreleasepool(|_| {
@@ -3485,26 +3658,26 @@ mod tests {
             for (scale, omit) in [(1, false), (2, false), (1, true), (2, true)] {
                 a.omit_cursor = omit;
                 let (w, h) = (a.width as usize * scale, a.height as usize * scale);
-                let pixels = |a: &App, band: Option<&OutputBand>| {
-                    let mut measured = None;
+                let pixels = |a: &App, reach, band: Option<&OutputBand>| {
+                    let mut measured = vec![];
                     let image = bitmap(w, h, scale, || {
-                        let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                        let mut c = surface(&a.font, &fonts);
+                        c.reach = reach;
                         if let Some(band) = band {
                             band.draw(a, &mut c);
                         } else {
                             c.rect(0, 0, a.width, a.height, 0, a.colors().base);
                             paint::terminal_rows(a, &mut c, 0..a.tab().term.rows());
                         }
-                        measured = c.overhang;
+                        measured = std::mem::take(&mut c.reach);
                     });
                     (image, measured)
                 };
                 a.tab_mut().term.feed(
                     "\x1b[2J\x1b[H日\x1b[3;1Hgjy_│\x1b[4;1HOLD\x1b[5;1HABC語\x1b[7;1H".as_bytes(),
                 );
-                let (mut screen, mut measured) = pixels(&a, None);
+                let (mut screen, mut measured) = pixels(&a, damage.lend(None), None);
                 let long_run = format!("\x1b[4;1H\x1b[1m{}", "日本語".repeat(11));
-                let mut full = true;
                 for bytes in [
                     "\x1b[4;1H\x1b[1;4;9;44mQgj\x1b[0m\x1b[6;1H",
                     "\x1b[4;1H\x1b[3mf\x1b[1mjj\x1b[0;44mX\x1b[0m",
@@ -3519,16 +3692,22 @@ mod tests {
                     "\r00:01\n\x1b[2;1Hnew\x1b[12;1H",
                     "\x1b[20;1Hlast",
                     "\x1b[20;1H\x1b[K",
+                    "\x1b[6;1H· ⏺ ⎿ ━━ ✻ ｶﾞ \u{e0b0}\u{e0b2}\u{e0af}",
+                    "\x1b[7;1H\x1b[3mgj·",
+                    "\r\x1b[1mW\x1b[0m",
+                    "\x1b[6;1H\x1b[K😀e\u{301}👨\u{200d}💻 ✔\u{fe0f}",
+                    "\x1b[7;1H",
+                    "😀",
+                    "\x1b[6;1H\x1b[K",
+                    "\x1b[7;1H\x1b[K",
                 ] {
-                    damage.presented(&mut a, scale as f32, full, measured);
-                    full = false;
+                    assert!(damage.presented(&mut a, scale as f32, measured));
                     a.tab_mut().term.feed(bytes.as_bytes());
                     let band = OutputBand::new(&a, &damage, scale as f32, &fonts).unwrap();
                     if bytes == "\x1b[20;1H\x1b[K" {
                         assert!(band.rows.start >= 18);
                     }
-                    let (strip, extra) = pixels(&a, Some(&band));
-                    measured = extra;
+                    let (strip, reach) = pixels(&a, damage.lend(Some(&band)), Some(&band));
                     let r = band.area;
                     let x = r.origin.x as usize * scale;
                     let y = r.origin.y as usize * scale;
@@ -3536,29 +3715,317 @@ mod tests {
                         let range = row * w + x..(row + 1) * w;
                         screen[range.clone()].copy_from_slice(&strip[range]);
                     }
-                    assert!(screen == pixels(&a, None).0, "scale {scale}, {bytes:?}");
+                    let (whole, fresh) = pixels(&a, vec![], None);
+                    assert!(screen == whole, "scale {scale}, {bytes:?}");
+                    // 描かなかった行の記録も、全体を描き直したときと同じになる。
+                    assert!(same_reach(&reach, &fresh), "scale {scale}, {bytes:?}");
+                    measured = reach;
                 }
-                for glyph in ["ｶ", "e\u{301}", "😀", "\u{e0af}"] {
-                    damage.presented(&mut a, scale as f32, true, Some(0));
-                    a.tab_mut()
-                        .term
-                        .feed(format!("\x1b[6;1H{glyph}\x1b[20;1H").as_bytes());
+            }
+        });
+    }
+
+    #[test]
+    fn stacked_marks_are_cut_before_rows_that_are_not_repainted() {
+        // 上下とも、行の高さより遠くまで重なる結合文字。
+        let tall = format!("Z{}", "\u{30d}\u{329}".repeat(8));
+        autoreleasepool(|_| {
+            // 大きな書体では、行の半分より先頭行の上の余白のほうが狭い。
+            for (size, scale) in [(13, 1), (13, 2), (26, 1)] {
+                let mut a = crate::app::tests::app();
+                let _tx = crate::app::tests::connect_output(a.tab_mut());
+                a.font.terminal_size = size;
+                let (w, h) = a
+                    .grid_window_size(24, 8, (0, 0), (i32::MAX, i32::MAX))
+                    .unwrap();
+                a.resize(w, h);
+                assert_eq!(a.tab().term.rows(), 8);
+                let fonts = sized_fonts(size, size);
+                let (w, h) = (a.width as usize * scale, a.height as usize * scale);
+                let paint = |a: &App, reach, band: Option<&OutputBand>| {
+                    let mut measured = vec![];
+                    let image = bitmap(w, h, scale, || {
+                        let mut c = surface(&a.font, &fonts);
+                        c.reach = reach;
+                        match band {
+                            Some(band) => band.draw(a, &mut c),
+                            None => paint::draw(a, &mut c),
+                        }
+                        measured = std::mem::take(&mut c.reach);
+                    });
+                    (image, measured)
+                };
+                // 端末の背景色は本文だけに付く。先頭行の上の余白は地の色のままにする。
+                a.tab_mut().term.feed(b"\x1b]11;#204060\x07");
+                let (mut screen, mut measured) = paint(&a, vec![], None);
+                let mut damage = MacDamage::default();
+                for bytes in [
+                    "x",
+                    &tall,
+                    "\x1b[3;1H",
+                    "x",
+                    "\x1b[5;1H",
+                    &tall,
+                    "\x1b[3;1H",
+                    "y",
+                    "\x1b[1;1H\x1b[K",
+                    "\x1b[5;1H\x1b[K",
+                    "\x1b[8;1H",
+                    &tall,
+                    "\r\x1b[K",
+                ] {
+                    assert!(damage.presented(&mut a, scale as f32, measured));
+                    a.tab_mut().term.feed(bytes.as_bytes());
+                    let band = OutputBand::new(&a, &damage, scale as f32, &fonts).unwrap();
+                    let (strip, reach) = paint(&a, damage.lend(Some(&band)), Some(&band));
+                    measured = reach;
+                    let [x, y, height] = [
+                        band.area.origin.x,
+                        band.area.origin.y,
+                        band.area.size.height,
+                    ]
+                    .map(|n| n as usize * scale);
+                    for row in y..y + height {
+                        let range = row * w + x..(row + 1) * w;
+                        screen[range.clone()].copy_from_slice(&strip[range]);
+                    }
                     assert!(
-                        OutputBand::new(&a, &damage, scale as f32, &fonts).is_none(),
-                        "{glyph}"
+                        screen == paint(&a, vec![], None).0,
+                        "size {size}, scale {scale}, {bytes:?}"
                     );
-                    let (_, extra) = pixels(&a, None);
-                    damage.presented(&mut a, scale as f32, true, extra);
-                    a.tab_mut().term.feed(b"x");
-                    assert!(
-                        OutputBand::new(&a, &damage, scale as f32, &fonts).is_none(),
-                        "{glyph}"
-                    );
-                    a.tab_mut().term.feed(b"\x1b[6;1H\x1b[K\x1b[20;1H\x1b[K");
-                    let (erased, extra) = pixels(&a, None);
-                    assert!(erased == screen, "scale {scale}, erase {glyph}");
-                    assert!(extra.is_some());
                 }
+            }
+        });
+    }
+
+    // 隣の行へ出る向きと量の違う文字を無作為に重ね、変わった行だけを描いた画面を全面描画と比べる。
+    #[test]
+    fn random_rows_match_a_full_repaint() {
+        const ROWS: u32 = 7;
+        let tall = format!("Z{}", "\u{30d}\u{329}".repeat(8));
+        let texts = [
+            "\x1b[K",
+            "mexa",
+            "mexa",
+            "mexa",
+            "gjy|_",
+            "WÅÇ",
+            "日本語が",
+            "日本語が",
+            "┃━╋",
+            "✅",
+            "😀👨\u{200d}💻",
+            "e\u{301}A\u{30a}\u{301}",
+            "·⏺⎿✻∑ﾞ",
+            "\x1b[1;4mgÅ日\x1b[m",
+            "\x1b[3mfgj日\x1b[m",
+            "\x1b[44m \u{e0b0}g\x1b[m",
+            &tall,
+        ];
+        autoreleasepool(|_| {
+            let mut seed = 1u32;
+            let mut random = |n: u32| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 16) % n
+            };
+            // 17 は漢字も行からはみ出す大きさ、26 は行の半分より上の余白のほうが狭い大きさ。
+            for (cell, size, scale) in [
+                (12, 12, 1),
+                (12, 12, 2),
+                (13, 13, 1),
+                (13, 13, 2),
+                (13, 17, 1),
+                (13, 17, 2),
+                (26, 26, 1),
+            ] {
+                let mut a = crate::app::tests::app();
+                let _tx = crate::app::tests::connect_output(a.tab_mut());
+                a.font.terminal_size = cell;
+                let (w, h) = a
+                    .grid_window_size(24, ROWS as i32, (0, 0), (i32::MAX, i32::MAX))
+                    .unwrap();
+                a.resize(w, h);
+                assert_eq!(a.tab().term.rows(), ROWS as usize);
+                let fonts = sized_fonts(cell, size);
+                let (w, h) = (a.width as usize * scale, a.height as usize * scale);
+                let paint = |a: &App, reach, band: Option<&OutputBand>| {
+                    let mut drawn = vec![];
+                    let image = bitmap(w, h, scale, || {
+                        let mut c = surface(&a.font, &fonts);
+                        c.reach = reach;
+                        match band {
+                            Some(band) => band.draw(a, &mut c),
+                            None => paint::draw(a, &mut c),
+                        }
+                        drawn = std::mem::take(&mut c.reach);
+                    });
+                    (image, drawn)
+                };
+                let mut damage = MacDamage::default();
+                let (mut screen, mut reach) = paint(&a, vec![], None);
+                let mut sides = [[0; 2]; 2];
+                for step in 0..150 {
+                    assert!(damage.presented(&mut a, scale as f32, reach));
+                    let mut bytes = String::new();
+                    for _ in 0..1 + random(2) {
+                        let (row, column) = (1 + random(ROWS), 1 + random(12));
+                        let clear = ["", "\x1b[2K", "\x1b[2K"][random(3) as usize];
+                        let text = texts[random(texts.len() as u32) as usize];
+                        bytes += &format!("\x1b[{row};{column}H{clear}{text}");
+                    }
+                    a.tab_mut().term.feed(bytes.as_bytes());
+                    let label = format!("size {size}, scale {scale}, step {step}, {bytes:?}");
+                    let Some(band) = OutputBand::new(&a, &damage, scale as f32, &fonts) else {
+                        // 先頭と末尾の行が一度に変わると、全体を描き直す。
+                        (screen, reach) = paint(&a, damage.lend(None), None);
+                        continue;
+                    };
+                    let changed = damage.output.rows(&a, scale as f32).unwrap();
+                    if changed.start > 0 {
+                        sides[0][changed.start - band.rows.start] += 1;
+                    }
+                    if changed.end < ROWS as usize {
+                        sides[1][band.rows.end - changed.end] += 1;
+                    }
+                    let (strip, drawn) = paint(&a, damage.lend(Some(&band)), Some(&band));
+                    let y = band.area.origin.y as usize * scale;
+                    for row in y..y + band.area.size.height as usize * scale {
+                        let range = row * w + band.area.origin.x as usize * scale..(row + 1) * w;
+                        screen[range.clone()].copy_from_slice(&strip[range]);
+                    }
+                    let (whole, fresh) = paint(&a, vec![], None);
+                    assert!(screen == whole, "{label}");
+                    // 描かなかった行の記録も、全体を描き直したときと同じになる。
+                    assert!(same_reach(&drawn, &fresh), "{label}");
+                    reach = drawn;
+                }
+                // 上と下のどちらも、隣の行を描き直した手と、描き直さなかった手がある。
+                assert!(
+                    sides.iter().flatten().all(|&n| n > 0),
+                    "size {size}, scale {scale}: {sides:?}"
+                );
+            }
+        });
+    }
+
+    // 1 文字ずつ描く文字は、AppKit に描かせた場合と同じ画素になる。記録した行の外には出ない。
+    #[test]
+    fn single_symbols_match_appkit_with_known_bounds() {
+        const X: i32 = 18;
+        const Y: i32 = TOP;
+        let symbols = ["·", "⎿", "⏺", "━", "→", "ｶ", "ﾞ"];
+        let clusters = [
+            "✅",
+            "👨\u{200d}💻",
+            "1\u{fe0f}\u{20e3}",
+            "🇯🇵",
+            "A\u{30a}\u{301}",
+        ];
+        autoreleasepool(|_| {
+            // 20 は行に収まらない大きさ。半角カタカナが行の上へはみ出す。
+            for (cell, size, texts) in [
+                (13, 13, &symbols[..]),
+                (13, 20, &symbols[5..6]),
+                (12, 12, &clusters[..]),
+                (13, 13, &clusters[..]),
+                (15, 15, &clusters[..]),
+                (17, 17, &clusters[..]),
+            ] {
+                let mut settings = crate::preferences::Fonts::defaults();
+                settings.terminal_size = cell;
+                let height = settings.line_height();
+                let fonts = sized_fonts(cell, size);
+                for (font, text) in [Font::Mono, Font::Bold, Font::Italic, Font::BoldItalic]
+                    .into_iter()
+                    .flat_map(|font| texts.iter().map(move |text| (font, text)))
+                {
+                    let label = format!("{text}, cell {cell}, size {size}");
+                    let (_, face, offset) = fonts.terminal_face(font, text.chars().next().unwrap());
+                    // SAFETY: the attribute keys are paired with NSFont and NSColor.
+                    let attrs = unsafe {
+                        NSDictionary::<NSString, AnyObject>::from_slices(
+                            &[NSFontAttributeName, NSForegroundColorAttributeName],
+                            &[face, &rgb(0xffffff)],
+                        )
+                    };
+                    for scale in [1, 2] {
+                        let mut reach = Reach::default();
+                        let (side, tall) = (60 * scale, (TOP + 48) as usize * scale);
+                        let actual = bitmap(side, tall, scale, || {
+                            let mut c = surface(&settings, &fonts);
+                            c.text(X, Y, font, 0xffffff, text);
+                            reach = c.reach.first().copied().unwrap_or_default();
+                        });
+                        let reference = bitmap(side, tall, scale, || {
+                            let origin = NSPoint::new(f64::from(X), f64::from(Y) + offset);
+                            // SAFETY: the dictionary holds the types required by its keys.
+                            unsafe {
+                                NSString::from_str(text)
+                                    .drawAtPoint_withAttributes(origin, Some(&attrs))
+                            };
+                        });
+                        assert!(actual == reference, "{label}, scale {scale}");
+                        let ink = |row: &[[u8; 3]]| row.iter().any(|p| *p != [0; 3]);
+                        let first = actual.chunks(side).position(ink).unwrap();
+                        let last = tall - actual.rchunks(side).position(ink).unwrap();
+                        let points = |px: usize| px.div_ceil(scale) as u16;
+                        let painted = Reach {
+                            above: points((Y as usize * scale).saturating_sub(first)),
+                            below: points(last.saturating_sub((Y + height) as usize * scale)),
+                        };
+                        // 上限で切り抜かず、字形の範囲を求めている。
+                        assert!(reach.largest() < overhang_limit(height), "{label}");
+                        assert_eq!(reach.join(painted), reach, "{label}");
+                        if texts.len() == clusters.len() {
+                            // AppKit に描かせる文字は、触れない行を描き直さない。
+                            assert_eq!(reach, painted, "{label}, scale {scale}");
+                        } else {
+                            assert_eq!(painted.above > 1, size == 20, "{label}");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // 隣の行を越える字形が見えている間は、行だけの描画を使わない。
+    #[test]
+    fn ink_beyond_the_next_row_repaints_the_window() {
+        autoreleasepool(|_| {
+            let mut a = crate::app::tests::app();
+            let _tx = crate::app::tests::connect_output(a.tab_mut());
+            a.font.terminal_size = 13;
+            let fonts = sized_fonts(13, 40);
+            let mut damage = MacDamage::default();
+            let (w, h) = (a.width as usize, a.height as usize);
+            // 行だけの描画を使うか、描いた字形が隣の行までに収まるか。
+            for (bytes, partial, near) in [
+                ("\x1b[3;1H.", false, true),
+                (".", true, true),
+                // 変わった範囲の途中にある字形は、描いた後に見つけて全体を描き直す。
+                ("\x1b[6;1H日\x1b[9;1H", true, false),
+                ("", false, false),
+                // 離れた行だけが変わっても、見えている間は全体を描く。
+                (".", false, false),
+                ("\x1b[6;1H\x1b[K\x1b[9;1H", false, true),
+                ("\x1b[3;1H", true, true),
+                // 変わった範囲の端にある字形は、描く前に見つける。
+                ("\x1b[6;1H日", false, false),
+            ] {
+                a.tab_mut().term.feed(bytes.as_bytes());
+                let band = OutputBand::new(&a, &damage, 1., &fonts);
+                assert_eq!(band.is_some(), partial, "{bytes:?}");
+                let mut reach = damage.lend(band.as_ref());
+                bitmap(w, h, 1, || {
+                    let mut c = surface(&a.font, &fonts);
+                    c.reach = std::mem::take(&mut reach);
+                    match &band {
+                        Some(band) => band.draw(&a, &mut c),
+                        None => paint::draw(&a, &mut c),
+                    }
+                    reach = std::mem::take(&mut c.reach);
+                });
+                assert_eq!(damage.presented(&mut a, 1., reach), near, "{bytes:?}");
             }
         });
     }
@@ -3573,12 +4040,12 @@ mod tests {
             for scale in [1, 2] {
                 let (w, h) = (a.width as usize * scale, a.height as usize * scale);
                 let pixels = |a: &App| {
-                    let mut extra = None;
+                    let mut extra = vec![];
                     let image = bitmap(w, h, scale, || {
-                        let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                        let mut c = surface(&a.font, &fonts);
                         c.rect(0, 0, a.width, a.height, 0, a.colors().base);
                         paint::terminal_rows(a, &mut c, 0..a.tab().term.rows());
-                        extra = c.overhang;
+                        extra = std::mem::take(&mut c.reach);
                     });
                     (image, extra)
                 };
@@ -3592,6 +4059,8 @@ mod tests {
                     ("┼", 5),
                     ("▓", 5),
                     ("⣿", 5),
+                    ("⏺", 5),
+                    ("ｶ", 5),
                     ("e\u{301}", 5),
                     ("😀", 5),
                     ("\u{e0b0}", 5),
@@ -3658,29 +4127,30 @@ mod tests {
                 let mut check = InkCheck {
                     fonts: &fonts,
                     settings: &settings,
-                    extra: Some(0),
+                    scale: 1.,
+                    reach: Reach::default(),
                 };
                 assert!(check.wide_run(0, 0, font, 0, &text));
                 let measured = fonts.wide_ink.borrow().measured;
                 assert!(measured > 0);
                 for scale in [1, 2] {
-                    let (w, h) = (720 * scale, 32 * scale);
+                    let (w, h) = (720 * scale, (TOP + 28) as usize * scale);
                     let actual = bitmap(w, h, scale, || {
-                        let mut c = AppKitSurface::with_fonts(&settings, fonts.clone());
-                        assert!(c.wide_run(4, 4, font, 0xffffff, &text));
-                        assert_eq!(c.overhang, check.extra);
+                        let mut c = surface(&settings, &fonts);
+                        assert!(c.wide_run(4, TOP, font, 0xffffff, &text));
+                        assert!(same_reach(&c.reach, &[check.reach]));
                     });
                     let reference = bitmap(w, h, scale, || {
                         let mut pass = GlyphPass::current().unwrap();
                         let draw = |face: &CTFont, glyphs: &mut [u16], ink: wide_ink::Ink| {
                             let bounds = glyph_bounds(face, glyphs);
-                            let extra = overhang(0, bounds, fonts.baseline, settings.line_height());
-                            assert_eq!(check.extra, extra);
+                            let reach = Reach::new(bounds, fonts.baseline, settings.line_height());
+                            assert_eq!(check.reach.largest(), reach.largest());
                             assert_eq!(ink.extends_left, bounds.origin.x < 0.);
                             draw_glyphs(
                                 face,
                                 &mut pass,
-                                NSPoint::new(4., 4. + fonts.baseline),
+                                NSPoint::new(4., f64::from(TOP) + fonts.baseline),
                                 settings.cell_width() * 2,
                                 &rgb(0xffffff),
                                 glyphs,
@@ -3702,7 +4172,7 @@ mod tests {
             let set = test_fonts();
             let render = |font| {
                 bitmap(184, 36, 1, || {
-                    let mut c = AppKitSurface::with_fonts(&app.font, set.clone());
+                    let mut c = surface(&app.font, &set);
                     assert!(c.ascii_run(8, 4, font, 0xffffff, b"Ifgj"));
                     assert!(c.wide_run(54, 4, font, 0xffffff, "日本"));
                     c.text(100, 4, font, 0xffffff, "e\u{301}");
@@ -3774,7 +4244,10 @@ mod tests {
         a.tab_mut().term.feed(b"\x1b[4;1H");
         damage.output.presented(&mut a, 1.);
         a.tab_mut().term.feed("e\u{301}語".as_bytes());
-        assert!(OutputBand::new(&a, &damage, 1., &fonts).is_none());
+        let band = OutputBand::new(&a, &damage, 1., &fonts).unwrap();
+        // 行に収まる結合文字は、隣の行を描き直させない。
+        let height = f64::from(a.font.line_height());
+        assert_eq!((band.rows, band.area.size.height), (3..4, height));
     }
 
     #[test]
@@ -3787,7 +4260,7 @@ mod tests {
                     a.height as usize * scale,
                     scale,
                     || {
-                        let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                        let mut c = surface(&a.font, &fonts);
                         paint::rounded::tests::draw(a, &mut c, separate);
                     },
                 )
@@ -3840,7 +4313,7 @@ mod tests {
                         (a.height as f64 * scale) as usize,
                         scale,
                         || {
-                            let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                            let mut c = surface(&a.font, &fonts);
                             paint::line_fixture(&a, &mut c, separate);
                         },
                     )
@@ -3871,7 +4344,7 @@ mod tests {
                             a.height as usize * scale,
                             scale,
                             || {
-                                let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                                let mut c = surface(&a.font, &fonts);
                                 c.rect(0, 0, a.width, a.height, 0, a.colors().base);
                                 paint::terminal_rows(a, &mut c, 0..5);
                             },
@@ -3900,7 +4373,7 @@ mod tests {
                             a.height as usize * scale,
                             scale,
                             || {
-                                let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                                let mut c = surface(&a.font, &fonts);
                                 c.rect(0, 0, a.width, a.height, 0, a.colors().base);
                                 paint::terminal_rows(a, &mut c, 0..5);
                             },
@@ -3926,7 +4399,7 @@ mod tests {
             // 画面外では補間なしで拡大されるため、描画結果だけでは解像度の不足を検出できない。
             for scale in [1, 2, 1] {
                 bitmap(128 * scale, 32 * scale, scale, || {
-                    let mut c = AppKitSurface::with_fonts(&app.font, fonts.clone());
+                    let mut c = surface(&app.font, &fonts);
                     for unit in [1, 2] {
                         let bounds = [0, 0, 64 * unit, 16 * unit];
                         for kind in [Curly, Dotted, Dashed] {
@@ -3954,7 +4427,7 @@ mod tests {
             for scale in [1, 2] {
                 let draw = |batched: bool| {
                     bitmap(1360 * scale, 80 * scale, scale, || {
-                        let mut c = AppKitSurface::with_fonts(&app.font, fonts.clone());
+                        let mut c = surface(&app.font, &fonts);
                         c.rect(0, 0, 1360, 80, 0, 0xffffff);
                         for (row, kind) in [Double, Curly, Dotted, Dashed].into_iter().enumerate() {
                             let y = row as i32 * 20;
@@ -3997,7 +4470,7 @@ mod tests {
             a.selection = Some(crate::app::Selection::Drag((0, 5), (1, 2)));
             let pixels = |immediate: bool| {
                 bitmap(a.width as usize, 256, 1, || {
-                    let mut surface = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                    let mut surface = surface(&a.font, &fonts);
                     surface.immediate = immediate;
                     surface.rect(0, 0, a.width, 256, 0, a.colors().base);
                     // 384 letters per row, in four-character runs. The two excess inks
@@ -4033,7 +4506,7 @@ mod tests {
             let set = test_fonts();
             let pixels = |immediate: bool| {
                 bitmap(W, H, 1, || {
-                    let mut surface = AppKitSurface::with_fonts(&settings, set.clone());
+                    let mut surface = surface(&settings, &set);
                     surface.rect(0, 0, W as i32, H as i32, 0, 0x101820);
                     let run = |s: &mut AppKitSurface<'_>, col, y, face, ink, text: &[u8]| {
                         assert!(s.ascii_run(2 + col * cw, y, face, ink, text));
@@ -4127,7 +4600,7 @@ mod tests {
                 let matrix = CGContext::text_matrix(Some(&cg));
                 let mut pass = GlyphPass::current().unwrap();
                 if text.is_ascii() {
-                    let glyphs = AsciiGlyphs::for_font(font);
+                    let glyphs = AsciiGlyphs::for_font(font, baseline, 32);
                     for (i, part) in text.as_bytes().chunks(3).enumerate() {
                         let pos =
                             NSPoint::new(origin.x + f64::from(step) * 3.0 * i as f64, origin.y);
@@ -4135,7 +4608,7 @@ mod tests {
                     }
                 } else {
                     assert!(
-                        draw_wide(&face, &symbols, text, |font, glyphs| {
+                        with_glyphs(&face, &symbols, text, |font, glyphs| {
                             draw_glyphs(font, &mut pass, origin, step, &rgb(0xffffff), glyphs);
                         }),
                         "{name} {text}"
