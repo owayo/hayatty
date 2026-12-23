@@ -1,8 +1,9 @@
 //! 同期出力中は、画面を読み出す側だけを止める。
 //! 端末への問い合わせ、キーのモード変更、履歴への書き込みはそのまま進める。
 use super::{App, Tab};
-use hayatty_vt::{Cell, CommandBlock, CursorShape, Palette, Style, TextPos, row::RowExtra};
+use hayatty_vt::{Cell, CommandBlock, CursorShape, Images, Palette, Style, TextPos, row::RowExtra};
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(super) const HOLD: Duration = Duration::from_millis(150);
@@ -39,6 +40,8 @@ struct Frame {
     rows: Vec<Row>,
     styles: Vec<Style>,
     palette: Palette,
+    // 表だけを写す。画像のデータは端末と共有する。
+    images: Option<Arc<Images>>,
 }
 
 impl Frame {
@@ -89,6 +92,7 @@ impl Frame {
             rows,
             styles: styles.to_vec(),
             palette: t.palette().clone(),
+            images: t.images().cloned(),
         }))
     }
 }
@@ -239,6 +243,14 @@ impl App {
         match &self.presentation.frame {
             Some(frame) => &frame.styles,
             None => self.tab().term.styles().entries(),
+        }
+    }
+
+    /// 表示中の画面が持つ画像。1 枚もなければ `None`。
+    pub(crate) fn display_images(&self) -> Option<&Arc<Images>> {
+        match &self.presentation.frame {
+            Some(frame) => frame.images.as_ref(),
+            None => self.tab().term.images(),
         }
     }
 

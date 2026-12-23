@@ -1,6 +1,7 @@
 //! 直前の描画と比較して端末の行だけで更新できる範囲を求める。
 use super::{App, OutputBudget, Presentation, Tab, TabUpdate, TextPos};
-use std::ops::Range;
+use hayatty_vt::Images;
+use std::{ops::Range, sync::Arc};
 
 // 表示位置だけを記録する。並びや表示範囲の変更は全体を描き直す。
 #[derive(Default, Clone, Copy)]
@@ -109,6 +110,7 @@ struct ReadingView {
     top: Option<TextPos>,
     alternate: bool,
     palette: u64,
+    images: u64,
     command: Option<CommandState>,
 }
 impl ReadingView {
@@ -117,9 +119,15 @@ impl ReadingView {
             top: tab.history_anchor,
             alternate: tab.term.alternate_screen(),
             palette: tab.term.palette().generation(),
+            images: version(tab.term.images()),
             command: tab.command_state(),
         }
     }
+}
+
+// 画像だけが届いたり消えたりしても、端末の行は変わらない。
+fn version(images: Option<&Arc<Images>>) -> u64 {
+    images.map_or(0, |images| images.version())
 }
 
 #[derive(PartialEq)]
@@ -130,6 +138,7 @@ struct View {
     dpi: f32,
     alternate: bool,
     palette_generation: u64,
+    images: u64,
     running: bool,
     mouse: Option<&'static str>,
     #[cfg(not(windows))]
@@ -166,6 +175,7 @@ impl View {
             dpi,
             alternate: tab.term.alternate_screen(),
             palette_generation: app.display_palette().generation(),
+            images: version(app.display_images()),
             running: tab.shell.is_some(),
             mouse: app.mouse_status(),
             #[cfg(not(windows))]
@@ -453,5 +463,96 @@ mod tests {
         assert!(damage.rows(&a, 1.).is_none());
         damage.presented(&mut a, 1.);
         assert_eq!(damage.rows(&a, 1.), Some(0..1));
+    }
+
+    #[test]
+    fn an_image_arriving_after_its_cells_repaints_the_view_once() {
+        use crate::images::tests::{placeholders, transmit};
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        let mut damage = OutputDamage::default();
+        let feed = |a: &mut App, bytes: &[u8]| {
+            tx.send(Output::from_bytes(bytes)).unwrap();
+            a.handle_wake()
+        };
+        let image = |n: u8| transmit("i=1,c=2,r=1,f=24,s=1,v=1", &[n; 3]);
+        assert!(feed(&mut a, placeholders(1, 2, 1).as_bytes()));
+        damage.presented(&mut a, 1.);
+        assert!(feed(&mut a, &image(1)));
+        assert!(damage.rows(&a, 1.).is_none());
+        damage.presented(&mut a, 1.);
+        // 文字だけの出力では、変わった行だけを描く。
+        assert!(feed(&mut a, b"\x1b[5;1Hx"));
+        assert_eq!(damage.rows(&a, 1.), Some(1..5));
+        damage.presented(&mut a, 1.);
+        assert!(feed(&mut a, b"\x1b_Ga=d,d=I,i=1,q=2\x1b\\"));
+        assert!(damage.rows(&a, 1.).is_none());
+
+        // 履歴を読んでいる間に届いた画像も、すぐに描く。
+        feed(&mut a, &b"\r\nline".repeat(60));
+        a.scroll(false, 30);
+        assert!(!feed(&mut a, b"\r\nmore"));
+        assert!(feed(&mut a, &image(2)));
+        assert!(!feed(&mut a, b"\r\nmore"));
+    }
+
+    #[test]
+    fn an_image_for_a_background_tab_does_not_repaint_the_view() {
+        use crate::images::tests::transmit;
+        let mut a = app();
+        let tx = connect_output(&mut a.spaces[0].tabs[0]);
+        let feed = |a: &mut App, bytes: &[u8]| {
+            tx.send(Output::from_bytes(bytes)).unwrap();
+            a.handle_wake()
+        };
+        feed(&mut a, b"x");
+        let image = transmit("i=1,c=2,r=1,f=24,s=1,v=1", &[1; 3]);
+        assert!(!feed(&mut a, &image));
+        assert_eq!(a.spaces[0].tabs[0].term.image_bytes(), 3);
+    }
+
+    #[test]
+    fn a_large_image_is_drawn_when_its_pixels_are_ready() {
+        use crate::images::tests::{placeholders, transmit};
+        let (tx, woken) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let mut a = crate::app::tests::app_with_wake(Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        }));
+        let data = vec![90; 1000 * 700 * 3];
+        let term = &mut a.tab_mut().term;
+        term.feed(&transmit("i=1,c=8,r=4,f=24,s=1000,v=700", &data));
+        term.feed(placeholders(1, 8, 4).as_bytes());
+        struct Count(usize);
+        impl crate::paint::Canvas for Count {
+            const IMAGES: bool = true;
+            fn image(&mut self, _: &crate::paint::ImagePart<'_>) {
+                self.0 += 1;
+            }
+            fn text(&mut self, _: i32, _: i32, _: crate::paint::Font, _: u32, _: &str) {}
+            fn rect(&mut self, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32) {}
+            fn ui_icon(&mut self, _: i32, _: i32, _: crate::paint::UiIcon, _: bool) {}
+            fn text_width(&self, _: crate::paint::Font, _: &str) -> i32 {
+                0
+            }
+        }
+        let draw = |a: &App| {
+            let mut c = Count(0);
+            crate::paint::terminal_rows(a, &mut c, 0..20);
+            c.0
+        };
+        let mut damage = OutputDamage::default();
+        assert_eq!(draw(&a), 0);
+        damage.presented(&mut a, 1.);
+        // 復号が終わるまでは、何度起こされても描き直さない。
+        woken
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        assert!(a.handle_wake());
+        assert!(damage.rows(&a, 1.).is_none());
+        assert_eq!(draw(&a), 1);
+        damage.presented(&mut a, 1.);
+        assert!(!a.handle_wake());
+        assert!(woken.try_recv().is_err());
     }
 }

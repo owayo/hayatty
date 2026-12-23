@@ -1,13 +1,15 @@
 use crate::{
     app::*,
+    images::{Bitmap, Fit},
     palette,
     preferences::{FONT_ROWS, PAGES, Page, SETTINGS, Setting},
     theme::{SwitchColors, THEMES},
 };
 use hayatty_vt::{
-    Color, CursorShape, Style, WidthKind,
+    Color, CursorShape, Placeholder, Style, WidthKind,
     style::{Underline, attr},
 };
+use std::sync::Arc;
 
 pub(crate) mod rounded;
 
@@ -150,10 +152,28 @@ pub(crate) fn braille_dots(
     }
 }
 
+/// 端末の画像のうち、ひと続きのセルに入る部分。
+pub(crate) struct ImagePart<'a> {
+    pub bitmap: &'a Arc<Bitmap>,
+    /// 画像を置く枠の左上。
+    pub frame: (i32, i32),
+    /// 枠の左上から画像の左上までの画素数。
+    pub offset: (i32, i32),
+    /// 描くセルの範囲。画像のほかの部分は描かない。
+    pub cells: [i32; 4],
+    /// `bitmap` の大きさを決めた倍率。
+    #[cfg_attr(windows, expect(dead_code, reason = "Windows は画素で描く"))]
+    pub scale: f32,
+}
+
 pub trait Canvas {
     // 個別描画よりも前後の文字と同じ経路で処理した方が速い場合に有効にする。
     const SINGLE_GLYPH_RUNS: bool = false;
+    /// 端末の画像を描けるか。描かない描画先では復号もしない。
+    const IMAGES: bool = false;
 
+    /// 画素を拡大も縮小もせずに写す。
+    fn image(&mut self, _part: &ImagePart<'_>) {}
     fn theme_button(&mut self, x: i32, y: i32, width: i32, frame: u32, fill: u32) {
         self.rect(x, y, width, 36, 7, frame);
         self.rect(x + 1, y + 1, width - 2, 34, 6, fill);
@@ -789,6 +809,10 @@ fn terminal_text(
             if ('▀'..='▟').contains(&ch) && text.len() == 3 {
                 return block_element(c, ch, x, y, w, h, colors);
             }
+            if ch == Placeholder::CHAR {
+                // 画像のセル。文字を描き終えてから、画像をまとめて描く。
+                return;
+            }
             if matches!(ch,'\u{1f000}'..='\u{1faff}' | '\u{2300}'..='\u{27ff}')
                 && (hayatty_vt::width::char_width(ch) == 2
                     || text.contains('\u{fe0f}')
@@ -1303,6 +1327,9 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
             paint_row(Some(first));
         }
     }
+    if C::IMAGES {
+        terminal_images(app, c, rows.clone());
+    }
     let ((row, col), shape) = app.display_cursor();
     if shape.is_some()
         && !app.omit_cursor
@@ -1409,6 +1436,142 @@ impl Cursor {
         c.clipped(self.area, |c| {
             terminal_text(app, c, x, y, *font, (ink, self.color), text);
         });
+    }
+}
+
+/// 同じ画像の続きが並んだ、長方形のセル。
+struct ImageStrip {
+    image: u32,
+    placement: u32,
+    /// 画像の左上のセルが来る、画面の桁と行。画面の外にもなる。
+    corner: (i32, i32),
+    cols: std::ops::Range<usize>,
+    rows: std::ops::Range<usize>,
+}
+
+impl ImageStrip {
+    fn cell(row: usize, col: usize, place: Placeholder) -> Self {
+        Self {
+            image: place.image,
+            placement: place.placement,
+            corner: (
+                col as i32 - i32::from(place.column),
+                row as i32 - i32::from(place.row),
+            ),
+            cols: col..col + 1,
+            rows: row..row + 1,
+        }
+    }
+
+    fn continues(&self, other: &Self) -> bool {
+        (self.image, self.placement, self.corner) == (other.image, other.placement, other.corner)
+    }
+}
+
+/// 文字を描き終えた行に、画像を重ねる。画像を持たない画面では、最初の判定だけで戻る。
+fn terminal_images(app: &App, c: &mut impl Canvas, rows: std::ops::Range<usize>) {
+    let all = rows.len() == app.tab().term.rows();
+    let Some(images) = app.display_images() else {
+        if all {
+            app.images.borrow_mut().trim_unseen();
+        }
+        return;
+    };
+    let (cw, lh) = (app.font.cell_width(), app.font.line_height());
+    let scale = app.display_scale();
+    let px = |n: i32| f64::from(n) * f64::from(scale);
+    let mut cache = app.images.borrow_mut();
+    cache.begin();
+    for strip in image_strips(app, rows) {
+        let Some((image, place)) = images.find(strip.image, strip.placement) else {
+            continue;
+        };
+        let fit = Fit::new(image, place, (px(cw), px(lh)));
+        let Some(bitmap) = cache.get(image, fit.size, app.waker()) else {
+            continue;
+        };
+        let x = |col: i32| app.left() + PAD + col * cw;
+        let y = |row: i32| TOP + row * lh;
+        c.image(&ImagePart {
+            bitmap: &bitmap,
+            frame: (x(strip.corner.0), y(strip.corner.1)),
+            offset: fit.offset,
+            cells: [
+                x(strip.cols.start as i32),
+                y(strip.rows.start as i32),
+                strip.cols.len() as i32 * cw,
+                strip.rows.len() as i32 * lh,
+            ],
+            scale,
+        });
+    }
+    if all {
+        cache.trim();
+    }
+}
+
+fn image_strips(app: &App, rows: std::ops::Range<usize>) -> Vec<ImageStrip> {
+    // 縦に続く相手は直前の行にある。1 行に多くの画像が並ぶ画面でも、探す量を増やさない。
+    const NEIGHBOURS: usize = 16;
+    let mut strips: Vec<ImageStrip> = Vec::new();
+    for row in rows {
+        let first = strips.len();
+        image_cells(app, row, |col, place| {
+            let cell = ImageStrip::cell(row, col, place);
+            match strips[first..].last_mut() {
+                Some(last) if last.cols.end == col && last.continues(&cell) => last.cols.end += 1,
+                _ => strips.push(cell),
+            }
+        });
+        for strip in strips.split_off(first) {
+            let above = strips.iter_mut().rev().take(NEIGHBOURS).find(|above| {
+                above.rows.end == row && above.cols == strip.cols && above.continues(&strip)
+            });
+            match above {
+                Some(above) => above.rows.end += 1,
+                None => strips.push(strip),
+            }
+        }
+    }
+    strips
+}
+
+/// 1 行にある画像のセルを、左から順に渡す。
+fn image_cells(app: &App, row: usize, mut visit: impl FnMut(usize, Placeholder)) {
+    let tab = app.tab();
+    let mut left: Option<(usize, Placeholder)> = None;
+    let mut read = |col: usize, text: &str, style: &Style| {
+        // 番号を省いたセルは、すぐ左のセルから補う。
+        let before = left.filter(|(at, _)| at + 1 == col).map(|(_, place)| place);
+        left = Placeholder::read(text, style, before).map(|place| (col, place));
+        if let Some((col, place)) = left {
+            visit(col, place);
+        }
+    };
+    if let Some(row) = row.checked_sub(tab.history.rows.len()) {
+        let styles = app.display_styles();
+        let (cells, used, extra) = app.display_row(row);
+        for (col, cell) in cells[..used.min(cells.len())].iter().enumerate() {
+            if cell.is_cluster() || cell.codepoint() == u32::from(Placeholder::CHAR) {
+                let style = styles.get(cell.style() as usize).copied();
+                let mut buf = [0; 4];
+                let text = cell_text(*cell, extra, &mut buf);
+                read(col, text, &style.unwrap_or_default());
+            }
+        }
+    } else if tab.history.row_text(row).contains(Placeholder::CHAR) {
+        let mut col = 0;
+        let mut units = tab.history.row_cells(row);
+        for span in tab.history.row_spans(row) {
+            let end = col + usize::from(span.cells);
+            while col < end {
+                let Some((text, width)) = units.next() else {
+                    break;
+                };
+                read(col, text, &span.style);
+                col += usize::from(width);
+            }
+        }
     }
 }
 
@@ -4457,5 +4620,196 @@ mod tests {
             terminal_text(&app, &mut c, 0, 0, Font::Mono, (0, 0), "⢀");
             assert_eq!(c.0, [last]);
         }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Picture {
+        cells: [i32; 4],
+        frame: (i32, i32),
+        offset: (i32, i32),
+        size: (i32, i32),
+        /// 左上の画素の青。どの画像かを見分ける。
+        mark: u8,
+    }
+
+    /// 画像を描く指示を記録する。画像のセルの文字が描かれたら失敗する。
+    #[derive(Default)]
+    struct Pictures(Vec<Picture>);
+
+    impl Canvas for Pictures {
+        const IMAGES: bool = true;
+        fn image(&mut self, part: &ImagePart<'_>) {
+            self.0.push(Picture {
+                cells: part.cells,
+                frame: part.frame,
+                offset: part.offset,
+                size: (part.bitmap.width, part.bitmap.height),
+                mark: part.bitmap.pixels[0],
+            });
+        }
+        fn text(&mut self, _: i32, _: i32, _: Font, _: u32, text: &str) {
+            assert!(!text.contains(Placeholder::CHAR));
+        }
+        fn rect(&mut self, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32) {}
+        fn ui_icon(&mut self, _: i32, _: i32, _: UiIcon, _: bool) {}
+        fn text_width(&self, _: Font, _: &str) -> i32 {
+            0
+        }
+    }
+
+    impl Pictures {
+        fn of(a: &App, rows: std::ops::Range<usize>) -> Vec<Picture> {
+            let mut c = Self::default();
+            terminal_rows(a, &mut c, rows);
+            c.0
+        }
+    }
+
+    /// 番号と同じ値で塗った画像を、`cols` 桁 `rows` 行の枠に置く。
+    fn send_image(a: &mut App, id: u8, cols: usize, rows: usize, size: (i32, i32)) {
+        let keys = format!("i={id},c={cols},r={rows},f=24,s={},v={}", size.0, size.1);
+        let data = vec![id; (size.0 * size.1 * 3) as usize];
+        let term = &mut a.tab_mut().term;
+        term.feed(&crate::images::tests::transmit(&keys, &data));
+    }
+
+    fn put_image(a: &mut App, id: u8, cols: usize, rows: usize) {
+        let cells = crate::images::tests::placeholders(id, cols, rows);
+        a.tab_mut().term.feed(cells.as_bytes());
+    }
+
+    #[test]
+    fn image_cells_join_into_rectangles_without_moving_the_image() {
+        let mut a = crate::app::tests::app();
+        let (cw, lh) = (a.font.cell_width(), a.font.line_height());
+        let x = |a: &App, col: i32| a.left() + PAD + col * cw;
+        let y = |row: i32| TOP + row * lh;
+        send_image(&mut a, 1, 4, 3, (4 * cw, 3 * lh));
+        // 縦長の画像は、枠の中央に置く。
+        send_image(&mut a, 2, 4, 3, (cw, 3 * lh));
+        for (id, col) in [(1, 6), (2, 10)] {
+            a.tab_mut().term.feed(format!("\x1b[3;{col}H").as_bytes());
+            put_image(&mut a, id, 4, 3);
+        }
+        let first = Picture {
+            cells: [x(&a, 5), y(2), 4 * cw, 3 * lh],
+            frame: (x(&a, 5), y(2)),
+            offset: (0, 0),
+            size: (4 * cw, 3 * lh),
+            mark: 1,
+        };
+        let second = Picture {
+            cells: [x(&a, 9), y(2), 4 * cw, 3 * lh],
+            frame: (x(&a, 9), y(2)),
+            offset: (3 * cw / 2, 0),
+            size: (cw, 3 * lh),
+            mark: 2,
+        };
+        assert_eq!(Pictures::of(&a, 0..20), [first, second]);
+        // 1 行だけを描いても、枠の位置は変わらない。
+        for row in 2..5 {
+            let cells = |p: Picture| Picture {
+                cells: [p.cells[0], y(row as i32), p.cells[2], lh],
+                ..p
+            };
+            assert_eq!(Pictures::of(&a, row..row + 1), [first, second].map(cells));
+        }
+        assert_eq!(Pictures::of(&a, 5..20), []);
+
+        // 上から文字を書いたセルには描かない。
+        a.tab_mut().term.feed(b"\x1b[4;7HX");
+        let part = |col, row, cols, rows| Picture {
+            cells: [x(&a, col), y(row), cols * cw, rows * lh],
+            ..first
+        };
+        assert_eq!(
+            Pictures::of(&a, 0..20),
+            [
+                part(5, 2, 4, 1),
+                second,
+                part(5, 3, 1, 1),
+                part(7, 3, 2, 1),
+                part(5, 4, 4, 1),
+            ]
+        );
+
+        // 倍率を変えると、画素の数だけが変わる。
+        a.set_display_scale(2.0);
+        let scaled = Pictures::of(&a, 4..5);
+        assert_eq!(scaled[0].size, (8 * cw, 6 * lh));
+        assert_eq!(scaled[0].frame, first.frame);
+        assert_eq!(scaled[1].offset, (3 * cw, 0));
+    }
+
+    #[test]
+    fn images_scroll_into_history_with_their_cells() {
+        let mut a = crate::app::tests::app();
+        let (cw, lh) = (a.font.cell_width(), a.font.line_height());
+        send_image(&mut a, 7, 4, 3, (4 * cw, 3 * lh));
+        a.tab_mut().term.feed(b"top\r\n");
+        put_image(&mut a, 7, 4, 3);
+        a.tab_mut().term.feed(b"\r\n");
+        a.tab_mut().term.feed(&b"line\r\n".repeat(40));
+        assert_eq!(Pictures::of(&a, 0..20), []);
+        a.scroll(false, i32::MAX);
+        let at_top = Pictures::of(&a, 0..20);
+        assert_eq!(at_top.len(), 1);
+        assert_eq!(at_top[0].cells[1..], [TOP + lh, 4 * cw, 3 * lh]);
+        // 上の 1 行が隠れたら、残りの 2 行に画像の続きを描く。
+        a.scroll(false, -2);
+        let moved = Pictures::of(&a, 0..20);
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].cells[1..], [TOP, 4 * cw, 2 * lh]);
+        assert_eq!(moved[0].frame.1, TOP - lh);
+        // 履歴と表示中の行にまたがっても 1 つにまとまる。
+        a.scroll(false, i32::MIN);
+        a.tab_mut().term.feed(b"\x1b[H\x1b[J");
+        put_image(&mut a, 7, 4, 3);
+        a.tab_mut().term.feed(b"\x1b[20;1H\r\n\r\n");
+        a.scroll(false, 1);
+        assert_eq!(a.tab().history.rows.len(), 1);
+        let split = Pictures::of(&a, 0..20);
+        assert_eq!(split.len(), 1);
+        assert_eq!(split[0].cells[1..], [TOP, 4 * cw, 2 * lh]);
+    }
+
+    #[test]
+    fn terminals_without_images_only_leave_the_cells_blank() {
+        let mut a = crate::app::tests::app();
+        put_image(&mut a, 3, 4, 2);
+        assert_eq!(Pictures::of(&a, 0..20), []);
+        assert!(a.images.borrow().is_empty());
+        // 別の番号の画像があっても描かない。
+        send_image(&mut a, 4, 4, 2, (4, 4));
+        assert_eq!(Pictures::of(&a, 0..20), []);
+        assert!(a.images.borrow().is_empty());
+        send_image(&mut a, 3, 4, 2, (4, 4));
+        assert_eq!(Pictures::of(&a, 0..20).len(), 1);
+        assert!(!a.images.borrow().is_empty());
+        // 端末が画像を捨てたら、次に全体を描いたときに画素も捨てる。
+        a.tab_mut().term.feed(b"\x1bc");
+        assert_eq!(Pictures::of(&a, 0..20), []);
+        assert!(a.images.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_held_frame_keeps_the_images_it_was_drawn_with() {
+        use crate::{app::tests::connect_output, images::tests::transmit, shell::Output};
+        let mut a = crate::app::tests::app();
+        let tx = connect_output(a.tab_mut());
+        send_image(&mut a, 5, 4, 2, (4, 4));
+        put_image(&mut a, 5, 4, 2);
+        let mark = |a: &App| Pictures::of(a, 0..20)[0].mark;
+        assert_eq!(mark(&a), 5);
+        let image = |blue: u8| transmit("i=5,c=4,r=2,f=24,s=1,v=1", &[0, 0, blue]);
+        let feed = |a: &mut App, bytes: &[u8]| {
+            tx.send(Output::from_bytes(bytes)).unwrap();
+            a.sync_output();
+        };
+        feed(&mut a, &[b"\x1b[?2026h".as_slice(), &image(9)].concat());
+        assert!(a.holding_frame());
+        assert_eq!(mark(&a), 5);
+        feed(&mut a, b"\x1b[?2026l");
+        assert_eq!(mark(&a), 9);
     }
 }

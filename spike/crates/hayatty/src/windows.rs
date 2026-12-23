@@ -909,7 +909,113 @@ impl Surface<'_> {
     }
 }
 
+/// 上から順に並んだ、1 画素 4 バイト（B・G・R・使わない値）の画素を写す。
+/// `bits` は 1 行 `stride` 画素で `h` 行あり、左の `skip` 画素を除いて使う。
+///
+/// # Safety
+///
+/// `bits` から `stride * h` 画素を読めること。
+unsafe fn copy_pixels(dc: HDC, [x, y, w, h]: [i32; 4], bits: *const u8, stride: i32, skip: i32) {
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: stride,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: 画素は呼び出しの間だけ読まれる。
+    unsafe {
+        SetDIBitsToDevice(
+            dc,
+            x,
+            y,
+            w as u32,
+            h as u32,
+            skip,
+            0,
+            0,
+            h as u32,
+            bits.cast(),
+            &info,
+            DIB_RGB_COLORS,
+        );
+    }
+}
+
 impl Canvas for Surface<'_> {
+    const IMAGES: bool = true;
+
+    fn image(&mut self, part: &paint::ImagePart<'_>) {
+        let bitmap = part.bitmap;
+        // 枠の左上だけを丸める。行ごとに描いても、画像の継ぎ目はずれない。`round` は負の数で
+        // 0.5 を逆の向きに丸め、上端が窓の外にある画像だけ、転送した画素と 1 画素ずれてしまう。
+        let px = |n: i32| (self.dpi * n as f32 + 0.5).floor() as i32;
+        let left = px(part.frame.0) - self.origin.0 + part.offset.0;
+        let top = px(part.frame.1) - self.origin.1 + part.offset.1;
+        let [x, y, w, h] = part.cells;
+        let (l, t) = (self.x(x).max(left), self.y(y).max(top));
+        let w = self.x(x + w).min(left + bitmap.width) - l;
+        let h = self.y(y + h).min(top + bitmap.height) - t;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let stride = bitmap.width * 4;
+        let bits = bitmap.pixels[(stride * (t - top)) as usize..].as_ptr();
+        if bitmap.opaque {
+            // SAFETY: bits の先に、画像の残りの行がある。
+            unsafe { copy_pixels(self.dc, [l, t, w, h], bits, bitmap.width, l - left) };
+            return;
+        }
+        if self.graphics.get_or_init(GdiPlus::start).is_none() {
+            return;
+        }
+        /// アルファを掛けた 32 ビットの画素。
+        const PREMULTIPLIED: i32 = 0xe200b;
+        // SAFETY: 画素は image より長く残る。作った物はこの中で手放す。
+        unsafe {
+            let (mut image, mut graphics) = (null_mut(), null_mut());
+            if gp::GdipCreateBitmapFromScan0(
+                bitmap.width,
+                h,
+                stride,
+                PREMULTIPLIED,
+                bits,
+                &mut image,
+            ) != gp::Ok
+            {
+                return;
+            }
+            if gp::GdipCreateFromHDC(self.dc, &mut graphics) == gp::Ok {
+                gp::GdipSetPageUnit(graphics, gp::UnitPixel);
+                gp::GdipSetInterpolationMode(graphics, gp::InterpolationModeNearestNeighbor);
+                gp::GdipSetPixelOffsetMode(graphics, gp::PixelOffsetModeHalf);
+                gp::GdipDrawImageRectRectI(
+                    graphics,
+                    image.cast(),
+                    l,
+                    t,
+                    w,
+                    h,
+                    l - left,
+                    0,
+                    w,
+                    h,
+                    gp::UnitPixel,
+                    null(),
+                    0,
+                    null_mut(),
+                );
+                gp::GdipDeleteGraphics(graphics);
+            }
+            gp::GdipDisposeImage(image.cast());
+        }
+    }
+
     #[cfg(test)]
     fn group_narrow(&self) -> bool {
         !self.sequential
@@ -1095,35 +1201,9 @@ impl Canvas for Surface<'_> {
         let w = self.px(paint::SWITCH_WIDTH);
         let h = self.px(paint::SWITCH_HEIGHT);
         let pixels = switch_pixels(w, h, on, colors);
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let area = [self.x(x), self.y(y), w, h];
         // SAFETY: top-down, one BGRX word per pixel. The slice lives through the synchronous blit.
-        unsafe {
-            SetDIBitsToDevice(
-                self.dc,
-                self.x(x),
-                self.y(y),
-                w as u32,
-                h as u32,
-                0,
-                0,
-                0,
-                h as u32,
-                pixels.as_ptr().cast(),
-                &info,
-                DIB_RGB_COLORS,
-            );
-        }
+        unsafe { copy_pixels(self.dc, area, pixels.as_ptr().cast(), w, 0) };
     }
     fn ui_icon(&mut self, x: i32, y: i32, kind: UiIcon, light: bool) {
         let id = match kind {

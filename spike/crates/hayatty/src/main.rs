@@ -13,6 +13,7 @@ mod changes;
 mod clipboard_text;
 mod compression;
 mod emoji;
+mod images;
 mod mcp;
 #[cfg(feature = "measure-ui")]
 mod measure;
