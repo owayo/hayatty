@@ -2749,9 +2749,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 return DefWindowProcW(hwnd, msg, w, l);
             }
             WM_MOUSELEAVE => {
-                if with_app(|a| a.update_hover(Target::None, 0, 0)) == Some(true) {
-                    InvalidateRect(hwnd, null(), 0);
-                }
+                state(|s| {
+                    if s.app.update_hover(Target::None, 0, 0) {
+                        s.request_output(hwnd, frames::Request::Output);
+                    }
+                });
                 return 0;
             }
             WM_MOUSEMOVE => {
@@ -2774,7 +2776,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     }
                     let changed = a.update_hover(hover, x, y);
                     let link = a.hovered_link().is_some();
-                    if changed && link {
+                    if changed && hover != Target::None {
                         TrackMouseEvent(&mut TRACKMOUSEEVENT {
                             cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                             dwFlags: TME_LEAVE,
@@ -2796,17 +2798,19 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 if changed != Some(true) {
                     return 0;
                 }
-                if w & 1 != 0
-                    && GetCapture() == hwnd
-                    && state(|s| {
-                        if !s.app.selecting {
-                            return false;
-                        }
+                let requested = state(|s| {
+                    if w & 1 == 0 || GetCapture() != hwnd {
+                        // Share a frame with output that is waiting for its turn.
+                        s.request_output(hwnd, frames::Request::Output);
+                        return true;
+                    }
+                    if s.app.selecting {
                         s.repaint
                             .invalidate(hwnd, &s.app, s.resources.emoji.as_deref_mut());
-                        true
-                    }) == Some(true)
-                {
+                    }
+                    s.app.selecting
+                });
+                if requested == Some(true) {
                     return 0;
                 }
             }

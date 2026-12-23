@@ -1,7 +1,7 @@
 //! 直前の描画と比較して端末の行だけで更新できる範囲を求める。
-use super::{App, OutputBudget, Presentation, SearchAction, Tab, TabUpdate, Target, TextPos};
+use super::{App, OutputBudget, Presentation, Tab, TabUpdate, Target, TextPos, links::Link};
 use hayatty_vt::Images;
-use std::{ops::Range, sync::Arc};
+use std::{ops::Range, rc::Rc, sync::Arc};
 
 // 表示位置だけを記録する。並びや表示範囲の変更は全体を描き直す。
 #[derive(Default, Clone, Copy)]
@@ -30,12 +30,122 @@ impl Headers {
     }
 }
 
+// The target under the pointer in a paint. Comparing two paints covers any
+// number of moves in between, and links that output removed or replaced.
+#[derive(PartialEq)]
+pub(super) struct Pointed {
+    target: Target,
+    link: Option<Rc<Link>>,
+}
+
+impl Default for Pointed {
+    fn default() -> Self {
+        Self {
+            target: Target::None,
+            link: None,
+        }
+    }
+}
+
+impl Pointed {
+    fn new(app: &App) -> Self {
+        Self {
+            target: app.hover,
+            link: app.shared_link().cloned(),
+        }
+    }
+
+    // The underlined rows of a link, or the row with command marks.
+    fn rows(&self) -> Range<usize> {
+        match (&self.link, self.target) {
+            (Some(link), _) => link.start.0..link.end.0 + 1,
+            (None, Target::More(row)) => row..row + 1,
+            _ => 0..0,
+        }
+    }
+}
+
+/// The areas whose highlight differs from the last paint.
+#[derive(Default)]
+pub(crate) struct PointerDamage {
+    pub(crate) title: bool,
+    pub(crate) status: bool,
+    /// The highlighted rows in the last paint and now, even if they agree.
+    pub(crate) rows: [Range<usize>; 2],
+    changed: bool,
+    headers: Headers,
+    // The sidebar and controls without an area of their own.
+    window: bool,
+}
+
+impl PointerDamage {
+    /// The rows to repaint where nothing scrolled.
+    pub(crate) fn span(&self) -> Range<usize> {
+        let [old, new] = &self.rows;
+        match (old.is_empty(), new.is_empty()) {
+            _ if !self.changed => 0..0,
+            (true, _) => new.clone(),
+            (_, true) => old.clone(),
+            _ => old.start.min(new.start)..old.end.max(new.end),
+        }
+    }
+
+    /// Whether the pixels from `source`, now at `row`, have the wrong highlight.
+    #[cfg(windows)]
+    pub(crate) fn row_changed(&self, source: usize, row: usize) -> bool {
+        (self.changed || source != row)
+            && (self.rows[0].contains(&source) || self.rows[1].contains(&row))
+    }
+}
+
 impl App {
+    pub(crate) fn pointer_damage(&self) -> PointerDamage {
+        let now = Pointed::new(self);
+        let mut damage = PointerDamage {
+            rows: [self.pointed.rows(), now.rows()],
+            changed: now != self.pointed,
+            ..Default::default()
+        };
+        if !damage.changed {
+            return damage;
+        }
+        let ws = self.workspace();
+        for pointed in [&self.pointed, &now] {
+            damage.status |= pointed.link.is_some();
+            match pointed.target {
+                Target::None | Target::Caption | Target::Screen | Target::More(_) => {}
+                Target::Tab(i) | Target::Close(i) | Target::Mcp(i) => {
+                    // Tabs outside the strip have nothing to repaint.
+                    let slot = i.checked_sub(ws.first).filter(|&s| s < self.capacity());
+                    damage.window |= slot.is_some_and(|slot| !damage.headers.mark(slot));
+                }
+                Target::Search(_) => damage.window |= !damage.headers.mark(0),
+                Target::Copy(_)
+                | Target::Filter
+                | Target::Latest
+                | Target::Mouse
+                | Target::GridSize
+                | Target::Notification => damage.status = true,
+                Target::About
+                | Target::Toggle
+                | Target::Settings
+                | Target::PinnedOutput
+                | Target::PinnedFilter
+                | Target::PinnedMenu => damage.title = true,
+                #[cfg(windows)]
+                Target::Minimize | Target::Maximize | Target::Quit => damage.title = true,
+                _ => damage.window = true,
+            }
+        }
+        damage
+    }
+
     /// The header slots to repaint. An open search field takes the whole strip,
     /// so any change there is a single area.
     pub(crate) fn dirty_headers(&self) -> impl Iterator<Item = Range<usize>> {
-        let field = self.searching() && self.headers.0 != 0;
-        if field { Headers(1) } else { self.headers }.ranges()
+        let dirty = self.headers.0 | self.pointer_damage().headers.0;
+        let field = self.searching() && dirty != 0;
+        Headers(if field { 1 } else { dirty }).ranges()
     }
 
     /// The left and right edges of the header slots.
@@ -158,8 +268,8 @@ struct View {
     palette_generation: u64,
     images: u64,
     running: bool,
-    // The caret and the pointed button of an open search field.
-    search: Option<(bool, Option<SearchAction>)>,
+    // Whether an open search field has a caret.
+    search: Option<bool>,
     mouse: Option<&'static str>,
     #[cfg(not(windows))]
     command: Option<CommandState>,
@@ -198,13 +308,7 @@ impl View {
             palette_generation: app.display_palette().generation(),
             images: version(app.display_images()),
             running: tab.shell.is_some(),
-            search: app.searching().then(|| {
-                let button = match app.hover {
-                    Target::Search(action) => Some(action),
-                    _ => None,
-                };
-                (app.focused, button)
-            }),
+            search: app.searching().then_some(app.focused),
             mouse: app.mouse_status(),
             #[cfg(not(windows))]
             command: tab.command_state(),
@@ -236,6 +340,10 @@ impl OutputDamage {
         if app.chrome_dirty || self.view.as_ref()? != &View::current(app, dpi)? {
             return None;
         }
+        let pointer = app.pointer_damage();
+        if pointer.window {
+            return None;
+        }
         let term = &app.tab().term;
         let cursor = term.cursor().0;
         let mut rows = self.cursor.min(cursor)..self.cursor.max(cursor) + 1;
@@ -252,12 +360,16 @@ impl OutputDamage {
                     rows.end = rows.end.max(row + 1);
                 }
             }
-            if app.headers.0 != 0
+            let span = pointer.span();
+            if (app.headers.0 != 0 || pointer.changed)
                 && !dirty
                 && self.cursor == cursor
                 && self.cursor_state == cursor_state(app)
             {
-                return Some(0..0);
+                return Some(span);
+            }
+            if !span.is_empty() {
+                rows = rows.start.min(span.start)..rows.end.max(span.end);
             }
         }
         Some(rows)
@@ -268,6 +380,7 @@ impl OutputDamage {
         self.cursor = app.tab().term.cursor().0;
         self.cursor_state = cursor_state(app);
         app.headers = Headers::default();
+        app.pointed = Pointed::new(app);
         self.scroll = (!app.holding_frame()).then(|| app.tab().term.scroll_generation());
         app.chrome_dirty = false;
         app.tab_mut().term.clear_dirty_rows();

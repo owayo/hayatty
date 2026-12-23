@@ -39,7 +39,6 @@ struct History {
     top: Option<TextPos>,
     pinned: Option<TextPos>,
     positions: Vec<TextPos>,
-    link: bool,
     count: usize,
 }
 
@@ -54,15 +53,13 @@ impl History {
     fn bars(&self, app: &App) -> Bars {
         Bars {
             title: self.pinned != app.pinned_prompt(),
-            status: self.top.is_some() != Self::top(app).is_some()
-                || self.link != app.hovered_link().is_some(),
+            status: self.top.is_some() != Self::top(app).is_some(),
         }
     }
 
     fn presented(&mut self, app: &App) {
         self.pinned = app.pinned_prompt();
         self.top = Self::top(app);
-        self.link = app.hovered_link().is_some();
         self.count = app.tab().history.rows.len();
         if self.top.is_none() {
             self.positions = Vec::new();
@@ -452,12 +449,7 @@ impl Repaint {
         let guides = self.commands.changed_from(app);
         let history = app.tab().history.rows.len();
         let moved = self.history.top != History::top(app) || self.history.count != history;
-        // Scrolling dismisses the link preview before invalidation. Its
-        // underline still belongs to the previously presented frame.
-        if self.history.link != app.hovered_link().is_some() {
-            visit(band.rows.clone());
-            return None;
-        }
+        let pointer = app.pointer_damage();
         // ScrollWindowEx already moved pixels. A second input can return
         // to the original row before WM_PAINT records the first move.
         if history != 0
@@ -471,7 +463,10 @@ impl Repaint {
         if moved {
             // A history row is immutable at a fixed width. Require the
             // entire overlap to match, including wrapped cell offsets.
+            // Scrolling dismisses a link before invalidation, but its underline
+            // still belongs to the previous frame.
             let slide = (history != 0
+                && pointer.rows.iter().all(Range::is_empty)
                 && self.highlight.is_none()
                 && app.selection.is_none()
                 && app.search_range().is_none()
@@ -508,6 +503,7 @@ impl Repaint {
                 band.rows.clone(),
                 |row| {
                     Highlight::changed(self.highlight, current, row, None)
+                        || pointer.row_changed(row, row)
                         // 出力の描画を待つ間に変わった、カーソルの点灯と消灯も含める。
                         || self.cursor.as_ref().is_some_and(|cell| cell.rows.contains(&row))
                         || (row >= history && term.row_meta(row - history).is_dirty())
@@ -539,15 +535,15 @@ impl Repaint {
         } else {
             None
         };
-        let link = slide
-            .as_ref()
-            .and_then(|_| app.hovered_link())
-            .map(|link| link.start.0..=link.end.0);
         // ドラッグで変わる行だけを描けるように、選択中は動いたカーソルの行に絞る。
         let selecting = self.highlight.is_some() || current.is_some() || app.selection.is_some();
         let cursor = slide.is_some() || !selecting || self.damage.cursor_moved(app);
         let moved = slide.as_ref().map(|s| (&s.target, s.shift));
         let mut marks = self.guides.changed_rows(app, slide.as_ref()).peekable();
+        let source = |row: usize| match &slide {
+            Some(s) if s.target.contains(&row) => row.saturating_add_signed(-s.shift),
+            _ => row,
+        };
         runs(
             band.rows.clone(),
             |r| {
@@ -559,20 +555,14 @@ impl Repaint {
                     || term.row_meta(r).is_dirty()
                     // 画素と一緒に移った強調が、いまの強調と食い違う行を直す。
                     || Highlight::changed(self.highlight, current, r, moved)
+                    // The pointer stays put when identical links scroll past it.
+                    || pointer.row_changed(source(r), r)
                     || slide.as_ref().is_some_and(|s| {
                         // First command dots depend on the preceding row. The rows
                         // vacated by the move must be painted even if no text arrived.
                         r == s.target.start
                             || r == s.area.end
                             || (s.area.contains(&r) && !s.target.contains(&r))
-                            // The pointer stays put when identical links scroll past it.
-                            // Redraw the hovered row and erase the moved underline.
-                            || link.as_ref().is_some_and(|rows| {
-                                rows.contains(&r)
-                                    || (s.target.contains(&r)
-                                        && r.checked_add_signed(-s.shift)
-                                            .is_some_and(|src| rows.contains(&src)))
-                            })
                     })
             },
             &mut visit,
@@ -584,6 +574,9 @@ impl Repaint {
     fn bars(&self, app: &App) -> Bars {
         let mut bars = self.history.bars(app);
         bars.status |= self.commands.actions != app.block().is_some();
+        let pointer = app.pointer_damage();
+        bars.title |= pointer.title;
+        bars.status |= pointer.status;
         bars
     }
 
@@ -1568,6 +1561,70 @@ mod tests {
         band.rows
     }
 
+    #[test]
+    fn pointer_moves_repaint_only_what_was_and_is_highlighted() {
+        let text = "\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07".to_owned()
+            + "see https://example.invalid/one and https://example.invalid/two\r\nplain\r\n"
+            + "https://example.invalid/"
+            + &"wrapped".repeat(20)
+            + "\r\n"
+            + &"see https://example.invalid/one and https://example.invalid/two\r\n".repeat(12);
+        for dpi in [1., 1.25, 1.5, 2.] {
+            let mut a = app();
+            let tx = connect_output(a.tab_mut());
+            tx.send(Output::from_bytes(text.as_bytes())).unwrap();
+            assert!(a.handle_wake());
+            let mut repaint = Repaint::default();
+            let mut screen = pixels(&a, dpi, None);
+            repaint.presented(&mut a, dpi);
+            let (cw, lh) = (a.font.cell_width(), a.font.line_height());
+            let (x, y) = (a.left() + PAD + 1, TOP + 1);
+            // A cell of the terminal, another target, or output below the pointer.
+            let cell = |row: i32, col: i32| (Target::Screen, x + col * cw, y + row * lh, "");
+            let part = |target: Target| (target, 0, 0, "");
+            let print = |text: &'static str| (Target::Screen, -1, 0, text);
+            for (step, moves) in [
+                vec![cell(1, 6)],
+                vec![cell(1, 40)],
+                vec![cell(2, 1)],
+                vec![cell(4, 2)],
+                vec![cell(3, 30), cell(5, 1), cell(6, 6)],
+                vec![print("x")],
+                vec![print("\r\nnext")],
+                vec![cell(7, 6), print("\r\nmore\r\nlines")],
+                vec![cell(8, 6), print("\x1b[H\x1b[J")],
+                vec![part(Target::More(0))],
+                vec![part(Target::Tab(0))],
+                vec![part(Target::Close(0)), print("y")],
+                vec![part(Target::Tab(1))],
+                vec![part(Target::Settings)],
+                vec![part(Target::Toggle), part(Target::About)],
+                vec![part(Target::Quit)],
+                vec![part(Target::Filter)],
+                vec![part(Target::Copy(crate::app::Part::Output))],
+                vec![part(Target::GridSize)],
+                vec![part(Target::None)],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for (target, x, y, output) in moves {
+                    if output.is_empty() {
+                        a.update_hover(target, x, y);
+                    } else {
+                        tx.send(Output::from_bytes(output.as_bytes())).unwrap();
+                        assert!(a.handle_wake());
+                    }
+                }
+                let label = format!("{dpi}, step {step}");
+                assert!(repaint.band(&a, dpi).is_some(), "{label}");
+                update_headers(&mut a, dpi, &mut repaint, &mut screen, &label);
+            }
+            // The sidebar has no area of its own.
+            a.update_hover(Target::Workspace(0), 0, 0);
+            assert!(repaint.band(&a, dpi).is_none());
+        }
+    }
     #[test]
     fn an_open_search_repaints_only_its_field_and_the_changed_rows() {
         // The buttons, by their distance from the right edge.
