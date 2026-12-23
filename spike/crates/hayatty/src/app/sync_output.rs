@@ -33,6 +33,7 @@ struct Frame {
     deadline: Instant,
     cursor: (usize, usize),
     cursor_shape: Option<CursorShape>,
+    cursor_blinks: bool,
     last_prompt: Option<TextPos>,
     cells: Vec<Cell>,
     rows: Vec<Row>,
@@ -78,6 +79,7 @@ impl Frame {
             deadline,
             cursor: t.cursor(),
             cursor_shape: t.modes().cursor_visible.then_some(t.modes().cursor_shape),
+            cursor_blinks: t.cursor_blinks(),
             last_prompt: t
                 .commands()
                 .back()
@@ -250,6 +252,13 @@ impl App {
                     t.modes().cursor_visible.then_some(t.modes().cursor_shape),
                 )
             }
+        }
+    }
+
+    pub(super) fn display_blinks(&self) -> bool {
+        match &self.presentation.frame {
+            Some(frame) => frame.cursor_blinks,
+            None => self.tab().term.cursor_blinks(),
         }
     }
 

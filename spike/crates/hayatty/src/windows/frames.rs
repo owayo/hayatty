@@ -57,6 +57,16 @@ impl Frames {
         self.next_follow_up = None;
     }
 
+    /// 出力の描画を期限まで待たせている。
+    pub(super) fn waiting(&self) -> bool {
+        self.deadline.is_some()
+    }
+
+    /// 出力の描画を要求したか、期限まで待たせている。
+    pub(super) fn pending(&self) -> bool {
+        self.requested || self.waiting()
+    }
+
     fn cancel(&mut self, hwnd: HWND) {
         self.timer = None;
         self.fast = false;

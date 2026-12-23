@@ -423,6 +423,21 @@ impl Commands {
     }
 }
 
+fn join(a: &Range<usize>, b: &Range<usize>) -> Range<usize> {
+    if a.is_empty() {
+        b.clone()
+    } else {
+        a.start.min(b.start)..a.end.max(b.end)
+    }
+}
+
+fn covers(rect: &RECT, update: &RECT) -> bool {
+    update.left >= rect.left
+        && update.top >= rect.top
+        && update.right <= rect.right
+        && update.bottom <= rect.bottom
+}
+
 #[derive(Default)]
 pub(super) struct Repaint {
     damage: OutputDamage,
@@ -432,6 +447,10 @@ pub(super) struct Repaint {
     previous: Vec<u16>,
     pending: Option<Pending>,
     buffer: Option<Buffer>,
+    /// 点滅のために無効にした範囲。
+    cursor: Option<Band>,
+    /// カーソルの範囲だけの、点灯と消灯の絵。点滅が続く間だけ持つ。
+    phases: [Option<Buffer>; 2],
 }
 
 impl Repaint {
@@ -440,19 +459,20 @@ impl Repaint {
     }
 
     fn band(&self, app: &App, dpi: f32) -> Option<Band> {
-        let rows = self.damage.rows(app, dpi)?;
+        let mut rows = self.damage.rows(app, dpi)?;
         // A drag can change either end before WM_PAINT. The update region
         // below keeps the disjoint rows even if a second move reverses it.
-        let rows = if self.highlight.is_some()
+        if self.highlight.is_some()
             || self.commands != Commands::current(app)
             || app.selection.is_some()
             || self.history.top.is_some()
             || !app.tab().history.rows.is_empty()
         {
-            0..app.tab().term.rows()
-        } else {
-            rows
-        };
+            rows = 0..app.tab().term.rows();
+        }
+        if let Some(cell) = &self.cursor {
+            rows = join(&rows, &cell.rows);
+        }
         Some(Band::new(app, dpi, rows))
     }
 
@@ -529,6 +549,8 @@ impl Repaint {
                         || Highlight::columns(self.highlight, row)
                             != Highlight::columns(current, row)
                         || (moved && (row == old_cursor || row == term.cursor().0))
+                        // 出力の描画を待つ間に変わった、カーソルの点灯と消灯も含める。
+                        || self.cursor.as_ref().is_some_and(|cell| cell.rows.contains(&row))
                         || (row >= history && term.row_meta(row - history).is_dirty())
                 },
                 &mut visit,
@@ -641,6 +663,102 @@ impl Repaint {
         changed
     }
 
+    // カーソルの範囲。端数の倍率でも、塗る側と同じ丸め方をする。
+    fn cursor_cell(app: &App, dpi: f32) -> Option<Band> {
+        let px = |n: i32| (n as f32 * dpi).round() as i32;
+        let [x, y, w, h] = paint::Cursor::new(app)?.area;
+        let row = app.display_cursor().0.0;
+        Some(Band {
+            rows: row..row + 1,
+            part: Section::Rows,
+            rect: RECT {
+                left: px(x),
+                top: px(y),
+                right: px(x + w),
+                bottom: px(y + h),
+            },
+        })
+    }
+
+    /// 点滅で変わる範囲だけを無効にする。`now` が偽なら、次の出力の描画まで待つ。
+    pub(super) fn invalidate_cursor(&mut self, hwnd: HWND, app: &App, now: bool) {
+        let dpi = scale(hwnd);
+        self.cursor = Self::cursor_cell(app, dpi);
+        self.include_cursor(app, dpi);
+        if now && let Some(cell) = &self.cursor {
+            // SAFETY: Windows copies the rectangle into its update region.
+            unsafe { InvalidateRect(hwnd, &cell.rect, 0) };
+        }
+    }
+
+    // 見出しだけの更新が先に待っていても、全体を描き直さずに 1 回で済ませる。
+    fn include_cursor(&mut self, app: &App, dpi: f32) {
+        if let (Some(Pending { band, .. }), Some(cell)) = (&mut self.pending, &self.cursor) {
+            *band = Band::new(app, dpi, join(&band.rows, &cell.rows));
+        }
+    }
+
+    /// 点滅だけの更新なら、用意した絵を移して終える。false なら通常の描画に進む。
+    /// 出力の更新範囲、間引き、作業用のビットマップの期限には触れない。
+    pub(super) fn paint_cursor(
+        &mut self,
+        hwnd: HWND,
+        app: &mut App,
+        resources: &mut RenderResources,
+    ) -> bool {
+        let Some(cell) = self.cursor.take() else {
+            return false;
+        };
+        // SAFETY: BeginPaint clips the destination to the invalid part of the cell.
+        unsafe {
+            let mut update = RECT::default();
+            if GetUpdateRect(hwnd, &mut update, 0) == 0 || !covers(&cell.rect, &update) {
+                return false;
+            }
+            let mut ps = PAINTSTRUCT::default();
+            let dst = BeginPaint(hwnd, &mut ps);
+            if !dst.is_null() {
+                self.copy_cursor(dst, resources, app, scale(hwnd), &cell);
+            }
+            EndPaint(hwnd, &ps);
+        }
+        if !app.blinking() {
+            self.phases = Default::default();
+        }
+        true
+    }
+
+    fn copy_cursor(
+        &mut self,
+        dst: HDC,
+        resources: &mut RenderResources,
+        app: &mut App,
+        dpi: f32,
+        cell: &Band,
+    ) {
+        let r = cell.rect;
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let omit = app.omit_cursor;
+        if self.phases.iter().all(Option::is_none) {
+            // 両方を一度に描いておき、以後の点滅では書体にも絵文字にも触れない。
+            for (omit, phase) in [false, true].into_iter().zip(&mut self.phases) {
+                app.omit_cursor = omit;
+                *phase = Buffer::new(dst, w, h)
+                    .inspect(|buffer| draw(buffer.dc, resources, app, dpi, Some(cell)));
+            }
+            app.omit_cursor = omit;
+        }
+        // SAFETY: each bitmap covers the entire cell.
+        let copied = self.phases[usize::from(omit)]
+            .as_ref()
+            .is_some_and(|phase| unsafe {
+                BitBlt(dst, r.left, r.top, w, h, phase.dc, 0, 0, SRCCOPY) != 0
+            });
+        if !copied {
+            draw(dst, resources, app, dpi, None);
+        }
+    }
+
     fn presented(&mut self, app: &mut App, dpi: f32) {
         let term = &app.tab().term;
         self.previous.clear();
@@ -693,6 +811,8 @@ impl Repaint {
 
     pub(super) fn paint(&mut self, hwnd: HWND, app: &mut App, resources: &mut RenderResources) {
         let dpi = scale(hwnd);
+        self.cursor = None;
+        self.phases = Default::default();
         // SAFETY: BeginPaint clips the destination to the actual invalid region.
         // A larger update (e.g. an input event before WM_PAINT) wins over the band.
         unsafe {
@@ -721,6 +841,8 @@ impl Repaint {
                         |rows| {
                             let strip = Band::new(app, dpi, rows);
                             self.copy(dst, resources, app, dpi, strip.rect, Some(&strip));
+                            #[cfg(feature = "measure-ui")]
+                            crate::measure::headers::rows_painted(app, &strip.rows);
                         },
                     );
                 } else {
@@ -776,8 +898,6 @@ fn draw(dc: HDC, resources: &mut RenderResources, app: &App, dpi: f32, band: Opt
                 app.terminal_background(),
             );
             paint::terminal_rows(app, &mut canvas, band.rows.clone());
-            #[cfg(feature = "measure-ui")]
-            crate::measure::headers::rows_painted(app, &band.rows);
         } else {
             paint::draw(app, &mut canvas);
             #[cfg(feature = "measure-ui")]
@@ -1600,6 +1720,122 @@ mod tests {
                 assert_eq!(mismatch, None, "{dpi} {bytes:?}");
                 assert_eq!(resources.emoji.is_some(), visible, "{dpi} {bytes:?}");
                 repaint.presented(&mut a, dpi);
+            }
+        }
+    }
+
+    #[test]
+    fn a_blink_and_a_header_share_one_partial_paint() {
+        for dpi in [1., 1.5] {
+            let mut a = app();
+            let _tx = connect_output(a.tab_mut());
+            let bg = connect_output(&mut a.spaces[0].tabs[0]);
+            a.tab_mut().term.feed(b"\x1b[6;3H");
+            let mut repaint = Repaint::default();
+            repaint.presented(&mut a, dpi);
+            bg.send(Output::from_bytes(b"\x1b]9;4;1;50\x07")).unwrap();
+            assert!(a.handle_wake());
+            let band = repaint.band(&a, dpi).unwrap();
+            assert!(band.rows.is_empty());
+            repaint.pending = Some(Pending {
+                band,
+                bars: Bars::default(),
+                shifted: false,
+            });
+            // 見出しが先でも点滅が先でも、カーソルの行を足すだけで済ませる。
+            repaint.cursor = Repaint::cursor_cell(&a, dpi);
+            repaint.include_cursor(&a, dpi);
+            let after = repaint.pending.take().unwrap().band;
+            let before = repaint.band(&a, dpi).unwrap();
+            for band in [after, before] {
+                assert_eq!(band.rows, 5..6);
+                assert!(covers(&band.rect, &repaint.cursor.as_ref().unwrap().rect));
+            }
+        }
+    }
+
+    #[test]
+    fn a_blink_held_for_output_is_not_lost_while_text_is_selected() {
+        for selected in [false, true] {
+            let mut a = app();
+            let _tx = connect_output(a.tab_mut());
+            a.tab_mut().term.feed(b"\x1b[6;3H");
+            a.selection = selected.then_some(crate::app::Selection::Drag((1, 0), (1, 4)));
+            let mut repaint = Repaint::default();
+            repaint.presented(&mut a, 1.);
+            a.tab_mut().term.feed(b"\x1b7\x1b[9;1Hx\x1b8");
+            repaint.cursor = Repaint::cursor_cell(&a, 1.);
+            let band = repaint.band(&a, 1.).unwrap();
+            let mut rows = Vec::new();
+            repaint.changes(&a, 1., &band, None, |_| true, |r| rows.extend(r));
+            assert_eq!(rows, [5, 8], "{selected}");
+        }
+    }
+
+    #[test]
+    fn a_blink_only_replaces_the_cursor_and_keeps_pending_output() {
+        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut a = app();
+            a.resize(640, 240);
+            let _tx = connect_output(a.tab_mut());
+            let width = (a.width as f32 * dpi) as usize;
+            for (text, column) in [
+                ("", 5),
+                ("gj", 5),
+                ("\x1b[1;3;4mWf\x1b[0m", 5),
+                ("日本", 5),
+                ("日本", 6),
+                ("┼", 5),
+                ("e\u{301}", 5),
+                ("🚀", 5),
+                ("\u{e0b0}", 5),
+            ] {
+                for (shape, selected) in [(2, false), (4, false), (6, false), (2, true)] {
+                    let label = format!(
+                        "dpi {dpi}, shape {shape}, {text:?} at {column}, selected {selected}"
+                    );
+                    a.selection = selected.then_some(crate::app::Selection::Drag((2, 3), (2, 7)));
+                    a.tab_mut().term.feed(
+                        format!("\x1b[2J\x1b[{shape} q\x1b[3;4Hj{text}W\x1b[3;{column}H")
+                            .as_bytes(),
+                    );
+                    let mut resources = RenderResources::default();
+                    let mut repaint = Repaint::default();
+                    let mut screen = pixels_with(&a, dpi, None, &mut resources);
+                    repaint.presented(&mut a, dpi);
+                    let lit = screen.clone();
+                    a.omit_cursor = true;
+                    let dark = pixels(&a, dpi, None);
+                    assert!(lit != dark, "{label}");
+                    let cell = Repaint::cursor_cell(&a, dpi).unwrap();
+                    let r = cell.rect;
+                    for omit in [true, false, true, false] {
+                        a.omit_cursor = omit;
+                        // 絵の外を塗れば、この色の上に跡が残る。
+                        let strip = capture(width as i32, (a.height as f32 * dpi) as i32, |dc| {
+                            repaint.copy_cursor(dc, &mut resources, &mut a, dpi, &cell);
+                        });
+                        for (i, pixel) in strip.iter().enumerate() {
+                            let (x, y) = ((i % width) as i32, (i / width) as i32);
+                            if (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y) {
+                                screen[i] = *pixel;
+                            } else {
+                                assert_eq!(*pixel, 0, "{label} at {x},{y}");
+                            }
+                        }
+                        assert_eq!(a.omit_cursor, omit);
+                        assert!(
+                            screen == if omit { &dark } else { &lit }[..],
+                            "{label} {omit}"
+                        );
+                    }
+                    // 点滅の後の出力も、変わった行だけで済む。
+                    a.tab_mut().term.feed(b"\x1b[3;12Hz");
+                    let band = repaint.band(&a, dpi).unwrap();
+                    let mut rows = Vec::new();
+                    repaint.changes(&a, dpi, &band, None, |_| true, |r| rows.extend(r));
+                    assert_eq!(rows, [2], "{label}");
+                }
             }
         }
     }

@@ -1,4 +1,5 @@
 use crate::shell::{Input, Launch, Output, PtyBytes, Shell, Wake};
+mod blink;
 mod context_menu;
 mod directory_emojis;
 mod grid_size;
@@ -24,6 +25,7 @@ use crate::{
     preferences::{self, FONT_ROWS, FontTarget, PAGES, Page, SETTINGS, Setting, read_from, save},
     theme::{Appearance, THEMES, Theme},
 };
+pub(crate) use blink::Caret;
 use hayatty_vt::CommandBlock;
 use hayatty_vt::{HistoryConfig, Terminal, TextPos, ViewPos, ViewRows, wrap::Wrap};
 pub use keyboard::TerminalKey;
@@ -931,6 +933,9 @@ pub struct App {
     copy_prompt: bool,
     clipboard_write: bool,
     copy_on_select: bool,
+    blink: blink::Blink,
+    /// 点滅の消灯中など、カーソルを除いた本文を描く間だけ立てる。
+    pub(crate) omit_cursor: bool,
     pub(crate) selecting: bool,
     reorder: Option<Box<reorder::Drag>>,
     pub(crate) drag_timer: bool,
@@ -1037,6 +1042,8 @@ impl App {
             copy_prompt: read_from(&config, Setting::CopyPrompt),
             clipboard_write: read_from(&config, Setting::ClipboardWrite),
             copy_on_select: read_from(&config, Setting::CopyOnSelect),
+            blink: blink::Blink::new(read_from(&config, Setting::CursorBlink)),
+            omit_cursor: false,
             selecting: false,
             reorder: None,
             drag_timer: false,
@@ -1257,6 +1264,10 @@ impl App {
             HistoryConfig::with_budget(self.scrollback.per_terminal),
         );
         configure_colors(&mut term, self.appearance.selected);
+        term.set_reply_config(hayatty_vt::ReplyConfig {
+            cursor_blink: self.blink.allowed(),
+            ..*term.reply_config()
+        });
         self.grid_metrics().apply(&mut term);
         term
     }
@@ -1724,6 +1735,10 @@ impl App {
                 && !self.input_response
                 && self.follow_until.is_some_and(|end| Instant::now() < end);
         }
+        if foreground.received && foreground.repaint {
+            // 表示に影響する出力だけを活動とみなし、カーソルを点灯から数え直す。
+            self.blink.touch();
+        }
         if tab.shell.is_none() || previous != tab.term.mouse_mode() {
             if let Some(shell) = &tab.shell {
                 shell.discard_motion();
@@ -1928,6 +1943,7 @@ impl App {
         let moved = tab.latest();
         if tab.shell.is_some() {
             self.input_wakes_left = OutputBudget::INPUT_WAKES;
+            self.blink.touch();
             #[cfg(windows)]
             {
                 self.follow_until = None;
@@ -2972,6 +2988,10 @@ impl App {
             Setting::Case => self.case_sensitive = on,
             Setting::CopyPrompt => self.copy_prompt = on,
             Setting::CopyOnSelect => self.copy_on_select = on,
+            Setting::CursorBlink => {
+                self.blink.enabled = on;
+                self.refresh_cursor_blink();
+            }
             Setting::ClipboardWrite => {
                 self.clipboard_write = on;
                 if !on {

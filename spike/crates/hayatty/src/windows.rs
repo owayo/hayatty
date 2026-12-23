@@ -119,6 +119,7 @@ mod styled;
 const DATA: u32 = WM_APP + 1;
 const LANGUAGE_TIMER: usize = SYNC_TIMER + 3;
 const DRAG_TIMER: usize = SYNC_TIMER + 4;
+const BLINK_TIMER: usize = SYNC_TIMER + 5;
 const SYNC_TIMER: usize = 0x48594652;
 const UNICODE_TEXT: u32 = 13;
 fn wide(s: &str) -> Vec<u16> {
@@ -913,6 +914,16 @@ impl Canvas for Surface<'_> {
     fn group_narrow(&self) -> bool {
         !self.sequential
     }
+    fn clipped(&mut self, [x, y, w, h]: [i32; 4], draw: impl FnOnce(&mut Self)) {
+        // SAFETY: every draw selects its own font, so restoring the DC cannot
+        // leave a stale selection behind.
+        unsafe {
+            let saved = SaveDC(self.dc);
+            IntersectClipRect(self.dc, self.x(x), self.y(y), self.x(x + w), self.y(y + h));
+            draw(self);
+            RestoreDC(self.dc, saved);
+        }
+    }
     fn narrow_run(&mut self, x: i32, y: i32, font: Font, ink: u32, text: &str) -> bool {
         self.narrow(x, y, font, ink, text).is_some()
     }
@@ -1500,7 +1511,52 @@ impl State {
                 .invalidate(hwnd, &self.app, self.resources.emoji.as_deref_mut())
         });
     }
+
+    /// カーソルの点灯と消灯を今の時刻に合わせ、変わったときだけその範囲を無効にする。
+    fn sync_cursor(&mut self, hwnd: HWND, timer: bool) {
+        let lit = self.app.blink(Instant::now(), timer, |delay| {
+            let ms = delay.as_nanos().div_ceil(1_000_000) as u32;
+            // SAFETY: the window owns this timer and no callback is retained.
+            // Let Windows batch the wake with others within a small part of the phase.
+            unsafe { SetCoalescableTimer(hwnd, BLINK_TIMER, ms, None, ms / 16) != 0 }
+        });
+        let omit = lit == Some(false);
+        if self.app.omit_cursor != omit {
+            self.app.omit_cursor = omit;
+            // 期限を待つ出力があれば、その描画に含める。ここで無効にすると全体を描き直す。
+            let now = !self.frames.waiting();
+            self.repaint.invalidate_cursor(hwnd, &self.app, now);
+        }
+    }
 }
+
+// コントロール パネルで選んだ点滅の速さと、点滅をやめるまでの時間。
+fn system_caret() -> Caret {
+    // SAFETY: neither call takes a window, and the timeout is a local DWORD.
+    let (period, timeout) = unsafe {
+        let mut ms = 0u32;
+        let read =
+            SystemParametersInfoW(SPI_GETCARETTIMEOUT, 0, (&mut ms as *mut u32).cast(), 0) != 0;
+        (GetCaretBlinkTime(), read.then_some(ms))
+    };
+    caret(period, timeout)
+}
+
+fn caret(period: u32, timeout: Option<u32>) -> Caret {
+    Caret {
+        period: match period {
+            u32::MAX => None, // INFINITE: 点滅しない
+            0 => Some(Caret::PERIOD),
+            ms => Some(Duration::from_millis(ms.max(100).into())),
+        },
+        idle: match timeout {
+            Some(0) => None, // 止めない
+            Some(ms) => Some(Duration::from_millis(ms.into())),
+            None => Some(Caret::IDLE),
+        },
+    }
+}
+
 fn update_drag_timer(hwnd: HWND, app: &mut App) {
     let interval = app.drag_scroll_interval();
     if interval.is_some() == app.drag_timer {
@@ -2433,7 +2489,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 if state(|s| {
                     #[cfg(feature = "measure-ui")]
                     let begin = Instant::now();
+                    if !s.frames.pending()
+                        && s.repaint.paint_cursor(hwnd, &mut s.app, &mut s.resources)
+                    {
+                        #[cfg(feature = "measure-ui")]
+                        crate::measure::blinked();
+                        return;
+                    }
                     s.frames.painting(hwnd);
+                    s.sync_cursor(hwnd, false);
                     s.repaint.paint(hwnd, &mut s.app, &mut s.resources);
                     if s.font_warmup.is_some() && s.resources.fonts.is_some() {
                         s.font_warmup = None;
@@ -2711,7 +2775,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
             }
             WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION => {
-                state(|s| s.composing = msg == WM_IME_STARTCOMPOSITION);
+                state(|s| {
+                    s.composing = msg == WM_IME_STARTCOMPOSITION;
+                    s.app.set_composing(s.composing);
+                    s.sync_cursor(hwnd, false);
+                });
                 if msg == WM_IME_STARTCOMPOSITION {
                     ime(hwnd);
                 }
@@ -2722,10 +2790,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     state(|s| {
                         s.double_click = None;
                         s.composing = false;
+                        s.app.set_composing(false);
                         s.surrogate = None;
                     });
                 }
                 with_app(|a| {
+                    if msg == WM_SETFOCUS {
+                        a.set_caret(system_caret());
+                    }
                     a.set_focused(msg == WM_SETFOCUS);
                     update_drag_timer(hwnd, a);
                 });
@@ -2738,7 +2810,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 if state(|s| {
                     let mut buf = [0; 8];
                     let bytes = char_input(&mut s.surrogate, w as u16, &mut buf);
-                    !bytes.is_empty() && s.app.write(bytes)
+                    let repaint = !bytes.is_empty() && s.app.write(bytes);
+                    if !repaint {
+                        s.sync_cursor(hwnd, false);
+                    }
+                    repaint
                 }) != Some(true)
                 {
                     return 0;
@@ -2758,6 +2834,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 {
                     return 0;
                 }
+            }
+            WM_TIMER if w == BLINK_TIMER => {
+                state(|s| {
+                    KillTimer(hwnd, BLINK_TIMER);
+                    s.sync_cursor(hwnd, true);
+                });
+                return 0;
             }
             WM_TIMER if w == LANGUAGE_TIMER => {
                 KillTimer(hwnd, LANGUAGE_TIMER);
@@ -2994,6 +3077,7 @@ pub fn run(launch: Launch) -> ExitCode {
             launch,
         );
         app.set_display_scale(dpi);
+        app.set_caret(system_caret());
         STATE.with(|s| {
             *s.borrow_mut() = Some(State {
                 app,
@@ -3030,6 +3114,8 @@ pub fn run(launch: Launch) -> ExitCode {
             {
                 if repaint {
                     InvalidateRect(hwnd, null(), 0);
+                } else {
+                    state(|s| s.sync_cursor(hwnd, false));
                 }
                 continue;
             }
@@ -3180,6 +3266,20 @@ mod tests {
             }
         ));
         assert_eq!(a.workspace().id, 2);
+    }
+
+    #[test]
+    fn the_caret_follows_the_system_speed_and_timeout() {
+        let ms = Duration::from_millis;
+        for (period, timeout, expected) in [
+            (530, Some(5000), (Some(ms(530)), Some(ms(5000)))),
+            (u32::MAX, Some(5000), (None, Some(ms(5000)))),
+            (0, None, (Some(Caret::PERIOD), Some(Caret::IDLE))),
+            (1, Some(0), (Some(ms(100)), None)),
+        ] {
+            let caret = caret(period, timeout);
+            assert_eq!((caret.period, caret.idle), expected, "{period} {timeout:?}");
+        }
     }
 
     #[test]

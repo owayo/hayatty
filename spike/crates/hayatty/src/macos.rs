@@ -175,6 +175,8 @@ fn rgb(col: u32) -> Retained<NSColor> {
 
 #[path = "macos/bundled_fonts.rs"]
 pub(crate) mod bundled_fonts;
+#[path = "macos/cursor.rs"]
+mod cursor;
 
 pub fn installed(name: &str) -> bool {
     NSFont::fontWithName_size(&NSString::from_str(name), 13.0).is_some()
@@ -866,6 +868,23 @@ impl Drop for AppKitSurface<'_> {
 impl Canvas for AppKitSurface<'_> {
     const SINGLE_GLYPH_RUNS: bool = true;
 
+    fn clipped(&mut self, [x, y, w, h]: [i32; 4], draw: impl FnOnce(&mut Self)) {
+        fn settle(surface: &mut AppKitSurface<'_>) {
+            surface.flush_ascii();
+            if let Some(pass) = &mut surface.pass {
+                pass.finish();
+            }
+        }
+        // 切り抜いた字形は行の外へ出ないので、はみ出しの記録に含めない。
+        let overhang = self.overhang;
+        settle(self);
+        NSGraphicsContext::saveGraphicsState_class();
+        NSBezierPath::clipRect(rect(x, y, w, h));
+        draw(self);
+        settle(self);
+        NSGraphicsContext::restoreGraphicsState_class();
+        self.overhang = overhang;
+    }
     #[cfg(test)]
     fn group_narrow(&self) -> bool {
         !self.immediate
@@ -1316,6 +1335,8 @@ struct InkCheck<'a> {
 }
 impl Canvas for InkCheck<'_> {
     const SINGLE_GLYPH_RUNS: bool = true;
+    // Clipped ink never leaves its cell.
+    fn clipped(&mut self, _: [i32; 4], _: impl FnOnce(&mut Self)) {}
     fn narrow_run(&mut self, _: i32, _: i32, font: Font, _: u32, text: &str) -> bool {
         if self.extra.is_none() {
             return true;
@@ -1786,6 +1807,7 @@ define_class!(
         fn became_key(&self, _note: &NSNotification) {
             crate::window_launch::became_key();
             if let Ok(mut app) = self.ivars().try_borrow_mut() {
+                app.set_caret(cursor::system_caret());
                 app.set_focused(true);
                 self.setNeedsDisplay(true);
             }
@@ -1848,6 +1870,7 @@ define_class!(
             let band = OUTPUT_BAND.take().filter(|b| !resized && Some(dirty) == b.bounds(&app));
             let complete = full || band.is_some();
             FRAMES.with_borrow_mut(|frames|frames.painting(begin,interval,complete));
+            app.omit_cursor = cursor::prepare(self,&mut app,begin,full);
             let measured = {
                 let mut canvas = AppKitSurface::new(&app.font);
                 if let Some(band) = band {
@@ -1861,6 +1884,7 @@ define_class!(
                 }
                 canvas.overhang
             };
+            app.omit_cursor = false;
             DAMAGE.with_borrow_mut(|damage| {
                 if complete && let Some(window) = self.window() {
                     damage.presented(&mut app,window.backingScaleFactor() as f32,full,measured);
@@ -2020,7 +2044,9 @@ define_class!(
             let mut app=self.ivars().borrow_mut();
             let composing = !app.marked.is_empty();
             app.marked.clear();
-            if app.write(text_of(string)) || composing {self.setNeedsDisplay(true);}
+            let repaint = app.write(text_of(string)) || composing;
+            drop(app);
+            if repaint {self.setNeedsDisplay(true);} else {cursor::refresh(self,false);}
         }
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
         unsafe fn mark(&self,string:&AnyObject,_selection:NSRange,_range:NSRange){
@@ -2564,6 +2590,8 @@ impl View {
                 return false;
             };
             if !repaint {
+                drop(a);
+                cursor::refresh(self, false);
                 return true;
             }
         }
@@ -2648,7 +2676,8 @@ pub fn run(launch: Launch) -> ExitCode {
         let frame = rect(0, 0, width, height);
         // 保存したサイズで端末を先に開き、ウィンドウの生成中にシェルを起動する。
         let _mcp_window = crate::mcp::WindowGuard::register().ok();
-        let app = App::new(width, height, Arc::new(wake), launch);
+        let mut app = App::new(width, height, Arc::new(wake), launch);
+        app.set_caret(cursor::system_caret());
         let menu = NSMenu::new(mtm);
         let item = NSMenuItem::new(mtm);
         let sub = NSMenu::new(mtm);
@@ -2668,6 +2697,8 @@ pub fn run(launch: Launch) -> ExitCode {
         // SAFETY: the view and window are main-thread objects retained throughout the run loop.
         let view = View::alloc(mtm).set_ivars(RefCell::new(app));
         let view: Retained<View> = unsafe { msg_send![super(view), initWithFrame:frame] };
+        // 点滅するカーソルを重ねるため、ほかのビューと共有しないレイヤーを持たせる。
+        view.setWantsLayer(true);
         VIEW.with(|slot| *slot.borrow_mut() = Some(view.clone()));
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -3214,7 +3245,9 @@ mod tests {
             let _tx = crate::app::tests::connect_output(a.tab_mut());
             let fonts = test_fonts();
             let mut damage = MacDamage::default();
-            for scale in [1, 2] {
+            // While the cursor blinks, the text is painted without it.
+            for (scale, omit) in [(1, false), (2, false), (1, true), (2, true)] {
+                a.omit_cursor = omit;
                 let (w, h) = (a.width as usize * scale, a.height as usize * scale);
                 let pixels = |a: &App, band: Option<&OutputBand>| {
                     let mut measured = None;
@@ -3284,6 +3317,91 @@ mod tests {
                     let (erased, extra) = pixels(&a, None);
                     assert!(erased == screen, "scale {scale}, erase {glyph}");
                     assert!(extra.is_some());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_separate_cursor_matches_the_one_painted_with_the_text() {
+        autoreleasepool(|_| {
+            let mut a = crate::app::tests::app();
+            let _tx = crate::app::tests::connect_output(a.tab_mut());
+            a.resize(640, 240);
+            let fonts = test_fonts();
+            for scale in [1, 2] {
+                let (w, h) = (a.width as usize * scale, a.height as usize * scale);
+                let pixels = |a: &App| {
+                    let mut extra = None;
+                    let image = bitmap(w, h, scale, || {
+                        let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                        c.rect(0, 0, a.width, a.height, 0, a.colors().base);
+                        paint::terminal_rows(a, &mut c, 0..a.tab().term.rows());
+                        extra = c.overhang;
+                    });
+                    (image, extra)
+                };
+                for (text, column) in [
+                    ("", 5),
+                    ("gj", 5),
+                    ("\x1b[1;3;4mWf\x1b[0m", 5),
+                    ("\x1b[8mg\x1b[0m", 5),
+                    ("日本", 5),
+                    ("日本", 6),
+                    ("┼", 5),
+                    ("▓", 5),
+                    ("⣿", 5),
+                    ("e\u{301}", 5),
+                    ("😀", 5),
+                    ("\u{e0b0}", 5),
+                ] {
+                    for (shape, selected) in [(2, false), (4, false), (6, false), (2, true)] {
+                        let label = format!(
+                            "scale {scale}, shape {shape}, {text:?} at {column}, selected {selected}"
+                        );
+                        a.selection =
+                            selected.then_some(crate::app::Selection::Drag((2, 3), (2, 7)));
+                        a.tab_mut().term.feed(
+                            format!(
+                                "\x1b[2J\x1b[{shape} q\x1b[3;4Hj\x1b[3;5H{text}W\x1b[3;{column}H"
+                            )
+                            .as_bytes(),
+                        );
+                        let (whole, measured) = pixels(&a);
+                        a.omit_cursor = true;
+                        let (dark, plain) = pixels(&a);
+                        a.omit_cursor = false;
+                        assert!(whole != dark, "{label}");
+                        // カーソルが載っているだけで、出力の部分描画をあきらめない。
+                        assert_eq!(measured, plain, "{label}");
+
+                        let cursor = paint::Cursor::new(&a).unwrap();
+                        let [x, y, cw, ch] = cursor.area.map(|n| n as usize * scale);
+                        let picture = cursor.glyph.is_some().then(|| {
+                            cursor::picture(&a, &cursor, scale as f64, None, fonts.clone()).unwrap()
+                        });
+                        let data = picture
+                            .as_ref()
+                            .map(|cg| CGBitmapContextGetData(Some(cg)).cast::<u8>());
+                        let mut lit = dark.clone();
+                        for (i, pixel) in (0..cw * ch).map(|i| (i, (y + i / cw) * w + x + i % cw)) {
+                            lit[pixel] = match data {
+                                // SAFETY: the context owns cw * ch pixels of four bytes.
+                                Some(data) => unsafe {
+                                    std::array::from_fn(|n| *data.add(i * 4 + n))
+                                },
+                                None => {
+                                    let [_, r, g, b] = cursor.color.to_be_bytes();
+                                    [r, g, b]
+                                }
+                            };
+                        }
+                        assert!(lit == whole, "{label}");
+
+                        a.tab_mut().term.feed(b"\x1b[?25l");
+                        assert!(pixels(&a).0 == dark, "{label}");
+                        a.tab_mut().term.feed(b"\x1b[?25h");
+                    }
                 }
             }
         });

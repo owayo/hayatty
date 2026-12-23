@@ -41,18 +41,21 @@ objc2 = "0.6.5"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFString"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGContext", "CGAffineTransform", "CGBitmapContext", "CGColorSpace", "CGImage"] }
 objc2-core-text = { version = "0.3.2", default-features = false, features = ["CTFont", "CTFontTraits", "CTFontDescriptor", "CTFontManager", "objc2-core-graphics"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+    "std", "CALayer", "objc2-core-foundation", "objc2-core-graphics",
+] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std", "NSString", "NSGeometry", "NSRange", "NSObject", "NSAttributedString", "NSDictionary",
     "NSArray", "NSData", "NSAffineTransform", "NSAppleEventDescriptor", "NSScriptCommand", "NSValue", "objc2-core-services",
     "NSLocale", "NSError", "NSTask", "NSURL",
 ] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-    "std", "NSApplication", "NSWindow", "NSScreen", "NSView", "NSResponder", "NSEvent", "NSColor", "NSFontManager",
+    "std", "NSApplication", "NSWindow", "NSScreen", "NSView", "NSResponder", "NSEvent", "NSColor", "NSColorSpace", "NSFontManager",
     "NSBezierPath", "NSFont", "NSFontDescriptor", "NSLayoutManager", "NSPasteboard", "NSRunningApplication", "NSImage", "NSImageRep",
     "NSDragging", "NSPasteboardItem", "NSCursor", "NSTrackingArea", "NSWorkspace",
     "NSStringDrawing", "NSAttributedString", "NSAffineTransform", "NSGraphics", "NSGraphicsContext", "NSMenu", "NSMenuItem",
     "objc2-core-foundation", "NSTextInputClient", "NSAppearance", "NSAlert", "NSButton", "NSControl",
-    "objc2-core-graphics", "objc2-core-text",
+    "objc2-core-graphics", "objc2-core-text", "objc2-quartz-core",
 ] }
 
 [dev-dependencies]
