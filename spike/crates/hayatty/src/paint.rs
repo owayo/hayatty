@@ -5054,7 +5054,7 @@ mod tests {
                 full.offset,
                 (
                     ((64 * cw) as f32 * scale).round() as i32 / 2 - 240,
-                    ((20 * lh) as f32 * scale).round() as i32 / 2 - 160
+                    20 * a.row_grid().pixels() / 2 - 160
                 )
             );
             click(&mut a);
