@@ -25,16 +25,19 @@ enum Scene {
     Shared,
     /// The same log with a word left selected.
     Selection,
+    /// A running command that scrolls above a fixed input area, as inline agents do.
+    Region,
 }
 
 impl Scene {
-    const ALL: [Self; 3] = [Self::Log, Self::Shared, Self::Selection];
+    const ALL: [Self; 4] = [Self::Log, Self::Shared, Self::Selection, Self::Region];
 
     fn name(self) -> &'static str {
         match self {
             Self::Log => "log",
             Self::Shared => "shared",
             Self::Selection => "selection",
+            Self::Region => "region",
         }
     }
 
@@ -54,10 +57,30 @@ impl Scene {
                 app.finish_selection();
                 assert!(app.range().is_some());
             }
+            Self::Region => {
+                let prompt = b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07agent\r\n\x1b]133;C\x07";
+                let term = &mut app.tab_mut().term;
+                term.feed(prompt);
+                // Push the prompt out of the screen, as a long conversation does.
+                for step in 0..term.rows() {
+                    term.feed(line(step).as_bytes());
+                }
+            }
+        }
+    }
+
+    fn update(self, step: usize, rows: usize) -> String {
+        match self {
+            Self::Region => {
+                let (bottom, spinner) = (rows - 8, rows - 6);
+                let text = line(step);
+                let mark = ["|", "/", "-", "\\"][step % 4];
+                format!("\x1b[1;{bottom}r\x1b[{bottom};1H{text}\x1b[r\x1b[{spinner};1H{mark}")
+            }
+            _ => line(step),
         }
     }
 }
-
 fn line(step: usize) -> String {
     format!("\r\n\x1b[32m{step:06}\x1b[0m 更新 \x1b[36mmodule\x1b[0m done")
 }
@@ -98,7 +121,7 @@ fn sample(app: &mut App, scene: Scene, paint: &mut dyn FnMut(&mut App) -> Option
     let (mut receive, mut draw) = (Vec::new(), Vec::new());
     let (mut full, mut painted) = (0, 0);
     for step in 0..UPDATES {
-        let bytes = line(2 * rows + step);
+        let bytes = scene.update(2 * rows + step, rows);
         tx.send(Output::from_bytes(bytes.as_bytes())).unwrap();
         let start = Instant::now();
         assert!(app.handle_wake());

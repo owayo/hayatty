@@ -1,6 +1,9 @@
 //! Track changes since the last completed paint. The bitmap is scratch space,
 //! never a copy of the window that needs to survive an idle period.
+mod guides;
+
 use super::*;
+use guides::Guides;
 use hayatty_vt::TextPos;
 use std::ops::Range;
 
@@ -133,7 +136,6 @@ impl Slide {
         // A fractional translation can change glyph origins even if the
         // outer rectangle happens to round to the right height.
         if (shift as f32 * app.font.line_height() as f32 * dpi).fract() != 0.
-            || (app.tab().shows_command_guides() && (shift > 0 || start != 0 || end != rows))
             || !target.clone().all(|r| {
                 r.checked_add_signed(-shift)
                     .is_some_and(|src| previous[src] == term.row_id(r))
@@ -400,6 +402,7 @@ fn covers(rect: &RECT, update: &RECT) -> bool {
 pub(super) struct Repaint {
     damage: OutputDamage,
     commands: Commands,
+    guides: Guides,
     history: History,
     highlight: Option<Highlight>,
     previous: Vec<u16>,
@@ -542,10 +545,13 @@ impl Repaint {
         let selecting = self.highlight.is_some() || app.selection.is_some();
         let cursor = slide.is_some() || !selecting || self.damage.cursor_moved(app);
         let moved = slide.as_ref().map(|s| (&s.target, s.shift));
+        let mut marks = self.guides.changed_rows(app, slide.as_ref()).peekable();
         runs(
             band.rows.clone(),
             |r| {
+                while marks.next_if(|&row| row < r).is_some() {}
                 r >= guides
+                    || marks.peek() == Some(&r)
                     || (cursor && (r == old_cursor || r == term.cursor().0))
                     || self.cursor.as_ref().is_some_and(|cell| cell.rows.contains(&r))
                     || term.row_meta(r).is_dirty()
@@ -569,6 +575,7 @@ impl Repaint {
             },
             &mut visit,
         );
+        drop(marks);
         slide
     }
 
@@ -732,6 +739,7 @@ impl Repaint {
         self.highlight = Highlight::new(app);
         self.history.presented(app);
         self.commands = Commands::current(app);
+        self.guides.presented(app);
         app.reading_dirty = false;
         self.damage.presented(app, dpi);
     }
@@ -1877,7 +1885,54 @@ mod tests {
     }
 
     #[test]
-    fn command_marks_only_restrict_scrolling_on_the_primary_screen() {
+    fn partial_scrolls_across_commands_match_full_paint() {
+        let command = |name: &str, end: &str| {
+            format!("\x1b]133;A\x07$ \x1b]133;B\x07{name}\r\n\x1b]133;C\x07out\r\nput\r\n{end}")
+        };
+        let text = "plain\r\n".to_owned()
+            + &command("passed", "\x1b]133;D;0\x07")
+            + &command("failed", "\x1b]133;D;1\x07")
+            + &command("again", "\x1b]133;D;0\x07")
+            + &command("running", "");
+        for (dpi, chosen) in [1., 1.5, 2.]
+            .into_iter()
+            .flat_map(|dpi| [(dpi, None), (dpi, Some(1)), (dpi, Some(3))])
+        {
+            let mut a = app();
+            let _tx = connect_output(a.tab_mut());
+            a.tab_mut().term.feed(text.as_bytes());
+            a.tab_mut().selected = chosen.map(|i: usize| a.tab().term.commands()[i].prompt);
+            let mut repaint = Repaint::default();
+            let mut resources = RenderResources::default();
+            let mut screen = pixels(&a, dpi, None);
+            repaint.presented(&mut a, dpi);
+            for (top, bottom) in [(1, 9), (3, 14), (5, 20)] {
+                for motion in [
+                    "\x1b[S",
+                    "\x1b[2T",
+                    "\x1b[7;1H\x1b[2L",
+                    "\x1b[6;1H\x1b[M",
+                    "\x1bM",
+                ] {
+                    let region = format!("\x1b[{top};{bottom}r\x1b[{top};1H{motion}\x1b[18;1H");
+                    a.tab_mut().term.feed(region.as_bytes());
+                    let band = repaint.band(&a, dpi).unwrap();
+                    let mut parts = Vec::new();
+                    let slide = repaint.changes(&a, dpi, &band, None, |_| true, |r| parts.push(r));
+                    let label = format!("{dpi}, {chosen:?}, {top}..{bottom}, {motion:?}");
+                    assert!(slide.is_some() || dpi == 1.5, "{label}");
+                    apply_updates(&a, dpi, &mut screen, &band, slide, parts, &mut resources);
+                    let full = pixels(&a, dpi, None);
+                    let w = band.rect.right as usize;
+                    let mismatch = screen.iter().zip(full).position(|(a, b)| *a != b);
+                    assert_eq!(mismatch.map(|i| (i % w, i / w)), None, "{label}");
+                    repaint.presented(&mut a, dpi);
+                }
+            }
+        }
+    }
+    #[test]
+    fn command_marks_follow_scrolls_inside_a_region() {
         for finished in [false, true] {
             let mut a = app();
             let _tx = connect_output(a.tab_mut());
@@ -1916,13 +1971,11 @@ mod tests {
                     let band = repaint.band(&a, 1.).unwrap();
                     let mut parts = Vec::new();
                     let slide = repaint.changes(&a, 1., &band, None, |_| true, |r| parts.push(r));
-                    assert_eq!(slide.is_some(), alternate, "{bytes:?}");
+                    assert!(slide.is_some(), "{bytes:?}");
                     let count = parts.iter().map(Range::len).sum::<usize>();
-                    if alternate {
-                        assert!(count <= 6, "{bytes:?} {parts:?}");
-                    } else {
-                        assert_eq!(count, a.tab().term.rows());
-                    }
+                    // The marks of a command that moved, or stayed while others moved, add rows.
+                    let limit = if alternate { 6 } else { 7 };
+                    assert!(count <= limit, "{bytes:?} {parts:?}");
                     apply_updates(
                         &a,
                         1.,
