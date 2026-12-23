@@ -468,7 +468,14 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
     if app.searching() {
         app.draw_search(c);
     } else {
-        draw_tabs(app, c, &mut names);
+        let count = (app.workspace().tabs.len() - app.workspace().first).min(app.capacity());
+        draw_tabs(app, c, &mut names, 0..count);
+        let x = app.header_x(count);
+        if app.hover == Target::Add {
+            c.rect(x + 5, BAR + 5, 31, 31, 6, ui.line);
+        }
+        c.rect(x + 14, BAR + 20, 13, 1, 0, ui.fg);
+        c.rect(x + 20, BAR + 14, 1, 13, 0, ui.fg);
     }
     if let Some((x, y, width, height)) = app.insertion_line() {
         c.rect(x, y, width, height, 1, ui.accent);
@@ -489,18 +496,35 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
     }
 }
 
-fn draw_tabs(app: &App, c: &mut impl Canvas, names: &mut NameBuffer) {
+pub(crate) fn headers(app: &App, c: &mut impl Canvas, slots: std::ops::Range<usize>) {
+    let x = app.header_x(slots.start);
+    c.rect(
+        x,
+        BAR,
+        app.header_x(slots.end) - x,
+        41,
+        0,
+        app.colors().side,
+    );
+    draw_tabs(app, c, &mut NameBuffer::default(), slots);
+}
+
+fn draw_tabs(
+    app: &App,
+    c: &mut impl Canvas,
+    names: &mut NameBuffer,
+    slots: std::ops::Range<usize>,
+) {
     let ui = app.colors();
-    let left = app.left();
     let ws = app.workspace();
     let width = app.tab_width();
-    let mut x = left + 4;
+    let mut x = app.header_x(slots.start);
     for (i, t) in ws
         .tabs
         .iter()
         .enumerate()
-        .skip(ws.first)
-        .take(app.capacity())
+        .skip(ws.first + slots.start)
+        .take(slots.len())
     {
         let active = i == ws.active;
         let hover = app.hover == Target::Tab(i)
@@ -596,11 +620,6 @@ fn draw_tabs(app: &App, c: &mut impl Canvas, names: &mut NameBuffer) {
         c.rect(x + width - 1, BAR + 10, 1, 21, 0, ui.line);
         x += width;
     }
-    if app.hover == Target::Add {
-        c.rect(x + 5, BAR + 5, 31, 31, 6, ui.line);
-    }
-    c.rect(x + 14, BAR + 20, 13, 1, 0, ui.fg);
-    c.rect(x + 20, BAR + 14, 1, 13, 0, ui.fg);
 }
 // 省略する名前があるときだけ、同じ描画中の候補と書記素の境界を使い回す。
 #[derive(Default)]
