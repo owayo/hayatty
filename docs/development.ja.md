@@ -283,6 +283,8 @@ Windows 11 x64 と Windows SDK を使います。`make store-check` はテスト
 
 `make store-check` は展開したマニフェストの `ja-jp` と `en-us` も確認します。掲載用の説明と画像は言語ごとに用意します。
 
+パッケージのアイコンは `assets/icons/app_512.png` から作ります。タスクバーなどが背景に色を敷かないよう、16〜256 px のサイズ別に背景なしの画像（`altform-unplated` とライトテーマ用の `altform-lightunplated`）を加え、Windows SDK の MakePri で `resources.pri` に登録します。検査では、展開した全画像の四隅が透明で、サイズと用途が正しく登録されていることを確かめます。更新後の版では、ピン留めと起動中のタスクバー、スタートメニュー、`Alt` + `Tab` の表示を、ライトとダークの両方で確認してください。
+
 1. 日本語の説明に「Hayatty は作業ごとにタブをまとめられる軽量ターミナルです。コマンドの出力を絞り込んでコピーでき、日本語と英語で操作できます。」を使います。英語には “Hayatty is a lightweight terminal that groups tabs by workspace. Filter and copy command output and switch the interface between English and Japanese.” を使います。
 2. 提出するビルドで「日本語」と「English」を順に選び、同じウィンドウサイズと倍率でワークスペース、出力フィルタ、一般設定を撮影します。サンプルの名前と合成した出力だけを使い、実際のパス、アカウント、接続情報や通知が写っていないことを確認します。画像はリポジトリの外で言語別に保存します。
 3. Partner Center で各言語の説明と対応する画像を組み合わせます。提出前にラベルの欠けがないこと、再起動後の選択とエクスプローラーの表示が一致すること、未対応言語だけで「自動判定」を選ぶと英語になることを確認します。
