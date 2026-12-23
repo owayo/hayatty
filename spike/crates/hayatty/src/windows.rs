@@ -114,7 +114,7 @@ mod repaint;
 mod styled;
 const DATA: u32 = WM_APP + 1;
 const LANGUAGE_TIMER: usize = SYNC_TIMER + 3;
-const SELECTION_TIMER: usize = SYNC_TIMER + 4;
+const DRAG_TIMER: usize = SYNC_TIMER + 4;
 const SYNC_TIMER: usize = 0x48594652;
 const UNICODE_TEXT: u32 = 13;
 fn wide(s: &str) -> Vec<u16> {
@@ -1472,19 +1472,18 @@ impl State {
         });
     }
 }
-fn update_selection_timer(hwnd: HWND, app: &mut App) {
-    let needed = app.wants_selection_scroll();
-    if needed == app.selection_timer {
+fn update_drag_timer(hwnd: HWND, app: &mut App) {
+    let interval = app.drag_scroll_interval();
+    if interval.is_some() == app.drag_timer {
         return;
     }
     // The window owns this timer. Repeated mouse motion must not reset its deadline.
     unsafe {
-        if needed {
-            app.selection_timer =
-                SetTimer(hwnd, SELECTION_TIMER, App::SELECTION_SCROLL_MS, None) != 0;
+        if let Some(ms) = interval {
+            app.drag_timer = SetTimer(hwnd, DRAG_TIMER, ms, None) != 0;
         } else {
-            KillTimer(hwnd, SELECTION_TIMER);
-            app.selection_timer = false;
+            KillTimer(hwnd, DRAG_TIMER);
+            app.drag_timer = false;
         }
     }
 }
@@ -1934,6 +1933,26 @@ fn special_key(k: u16, extended: bool) -> Option<TerminalKey> {
     })
 }
 
+fn order_shortcut(a: &mut App, k: u16, mods: KeyModifiers) -> bool {
+    if !mods.ctrl {
+        return false;
+    }
+    let previous = matches!(k, VK_OEM_4 | VK_PRIOR);
+    let direction = if previous { -1 } else { 1 };
+    match k {
+        VK_PRIOR | VK_NEXT if mods.shift && !mods.alt => {
+            a.move_by(Target::Tab(a.workspace().active), direction)
+        }
+        VK_OEM_4 | VK_OEM_6 if mods.shift && mods.alt => {
+            a.move_by(Target::Workspace(a.current), direction)
+        }
+        VK_OEM_4 | VK_OEM_6 if mods.alt => a.cycle_space(previous),
+        VK_OEM_4 | VK_OEM_6 if mods.shift => a.cycle(previous),
+        _ => return false,
+    }
+    true
+}
+
 fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
     let hwnd = msg.hwnd;
     let k = msg.wParam as u16;
@@ -1945,7 +1964,13 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
     {
         return false;
     }
-    if k == VK_ESCAPE && with_app(App::escape) == Some(true) {
+    if k == VK_ESCAPE
+        && with_app(|a| {
+            let handled = a.escape();
+            update_drag_timer(hwnd, a);
+            handled
+        }) == Some(true)
+    {
         return true;
     }
     if with_app(|a| a.rename.is_some()) == Some(true) {
@@ -2046,6 +2071,10 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
     }
     let action = with_app(|a| {
         let mods = KeyModifiers { shift, alt, ctrl };
+        if order_shortcut(a, k, mods) {
+            update_drag_timer(hwnd, a);
+            return Some(Action::None);
+        }
         match k {
             VK_UP | VK_DOWN if ctrl && shift && !a.tab().term.alternate_screen() => {
                 a.block_step(k == VK_UP)
@@ -2059,8 +2088,6 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
             VK_U if ctrl && shift && !alt => a.open_latest_notification(),
             VK_N if ctrl && shift => a.new_space(Launch::shell()),
             VK_OEM_COMMA if ctrl && shift => return Some(Action::Settings),
-            VK_OEM_4 | VK_OEM_6 if ctrl && alt => a.cycle_space(k == VK_OEM_4),
-            VK_OEM_4 | VK_OEM_6 if ctrl && shift => a.cycle(k == VK_OEM_4),
             VK_1..=VK_9 if ctrl && !alt && !shift => a.select_tab((k - VK_1) as usize),
             VK_W if ctrl && shift && alt => return Some(a.close_workspace(a.current)),
             VK_B if ctrl && shift => a.toggle(),
@@ -2458,7 +2485,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     if w & 1 != 0 && GetCapture() == hwnd {
                         a.cancel_link_press();
                         let changed = a.drag(x, y);
-                        update_selection_timer(hwnd, a);
+                        update_drag_timer(hwnd, a);
                         return changed;
                     }
                     let hover = a.hit(x, y);
@@ -2525,7 +2552,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 let target = with_app(|a| a.hit(x, y));
                 if matches!(
                     target,
-                    Some(Target::Screen | Target::Palette(Control::Slider(_) | Control::Swatch(_)))
+                    Some(
+                        Target::Screen
+                            | Target::Workspace(_)
+                            | Target::Tab(_)
+                            | Target::Palette(Control::Slider(_) | Control::Swatch(_))
+                    )
                 ) {
                     SetCapture(hwnd);
                 }
@@ -2586,7 +2618,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     };
                 }
                 if GetCapture() == hwnd {
-                    let copy = with_app(App::finish_selection) == Some(true);
+                    // ReleaseCapture synchronously dispatches WM_CAPTURECHANGED.
+                    let copy = with_app(|a| {
+                        a.finish_reorder(x, y);
+                        a.finish_selection()
+                    }) == Some(true);
                     ReleaseCapture();
                     if copy {
                         clipboard(hwnd, true, None);
@@ -2594,10 +2630,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
             }
             WM_CAPTURECHANGED => {
-                with_app(|a| {
-                    a.cancel_drag();
-                    update_selection_timer(hwnd, a);
-                });
+                if with_app(|a| {
+                    let changed = a.cancel_drag();
+                    update_drag_timer(hwnd, a);
+                    changed
+                }) == Some(true)
+                {
+                    InvalidateRect(hwnd, null(), 0);
+                }
                 return 0;
             }
             WM_MOUSEWHEEL => {
@@ -2605,7 +2645,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 let delta = f64::from((w >> 16) as i16) / 120.0;
                 if with_app(|a| {
                     let changed = a.pointer_wheel(x, y, delta, false, mouse_modifiers(w));
-                    update_selection_timer(hwnd, a);
+                    update_drag_timer(hwnd, a);
                     changed
                 }) != Some(true)
                 {
@@ -2629,7 +2669,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
                 with_app(|a| {
                     a.set_focused(msg == WM_SETFOCUS);
-                    update_selection_timer(hwnd, a);
+                    update_drag_timer(hwnd, a);
                 });
             }
             WM_CHAR => {
@@ -2646,13 +2686,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     return 0;
                 }
             }
-            WM_TIMER if w == SELECTION_TIMER => {
+            WM_TIMER if w == DRAG_TIMER => {
                 if with_app(|a| {
-                    if GetCapture() != hwnd {
-                        a.cancel_drag();
-                    }
-                    let changed = a.selection_timer && a.selection_scroll_tick();
-                    update_selection_timer(hwnd, a);
+                    let changed = if GetCapture() != hwnd {
+                        a.cancel_drag()
+                    } else {
+                        a.drag_timer && a.drag_scroll_tick()
+                    };
+                    update_drag_timer(hwnd, a);
                     changed
                 }) != Some(true)
                 {
@@ -3045,6 +3086,35 @@ pub fn fonts(target: FontTarget) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_does_not_steal_the_existing_switch_shortcuts() {
+        let mut a = crate::app::tests::app();
+        let tab = KeyModifiers {
+            ctrl: true,
+            shift: true,
+            alt: false,
+        };
+        let workspace = KeyModifiers { alt: true, ..tab };
+        assert!(!order_shortcut(&mut a, VK_PRIOR, KeyModifiers::default()));
+        assert!(order_shortcut(&mut a, VK_PRIOR, tab));
+        assert_eq!((a.workspace().active, a.tab().id), (0, 2));
+        assert!(order_shortcut(&mut a, VK_NEXT, tab));
+        assert_eq!((a.workspace().active, a.tab().id), (1, 2));
+        assert!(order_shortcut(&mut a, VK_OEM_4, tab));
+        assert_eq!(a.tab().id, 1);
+        assert!(order_shortcut(&mut a, VK_OEM_6, workspace));
+        assert_eq!((a.current, a.workspace().id), (1, 1));
+        assert!(order_shortcut(
+            &mut a,
+            VK_OEM_4,
+            KeyModifiers {
+                shift: false,
+                ..workspace
+            }
+        ));
+        assert_eq!(a.workspace().id, 2);
+    }
 
     #[test]
     fn explorer_drop_reads_all_utf16_paths_in_order() {

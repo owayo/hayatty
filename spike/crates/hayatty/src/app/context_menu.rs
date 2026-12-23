@@ -9,6 +9,7 @@ enum Item {
     Preview,
     Rename,
     Mcp,
+    Move(isize),
     Close,
     CloseRight,
     CloseBelow,
@@ -21,6 +22,8 @@ const WORKSPACE_ITEMS: &[(crate::language::Label, Item)] = &[
         label!("ワークスペース名を変更…", "Rename workspace…"),
         Item::Rename,
     ),
+    (label!("上へ移動", "Move up"), Item::Move(-1)),
+    (label!("下へ移動", "Move down"), Item::Move(1)),
     (
         label!("このワークスペースを閉じる", "Close workspace"),
         Item::Close,
@@ -37,6 +40,8 @@ const WORKSPACE_ITEMS: &[(crate::language::Label, Item)] = &[
 const TAB_ITEMS: &[(crate::language::Label, Item)] = &[
     (label!("タブ名を変更…", "Rename tab…"), Item::Rename),
     (label!("MCP接続…", "MCP connection…"), Item::Mcp),
+    (label!("左へ移動", "Move left"), Item::Move(-1)),
+    (label!("右へ移動", "Move right"), Item::Move(1)),
     (label!("このタブを閉じる", "Close tab"), Item::Close),
     (
         label!("右のタブを閉じる", "Close tabs to the right"),
@@ -167,11 +172,16 @@ impl ContextMenu {
 
     fn enabled(&self, app: &App, item: Item) -> bool {
         match (&self.subject, item) {
-            (Subject::Tab { index, .. }, Item::CloseRight) => {
+            (Subject::Tab { index, .. } | Subject::Workspace { index, .. }, Item::Move(-1)) => {
+                *index > 0
+            }
+            (Subject::Tab { index, .. }, Item::CloseRight | Item::Move(1)) => {
                 index + 1 < app.workspace().tabs.len()
             }
             (Subject::Tab { .. }, Item::CloseOthers) => app.workspace().tabs.len() > 1,
-            (Subject::Workspace { index, .. }, Item::CloseBelow) => index + 1 < app.spaces.len(),
+            (Subject::Workspace { index, .. }, Item::CloseBelow | Item::Move(1)) => {
+                index + 1 < app.spaces.len()
+            }
             (Subject::Workspace { .. }, Item::CloseOthers) => app.spaces.len() > 1,
             _ => true,
         }
@@ -359,20 +369,20 @@ impl App {
                 (Subject::Workspace { index, .. }, Item::Rename) => {
                     self.begin_rename(Target::Workspace(index));
                 }
+                (Subject::Workspace { index, .. }, Item::Move(step)) => {
+                    self.move_by(Target::Workspace(index), step)
+                }
+                (Subject::Tab { index, .. }, Item::Move(step)) => {
+                    self.move_by(Target::Tab(index), step)
+                }
                 (Subject::Workspace { index, .. }, Item::Close) => {
                     return self.close_workspace(index);
                 }
                 (Subject::Workspace { index, .. }, Item::CloseBelow) => {
-                    return self.request_close(
-                        index,
-                        CloseScope::WorkspacesBelow(self.workspace_layout()),
-                    );
+                    return self.request_close(index, CloseScope::WorkspacesBelow);
                 }
                 (Subject::Workspace { index, .. }, Item::CloseOthers) => {
-                    return self.request_close(
-                        index,
-                        CloseScope::OtherWorkspaces(self.workspace_layout()),
-                    );
+                    return self.request_close(index, CloseScope::OtherWorkspaces);
                 }
                 (Subject::Tab { index, .. }, Item::Rename) => {
                     self.begin_rename(Target::Tab(index));
@@ -539,15 +549,17 @@ mod tests {
                 let menu = a.menu.as_ref().unwrap();
                 let (x, y, w) = menu.bounds(&a);
                 assert!(x > 0 && x + w < a.width && y > 0 && y + menu.height() < a.height);
-                assert_eq!(menu.items().len(), 4);
+                assert_eq!(menu.items().len(), 6);
                 for (label, _) in menu.items() {
                     assert!(crate::app::action_width(label.get(), size) + 30 <= w);
                 }
-                assert_eq!(a.hit(x + 20, y + HEADER + 2 * ROW), Target::None);
+                for i in [2, 4] {
+                    assert_eq!(a.hit(x + 20, y + HEADER + i * ROW), Target::None);
+                }
+                a.overlay_key(Scroll(1), false);
+                assert_eq!(a.hover, Target::Menu(5));
                 a.overlay_key(Scroll(1), false);
                 assert_eq!(a.hover, Target::Menu(3));
-                a.overlay_key(Scroll(1), false);
-                assert_eq!(a.hover, Target::Menu(1));
                 assert!(a.escape());
             }
         }
@@ -563,7 +575,7 @@ mod tests {
         assert!(!a.remove_space(1));
         workspace_menu(&mut a, 0, false);
         a.overlay_key(End, false);
-        assert_eq!(a.hover, Target::Menu(1)); // Two tabs, but only one workspace.
+        assert_eq!(a.hover, Target::Menu(3)); // Two tabs, but only one workspace.
         assert!(a.escape());
     }
 
@@ -755,6 +767,44 @@ mod tests {
     }
 
     #[test]
+    fn menu_moves_the_clicked_item_without_activating_it() {
+        let mut a = app();
+        a.spaces[0].tabs[0].deferred = true;
+        a.spaces[1].tabs[0].deferred = true;
+        right_click(&mut a, 0);
+        choose(&mut a, "右へ移動");
+        assert_eq!(a.tab().id, 2);
+        assert!(a.spaces[0].tabs[1].deferred);
+        right_click(&mut a, 1);
+        choose(&mut a, "左へ移動");
+        assert_eq!(a.tab().id, 2);
+        assert!(a.spaces[0].tabs[0].deferred);
+        workspace_menu(&mut a, 1, false);
+        choose(&mut a, "上へ移動");
+        assert_eq!(a.workspace().id, 1);
+        assert!(a.spaces[0].tabs[0].deferred);
+        workspace_menu(&mut a, 0, false);
+        choose(&mut a, "下へ移動");
+        assert_eq!(a.workspace().id, 1);
+        assert!(a.spaces[1].tabs[0].deferred);
+    }
+
+    #[test]
+    fn reordering_alone_invalidates_pending_tab_group_closures() {
+        for label in ["右のタブを閉じる", "その他のタブを閉じる"] {
+            let mut a = four_tabs();
+            right_click(&mut a, 1);
+            let Action::ConfirmClose(request) = choose(&mut a, label) else {
+                panic!()
+            };
+            a.move_by(Target::Tab(1), 1);
+            assert!(!a.apply_close(request));
+            assert_eq!(a.workspace().tabs.len(), 4);
+            assert_eq!(a.tab().id, 2);
+        }
+    }
+
+    #[test]
     fn a_replaced_tab_cannot_be_closed_by_a_stale_menu_or_confirmation() {
         let mut a = app();
         right_click(&mut a, 0);
@@ -784,14 +834,14 @@ mod tests {
         a.tab_mut().term.feed(b"\x1b[?1049h\x1b[?1000h");
         right_click(&mut a, 0);
         let (x, y, _) = a.menu.as_ref().unwrap().bounds(&a);
-        for i in [3, 4] {
+        for i in [2, 3, 5, 6] {
             assert_eq!(a.hit(x + 10, y + HEADER + ROW * i), Target::None);
         }
         a.overlay_key(End, false);
         a.overlay_key(Scroll(1), false);
-        assert_eq!(a.hover, Target::Menu(2));
+        assert_eq!(a.hover, Target::Menu(4));
         a.overlay_key(Scroll(-1), false);
-        assert_eq!(a.hover, Target::Menu(5));
+        assert_eq!(a.hover, Target::Menu(7));
         assert_eq!(a.overlay_key(Activate, true), Action::None);
         assert!(a.escape());
         assert!(a.menu.is_none());

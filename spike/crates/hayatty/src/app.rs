@@ -8,6 +8,7 @@ mod mcp_panel;
 mod mouse;
 mod notifications;
 mod path_drop;
+mod reorder;
 mod repaint;
 mod resize;
 mod scrollback;
@@ -793,8 +794,8 @@ enum CloseScope {
     All,
     Right(usize),
     Others(usize),
-    WorkspacesBelow(u64),
-    OtherWorkspaces(u64),
+    WorkspacesBelow,
+    OtherWorkspaces,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -802,7 +803,7 @@ pub struct CloseRequest {
     space: usize,
     id: usize,
     count: usize,
-    next_tab: usize,
+    layout: u64,
     scope: CloseScope,
 }
 
@@ -931,7 +932,8 @@ pub struct App {
     clipboard_write: bool,
     copy_on_select: bool,
     selecting: bool,
-    pub(crate) selection_timer: bool,
+    reorder: Option<Box<reorder::Drag>>,
+    pub(crate) drag_timer: bool,
     mouse: mouse::MouseState,
     mouse_enabled: bool,
     mouse_motion_enabled: bool,
@@ -1031,7 +1033,8 @@ impl App {
             clipboard_write: read_from(&config, Setting::ClipboardWrite),
             copy_on_select: read_from(&config, Setting::CopyOnSelect),
             selecting: false,
-            selection_timer: false,
+            reorder: None,
+            drag_timer: false,
             mouse: mouse::MouseState::default(),
             mouse_enabled: read_from(&config, Setting::Mouse),
             mouse_motion_enabled: read_from(&config, Setting::MouseMotion),
@@ -1177,6 +1180,7 @@ impl App {
         self.open(launch);
     }
     pub(crate) fn append_space(&mut self) {
+        self.cancel_reorder();
         self.spaces.push(Workspace {
             id: self.next_id,
             custom_name: None,
@@ -1246,6 +1250,7 @@ impl App {
         term
     }
     pub(crate) fn append_tab(&mut self, launch: Launch, deferred: bool) {
+        self.cancel_reorder();
         let (cols, rows) = if deferred { (2, 1) } else { self.size() };
         let folder = folder_name(&launch.dir);
         let title = launch.name.clone();
@@ -1314,6 +1319,7 @@ impl App {
         self.open(self.tab().shell_launch());
     }
     pub fn select(&mut self, i: usize) {
+        self.cancel_reorder();
         if i >= self.spaces.len() {
             return;
         }
@@ -1330,6 +1336,7 @@ impl App {
             .min(self.spaces.len().saturating_sub(self.visible()));
     }
     pub fn select_tab(&mut self, i: usize) {
+        self.cancel_reorder();
         if i >= self.workspace().tabs.len() {
             return;
         }
@@ -1373,6 +1380,7 @@ impl App {
     pub fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
         if !focused {
+            self.cancel_reorder();
             self.links = Default::default();
             self.end_selection_drag();
         }
@@ -1385,6 +1393,9 @@ impl App {
         let hidden = !visible;
         if self.presentation.hidden == hidden {
             return;
+        }
+        if hidden {
+            self.cancel_reorder();
         }
         self.presentation.hidden = hidden;
         #[cfg(windows)]
@@ -1456,6 +1467,7 @@ impl App {
         self.select((self.current + if reverse { n - 1 } else { 1 }) % n);
     }
     pub fn close(&mut self, i: usize) -> Action {
+        self.cancel_reorder();
         let ws = &mut self.spaces[self.current];
         if ws.tabs.len() == 1 {
             return self.close_workspace(self.current);
@@ -1473,7 +1485,7 @@ impl App {
         self.request_close(i, CloseScope::All)
     }
     // 一括操作の確認中は、同じ件数でも順序の変更やタブの入れ替わりを検出する。
-    // 閉じるときだけ走査し、選択中の行や端末の出力は比較しない。
+    // ドラッグの開始・確定と終了確認のときだけ走査し、選択中の行や端末の出力は比較しない。
     fn workspace_layout(&self) -> u64 {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut layout = DefaultHasher::new();
@@ -1492,7 +1504,7 @@ impl App {
             space,
             id: ws.id,
             count: ws.tabs.len(),
-            next_tab: ws.next_tab,
+            layout: self.workspace_layout(),
             scope,
         })
     }
@@ -1507,8 +1519,8 @@ impl App {
                     request.count
                 );
             }
-            CloseScope::WorkspacesBelow(_) | CloseScope::OtherWorkspaces(_) => {
-                let below = matches!(request.scope, CloseScope::WorkspacesBelow(_));
+            CloseScope::WorkspacesBelow | CloseScope::OtherWorkspaces => {
+                let below = matches!(request.scope, CloseScope::WorkspacesBelow);
                 let start = if below { request.space + 1 } else { 0 };
                 let (spaces, tabs) = self.spaces[start..]
                     .iter()
@@ -1537,22 +1549,17 @@ impl App {
         )
     }
     pub fn apply_close(&mut self, request: CloseRequest) -> bool {
-        // 確認中に別の起動要求が届いてタブが増減したら、新しいタブを巻き込まない。
-        let Some(ws) = self.spaces.get_mut(request.space) else {
-            return false;
-        };
-        if ws.id != request.id || ws.tabs.len() != request.count || ws.next_tab != request.next_tab
-        {
+        // 同じ件数でも順位が変わっていれば「右のタブ」などの対象が変わる。
+        if request.layout != self.workspace_layout() {
             return false;
         }
+        self.cancel_reorder();
+        let ws = &mut self.spaces[request.space];
         let next = match request.scope {
             CloseScope::All => return self.remove_space(request.space),
-            CloseScope::WorkspacesBelow(layout) | CloseScope::OtherWorkspaces(layout) => {
-                if layout != self.workspace_layout() {
-                    return false;
-                }
+            CloseScope::WorkspacesBelow | CloseScope::OtherWorkspaces => {
                 let active = self.workspace().id;
-                let fallback = if matches!(request.scope, CloseScope::WorkspacesBelow(_)) {
+                let fallback = if matches!(request.scope, CloseScope::WorkspacesBelow) {
                     self.spaces.truncate(request.space + 1);
                     request.space
                 } else {
@@ -1578,6 +1585,7 @@ impl App {
         false
     }
     pub fn remove_space(&mut self, i: usize) -> bool {
+        self.cancel_reorder();
         if self.spaces.len() == 1 {
             return true;
         }
@@ -2477,6 +2485,7 @@ impl App {
         self.local_click(x, y, clicks, MouseModifiers::default())
     }
     pub fn local_click(&mut self, x: i32, y: i32, clicks: usize, mods: MouseModifiers) -> Action {
+        self.cancel_reorder();
         self.selecting = false;
         if self.rename.is_some() {
             self.rename_click(x, y);
@@ -2608,8 +2617,14 @@ impl App {
             }
             Target::Menu(_) | Target::Caption | Target::Emoji(_) => {}
             Target::Add => self.add(),
-            Target::Tab(i) => self.select_tab(i),
-            Target::Workspace(i) => self.select(i),
+            Target::Tab(i) => {
+                self.select_tab(i);
+                self.press_reorder(target, x, y);
+            }
+            Target::Workspace(i) => {
+                self.select(i);
+                self.press_reorder(target, x, y);
+            }
             Target::NewWorkspace => self.new_space(Launch::shell()),
             Target::CloseWorkspace(i) => return self.close_workspace(i),
             Target::Toggle => self.toggle(),
@@ -2634,6 +2649,9 @@ impl App {
         Action::None
     }
     pub fn drag(&mut self, x: i32, y: i32) -> bool {
+        if self.reorder.is_some() {
+            return self.drag_reorder(x, y);
+        }
         let (sx, sy) = self.settings_origin();
         if let Some(editor) = &mut self.editor {
             editor.drag_to(x - sx, y - sy);
@@ -2664,12 +2682,13 @@ impl App {
             && !self.filtering()
     }
     #[cfg(windows)]
-    pub fn cancel_drag(&mut self) {
+    pub fn cancel_drag(&mut self) -> bool {
         self.cancel_link_press();
         if self.reporting_drag() {
             self.stop_mouse();
         }
         self.end_selection_drag();
+        self.cancel_reorder()
     }
     pub fn copy(&mut self) -> String {
         if let Some(editor) = &self.rename {
@@ -2736,6 +2755,7 @@ impl App {
         }
     }
     pub fn open_settings(&mut self) {
+        self.cancel_reorder();
         self.close_search();
         self.grid_picker = None;
         self.stop_mouse();
@@ -2965,6 +2985,7 @@ impl App {
         tab.block_on_row(row, tab.pos((row, 0)), &mut 0)
     }
     pub fn context(&mut self, x: i32, y: i32) {
+        self.cancel_reorder();
         if self.settings
             || self.rename.is_some()
             || self.mcp_panel.is_some()
@@ -3065,6 +3086,9 @@ impl App {
         }
     }
     pub fn escape(&mut self) -> bool {
+        if self.cancel_reorder() {
+            return true;
+        }
         if self.grid_picker.take().is_some() {
             self.hover = Target::None;
             self.marked.clear();

@@ -129,6 +129,26 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn restoring_the_manual_order_preserves_both_active_positions() {
+        use crate::app::Target;
+        let mut a = crate::app::tests::app();
+        a.spaces[0].custom_name = Some("project".into());
+        a.spaces[0].tabs[1].custom_name = Some("build".into());
+        a.move_by(Target::Tab(1), -1);
+        a.move_by(Target::Workspace(0), 1);
+        let bytes = serde_json::to_vec(&Layout::capture(&a)).unwrap();
+        let mut restored = App::empty(800, 500, Arc::new(|| {}));
+        assert!(
+            serde_json::from_slice::<Layout>(&bytes)
+                .unwrap()
+                .apply(&mut restored, false)
+        );
+        assert_eq!((restored.current, restored.workspace().active), (1, 0));
+        assert_eq!(restored.workspace().display_name(), "project");
+        assert_eq!(restored.tab().display_name(), "build");
+    }
+
+    #[test]
     fn twenty_restored_tabs_only_start_shells_on_first_use() {
         let dir = std::env::temp_dir();
         let layout = Layout {

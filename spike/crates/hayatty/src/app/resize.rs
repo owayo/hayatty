@@ -69,6 +69,7 @@ impl App {
         if w < 1 || h < 1 {
             return;
         }
+        self.cancel_reorder();
         self.width = w;
         self.height = h;
         self.links = Default::default();
