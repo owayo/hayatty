@@ -1,5 +1,5 @@
-//! AppKit coalesces invalidations. Limit only sustained shell output, using
-//! actual paint start times rather than when the invalidation was posted.
+//! Pace sustained shell output from the first paint in a burst. AppKit can
+//! coalesce invalidations or paint later than the requested deadline.
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -27,7 +27,15 @@ impl OutputFrames {
 
     pub fn painting(&mut self, now: Instant, interval: Duration, full: bool) {
         if full {
-            self.next = (self.pending || self.requested).then_some(now + interval);
+            self.next = (self.pending || self.requested).then(|| {
+                // Keep the display cadence across late callbacks. An early paint
+                // (e.g. input echo) or a missed interval starts a new cadence.
+                let base = self
+                    .next
+                    .filter(|&due| due <= now && now - due < interval)
+                    .unwrap_or(now);
+                base + interval
+            });
             self.pending = false;
         }
         self.requested = false;
@@ -86,6 +94,47 @@ mod tests {
         f.painting(start + ms(17), ms(16), true);
         assert!(!f.request(start + ms(18), true, false, never));
         assert!(f.request(start + ms(1000), false, false, never));
+    }
+
+    #[test]
+    fn late_callbacks_do_not_accumulate_delay_during_continuous_output() {
+        let start = Instant::now();
+        for hz in [60u32, 120] {
+            let interval = Duration::from_secs_f64(1.0 / f64::from(hz));
+            let mut frames = OutputFrames::default();
+            let mut now = start;
+            assert!(frames.request(now, false, false, |_| panic!()));
+            frames.painting(now, interval, true);
+
+            for frame in 1..=hz {
+                let due = start + interval * frame;
+                assert!(!frames.request(now, false, false, |delay| {
+                    assert_eq!(now + delay, due);
+                    true
+                }));
+                now = due + interval / 10;
+                assert!(frames.request(now, true, false, |_| panic!()));
+                frames.painting(now, interval, true);
+            }
+            assert!(!frames.armed);
+            assert!(!frames.pending);
+        }
+    }
+
+    #[test]
+    fn missing_a_whole_interval_restarts_at_the_actual_paint() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(16);
+        for late in [interval, Duration::from_secs(1)] {
+            let mut frames = OutputFrames::default();
+            assert!(frames.request(start, false, false, |_| panic!()));
+            frames.painting(start, interval, true);
+            let due = start + interval;
+            assert!(frames.request(due, false, false, |_| panic!()));
+            let resumed = due + late;
+            frames.painting(resumed, interval, true);
+            assert!(!frames.request(resumed, false, false, |delay| delay == interval));
+        }
     }
 
     #[test]
