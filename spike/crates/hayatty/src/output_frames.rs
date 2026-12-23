@@ -8,9 +8,23 @@ pub struct OutputFrames {
     pending: bool,
     armed: bool,
     requested: bool,
+    // Paints that may still follow the first response to a key without waiting.
+    follow_ups: u8,
 }
 
 impl OutputFrames {
+    /// The first visible response to a key. A few more may follow it closely.
+    pub fn answer(&mut self) -> bool {
+        self.follow_ups = 3;
+        true
+    }
+
+    pub fn follow_up(&mut self) -> bool {
+        let left = self.follow_ups.checked_sub(1);
+        self.follow_ups = left.unwrap_or(0);
+        left.is_some()
+    }
+
     pub fn painting(&mut self, now: Instant, interval: Duration, full: bool) {
         if full {
             self.next = (self.pending || self.requested).then_some(now + interval);
@@ -72,6 +86,19 @@ mod tests {
         f.painting(start + ms(17), ms(16), true);
         assert!(!f.request(start + ms(18), true, false, never));
         assert!(f.request(start + ms(1000), false, false, never));
+    }
+
+    #[test]
+    fn only_a_few_paints_follow_each_response() {
+        let mut f = OutputFrames::default();
+        assert!(!f.follow_up());
+        for _ in 0..2 {
+            assert!(f.answer());
+            assert_eq!(
+                [(); 5].map(|_| f.follow_up()),
+                [true, true, true, false, false]
+            );
+        }
     }
 
     #[test]

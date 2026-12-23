@@ -256,6 +256,8 @@ Windows で `HAYATTY_MEASURE_COMMANDS=1` を設定して `make measure-ui` を�
 
 環境変数 `HAYATTY_MEASURE_SPLIT` を `1` に設定して `make measure-ui` を実行すると、疑似エコーがカーソルを隠し、1 ms 後に文字を送り、カーソルを戻します。`typing` と `rapid_typing` は文字を含む描画までを測ります。`typing_under_load` は 256 MiB の連続出力中に 83 ms 間隔でキーを送り、毎秒の描画回数、CPU 使用率（1 コアで 100%）、処理速度（MB/s）を記録します。ほかの計測の前に変数を削除してください。
 
+環境変数 `HAYATTY_MEASURE_ECHO_FRAMES` を `1` に設定して `make measure-ui` を実行すると、別の行を 33 ms ごとに書き換え続けるアプリに 60 回ずつ文字を打ち、応答の届き方で比べます。同期出力が 1 回で届く場合（`complete`）、2 回に分かれる場合（`split`）、タイトルの更新が先に届く場合（`title`）です。`echo_frames` の `echo_ms` に時間、`over_5_ms` に 5 ms を超えた回数、`max_delta_ms` に `complete` の最大値との差が残ります。ほかの計測の前に変数を削除してください。
+
 カラー絵文字を含む場合は環境変数 `HAYATTY_MEASURE_EMOJI` を `1` に設定して `make measure-ui` を実行します。2 打鍵ごとに「✅ done」を別の行に出力します。`typing.echo_ms` で応答時間を、`offscreen` の `emoji` と `ascii` で各行の先頭に絵文字がある場合とない場合の描画時間を比較できます。通常の計測に戻すときは変数を削除します。
 
 このモードの `offscreen` には単色と 2〜6 色の ASCII を使います。120 列 × 40 行では 1 行 96 文字、3840 × 2160 では 384 文字で、4 文字ごとに色を切り替えます。

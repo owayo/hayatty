@@ -249,6 +249,8 @@ Set `HAYATTY_MEASURE_ROWS` to `1` and run `make measure-ui` to compare 40 keystr
 
 Set `HAYATTY_MEASURE_SPLIT` to `1` and run `make measure-ui` to hide the cursor, send the echoed character 1 ms later and restore the cursor in separate messages. Both typing trials time the paint containing the character. During 256 MiB of continuous output, `typing_under_load` sends a key every 83 ms and reports paints per second, CPU usage (100% per core) and throughput in MB/s. Unset the variable before other trials.
 
+Set `HAYATTY_MEASURE_ECHO_FRAMES` to `1` before `make measure-ui` to type 60 characters into an app that keeps rewriting another row every 33 ms, for each shape of the reply. Synchronized output arrives in one read (`complete`) or two (`split`), or a title update comes first (`title`). In `echo_frames`, `echo_ms` gives the times, `over_5_ms` counts replies slower than 5 ms and `max_delta_ms` is the difference from the maximum of `complete`. Remove the variable before other measurements.
+
 Set `HAYATTY_MEASURE_EMOJI` to `1` and run `make measure-ui` to print “✅ done” on a separate line every other keystroke. Check `typing.echo_ms` for input latency. Compare the `emoji` and `ascii` scenes in `offscreen` to measure the cost of an emoji at the start of each line. Unset the variable to resume normal measurements.
 
 In this mode, `offscreen` measures ASCII in one to six colors. Each row contains 96 characters at 120 columns × 40 rows or 384 characters at 3840 × 2160. Multi-color rows change color every four characters.
