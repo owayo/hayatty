@@ -1088,6 +1088,9 @@ impl Canvas for Surface<'_> {
             ) != 0
         }
     }
+    fn rounded_corner(&mut self, corner: paint::rounded::Corner, ink: u32) -> bool {
+        self.paint_line_corner(corner, ink)
+    }
     fn setting_switch(&mut self, x: i32, y: i32, on: bool, colors: SwitchColors) {
         let w = self.px(paint::SWITCH_WIDTH);
         let h = self.px(paint::SWITCH_HEIGHT);

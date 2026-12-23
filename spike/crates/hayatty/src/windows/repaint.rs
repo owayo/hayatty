@@ -1956,6 +1956,32 @@ mod tests {
     }
 
     #[test]
+    fn rounded_corners_join_straight_rules_at_both_scales() {
+        let mut resources = RenderResources::default();
+        paint::rounded::tests::check(|a, scale, separate| {
+            capture(a.width * scale as i32, a.height * scale as i32, |dc| {
+                // SAFETY: DC を復元するまで描画用のフォントを保持する。
+                unsafe {
+                    let saved = SaveDC(dc);
+                    let mut c = Surface::new(dc, scale as f32, &a.font, &mut resources);
+                    if separate {
+                        // 部分描画は画面の左上と異なる原点でも同じ場所に戻る。
+                        c.origin = (3, 5);
+                        assert_ne!(SetViewportOrgEx(dc, 3, 5, null_mut()), 0);
+                    }
+                    paint::rounded::tests::draw(a, &mut c, separate);
+                    drop(c);
+                    RestoreDC(dc, saved);
+                }
+            })
+            // GDI の矩形と AlphaBlend で異なる予約バイトを除き、表示する RGB を比べる。
+            .into_iter()
+            .map(|pixel| pixel & 0x00ff_ffff)
+            .collect()
+        });
+    }
+
+    #[test]
     fn filter_lines_match_individual_clusters() {
         let mut a = app();
         a.resize(486, 152);

@@ -11,6 +11,20 @@ struct Key {
     height: i32,
     radius: i32,
     color: u32,
+    corner: Option<LineKey>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct LineKey {
+    direction: usize,
+    cell: [i32; 2],
+    quarter_scale: i32,
+    phase: [i32; 2],
+}
+
+fn premultiplied(color: u32, alpha: u32) -> u32 {
+    let channel = |shift: u32| (((color >> shift) & 255) * alpha + 127) / 255;
+    alpha << 24 | channel(16) << 16 | channel(8) << 8 | channel(0)
 }
 
 impl Key {
@@ -34,6 +48,7 @@ impl Key {
             height,
             radius,
             color,
+            corner: None,
         })
     }
 
@@ -139,9 +154,7 @@ impl Tile {
             return None;
         }
         for pixel in image.pixels()? {
-            let a = *pixel & 255;
-            let channel = |shift: u32| (((key.color >> shift) & 255) * a + 127) / 255;
-            *pixel = a << 24 | channel(16) << 16 | channel(8) << 8 | channel(0);
+            *pixel = premultiplied(key.color, *pixel & 255);
         }
         Some(Self { key, image })
     }
@@ -159,6 +172,81 @@ impl Tile {
 }
 
 impl Surface<'_> {
+    // 角と両端の直線を 1 回で合成する。透明な部分には隣の字形を残す。
+    pub(super) fn paint_line_corner(&mut self, corner: paint::rounded::Corner, color: u32) -> bool {
+        let [x, y, w, h] = corner.cell;
+        let (left, top) = (self.x(x), self.y(y));
+        let width = self.x(x + w) - left;
+        let height = self.y(y + h) - top;
+        let scale = self.dpi * 4.;
+        if scale.fract() != 0. || !(1..=64).contains(&width) || !(1..=128).contains(&height) {
+            return false;
+        }
+        // 125% などでは同じセル幅でも、左上の座標によって物理画素への丸めが変わる。
+        let key = Key {
+            width,
+            height,
+            radius: corner.size,
+            color,
+            corner: Some(LineKey {
+                direction: corner.index(),
+                cell: [w, h],
+                quarter_scale: scale as i32,
+                phase: [x, y].map(|pos| (pos.rem_euclid(4) * scale as i32).rem_euclid(4)),
+            }),
+        };
+        let dc = self.dc;
+        self.tile(key, |s| {
+            let mut image = Dib::new(dc, width, height)?;
+            let pixels = image.pixels()?;
+            let mut fill = |l: i32, t: i32, r: i32, b: i32, alpha: u32| {
+                let pixel = premultiplied(color, alpha);
+                for row in t..b {
+                    let offset = row * width;
+                    pixels[(offset + l) as usize..(offset + r) as usize].fill(pixel);
+                }
+            };
+            for [x, y, w, h] in corner.arms() {
+                fill(
+                    s.x(x) - left,
+                    s.y(y) - top,
+                    s.x(x + w) - left,
+                    s.y(y + h) - top,
+                    255,
+                );
+            }
+            let samples = if s.dpi > 1. { 2 } else { 1 };
+            let edge = |pos: i32, i: usize, start: i32| {
+                ((pos as f32 + i as f32 / samples as f32) * s.dpi).round() as i32 - s.px(start)
+            };
+            corner.samples(samples, |dx, dy, alpha| {
+                if alpha > 0 {
+                    fill(
+                        edge(corner.x, dx, x),
+                        edge(corner.y, dy, y),
+                        edge(corner.x, dx + 1, x),
+                        edge(corner.y, dy + 1, y),
+                        u32::from(alpha),
+                    );
+                }
+            });
+            Some(Tile { key, image })
+        })
+        .is_some_and(|tile| tile.blend(dc, [left, top, width, height, 0, 0]))
+    }
+
+    fn tile(&mut self, key: Key, make: impl FnOnce(&Self) -> Option<Tile>) -> Option<&Tile> {
+        if let Some(index) = self.tiles.iter().rposition(|t| t.key == key) {
+            return Some(&self.tiles[index]);
+        }
+        let mut bytes = self.tiles.iter().map(|t| t.key.bytes()).sum::<usize>() + key.bytes();
+        while self.tiles.len() >= MAX_TILES || bytes > MAX_BYTES {
+            bytes -= self.tiles.remove(0).key.bytes();
+        }
+        self.tiles.push(make(self)?);
+        self.tiles.last()
+    }
+
     pub(super) fn rounded_rect(&mut self, bounds: [i32; 4], radius: i32, color: u32) -> bool {
         let dc = self.dc;
         self.paint_rounded(bounds, radius, color, |tile, part| tile.blend(dc, part))
@@ -175,18 +263,9 @@ impl Surface<'_> {
         let Some(key) = Key::new(bounds, radius, color) else {
             return direct(self);
         };
-        let tile = if let Some(hit) = self.tiles.iter().rev().find(|t| t.key == key) {
-            hit
-        } else {
-            let mut bytes = self.tiles.iter().map(|t| t.key.bytes()).sum::<usize>() + key.bytes();
-            while self.tiles.len() >= MAX_TILES || bytes > MAX_BYTES {
-                bytes -= self.tiles.remove(0).key.bytes();
-            }
-            let Some(tile) = Tile::new(self, key) else {
-                return direct(self);
-            };
-            self.tiles.push(tile);
-            self.tiles.last().unwrap()
+        let dc = self.dc;
+        let Some(tile) = self.tile(key, |s| Tile::new(s, key)) else {
+            return direct(self);
         };
         if w == key.width && h == key.height {
             return blend(tile, [x, y, w, h, 0, 0]) || direct(self);
@@ -202,12 +281,12 @@ impl Surface<'_> {
         // SAFETY: the stock brush and destination remain live for this paint.
         unsafe {
             let brush = GetStockObject(DC_BRUSH);
-            SetDCBrushColor(self.dc, rgb(color));
+            SetDCBrushColor(dc, rgb(color));
             let fill = |left, top, right, bottom| {
                 left == right
                     || top == bottom
                     || FillRect(
-                        self.dc,
+                        dc,
                         &RECT {
                             left,
                             top,
@@ -273,6 +352,59 @@ mod tests {
                     "dpi {dpi}, pixel {index}: cached {a:08x}, direct {b:08x}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn rounded_lines_match_the_next_cell_at_fractional_scales() {
+        let mut resources = RenderResources::default();
+        let mut dst = Dib::new(null_mut(), 96, 96).unwrap();
+        let (fg, bg) = (0xf4af65, 0x092636);
+        for dpi in [1.25, 1.5, 1.75] {
+            let mut s = Surface::new(dst.dc, dpi, &Fonts::defaults(), &mut resources);
+            for x in 4..8 {
+                for y in 4..8 {
+                    // 奇数幅のセルでは同じ大きさの画像でも線の位置や太さが変わる。
+                    s.rect(0, 0, 48, 48, 0, bg);
+                    for (dx, dy, ch) in [(0, 0, "╭"), (14, 0, "╮"), (0, 28, "╰"), (14, 28, "╯")]
+                    {
+                        paint::rounded::draw(&mut s, [x + dx, y + dy, 7, 14], ch, (fg, bg));
+                    }
+                    for dy in [7, 35] {
+                        s.rect(x + 7, y + dy, 7, 1, 0, fg);
+                    }
+                    for dx in [3, 17] {
+                        s.rect(x + dx, y + 14, 1, 14, 0, fg);
+                    }
+                    let pixels = dst.pixels().unwrap();
+                    let pixel = |x: i32, y: i32| pixels[(96 * y + x) as usize] & 0xffffff;
+                    for dy in [7, 35] {
+                        for py in s.y(y + dy - 1)..s.y(y + dy + 2) {
+                            let color = if (s.y(y + dy)..s.y(y + dy + 1)).contains(&py) {
+                                fg
+                            } else {
+                                bg
+                            };
+                            for edge in [s.x(x + 7), s.x(x + 14)] {
+                                assert_eq!([pixel(edge - 1, py), pixel(edge, py)], [color; 2]);
+                            }
+                        }
+                    }
+                    for dx in [3, 17] {
+                        for px in s.x(x + dx - 1)..s.x(x + dx + 2) {
+                            let color = if (s.x(x + dx)..s.x(x + dx + 1)).contains(&px) {
+                                fg
+                            } else {
+                                bg
+                            };
+                            for edge in [s.y(y + 14), s.y(y + 28)] {
+                                assert_eq!([pixel(px, edge - 1), pixel(px, edge)], [color; 2]);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(s.tiles.iter().any(|tile| tile.key.corner.is_some()));
         }
     }
 
