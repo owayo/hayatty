@@ -178,12 +178,13 @@ public:
                              : L"Open with Hayatty (Microsoft Store)", title);
 #else
         // Use the same title as the classic menu. Do not display arbitrary registry text.
-        wchar_t value[64]{};
-        DWORD size = sizeof(value);
+        // WRL's RuntimeClassFlags already has a member named value.
+        wchar_t registered[64]{};
+        DWORD size = sizeof(registered);
         if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell\\Hayatty.OpenHere",
-                nullptr, RRF_RT_REG_SZ, nullptr, value, &size) == ERROR_SUCCESS &&
-            (!wcscmp(value, L"Hayatty で開く") || !wcscmp(value, L"Open with Hayatty")))
-            return SHStrDupW(value, title);
+                nullptr, RRF_RT_REG_SZ, nullptr, registered, &size) == ERROR_SUCCESS &&
+            (!wcscmp(registered, L"Hayatty で開く") || !wcscmp(registered, L"Open with Hayatty")))
+            return SHStrDupW(registered, title);
         return SHStrDupW(language::automatic() ? L"Hayatty で開く" : L"Open with Hayatty", title);
 #endif
     } catch (...) { return E_OUTOFMEMORY; }
