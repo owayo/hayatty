@@ -218,10 +218,11 @@ impl Band {
 
     fn headers(app: &App, dpi: f32, headers: Range<usize>) -> Self {
         let px = |n: i32| (n as f32 * dpi).round() as i32;
+        let (left, right) = app.header_edges(&headers);
         let rect = RECT {
-            left: px(app.header_x(headers.start)),
+            left: px(left),
             top: px(BAR),
-            right: px(app.header_x(headers.end)),
+            right: px(right),
             bottom: px(BAR + 41),
         };
         Self {
@@ -256,8 +257,7 @@ impl Band {
             .then(|| Self::bar(app, dpi, true))
             .into_iter()
             .chain(
-                app.headers
-                    .ranges()
+                app.dirty_headers()
                     .map(move |slots| Self::headers(app, dpi, slots)),
             )
             .chain(bars.status.then(|| Self::bar(app, dpi, false)))
@@ -286,7 +286,7 @@ impl Band {
         };
         if bars.title {
             let title = Self::bar(app, dpi, true).rect;
-            let next = app.headers.ranges().next().map_or(self.rect.top, |slots| {
+            let next = app.dirty_headers().next().map_or(self.rect.top, |slots| {
                 Self::headers(app, dpi, slots).rect.top
             });
             if gap(r.left, title.bottom, self.rect.left, r.bottom)
@@ -311,7 +311,7 @@ impl Band {
         if r.top >= r.bottom {
             return true;
         }
-        for slots in app.headers.ranges() {
+        for slots in app.dirty_headers() {
             let h = Self::headers(app, dpi, slots).rect;
             if gap(left, h.top, h.left, h.bottom) {
                 return false;
@@ -426,6 +426,7 @@ impl Repaint {
         if self.highlight.is_some()
             || self.commands != Commands::current(app)
             || app.selection.is_some()
+            || app.search_range().is_some()
             || self.history.top.is_some()
             || !app.tab().history.rows.is_empty()
         {
@@ -473,6 +474,7 @@ impl Repaint {
             let slide = (history != 0
                 && self.highlight.is_none()
                 && app.selection.is_none()
+                && app.search_range().is_none()
                 && !app.holding_frame()
                 && self.damage.scroll == Some(term.scroll_generation())
                 && !(0..term.rows()).any(|row| term.row_meta(row).is_dirty()))
@@ -542,7 +544,7 @@ impl Repaint {
             .and_then(|_| app.hovered_link())
             .map(|link| link.start.0..=link.end.0);
         // ドラッグで変わる行だけを描けるように、選択中は動いたカーソルの行に絞る。
-        let selecting = self.highlight.is_some() || app.selection.is_some();
+        let selecting = self.highlight.is_some() || current.is_some() || app.selection.is_some();
         let cursor = slide.is_some() || !selecting || self.damage.cursor_moved(app);
         let moved = slide.as_ref().map(|s| (&s.target, s.shift));
         let mut marks = self.guides.changed_rows(app, slide.as_ref()).peekable();
@@ -1542,7 +1544,7 @@ mod tests {
             }
         }
     }
-    // Paint only the changed headers and rows, and compare the window with a full paint.
+    // Paint only the changed bars, headers and rows, and compare the window with a full paint.
     fn update_headers(
         a: &mut App,
         dpi: f32,
@@ -1552,20 +1554,9 @@ mod tests {
     ) -> Range<usize> {
         let band = repaint.band(a, dpi).unwrap();
         let w = band.rect.right as usize;
-        for slots in a.headers.ranges() {
-            let strip = Band::headers(a, dpi, slots);
-            let r = strip.rect;
-            let update = pixels(a, dpi, Some(&strip));
-            for (row, src) in screen
-                .chunks_exact_mut(w)
-                .skip(r.top as usize)
-                .zip(update.chunks_exact((r.right - r.left) as usize))
-            {
-                row[r.left as usize..r.right as usize].copy_from_slice(src);
-            }
-        }
+        apply_strips(a, dpi, screen, w, repaint.bars(a));
         let mut parts = Vec::new();
-        let slide = repaint.changes(a, dpi, &band, None, |_| false, |rows| parts.push(rows));
+        let slide = repaint.changes(a, dpi, &band, None, |_| true, |rows| parts.push(rows));
         let mut resources = RenderResources::default();
         apply_updates(a, dpi, screen, &band, slide, parts, &mut resources);
         let expected = pixels(a, dpi, None);
@@ -1577,6 +1568,67 @@ mod tests {
         band.rows
     }
 
+    #[test]
+    fn an_open_search_repaints_only_its_field_and_the_changed_rows() {
+        // The buttons, by their distance from the right edge.
+        const KANA: i32 = 130;
+        const PREVIOUS: i32 = 86;
+        const NEXT: i32 = 54;
+        enum Step {
+            Type(&'static str),
+            Output(&'static str),
+            Press(i32),
+        }
+        use Step::{Output as Print, Press, Type};
+        for dpi in [1., 1.25, 1.5, 2.] {
+            let mut a = app();
+            let tx = connect_output(a.tab_mut());
+            let log = "alpha beta ガンマ\r\nplain\r\n".repeat(16) + "$ ";
+            tx.send(Output::from_bytes(log.as_bytes())).unwrap();
+            assert!(a.handle_wake());
+            a.toggle_history_search();
+            let mut repaint = Repaint::default();
+            let mut screen = pixels(&a, dpi, None);
+            repaint.presented(&mut a, dpi);
+            for (i, step) in [
+                Print("one\r\n"),
+                Type("b"),
+                Type("eta"),
+                Print("two\r\nthree\r\n"),
+                Press(PREVIOUS),
+                Press(NEXT),
+                // The found text is overwritten, then every match is gone from the screen.
+                Print("\x1b[H\x1b[Jbeta\r\nnew\x1b[20;1H"),
+                Print("\x1b[H\x1b[Jgone\x1b[20;1H"),
+                Print("\r\nlast"),
+                Type("?"),
+                Print("\r\nmiss"),
+                Type("\x08"),
+                Press(KANA),
+                Type("\x08\x08\x08\x08がんま"),
+                Print("\r\nガンマ\r\n"),
+                Press(NEXT),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                match step {
+                    Type(text) => drop(a.write(text)),
+                    Print(bytes) => tx.send(Output::from_bytes(bytes.as_bytes())).unwrap(),
+                    Press(offset) => {
+                        let x = a.width - offset;
+                        a.local_click(x, BAR + 20, 1, Default::default());
+                    }
+                }
+                for _ in 0..3 {
+                    a.handle_wake();
+                }
+                let label = format!("{dpi}, step {i}");
+                assert!(repaint.band(&a, dpi).is_some(), "{label}");
+                update_headers(&mut a, dpi, &mut repaint, &mut screen, &label);
+            }
+        }
+    }
     #[test]
     fn a_shared_tab_repaints_its_header_and_the_changed_rows() {
         use crate::mcp::{Permission, Phase, Share, TestConnection};

@@ -12,7 +12,8 @@ pub(crate) struct Highlight {
 
 impl Highlight {
     pub(crate) fn new(app: &App) -> Option<Self> {
-        let (start, end) = app.range()?;
+        // paint::terminal_rows draws the found text as a selection when there is none.
+        let (start, end) = app.range().or_else(|| app.search_range())?;
         (start < end).then_some(Self {
             start,
             end,

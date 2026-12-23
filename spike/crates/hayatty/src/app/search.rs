@@ -314,7 +314,15 @@ impl App {
         }
         let repaint = before != (search.pending(), search.hit);
         self.search = Some(search);
+        if repaint {
+            self.mark_search();
+        }
         repaint
+    }
+
+    // The field is drawn in place of the tab headers.
+    fn mark_search(&mut self) {
+        self.chrome_dirty |= !self.headers.mark(0);
     }
 
     pub(super) fn search_action(&mut self, action: SearchAction) {
@@ -341,6 +349,7 @@ impl App {
             (self.wake)();
         }
         self.search = Some(search);
+        self.mark_search();
     }
 
     pub(super) fn search_input(&mut self, text: &str) {
@@ -378,6 +387,7 @@ impl App {
             }
         }
         self.search = Some(search);
+        self.mark_search();
     }
 
     pub(super) fn search_key(&mut self, key: TerminalKey, mods: KeyModifiers) {
