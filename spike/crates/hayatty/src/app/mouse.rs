@@ -1,7 +1,7 @@
 //! Mouse gestures belong either to the terminal application or to Hayatty.
 //! Never forward pointer coordinates from chrome, scrollback or a modal view.
 use super::{App, BOTTOM, ITEM, Input, PAD, PtyBytes, TOP, Tab};
-use hayatty_vt::MouseTracking;
+use hayatty_vt::{MouseMode, MouseTracking};
 use std::io::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +37,16 @@ pub(super) struct MouseState {
 }
 
 impl MouseState {
+    /// The application set its mouse modes again or switched screens. Claude Code and tmux
+    /// do so right after a press, so the button stays down until the user lets go of it.
+    /// Its release then follows the modes in effect at that time.
+    pub(super) fn modes_changed(&mut self) {
+        if self.pressed.is_none() {
+            self.last = None;
+        }
+        self.wheel = 0.0;
+    }
+
     pub(super) fn finish(self, tab: &Tab) {
         if let Some(shell) = &tab.shell {
             shell.discard_motion();
@@ -47,6 +57,11 @@ impl MouseState {
             report(tab, cell, button as u8 + self.modifiers, true, 1);
         }
     }
+}
+
+// The original encoding has no room for a position past 223.
+fn fits((col, row): Cell, mode: MouseMode) -> bool {
+    mode.sgr || (col <= 223 && row <= 223)
 }
 
 fn encode(bytes: &mut [u8; 20], (x, y): Cell, code: u8, release: bool, sgr: bool) -> &[u8] {
@@ -65,8 +80,13 @@ fn encode(bytes: &mut [u8; 20], (x, y): Cell, code: u8, release: bool, sgr: bool
 }
 
 fn report(tab: &Tab, cell: Cell, code: u8, release: bool, count: usize) {
+    let mode = tab.term.mouse_mode();
+    // SGR may have been turned off since the pointer was last seen in a cell.
+    if !fits(cell, mode) {
+        return;
+    }
     let mut bytes = [0; 20];
-    let data = encode(&mut bytes, cell, code, release, tab.term.mouse_mode().sgr);
+    let data = encode(&mut bytes, cell, code, release, mode.sgr);
     // Bit 5 identifies motion reports. Button and wheel events keep their place in the queue.
     if code & 32 != 0 {
         if let Some(shell) = &tab.shell {
@@ -110,7 +130,7 @@ impl App {
             return None;
         }
         self.terminal_mouse_cell(x, y)
-            .filter(|&(col, row)| mode.sgr || (col <= 223 && row <= 223))
+            .filter(|&cell| fits(cell, mode))
     }
 
     fn terminal_mouse_cell(&self, x: i32, y: i32) -> Option<Cell> {
@@ -596,6 +616,9 @@ mod tests {
         a.tab_mut().term.feed(b"\x1b[?1006h");
         assert!(a.mouse_down(next, TOP, Right, mods));
         check_bytes(&keys, b"\x1b[<2;224;1M");
+        a.tab_mut().term.feed(b"\x1b[?1006l");
+        assert!(a.mouse_up(next, TOP, Right));
+        assert!(!a.reporting_drag());
         assert!(keys.try_recv().is_err());
         // Arrow keys carry no coordinates. The legacy mouse limit does not apply.
         a.tab_mut().term.feed(b"\x1b[?1002;1006l\x1b[?1049;1007h");
@@ -738,8 +761,8 @@ mod tests {
     }
 
     #[test]
-    fn release_precedes_focus_out_and_stale_gestures_never_reach_a_new_tab_or_mode() {
-        let (mut a, keys, events) = mouse_app(b"\x1b[?1002;1004;1006h");
+    fn release_precedes_focus_out_and_never_reaches_a_new_tab() {
+        let (mut a, keys, _) = mouse_app(b"\x1b[?1002;1004;1006h");
         let x = a.left() + PAD;
         let mods = MouseModifiers::default();
         assert!(a.mouse_down(x, TOP, Left, mods));
@@ -750,20 +773,76 @@ mod tests {
         assert!(!a.mouse_up(x, TOP, Left));
         a.select_tab(1);
         check_bytes(&keys, b"\x1b[I");
-        for data in [
-            b"\x1b[?1002l\x1b[?1002h".as_slice(),
-            b"\x1b[?1049h\x1b[?1049l",
-            b"\x1b[?1006l",
-            b"\x1b[?1049h",
-            b"\x1b[?1002l",
-        ] {
-            assert!(a.mouse_down(x, TOP, Left, mods));
-            assert!(matches!(keys.try_recv(), Ok(Input::Write(_))));
+    }
+
+    #[test]
+    fn release_follows_the_modes_in_effect_when_the_button_goes_up() {
+        let (mut a, keys, events) = mouse_app(b"");
+        let x = a.left() + PAD;
+        let mods = MouseModifiers::default();
+        let receive = |a: &mut App, data: &[u8]| {
             events.send(Output::from_bytes(data)).unwrap();
             a.sync_output();
-            assert!(!a.mouse_up(x, TOP, Left));
-            assert!(!a.reporting_drag());
-            assert!(keys.try_recv().is_err());
+        };
+        let sgr = Some(b"\x1b[<0;3;1m".as_slice());
+        for (data, release) in [
+            // Claude Code sets its modes again on the first input after a pause.
+            ("\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h", sgr),
+            // tmux clears all of them first when the pane under the pointer needs others.
+            (
+                "\x1b[?1006l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006h\x1b[?1000h",
+                sgr,
+            ),
+            ("\x1b[?1049h", sgr),
+            ("\x1b[?1049h\x1b[?1049l", sgr),
+            ("\x1b[?1006l", Some(b"\x1b[M##!")),
+            ("\x1b[?1003l", None),
+            ("\x1bc", None),
+        ] {
+            // Where the reads split the output makes no difference.
+            for split in 0..=data.len() {
+                receive(&mut a, b"\x1bc\x1b[?1003;1006h");
+                assert!(a.mouse_down(x, TOP, Left, mods));
+                check_bytes(&keys, b"\x1b[<0;1;1M");
+                receive(&mut a, &data.as_bytes()[..split]);
+                receive(&mut a, &data.as_bytes()[split..]);
+                assert!(a.reporting_drag());
+                assert!(a.mouse_up(x + 2 * a.font.cell_width(), TOP, Left));
+                assert!(!a.reporting_drag());
+                if let Some(expected) = release {
+                    check_bytes(&keys, expected);
+                }
+                assert!(keys.try_recv().is_err(), "{data:?} split at {split}");
+            }
         }
+    }
+
+    #[test]
+    fn a_drag_continues_in_the_new_mode_without_the_motion_left_from_the_old_one() {
+        let (mut a, keys, events) = mouse_app(b"\x1b[?1002;1006h");
+        let x = a.left() + PAD;
+        let w = a.font.cell_width();
+        let mods = MouseModifiers::default();
+        let receive = |a: &mut App, data: &[u8]| {
+            events.send(Output::from_bytes(data)).unwrap();
+            a.sync_output();
+        };
+        assert!(a.mouse_down(x, TOP, Left, mods));
+        check_bytes(&keys, b"\x1b[<0;1;1M");
+        a.mouse_moved(x + w, TOP, mods);
+        receive(&mut a, b"\x1b[?1006l");
+        assert!(matches!(keys.try_recv(), Ok(Input::Motion(motion)) if motion.take().is_none()));
+        a.mouse_moved(x + 2 * w, TOP, mods);
+        check_bytes(&keys, b"\x1b[M@#!");
+        receive(&mut a, b"\x1b[?1000h");
+        a.mouse_moved(x + 3 * w, TOP, mods);
+        assert!(keys.try_recv().is_err());
+        receive(&mut a, b"\x1b[?1002;1006h");
+        a.mouse_moved(x + 4 * w, TOP, mods);
+        check_bytes(&keys, b"\x1b[<32;5;1M");
+        // Released outside the terminal, the button goes up at the last known cell.
+        assert!(a.mouse_up(-1, -1, Left));
+        check_bytes(&keys, b"\x1b[<0;5;1m");
+        assert!(keys.try_recv().is_err());
     }
 }

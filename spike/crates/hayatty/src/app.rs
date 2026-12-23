@@ -1775,11 +1775,13 @@ impl App {
             // 表示に影響する出力だけを活動とみなし、カーソルを点灯から数え直す。
             self.blink.touch();
         }
-        if tab.shell.is_none() || previous != tab.term.mouse_mode() {
-            if let Some(shell) = &tab.shell {
+        match &tab.shell {
+            None => self.mouse = mouse::MouseState::default(),
+            Some(shell) if previous != tab.term.mouse_mode() => {
                 shell.discard_motion();
+                self.mouse.modes_changed();
             }
-            self.mouse = mouse::MouseState::default();
+            Some(_) => {}
         }
         let away = !self.focused || self.presentation.hidden;
         let notice = foreground.received && self.notices.collect(ws.id, tab, !away, away);
