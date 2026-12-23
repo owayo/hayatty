@@ -931,7 +931,7 @@ pub struct App {
     copy_prompt: bool,
     clipboard_write: bool,
     copy_on_select: bool,
-    selecting: bool,
+    pub(crate) selecting: bool,
     reorder: Option<Box<reorder::Drag>>,
     pub(crate) drag_timer: bool,
     mouse: mouse::MouseState,

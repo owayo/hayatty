@@ -127,6 +127,8 @@ struct View {
     mouse: Option<&'static str>,
     command: Option<CommandState>,
     pinned: bool,
+    #[cfg(windows)]
+    selection_view: (Option<TextPos>, usize, Option<TextPos>),
 }
 
 impl View {
@@ -141,8 +143,8 @@ impl View {
             || app.grid_picker.is_some()
             || tab.share.is_some()
             || tab.filter.is_some()
-            || !tab.history.rows.is_empty()
-            || app.selection.is_some()
+            || (!tab.history.rows.is_empty() && (!cfg!(windows) || app.selection.is_none()))
+            || (!cfg!(windows) && app.selection.is_some())
             || !app.marked.is_empty()
             // 通常画面では保留中のプロンプトがステータスバーの操作にも影響する。
             || (app.holding_frame() && !tab.term.alternate_screen())
@@ -160,6 +162,8 @@ impl View {
             mouse: app.mouse_status(),
             command: tab.command_state(),
             pinned: app.pinned_name().is_some(),
+            #[cfg(windows)]
+            selection_view: (tab.history_anchor, tab.history.rows.len(), tab.selected),
         })
     }
 }
@@ -173,6 +177,12 @@ pub(crate) struct OutputDamage {
 }
 
 impl OutputDamage {
+    #[cfg(windows)]
+    pub(crate) fn cursor_moved(&self, app: &App) -> bool {
+        let ((row, col), shape) = app.display_cursor();
+        self.cursor != row || self.cursor_state != (col, shape)
+    }
+
     pub(crate) fn rows(&self, app: &App, dpi: f32) -> Option<Range<usize>> {
         if app.chrome_dirty || self.view.as_ref()? != &View::current(app, dpi)? {
             return None;

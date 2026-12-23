@@ -244,6 +244,8 @@ macOS では `HAYATTY_MEASURE_LOG=1 make measure-ui` で固定ログを残した
 
 環境変数 `HAYATTY_MEASURE_HEADERS` を `1` に設定して `make measure-ui` を実行すると、背面 19 タブを静止させた場合（`idle`）と、各タブが 50 ms ごとに時刻をずらして進捗（`progress`）やタイトル（`title`）を更新する場合を比較できます。Git の差分表示は無効です。`headers` の各結果で、指定した大きさ（`requested_size`）、実際の描画領域（`size`）、列数と行数（`grid`）、見えているタブ数（`visible_tabs`）を確認してください。前面に 40 回キーを送り、応答の行を描き終えるまでの p99 が静止時からどれだけ延びたかを `p99_delta_ms` に記録します。目標は 2 ms 以内です。`events.full_paints` は入力中、`without_input.full_paints` はその前の 0.5 秒間の全面描画回数です。見出しだけの変更では 0 回が目標です。ほかの計測の前に変数を削除してください。
 
+Windows で `HAYATTY_MEASURE_DRAG=1` を設定して `make measure-ui` を実行すると、試験用ウィンドウに 2 秒間で 250 回のマウス移動を送り、文字を選択します。自動コピーは無効です。`HAYATTY_MEASURE_ROWS=1` を併用すると 2510 × 1370 を指定できます。実際の大きさと倍率は `drag.window_px` と `drag.dpi` で確認します。`drag.ui_cpu_ms` は UI スレッドの CPU 時間、`drag.full_paints` は押下直後を含む全面描画回数です。試験中はウィンドウを前面に保ち、ポインターを動かさないでください。試験後は両方の変数を削除してください。
+
 環境変数 `HAYATTY_MEASURE_ROWS` を `1` に設定して `make measure-ui` を実行すると、入力行だけを更新する場合（`single`）と最下行も更新する場合（`pair`）を各 40 打鍵で比較できます。続いて ASCII と日本語を 16 ms 間隔で 200 行ずつ流します。`grid` で実際の列数と行数を確認してください。`events.paint_ms` は描画処理の合計で、描画前のスクロール処理は含みません。`cpu_percent` はスクロール処理も含むプロセス全体の CPU 使用率です。ほかの計測の前に変数を削除してください。
 
 環境変数 `HAYATTY_MEASURE_SPLIT` を `1` に設定して `make measure-ui` を実行すると、疑似エコーがカーソルを隠し、1 ms 後に文字を送り、カーソルを戻します。`typing` と `rapid_typing` は文字を含む描画までを測ります。`typing_under_load` は 256 MiB の連続出力中に 83 ms 間隔でキーを送り、毎秒の描画回数、CPU 使用率（1 コアで 100%）、処理速度（MB/s）を記録します。ほかの計測の前に変数を削除してください。
