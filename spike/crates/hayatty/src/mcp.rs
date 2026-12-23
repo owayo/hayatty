@@ -13,6 +13,20 @@ use std::{
     process::ExitCode,
 };
 
+/// An AI client held open by a test of the window.
+#[cfg(test)]
+pub(crate) struct TestConnection {
+    _client: Connection,
+}
+
+#[cfg(test)]
+impl TestConnection {
+    pub(crate) fn open(target: &str) -> io::Result<Self> {
+        Ok(Self {
+            _client: Connection::open(target)?,
+        })
+    }
+}
 const MODERN: &str = "2026-07-28";
 const LEGACY: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_REQUEST: u64 = 64 * 1024;

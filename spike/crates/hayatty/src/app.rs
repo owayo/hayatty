@@ -100,6 +100,8 @@ struct TabUpdate {
     images_grew: bool,
     prompt: bool,
     directory_changed: bool,
+    // 見出しの印と MCP の画面だけに表れる。端末の行は描き直さない。
+    share_changed: bool,
     repaint: bool,
     full_batch: bool,
     received: bool,
@@ -424,7 +426,8 @@ impl Tab {
                     if crate::measure::pipeline::active() {
                         crate::measure::pipeline::ended(&status, &self.term);
                     }
-                    update.repaint |= active || self.share.is_some();
+                    update.repaint |= active;
+                    update.share_changed |= self.share.is_some();
                     if let Some(screen) = &mut display {
                         screen.clear();
                     }
@@ -482,9 +485,9 @@ impl Tab {
             self.refresh_history(display.as_ref().is_some_and(|screen| !screen.hidden));
         }
         if let Some(mut share) = self.share.take() {
-            update.repaint |= share.changed();
+            update.share_changed |= share.changed();
             if share.phase() == crate::mcp::Phase::Closed {
-                update.repaint = true;
+                update.share_changed = true;
             } else {
                 let held = display.as_ref().is_some_and(|screen| screen.held());
                 share.service(|operation| {
@@ -1795,10 +1798,11 @@ impl App {
             .latest()
             .is_some_and(|n| n.source == (ws.id, tab.id));
         let title = foreground.title_changed && tab.title_repaint(!self.presentation.hidden, true);
-        let header = foreground.bell_changed || foreground.progress_changed || title || notice;
+        let status = foreground.progress_changed || foreground.share_changed;
+        let header = foreground.bell_changed || status || title || notice;
         self.chrome_dirty |=
             foreground.bell_changed || notice || foreground.directory_changed || (sender && title);
-        if title || foreground.progress_changed {
+        if title || status {
             self.chrome_dirty |= !self.headers.mark(ws.active.saturating_sub(ws.first));
         }
         let mut repaint = expired || foreground.repaint || header;
@@ -1876,11 +1880,14 @@ impl App {
                 let changed =
                     background.repaint || background.bell_changed || notice || (title && sender);
                 self.chrome_dirty |= changed;
-                let header = visible && (title || background.progress_changed);
+                let header =
+                    visible && (title || background.progress_changed || background.share_changed);
                 if header {
                     self.chrome_dirty |= !self.headers.mark(index - visible_tabs.start);
                 }
-                repaint |= changed || header;
+                // MCP の画面には、ほかのワークスペースの共有も並ぶ。
+                let listed = background.share_changed && self.mcp_panel.is_some();
+                repaint |= changed || header || listed;
                 history_changed |= background.history_changed;
                 images_grew |= background.images_grew;
                 more |= background.full_batch;
