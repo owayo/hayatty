@@ -241,7 +241,7 @@ Press `Ctrl+C` or close the tab to cancel. The tab keeps the final output and sh
 | Next or previous tab | `Ctrl` + `Tab` / `Ctrl` + `Shift` + `Tab` | `⌃` + `Tab` / `⌃` + `⇧` + `Tab` |
 | Toggle sidebar | `Ctrl` + `Shift` + `B` | `⌘` + `B` |
 | Settings | `Ctrl` + `Shift` + `,` | `⌘` + `,` |
-| Copy or paste | `Ctrl` + `Shift` + `C` / `Ctrl` + `Shift` + `V` | `⌘` + `C` / `⌘` + `V` |
+| Copy or paste | `Ctrl` + `Shift` + `C` / `Ctrl` + `V` or `Ctrl` + `Shift` + `V` | `⌘` + `C` / `⌘` + `V` |
 | Paste text from clipboard history | Press `Win` + `V` and choose an item | — |
 | Copy output | `Ctrl` + `Alt` + `Shift` + `C` | `⌥` + `⇧` + `⌘` + `C` |
 | Find in tab history | `Ctrl` + `Shift` + `F` | `⌘` + `F` |

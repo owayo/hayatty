@@ -66,7 +66,22 @@ fn send(test: &str, mode: u32, input: impl FnOnce(&mut App)) {
 }
 
 fn send_with_answers(test: &str, mode: u32, answers: &[bool], input: impl FnOnce(&mut App)) {
-    let exe = std::env::current_exe().unwrap();
+    send_to(
+        &std::env::current_exe().unwrap(),
+        test,
+        mode,
+        answers,
+        input,
+    );
+}
+
+fn send_to(
+    exe: &std::path::Path,
+    test: &str,
+    mode: u32,
+    answers: &[bool],
+    input: impl FnOnce(&mut App),
+) {
     let command = command_line(&[exe.to_str().unwrap(), "--exact", test, "--nocapture"]);
     let mut env = EnvPlan::product();
     env.set.push((CHILD_MODE.into(), mode.to_string()));
@@ -101,6 +116,7 @@ fn send_with_answers(test: &str, mode: u32, answers: &[bool], input: impl FnOnce
             match event {
                 Input::Write(bytes) => write_conpty_input(&session, &bytes).unwrap(),
                 Input::Paste(bytes) => ready.paste(&sink, &session, &bytes).unwrap(),
+                Input::PasteImage(keys) => ready.paste_image(&session, &keys).unwrap(),
                 _ => panic!("unexpected input"),
             }
         }
@@ -235,6 +251,35 @@ fn paste_checks_the_receiving_console() {
             },
         );
     }
+}
+
+#[test]
+fn an_image_is_offered_with_the_key_that_the_running_app_reads() {
+    const TEST: &str =
+        "shell::conpty_tests::an_image_is_offered_with_the_key_that_the_running_app_reads";
+    let exe = std::env::current_exe().unwrap();
+    if std::env::var_os(CHILD_MODE).is_some() {
+        let claude = exe.file_name().unwrap() == "Claude.exe";
+        // 後から打ったキーは、相手を確かめている間もキーを追い越さない。
+        let expected: &[u8] = if claude { b"\x1bvK" } else { b"\x16K" };
+        assert_eq!(receive(ENABLE_VIRTUAL_TERMINAL_INPUT), expected);
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("hayatty-image-key-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let claude = dir.join("Claude.exe");
+    if std::fs::hard_link(&exe, &claude).is_err() {
+        std::fs::copy(&exe, &claude).unwrap();
+    }
+    for exe in [&exe, &claude] {
+        send_to(exe, TEST, ENABLE_VIRTUAL_TERMINAL_INPUT, &[], |a| {
+            assert!(!a.paste_image());
+            a.spaces[0].tabs[1].term.feed(b"\x1b[?2004h");
+            assert!(a.paste_image());
+            a.write("K");
+        });
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

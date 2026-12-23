@@ -241,7 +241,7 @@ PowerShell や zsh で `git st` と入力し、`git status --short` が候補に
 | 次、前のタブ | `Ctrl` + `Tab` / `Ctrl` + `Shift` + `Tab` | `⌃` + `Tab` / `⌃` + `⇧` + `Tab` |
 | サイドバーを切り替え | `Ctrl` + `Shift` + `B` | `⌘` + `B` |
 | 設定 | `Ctrl` + `Shift` + `,` | `⌘` + `,` |
-| コピー、貼り付け | `Ctrl` + `Shift` + `C` / `Ctrl` + `Shift` + `V` | `⌘` + `C` / `⌘` + `V` |
+| コピー、貼り付け | `Ctrl` + `Shift` + `C` / `Ctrl` + `V` または `Ctrl` + `Shift` + `V` | `⌘` + `C` / `⌘` + `V` |
 | クリップボード履歴から文字列を貼り付ける | `Win` + `V` で項目を選ぶ | — |
 | 出力をコピー | `Ctrl` + `Alt` + `Shift` + `C` | `⌥` + `⇧` + `⌘` + `C` |
 | タブの履歴を検索 | `Ctrl` + `Shift` + `F` | `⌘` + `F` |

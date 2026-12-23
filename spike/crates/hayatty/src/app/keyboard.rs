@@ -1,5 +1,5 @@
 //! 端末に渡すキーだけをここで符号化する。IME の確定文字列は直接 App::write に渡す。
-use super::{App, KeyModifiers, Shell};
+use super::{App, KeyModifiers, PtyBytes, Shell};
 use std::io::Write;
 
 #[derive(Clone, Copy, Debug)]
@@ -56,20 +56,20 @@ fn keypad(key: u8) -> (u8, u16) {
     }
 }
 
+// 数値を含む最長のキーも PTY キューに直接収まる。途中で別の打鍵を挟まない。
+fn key_sequence(args: std::fmt::Arguments<'_>) -> PtyBytes {
+    let mut bytes = [0; 15];
+    let mut dst = &mut bytes[..];
+    dst.write_fmt(args).expect("terminal key fits inline");
+    let remaining = dst.len();
+    PtyBytes::copy(&bytes[..bytes.len() - remaining])
+}
+
 impl App {
     pub(super) fn cursor_key(&self, end: u8) -> [u8; 3] {
         let term = &self.tab().term;
         let ss3 = term.modes().app_cursor_keys && !term.disambiguate_keys();
         [27, if ss3 { b'O' } else { b'[' }, end]
-    }
-
-    // 数値を含む最長のキーも PTY キューに直接収まる。途中で別の打鍵を挟まない。
-    fn write_key_sequence(&mut self, args: std::fmt::Arguments<'_>) -> bool {
-        let mut bytes = [0; 15];
-        let mut dst = &mut bytes[..];
-        dst.write_fmt(args).expect("terminal key fits inline");
-        let remaining = dst.len();
-        self.write(&bytes[..bytes.len() - remaining])
     }
 
     pub fn send_key(&mut self, key: TerminalKey, mods: KeyModifiers) -> bool {
@@ -87,66 +87,71 @@ impl App {
             // A log can contain escape sequences enabling extended key encodings.
             return self.write(b"\x03");
         }
+        let bytes = self.encode_key(key, mods);
+        self.write(bytes.as_slice())
+    }
+
+    /// 端末が有効にした方式でキーを符号化する。送る前に相手を確かめるキーにも使う。
+    pub(super) fn encode_key(&self, key: TerminalKey, mods: KeyModifiers) -> PtyBytes {
+        use TerminalKey::*;
         let term = &self.tab().term;
         let modes = *term.modes();
         let kitty = term.disambiguate_keys();
         let modifier = mods.parameter();
         let modified = modifier != 1;
-        let extended = |a: &mut App, code: u32| {
+        let extended = |code: u32| {
             if modified {
-                a.write_key_sequence(format_args!("\x1b[{code};{modifier}u"))
+                key_sequence(format_args!("\x1b[{code};{modifier}u"))
             } else {
-                a.write_key_sequence(format_args!("\x1b[{code}u"))
+                key_sequence(format_args!("\x1b[{code}u"))
             }
         };
-        let tilde = |a: &mut App, code: u8| {
+        let tilde = |code: u8| {
             if modified {
-                a.write_key_sequence(format_args!("\x1b[{code};{modifier}~"))
+                key_sequence(format_args!("\x1b[{code};{modifier}~"))
             } else {
-                a.write_key_sequence(format_args!("\x1b[{code}~"))
+                key_sequence(format_args!("\x1b[{code}~"))
             }
         };
         match key {
             Cursor(_) | Function(1..=4) => {
                 let sequence = match key {
                     Cursor(code) => self.cursor_key(code as u8),
-                    Function(3) if kitty => return tilde(self, 13),
+                    Function(3) if kitty => return tilde(13),
                     Function(n) => [27, if kitty { b'[' } else { b'O' }, b'P' + (n - 1)],
                     _ => unreachable!(),
                 };
                 if modified {
-                    self.write([27, b'[', b'1', b';', b'0' + modifier, sequence[2]])
+                    PtyBytes::copy(&[27, b'[', b'1', b';', b'0' + modifier, sequence[2]])
                 } else {
-                    self.write(sequence)
+                    PtyBytes::copy(&sequence)
                 }
             }
-            Function(n @ 5..=12) => {
-                tilde(self, [15, 17, 18, 19, 20, 21, 23, 24][usize::from(n - 5)])
-            }
+            Function(n @ 5..=12) => tilde([15, 17, 18, 19, 20, 21, 23, 24][usize::from(n - 5)]),
             // xterm-256color の kf13..kf24 は Shift + F1..F12 と同じ。
-            Function(n @ 13..=24) if !kitty => self.send_key(
+            Function(n @ 13..=24) if !kitty => self.encode_key(
                 Function(n - 12),
                 KeyModifiers {
                     shift: true,
                     ..mods
                 },
             ),
-            Function(n) => extended(self, 57363 + u32::from(n)),
-            Insert => tilde(self, 2),
-            Delete => tilde(self, 3),
-            PageUp => tilde(self, 5),
-            PageDown => tilde(self, 6),
-            Keypad(k) if kitty => extended(self, u32::from(keypad(k).1)),
+            Function(n) => extended(57363 + u32::from(n)),
+            Insert => tilde(2),
+            Delete => tilde(3),
+            PageUp => tilde(5),
+            PageDown => tilde(6),
+            Keypad(k) if kitty => extended(u32::from(keypad(k).1)),
             Keypad(k) if modes.app_keypad => {
                 let end = keypad(k).0;
                 if modified {
-                    self.write([27, b'O', b'0' + modifier, end])
+                    PtyBytes::copy(&[27, b'O', b'0' + modifier, end])
                 } else {
-                    self.write([27, b'O', end])
+                    PtyBytes::copy(&[27, b'O', end])
                 }
             }
-            Keypad(b'\r') => self.send_key(Enter, mods),
-            Keypad(k) => self.send_key(Character(char::from(k)), mods),
+            Keypad(b'\r') => self.encode_key(Enter, mods),
+            Keypad(k) => self.encode_key(Character(char::from(k)), mods),
             Enter | Escape | Backspace | Tab | Character(_) => {
                 let ch = match key {
                     Enter => '\r',
@@ -157,7 +162,7 @@ impl App {
                     _ => unreachable!(),
                 };
                 if kitty && (modified || matches!(key, Escape)) {
-                    return extended(self, ch.to_ascii_lowercase() as u32);
+                    return extended(ch.to_ascii_lowercase() as u32);
                 }
                 // レベル 1 は Ctrl+C、Shift+Tab、Alt+文字などの従来の操作を残す。
                 let modify = match term.modify_other_keys() {
@@ -172,17 +177,17 @@ impl App {
                 };
                 if modify {
                     let code = ch as u32;
-                    return self.write_key_sequence(format_args!("\x1b[27;{modifier};{code}~"));
+                    return key_sequence(format_args!("\x1b[27;{modifier};{code}~"));
                 }
                 if matches!(key, Tab) && mods.shift {
-                    return self.write(if mods.alt {
+                    return PtyBytes::copy(if mods.alt {
                         &b"\x1b\x1b[Z"[..]
                     } else {
                         b"\x1b[Z"
                     });
                 }
                 if matches!(key, Enter) && term.newline_mode() {
-                    return self.write(if mods.alt { &b"\x1b\r\n"[..] } else { b"\r\n" });
+                    return PtyBytes::copy(if mods.alt { b"\x1b\r\n" } else { b"\r\n" });
                 }
                 let ch = if mods.ctrl {
                     if matches!(key, Backspace) {
@@ -196,7 +201,7 @@ impl App {
                 let mut bytes = [27; 5];
                 let start = usize::from(mods.alt);
                 let len = ch.encode_utf8(&mut bytes[start..]).len();
-                self.write(&bytes[..start + len])
+                PtyBytes::copy(&bytes[..start + len])
             }
         }
     }
