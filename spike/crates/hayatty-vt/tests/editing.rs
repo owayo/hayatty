@@ -482,6 +482,39 @@ fn a_full_reset_returns_to_the_primary_screen() {
 }
 
 #[test]
+fn erase_saved_lines_is_local_to_the_active_screen() {
+    for mode in [47, 1047, 1049] {
+        for chunk in [1, usize::MAX] {
+            let mut t = term(8, 4);
+            t.feed(b"1\r\n2\r\n3\r\n4\r\n5");
+            assert_eq!(t.history().line_count(), 1);
+            let before = t.history().total_bytes();
+            for part in format!("\x1b[?{mode}h\x1b[Habcdefgh\x1b[3J")
+                .as_bytes()
+                .chunks(chunk)
+            {
+                t.feed(part);
+            }
+            assert_eq!(t.row_text(0), "abcdefgh");
+            assert!(t.pending_wrap());
+            for part in format!("\x1b[?{mode}l").as_bytes().chunks(chunk) {
+                t.feed(part);
+            }
+            assert_eq!(rows_of(&t), ["2", "3", "4", "5"]);
+            assert_eq!(t.history().total_bytes(), before);
+            assert_eq!(t.history_mut().line_text(0).as_deref(), Some("1"));
+            t.feed(b"\x1b[3J");
+            assert_eq!(t.history().line_count(), 0);
+            assert_eq!(rows_of(&t), ["2", "3", "4", "5"]);
+            t.feed(b"\r\n6\x1b[?1049h\x1bc");
+            assert!(!t.alternate_screen());
+            assert_eq!(t.history().line_count(), 0);
+            assert_eq!(rows_of(&t), ["", "", "", ""]);
+        }
+    }
+}
+
+#[test]
 fn a_full_reset_clears_the_history() {
     let mut t = term(10, 3);
     for i in 0..10 {
