@@ -2678,6 +2678,8 @@ mod tests {
         // FontManager is main-thread-only. Use explicit faces for this bitmap test.
         let face = NSFont::fontWithName_size(ns_string!("Menlo"), 13.).unwrap();
         let bold = NSFont::fontWithName_size(ns_string!("Menlo-Bold"), 13.).unwrap();
+        let layout = NSLayoutManager::new();
+        let baseline = 13.;
         Rc::new(FontSet {
             names: Default::default(),
             sizes: [13; 2],
@@ -2689,8 +2691,9 @@ mod tests {
                 }
             }),
             japanese: None,
-            terminal_offsets: [0.; 4],
-            baseline: 13.,
+            terminal_offsets: [&face, &bold, &face, &bold]
+                .map(|font| baseline - layout.defaultBaselineOffsetForFont(font)),
+            baseline,
             ascii: Default::default(),
             italics: Default::default(),
             measures: Default::default(),
@@ -2698,13 +2701,17 @@ mod tests {
     }
 
     fn bitmap(w: usize, h: usize, scale: usize, draw: impl FnOnce()) -> Vec<[u8; 3]> {
+        scaled_bitmap(w, h, scale as f64, draw)
+    }
+
+    fn scaled_bitmap(w: usize, h: usize, scale: f64, draw: impl FnOnce()) -> Vec<[u8; 3]> {
         let space = CGColorSpace::new_device_rgb().unwrap();
         // SAFETY: Core Graphics allocates the 32-bit surface with this row stride.
         let cg =
             unsafe { CGBitmapContextCreate(std::ptr::null_mut(), w, h, 8, w * 4, Some(&space), 5) }
                 .unwrap();
         CGContext::translate_ctm(Some(&cg), 0., h as f64);
-        CGContext::scale_ctm(Some(&cg), scale as f64, -(scale as f64));
+        CGContext::scale_ctm(Some(&cg), scale, -scale);
         let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(&cg, true);
         NSGraphicsContext::saveGraphicsState_class();
         NSGraphicsContext::setCurrentContext(Some(&graphics));
@@ -2875,6 +2882,36 @@ mod tests {
         assert!(EchoBand::new(&a, &damage, 1., &fonts).is_none());
         a.tab_mut().term.feed("e\u{301}語".as_bytes());
         assert!(!EchoBand::eligible(&a));
+    }
+
+    #[test]
+    fn filter_lines_match_individual_clusters() {
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            let mut a = crate::app::tests::app();
+            a.resize(486, 152);
+            for scale in [1., 1.25, 1.5, 1.75, 2.] {
+                let pixels = |separate| {
+                    scaled_bitmap(
+                        (a.width as f64 * scale) as usize,
+                        (a.height as f64 * scale) as usize,
+                        scale,
+                        || {
+                            let mut c = AppKitSurface::with_fonts(&a.font, fonts.clone());
+                            paint::line_fixture(&a, &mut c, separate);
+                        },
+                    )
+                };
+                let grouped = pixels(false);
+                let separate = pixels(true);
+                let diff = grouped
+                    .iter()
+                    .zip(&separate)
+                    .filter(|(p, q)| p != q)
+                    .count();
+                assert_eq!(diff, 0, "scale {scale}");
+            }
+        });
     }
 
     #[test]
