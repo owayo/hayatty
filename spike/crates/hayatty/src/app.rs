@@ -3770,6 +3770,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn restoring_private_modes_updates_paste_and_cursor_visibility() {
+        let mut a = app();
+        let (input, keys) = std::sync::mpsc::channel();
+        let (_, output) = std::sync::mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        a.tab_mut()
+            .term
+            .feed(b"\x1b[?2004h\x1b[?2004;25s\x1b[?2004;25l");
+        assert!(a.display_cursor().1.is_none());
+        a.paste("one");
+        let Input::Write(bytes) = keys.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(bytes.as_slice(), b"one");
+        a.tab_mut().term.feed(b"\x1b[?2004;25r");
+        assert!(a.display_cursor().1.is_some());
+        a.paste("one\ntwo");
+        let Input::Write(bytes) = keys.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(bytes.as_slice(), b"\x1b[200~one\rtwo\x1b[201~");
+    }
+
+    #[test]
     fn paste_normalizes_newlines_once_and_never_injects_an_end_marker() {
         let mut a = app();
         let (input, keys) = std::sync::mpsc::channel();

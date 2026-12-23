@@ -192,6 +192,8 @@ impl StringPart {
 /// 文字を書く経路が触る状態（[`Parser`]）とは別の場所に置く。[`Parser`] の大きさと並びを
 /// 変えないためである。
 pub(crate) struct ParserExt {
+    /// モードごとに 2 ビット。0 は未保存、1 と 2 は DECRQM の設定・解除の値。
+    pub(crate) saved_modes: u64,
     pub(crate) clipboard: crate::clipboard::Clipboard,
     pub(crate) notification: Option<Box<crate::Notification>>,
     pub(crate) title: Option<Box<crate::title::Title>>,
@@ -214,6 +216,7 @@ pub(crate) struct ParserExt {
 impl ParserExt {
     pub(crate) fn new() -> Self {
         ParserExt {
+            saved_modes: 0,
             clipboard: Default::default(),
             notification: None,
             title: None,
@@ -1752,6 +1755,7 @@ impl Terminal {
         let mode = if n > 0 { params[0] } else { 0 };
         match final_byte {
             b'h' | b'l' => self.set_modes(b'?', &params[..n], final_byte == b'h'),
+            b's' | b'r' => self.save_or_restore_modes(&params[..n], final_byte == b'r'),
             b'W' if n == 1 && mode == 5 => {
                 self.reset_tab_stops();
                 Outcome::Executed
@@ -1877,6 +1881,40 @@ impl Terminal {
             }
             _ => Outcome::Unsupported,
         }
+    }
+
+    /// XTSAVE / XTRESTORE。保存先はモード番号の大きさにかかわらず一定にする。
+    fn save_or_restore_modes(&mut self, params: &[u16], restore: bool) -> Outcome {
+        const MODES: &[u16] = &[
+            1, 6, 7, 25, 45, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1047, 1048, 1049, 2004,
+            2026, 2027, 2031,
+        ];
+        const {
+            assert!(MODES.len() * 2 <= u64::BITS as usize);
+        }
+        let mut seen = Seen::default();
+        for &mode in params {
+            let Some(index) = MODES.iter().position(|&m| m == mode) else {
+                seen.add(Outcome::Unsupported);
+                continue;
+            };
+            let shift = index * 2;
+            if restore {
+                let value = (self.pext.saved_modes >> shift) & 3;
+                // 未保存のモードは変更しない。設定時の副作用は通常の切り替えとそろえる。
+                seen.add(if value == 0 {
+                    Outcome::Ignored
+                } else {
+                    self.set_private_mode(mode, value == 1)
+                });
+            } else {
+                let value = u64::from(self.private_mode_state(mode));
+                debug_assert!(matches!(value, 1 | 2));
+                self.pext.saved_modes = (self.pext.saved_modes & !(3 << shift)) | (value << shift);
+                seen.add(Outcome::Executed);
+            }
+        }
+        seen.combined()
     }
 
     /// モードを設定する（`h`）か、解除する（`l`）。`private` は、先頭の印（無ければ 0）。
