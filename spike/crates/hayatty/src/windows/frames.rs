@@ -70,18 +70,34 @@ impl Frames {
         self.timer.as_ref().map(OwnedHandle::as_raw)
     }
 
-    fn arm(&mut self, delay: Duration) {
+    fn schedule(
+        &mut self,
+        now: Instant,
+        delay: Duration,
+        follow: bool,
+        precision_timer: impl FnOnce(Duration) -> Option<OwnedHandle>,
+    ) {
+        self.deadline = Some(now + delay);
+        // Only input follow-ups may bypass the display interval. Ordinary
+        // frames need the same precision, but the one-second retry does not.
+        self.fast = follow;
+        if delay <= self.interval {
+            self.timer = precision_timer(delay);
+        }
+    }
+
+    fn precision_timer(delay: Duration) -> Option<OwnedHandle> {
         // SAFETY: unnamed, non-inheritable handle, no callback. SetTimer
         // remains armed for nested window loops and unsupported systems.
         unsafe {
             let due = -(delay.as_nanos().div_ceil(100) as i64);
-            self.timer = OwnedHandle::from_raw(CreateWaitableTimerExW(
+            OwnedHandle::from_raw(CreateWaitableTimerExW(
                 null(),
                 null(),
                 CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                 TIMER_ALL_ACCESS,
             ))
-            .filter(|timer| SetWaitableTimer(timer.as_raw(), &due, 0, None, null(), 0) != 0);
+            .filter(|timer| SetWaitableTimer(timer.as_raw(), &due, 0, None, null(), 0) != 0)
         }
     }
 
@@ -185,11 +201,7 @@ impl Frames {
                     None,
                 ) != 0
             {
-                self.deadline = Some(now + delay);
-                if follow {
-                    self.fast = true;
-                    self.arm(delay);
-                }
+                self.schedule(now, delay, follow, Self::precision_timer);
             } else {
                 self.requested = invalidate();
             }
@@ -355,6 +367,62 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_output_uses_a_precise_frame_deadline_without_input_priority() {
+        let start = Instant::now();
+        for hz in [59, 120, 144] {
+            let interval = Duration::from_nanos(1_000_000_000u64.div_ceil(hz));
+            let mut frames = Frames {
+                interval,
+                last: Some(start),
+                remaining: 3,
+                ..Frames::new()
+            };
+            // A 60 Hz producer on a 59 Hz display posts just before the deadline.
+            let now = start + Duration::from_nanos(1_000_000_000 / (hz + 1));
+            let due = start + interval;
+            let delay = frames.delay(now, Request::Output, || panic!()).unwrap();
+            let mut precision = None;
+            frames.schedule(now, delay, false, |wait| {
+                precision = Some(wait);
+                None // Unsupported timer. WM_TIMER must still service the deadline.
+            });
+            assert_eq!(precision, Some(due - now));
+            assert_eq!(frames.deadline, Some(due));
+            assert!(!frames.fast);
+            assert_eq!(frames.delay(now, Request::Output, || panic!()), None);
+            assert_eq!(frames.delay(now, Request::Timer, || panic!()), None);
+            assert_eq!(
+                frames.delay(now, Request::Input, || false),
+                Some(Duration::ZERO)
+            );
+            assert_eq!(
+                frames.delay(due, Request::Timer, || false),
+                Some(Duration::ZERO)
+            );
+
+            // If we moved to a slower monitor, the old timer must not paint early.
+            frames.interval = interval * 2;
+            assert_eq!(
+                frames.delay(due, Request::Timer, || panic!()),
+                Some(interval)
+            );
+        }
+    }
+
+    #[test]
+    fn a_covered_window_retries_only_on_the_window_timer() {
+        let now = Instant::now();
+        let mut frames = Frames {
+            interval: Duration::from_millis(17),
+            ..Frames::new()
+        };
+        let delay = frames.delay(now, Request::Output, || true).unwrap();
+        frames.schedule(now, delay, false, |_| panic!());
+        assert_eq!(frames.deadline, Some(now + Duration::from_secs(1)));
+        assert!(!frames.fast);
+    }
+
+    #[test]
     fn short_follow_ups_share_one_deadline_then_revert_to_the_display_interval() {
         let start = Instant::now();
         let ms = Duration::from_millis;
@@ -366,9 +434,11 @@ mod tests {
         };
         frames.painted(start + ms(2));
         let now = start + ms(3);
-        assert_eq!(frames.delay(now, Request::FollowUp, || false), Some(ms(1)));
-        frames.fast = true;
-        frames.deadline = Some(start + ms(4));
+        let delay = frames.delay(now, Request::FollowUp, || false).unwrap();
+        assert_eq!(delay, ms(1));
+        frames.schedule(now, delay, true, |_| None);
+        assert!(frames.fast);
+        assert_eq!(frames.deadline, Some(start + ms(4)));
         for request in [Request::FollowUp, Request::Output, Request::Timer] {
             assert_eq!(frames.delay(now, request, || panic!()), None);
         }
