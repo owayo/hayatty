@@ -145,6 +145,9 @@ struct View {
     command: Option<CommandState>,
     #[cfg(not(windows))]
     pinned: bool,
+    // Windows compares the highlighted rows itself, even after a scroll.
+    #[cfg(not(windows))]
+    highlight: Option<super::Highlight>,
     #[cfg(windows)]
     selected: Option<TextPos>,
 }
@@ -160,7 +163,7 @@ impl View {
             || app.mcp_panel.is_some()
             || app.grid_picker.is_some()
             || tab.filter.is_some()
-            || (!cfg!(windows) && (!tab.history.rows.is_empty() || app.selection.is_some()))
+            || (!cfg!(windows) && !tab.history.rows.is_empty())
             || !app.marked.is_empty()
             // 通常画面では保留中のプロンプトがステータスバーの操作にも影響する。
             || (app.holding_frame() && !tab.term.alternate_screen())
@@ -181,6 +184,8 @@ impl View {
             command: tab.command_state(),
             #[cfg(not(windows))]
             pinned: app.pinned_name().is_some(),
+            #[cfg(not(windows))]
+            highlight: super::Highlight::new(app),
             #[cfg(windows)]
             selected: tab.selected,
         })

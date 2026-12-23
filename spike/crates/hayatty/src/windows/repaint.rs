@@ -325,48 +325,6 @@ impl Band {
     }
 }
 
-// Retain only the previous frame's two endpoints. A wide cell straddling
-// the left edge belongs to a rectangle but not to a linear selection.
-#[derive(Clone, Copy)]
-struct Highlight {
-    start: (usize, usize),
-    end: (usize, usize),
-    rectangle: bool,
-}
-
-impl Highlight {
-    fn new(app: &App) -> Option<Self> {
-        let (start, end) = app.range()?;
-        Some(Self {
-            start,
-            end,
-            rectangle: app.rectangle_columns().is_some(),
-        })
-    }
-
-    fn columns(selection: Option<Self>, row: usize) -> Option<(usize, usize, bool)> {
-        let Self {
-            start,
-            end,
-            rectangle,
-        } = selection?;
-        if row < start.0 || row > end.0 {
-            return None;
-        }
-        let left = if rectangle || row == start.0 {
-            start.1
-        } else {
-            0
-        };
-        let right = if rectangle || row == end.0 {
-            end.1
-        } else {
-            usize::MAX
-        };
-        (left < right).then_some((left, right, rectangle))
-    }
-}
-
 // A running command can extend through the last row. On completion
 // invalidate that whole suffix, including the old line below its new end.
 #[derive(Default, PartialEq)]
@@ -535,20 +493,16 @@ impl Repaint {
             );
             return Some(slide);
         }
-        if history != 0 || self.highlight.is_some() || app.selection.is_some() {
+        let current = Highlight::new(app);
+        if history != 0 {
             if self.damage.scroll != Some(term.scroll_generation()) || app.holding_frame() {
                 visit(band.rows.clone());
                 return None;
             }
-            let current = Highlight::new(app);
-            let moved = history == 0 && self.damage.cursor_moved(app);
             runs(
                 band.rows.clone(),
                 |row| {
-                    row >= guides
-                        || Highlight::columns(self.highlight, row)
-                            != Highlight::columns(current, row)
-                        || (moved && (row == old_cursor || row == term.cursor().0))
+                    Highlight::changed(self.highlight, current, row, None)
                         // 出力の描画を待つ間に変わった、カーソルの点灯と消灯も含める。
                         || self.cursor.as_ref().is_some_and(|cell| cell.rows.contains(&row))
                         || (row >= history && term.row_meta(row - history).is_dirty())
@@ -580,17 +534,23 @@ impl Repaint {
         } else {
             None
         };
-        let highlight = slide
+        let link = slide
             .as_ref()
             .and_then(|_| app.hovered_link())
             .map(|link| link.start.0..=link.end.0);
+        // ドラッグで変わる行だけを描けるように、選択中は動いたカーソルの行に絞る。
+        let selecting = self.highlight.is_some() || app.selection.is_some();
+        let cursor = slide.is_some() || !selecting || self.damage.cursor_moved(app);
+        let moved = slide.as_ref().map(|s| (&s.target, s.shift));
         runs(
             band.rows.clone(),
             |r| {
                 r >= guides
-                    || r == old_cursor
-                    || r == term.cursor().0
+                    || (cursor && (r == old_cursor || r == term.cursor().0))
+                    || self.cursor.as_ref().is_some_and(|cell| cell.rows.contains(&r))
                     || term.row_meta(r).is_dirty()
+                    // 画素と一緒に移った強調が、いまの強調と食い違う行を直す。
+                    || Highlight::changed(self.highlight, current, r, moved)
                     || slide.as_ref().is_some_and(|s| {
                         // First command dots depend on the preceding row. The rows
                         // vacated by the move must be painted even if no text arrived.
@@ -599,7 +559,7 @@ impl Repaint {
                             || (s.area.contains(&r) && !s.target.contains(&r))
                             // The pointer stays put when identical links scroll past it.
                             // Redraw the hovered row and erase the moved underline.
-                            || highlight.as_ref().is_some_and(|rows| {
+                            || link.as_ref().is_some_and(|rows| {
                                 rows.contains(&r)
                                     || (s.target.contains(&r)
                                         && r.checked_add_signed(-s.shift)
@@ -610,6 +570,12 @@ impl Repaint {
             &mut visit,
         );
         slide
+    }
+
+    fn bars(&self, app: &App) -> Bars {
+        let mut bars = self.history.bars(app);
+        bars.status |= self.commands.actions != app.block().is_some();
+        bars
     }
 
     pub(super) fn invalidate(
@@ -638,8 +604,7 @@ impl Repaint {
                 ok &= unsafe { InvalidateRect(hwnd, &rect, 0) != 0 };
             },
         );
-        let mut bars = self.history.bars(app);
-        bars.status |= self.commands.actions != app.block().is_some();
+        let mut bars = self.bars(app);
         if let Some(pending) = &self.pending {
             bars.status |= pending.bars.status;
             bars.title |= pending.bars.title;
@@ -858,6 +823,50 @@ impl Repaint {
             }
             EndPaint(hwnd, &ps);
         }
+    }
+}
+
+#[cfg(feature = "measure-ui")]
+impl Repaint {
+    /// Paint the changes as `invalidate` and `paint` do, with a bitmap in place
+    /// of the window. Return the number of rows, or `None` after a full paint.
+    pub(super) fn draw_update(
+        &mut self,
+        dst: HDC,
+        app: &mut App,
+        resources: &mut RenderResources,
+    ) -> Option<usize> {
+        let dpi = 1.;
+        let mut parts = Vec::new();
+        let band = self.band(app, dpi);
+        if let Some(band) = &band {
+            let slide = |slide: &Slide| {
+                let r = Band::new(app, dpi, slide.target.clone()).rect;
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                let from = r.top - slide.pixels(app, dpi);
+                // SAFETY: GDI copies overlapping parts of one bitmap in a safe order.
+                unsafe { BitBlt(dst, r.left, r.top, w, h, dst, r.left, from, SRCCOPY) != 0 }
+            };
+            let emoji = resources.emoji.as_deref_mut();
+            self.changes(app, dpi, band, emoji, slide, |rows| parts.push(rows));
+            for strip in Band::strips(app, dpi, self.bars(app)) {
+                self.copy(dst, resources, app, dpi, strip.rect, Some(&strip));
+            }
+            for rows in &parts {
+                let strip = Band::new(app, dpi, rows.clone());
+                self.copy(dst, resources, app, dpi, strip.rect, Some(&strip));
+            }
+        } else {
+            let window = RECT {
+                left: 0,
+                top: 0,
+                right: app.width,
+                bottom: app.height,
+            };
+            self.copy(dst, resources, app, dpi, window, None);
+        }
+        self.presented(app, dpi);
+        band.map(|_| parts.iter().map(Range::len).sum())
     }
 }
 
@@ -1467,6 +1476,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn output_moves_the_pixels_around_a_kept_selection() {
+        for dpi in [1., 1.25, 1.5, 2.] {
+            for kind in ["word", "text", "rectangle"] {
+                let mut a = app();
+                let tx = connect_output(a.tab_mut());
+                let line = "0123456789 日本 path/file.rs:12\r\n";
+                tx.send(Output::from_bytes(line.repeat(30).as_bytes()))
+                    .unwrap();
+                assert!(a.handle_wake());
+                let (cw, lh) = (a.font.cell_width(), a.font.line_height());
+                let (x, y) = (a.left() + PAD, TOP + lh / 2);
+                if kind == "word" {
+                    a.click_count(x + 20 * cw, y + 4 * lh, 2);
+                } else {
+                    let modifiers = MouseModifiers {
+                        alt: kind == "rectangle",
+                        ..Default::default()
+                    };
+                    a.local_click(x + 3 * cw, y + 3 * lh, 1, modifiers);
+                    assert!(a.drag(x + 14 * cw, y + 6 * lh));
+                }
+                a.finish_selection();
+                assert!(a.range().is_some());
+                let copied = a.copy();
+                let mut repaint = Repaint::default();
+                let mut resources = RenderResources::default();
+                let mut screen = pixels(&a, dpi, None);
+                repaint.presented(&mut a, dpi);
+                // The last lines push every selected row into the history.
+                let steps = [
+                    "next\r\n",
+                    "日本\r\ntwo\r\n",
+                    "typed",
+                    "\x1b[18;4Hedit\x1b[20;1H",
+                ]
+                .into_iter()
+                .chain(["\r\nmore"; 8]);
+                for (step, output) in steps.enumerate() {
+                    tx.send(Output::from_bytes(output.as_bytes())).unwrap();
+                    assert!(a.handle_wake());
+                    let band = repaint.band(&a, dpi).unwrap();
+                    let mut parts = Vec::new();
+                    let slide = repaint.changes(&a, dpi, &band, None, |_| true, |r| parts.push(r));
+                    if dpi == 1. {
+                        let painted: usize = parts.iter().map(Range::len).sum();
+                        assert_eq!(slide.is_some(), output.contains('\n'));
+                        assert!(painted <= 6, "{kind}, step {step}: {parts:?}");
+                    }
+                    apply_updates(&a, dpi, &mut screen, &band, slide, parts, &mut resources);
+                    let label = format!("{dpi}, {kind}, step {step}");
+                    assert!(screen == pixels(&a, dpi, None), "{label}");
+                    repaint.presented(&mut a, dpi);
+                }
+                assert_eq!(a.copy(), copied);
+            }
+        }
+    }
     // Paint only the changed headers and rows, and compare the window with a full paint.
     fn update_headers(
         a: &mut App,

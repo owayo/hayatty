@@ -503,7 +503,7 @@ impl Shell {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "measure-ui"))]
     pub fn mock(input: Sender<Input>, output: Receiver<Output>) -> Self {
         Self {
             input: Destination::Pty(input),

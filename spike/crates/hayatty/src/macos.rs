@@ -3134,8 +3134,49 @@ pub fn usage() -> Option<(f64, u64)> {
 
 #[cfg(feature = "measure-ui")]
 pub fn draw_samples(app: &App) -> (std::time::Duration, Vec<std::time::Duration>) {
+    with_bitmap((app.width, app.height), |cg| {
+        crate::measure::timed(|| {
+            autoreleasepool(|_| {
+                paint::draw(app, &mut AppKitSurface::new(&app.font, 1.));
+                CGContext::flush(Some(cg));
+            })
+        })
+    })
+}
+
+/// Paint updates into a bitmap that stands for the view.
+#[cfg(feature = "measure-ui")]
+pub fn draw_updates<R>(
+    app: &mut App,
+    run: impl FnOnce(&mut App, &mut dyn FnMut(&mut App) -> Option<usize>) -> R,
+) -> R {
+    let fonts = FontSet::current(&app.font);
+    let mut damage = MacDamage::default();
+    with_bitmap((app.width, app.height), |cg| {
+        run(app, &mut |app| {
+            autoreleasepool(|_| {
+                let band = OutputBand::new(app, &damage, 1., &fonts);
+                let mut canvas = AppKitSurface::new(&app.font, 1.);
+                canvas.reach = damage.lend(band.as_ref());
+                match &band {
+                    Some(band) => band.draw(app, &mut canvas),
+                    None => paint::draw(app, &mut canvas),
+                }
+                let reach = std::mem::take(&mut canvas.reach);
+                drop(canvas);
+                CGContext::flush(Some(cg));
+                // Ink beyond the next row makes drawRect paint the window again.
+                let near = damage.presented(app, 1., reach);
+                band.filter(|_| near).map(|band| band.rows.len())
+            })
+        })
+    })
+}
+
+#[cfg(feature = "measure-ui")]
+fn with_bitmap<R>((width, height): (i32, i32), draw: impl FnOnce(&CGContext) -> R) -> R {
     use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace};
-    let (w, h) = (app.width as usize, app.height as usize);
+    let (w, h) = (width as usize, height as usize);
     let space = CGColorSpace::new_device_rgb().unwrap();
     // SAFETY: Core Graphics owns the 32-bit RGB buffer with one skipped byte per pixel.
     let cg =
@@ -3146,16 +3187,10 @@ pub fn draw_samples(app: &App) -> (std::time::Duration, Vec<std::time::Duration>
     let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(&cg, true);
     NSGraphicsContext::saveGraphicsState_class();
     NSGraphicsContext::setCurrentContext(Some(&graphics));
-    let result = crate::measure::timed(|| {
-        autoreleasepool(|_| {
-            paint::draw(app, &mut AppKitSurface::new(&app.font, 1.));
-            CGContext::flush(Some(&cg));
-        })
-    });
+    let result = draw(&cg);
     NSGraphicsContext::restoreGraphicsState_class();
     result
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4210,6 +4245,22 @@ mod tests {
             drop(set);
             assert!(old.upgrade().is_none());
         });
+    }
+
+    #[test]
+    fn output_beside_an_unchanged_selection_only_repaints_its_row() {
+        let mut a = crate::app::tests::app();
+        let _tx = crate::app::tests::connect_output(a.tab_mut());
+        let fonts = test_fonts();
+        let mut damage = MacDamage::default();
+        a.tab_mut().term.feed(b"\x1b[6;1H");
+        a.selection = Some(crate::app::Selection::Drag((1, 2), (3, 4)));
+        damage.output.presented(&mut a, 1.);
+        a.tab_mut().term.feed(b"x");
+        let band = OutputBand::new(&a, &damage, 1., &fonts).unwrap();
+        assert_eq!(band.rows, 5..6);
+        a.selection = Some(crate::app::Selection::Drag((1, 2), (3, 5)));
+        assert!(OutputBand::new(&a, &damage, 1., &fonts).is_none());
     }
 
     #[test]
