@@ -21,7 +21,7 @@ pub use crate::{blocks::Part, preferences::confirm_close};
 use crate::{
     blocks::{self, Filter},
     changes::Tracker,
-    palette::{self, Control, Editor},
+    palette::{self, Control, Editor, Subject},
     preferences::{self, FONT_ROWS, FontTarget, PAGES, Page, SETTINGS, Setting, read_from, save},
     theme::{Appearance, THEMES, Theme},
 };
@@ -164,6 +164,12 @@ pub const FONT_MENU_ROW: i32 = 26;
 pub const THEME_Y: i32 = 99;
 pub const THEME_STEP: i32 = 74;
 pub const THEME_BUTTON: i32 = 68;
+pub const CURSOR_Y: i32 = THEME_Y + 44;
+/// カーソルの色のボタンの左端と幅。「カスタム」はテーマの行とそろえる。
+pub const CURSOR_BUTTONS: [(Target, i32, i32); 2] = [
+    (Target::AccentCursor, 160, 228),
+    (Target::CustomCursor, 396, 84),
+];
 // Reserve the extra width for the longer Windows integration label at the end.
 pub const PAGE_WIDTH: i32 = if cfg!(windows) {
     70
@@ -208,7 +214,8 @@ fn folder_name(dir: &std::path::Path) -> String {
 }
 
 /// 端末生成時とテーマの確定時に、色を解除したときの戻り先を更新する。
-fn configure_colors(term: &mut Terminal, theme: Theme) {
+fn configure_colors(term: &mut Terminal, appearance: Appearance) {
+    let theme = appearance.selected;
     let rgb = |color: u32| {
         let [_, r, g, b] = color.to_be_bytes();
         (r, g, b)
@@ -217,7 +224,7 @@ fn configure_colors(term: &mut Terminal, theme: Theme) {
     term.set_reply_config(hayatty_vt::ReplyConfig {
         foreground: rgb(theme.fg),
         background: rgb(theme.base),
-        cursor: rgb(theme.accent),
+        cursor: rgb(appearance.cursor_color()),
         dark: !theme.light,
         ..*term.reply_config()
     });
@@ -750,6 +757,8 @@ pub enum Target {
     Preference(usize),
     Theme(usize),
     CustomTheme,
+    AccentCursor,
+    CustomCursor,
     Palette(Control),
     Emoji(crate::emoji::Item),
     Fonts(FontTarget),
@@ -1263,7 +1272,7 @@ impl App {
             rows,
             HistoryConfig::with_budget(self.scrollback.per_terminal),
         );
-        configure_colors(&mut term, self.appearance.selected);
+        configure_colors(&mut term, self.appearance);
         term.set_reply_config(hayatty_vt::ReplyConfig {
             cursor_blink: self.blink.allowed(),
             ..*term.reply_config()
@@ -2310,8 +2319,8 @@ impl App {
         if self.settings {
             let (sx, sy) = self.settings_origin();
             let dx = x - sx;
-            if self.editor.is_some() {
-                return palette::hit(dx, y - sy).map_or(Target::None, Target::Palette);
+            if let Some(editor) = &self.editor {
+                return editor.hit(dx, y - sy).map_or(Target::None, Target::Palette);
             }
             if (sy + 49..sy + 89).contains(&y) && (21..481).contains(&dx) {
                 let index = ((dx - 21) / PAGE_WIDTH) as usize;
@@ -2381,6 +2390,12 @@ impl App {
                 if i < THEMES.len() && slot % THEME_STEP < THEME_BUTTON {
                     return Target::Theme(i);
                 }
+            }
+            if self.page == Page::Appearance && (CURSOR_Y..CURSOR_Y + 36).contains(&(y - sy)) {
+                return CURSOR_BUTTONS
+                    .iter()
+                    .find(|(_, left, width)| (*left..left + width).contains(&dx))
+                    .map_or(Target::None, |button| button.0);
             }
             if self.page == Page::General {
                 use crate::language::{BUTTONS, HEIGHT, TOP};
@@ -2629,6 +2644,11 @@ impl App {
                     self.appearance.custom.unwrap_or(self.appearance.selected),
                 ));
             }
+            Target::AccentCursor => self.apply_cursor_color(None),
+            Target::CustomCursor => {
+                self.message = None;
+                self.editor = Some(Editor::for_cursor(self.appearance.cursor_color()));
+            }
             Target::Palette(control) => self.edit_color(control, x - self.settings_origin().0),
             Target::Fonts(target) => self.font.open(target),
             #[cfg(target_os = "macos")]
@@ -2826,13 +2846,22 @@ impl App {
         }
     }
     pub fn colors(&self) -> &Theme {
+        match self.editor.as_ref().map(|editor| &editor.subject) {
+            Some(Subject::Theme { preview, .. }) => preview,
+            _ => &self.appearance.selected,
+        }
+    }
+    /// 端末のカーソルの色。編集中の色、保存した色の順に探し、どちらもなければ default を返す。
+    pub fn cursor_color(&self, default: u32) -> u32 {
         self.editor
             .as_ref()
-            .map_or(&self.appearance.selected, |editor| &editor.preview)
+            .and_then(Editor::cursor_color)
+            .or(self.appearance.cursor)
+            .unwrap_or(default)
     }
     fn refresh_terminal_colors(&mut self) {
         for tab in self.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
-            configure_colors(&mut tab.term, self.appearance.selected);
+            configure_colors(&mut tab.term, self.appearance);
             if tab.term.has_replies() {
                 Tab::replies(&tab.shell)(tab.term.take_replies());
             }
@@ -2847,20 +2876,32 @@ impl App {
             } else {
                 self.appearance.custom
             },
+            ..self.appearance
         };
-        match crate::preferences::save_theme(next) {
-            Ok(()) => {
-                self.appearance = next;
-                self.refresh_terminal_colors();
-                self.editor = None;
-                self.message = None;
-            }
-            Err(_) => self.message = Some(tr!("テーマの保存に失敗", "Could not save theme").into()),
+        let saved = preferences::save_theme(next);
+        self.apply_appearance(next, saved);
+    }
+    fn apply_cursor_color(&mut self, color: Option<u32>) {
+        let next = Appearance {
+            cursor: color,
+            ..self.appearance
+        };
+        let saved = preferences::save_cursor_color(color);
+        self.apply_appearance(next, saved);
+    }
+    fn apply_appearance(&mut self, next: Appearance, saved: std::io::Result<()>) {
+        if saved.is_ok() {
+            self.appearance = next;
+            self.refresh_terminal_colors();
+            self.editor = None;
+            self.message = None;
+        } else {
+            self.message = Some(tr!("配色の保存に失敗", "Could not save colors").into());
         }
     }
     pub fn next_color_field(&mut self, reverse: bool) {
-        if let Some(editor) = self.editor.as_ref() {
-            let next = (editor.field + if reverse { 2 } else { 1 }) % 3;
+        if let Some(Subject::Theme { field, .. }) = self.editor.as_ref().map(|e| &e.subject) {
+            let next = (field + if reverse { 2 } else { 1 }) % 3;
             self.edit_color(Control::Field(next), 0);
         }
     }
@@ -2872,8 +2913,10 @@ impl App {
         match control {
             Control::Apply => {
                 if crate::theme::parse_rgb(&editor.code).is_some() {
-                    let theme = editor.preview;
-                    self.apply_theme(theme);
+                    match editor.subject {
+                        Subject::Theme { preview, .. } => self.apply_theme(preview),
+                        Subject::Cursor(color) => self.apply_cursor_color(Some(color)),
+                    }
                 }
             }
             Control::Cancel => self.editor = None,
@@ -2908,7 +2951,7 @@ impl App {
     }
     pub fn options_y(&self) -> i32 {
         if self.page == Page::Appearance {
-            THEME_Y + 42
+            CURSOR_Y + 42
         } else if self.page == Page::General {
             130
         } else {
@@ -4778,6 +4821,14 @@ pub(crate) mod tests {
                     Target::Theme(i)
                 );
             }
+            for (target, left, width) in CURSOR_BUTTONS {
+                for dx in [left, left + width - 1] {
+                    for dy in [CURSOR_Y, CURSOR_Y + 35] {
+                        assert_eq!(a.hit(x + dx, y + dy), target);
+                    }
+                }
+                assert_eq!(a.hit(x + left - 1, y + CURSOR_Y), Target::None);
+            }
             for (index, (page, _)) in PAGES.iter().enumerate() {
                 let px = x + 23 + index as i32 * PAGE_WIDTH;
                 assert_eq!(a.hit(px, y + 61), Target::Page(*page));
@@ -4819,6 +4870,121 @@ pub(crate) mod tests {
         assert!(a.settings);
         assert_eq!(a.colors(), &THEMES[1]);
         assert_eq!(a.appearance.custom, None);
+    }
+    fn cursor_reply(term: &mut Terminal) -> String {
+        term.feed(b"\x1b]12;?\x07");
+        String::from_utf8(term.take_replies()).unwrap()
+    }
+    fn cursor_rgb(color: u32) -> String {
+        let [_, r, g, b] = color.to_be_bytes();
+        format!("\x1b]12;rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x07")
+    }
+    #[test]
+    fn cursor_color_preview_leaves_the_theme_and_replies_alone() {
+        let mut a = app();
+        a.appearance = Appearance::decode("blue");
+        a.refresh_terminal_colors();
+        let accent = THEMES[1].accent;
+        a.open_settings();
+        a.page = Page::Appearance;
+        let (x, y) = a.settings_origin();
+        a.click(x + 440, y + CURSOR_Y + 18);
+        assert_eq!(a.copy(), format!("#{accent:06X}"));
+        // テーマの編集で使う切り替えとリセットは、見えないだけでなく反応もしない。
+        let (x, y) = a.settings_origin();
+        for (dx, dy) in [(30, 70), (200, 70), (460, 70), (60, 320)] {
+            assert_eq!(a.hit(x + dx, y + dy), Target::None);
+        }
+        a.click(x + 30, y + 102);
+        assert_eq!(a.cursor_color(0xffffff), 0);
+        a.drag(x + 474, y + 102);
+        assert_eq!(a.cursor_color(0), 0xffffff);
+        a.paste("#ff8000");
+        a.next_color_field(false);
+        assert_eq!(a.cursor_color(0), 0xff8000);
+        a.click(x + 52, y + 227);
+        assert_eq!(a.cursor_color(0xffffff), 0x008000);
+        for b in b"00aaff" {
+            a.write([*b]);
+        }
+        assert_eq!(a.cursor_color(0), 0x00aaff);
+        assert_eq!(a.colors(), &THEMES[1]);
+        assert_eq!(cursor_reply(&mut a.tab_mut().term), cursor_rgb(accent));
+        a.write(b"\x08");
+        a.edit_color(Control::Apply, 0);
+        assert!(a.editor.is_some());
+        assert!(a.escape());
+        assert!(a.settings);
+        assert_eq!(a.appearance, Appearance::decode("blue"));
+        assert_eq!(a.cursor_color(0x123456), 0x123456);
+    }
+    #[test]
+    fn saved_cursor_color_is_the_default_in_every_tab_and_theme() {
+        let mut a = app();
+        a.append_tab(Launch::shell(), true);
+        a.tab_mut().term.feed(b"\x1b]12;#010203\x07");
+        let temporary = a.tab().id;
+        let chosen = Some(0xff8000);
+        for (theme, cursor) in [
+            (THEMES[0], None),
+            (THEMES[0], chosen),
+            (THEMES[3], chosen),
+            (Theme::custom([0xddeeff, 0x111122, 0xad2200]), chosen),
+            // アクセント色と同じ色を選んでも、固定した色として扱う。
+            (THEMES[1], Some(THEMES[1].accent)),
+            (THEMES[2], Some(THEMES[1].accent)),
+            (THEMES[2], None),
+        ] {
+            let next = Appearance {
+                selected: theme,
+                cursor,
+                ..a.appearance
+            };
+            a.apply_appearance(next, Ok(()));
+            for tab in a.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
+                let expected = if tab.id == temporary {
+                    0x010203
+                } else {
+                    cursor.unwrap_or(theme.accent)
+                };
+                assert_eq!(cursor_reply(&mut tab.term), cursor_rgb(expected));
+            }
+        }
+        a.apply_appearance(
+            Appearance {
+                cursor: chosen,
+                ..a.appearance
+            },
+            Ok(()),
+        );
+        a.append_tab(Launch::shell(), true);
+        assert_eq!(cursor_reply(&mut a.tab_mut().term), cursor_rgb(0xff8000));
+        let tabs = a.spaces.iter_mut().flat_map(|ws| &mut ws.tabs);
+        for tab in tabs.filter(|tab| tab.id == temporary) {
+            tab.term.feed(b"\x1b]112\x07");
+            assert_eq!(cursor_reply(&mut tab.term), cursor_rgb(0xff8000));
+        }
+    }
+    #[test]
+    fn failed_color_saves_keep_the_editor_and_the_previous_colors() {
+        let mut a = app();
+        a.appearance = Appearance::decode("light");
+        a.refresh_terminal_colors();
+        a.settings = true;
+        a.editor = Some(Editor::for_cursor(0xff8000));
+        let next = Appearance {
+            cursor: Some(0xff8000),
+            ..a.appearance
+        };
+        a.apply_appearance(next, Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(a.appearance, Appearance::decode("light"));
+        assert_eq!(a.cursor_color(0), 0xff8000);
+        assert!(a.message.is_some());
+        let accent = cursor_rgb(THEMES[3].accent);
+        assert_eq!(cursor_reply(&mut a.tab_mut().term), accent);
+        a.apply_appearance(next, Ok(()));
+        assert!(a.editor.is_none() && a.message.is_none());
+        assert_eq!(cursor_reply(&mut a.tab_mut().term), cursor_rgb(0xff8000));
     }
     #[test]
     fn git_labels_share_the_status_bar_with_copy_and_filter_actions() {

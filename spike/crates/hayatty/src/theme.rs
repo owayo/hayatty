@@ -191,6 +191,8 @@ pub fn by_id(id: &str) -> &'static Theme {
 pub struct Appearance {
     pub selected: Theme,
     pub custom: Option<Theme>,
+    /// 端末のカーソルの色。None ならテーマのアクセント色に合わせる。
+    pub cursor: Option<u32>,
 }
 
 pub fn parse_rgb(value: &str) -> Option<u32> {
@@ -218,7 +220,15 @@ impl Appearance {
         } else {
             *by_id(id)
         };
-        Self { selected, custom }
+        Self {
+            selected,
+            custom,
+            cursor: None,
+        }
+    }
+
+    pub fn cursor_color(&self) -> u32 {
+        self.cursor.unwrap_or(self.selected.accent)
     }
     #[cfg(test)]
     pub fn encode(self) -> String {

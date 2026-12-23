@@ -50,7 +50,7 @@ In **General**, single-window mode is on by default. On Windows, launching Hayat
 
 Enable **Restore workspaces on startup** to restore workspace and tab names, order, emoji, directories and selections. It starts off. Only the selected tab starts a shell at launch. Other tabs start a fresh shell when you first select them or send them a command via AppleScript. Hayatty saves neither commands nor output. A batch file opens separately.
 
-**Theme** covers themes and the sidebar. **Input** covers copying and filtering. **Windows** only appears on Windows.
+**Theme** covers themes, the cursor color and the sidebar. **Input** covers copying and filtering. **Windows** only appears on Windows.
 
 ## Log windows
 
@@ -104,7 +104,11 @@ Under **Theme**, choose Dark, Blue, Plum or Light. **Custom** lets you set the b
 
 Themes change the interface and the terminal’s default background and text. Colors set explicitly by commands stay the same.
 
-When an editor queries the terminal, Hayatty reports the saved theme’s text, background and cursor colors and its light or dark setting. Previewing changes keeps the previous replies. The Windows system version of ConPTY can intercept color queries. If your editor misses them, enable bundled ConPTY under **Windows** and start a new shell.
+**Cursor color** matches the theme’s accent color by default. Choose **Custom** to change the terminal cursor and leave the rest of the theme alone. The editor shows bar, underline and block cursors on your theme’s background as you pick a color. Click **Apply** to save. The color stays when you switch themes. Click **Match accent color** to return to the default.
+
+A program can override the color with `OSC 12`. `OSC 112` brings back the one in your settings. To set the color in the configuration file, add a line such as `cursor-color = "#FF8000"` and reopen the app.
+
+When an editor queries the terminal, Hayatty reports the saved text, background and cursor colors and whether the theme is light or dark. Previewing changes keeps the previous replies. The Windows system version of ConPTY can intercept color queries. If your editor misses them, enable bundled ConPTY under **Windows** and start a new shell.
 
 The terminal cursor blinks while it waits for input. Pressing a key or receiving output lights it up right away. After a while with neither, it stops blinking and stays lit. To keep it lit all the time, turn off **Settings → Theme → Blink the cursor**.
 
