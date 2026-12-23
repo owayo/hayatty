@@ -160,6 +160,23 @@ impl App {
         let Some(cell) = self.mouse_cell(x, y) else {
             return false;
         };
+        if button == MouseButton::Left
+            && mods.bits() == 0
+            && self.display_images().is_some()
+            && let Some(click) =
+                crate::paint::image_click(self, usize::from(cell.0 - 1), usize::from(cell.1 - 1))
+        {
+            // The application may send the original only after receiving the click.
+            // Leave the current fit alone when the user clicks again to collapse it.
+            if !self
+                .tab()
+                .image_click
+                .as_ref()
+                .is_some_and(|previous| previous.showing(&click))
+            {
+                self.tab_mut().image_click = Some(Box::new(click));
+            }
+        }
         self.mouse.pressed = Some(button);
         self.mouse.last = Some(cell);
         self.mouse.modifiers = mods.bits();

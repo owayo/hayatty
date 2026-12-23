@@ -192,16 +192,21 @@ Windows では、入力モードを調べている間も別のタブを操作で
 
 ## Claude Code に貼った画像を見る
 
-Mac 版では、Claude Code に貼った画像の縮小版が会話の中に出ます。画像は会話と一緒にスクロールします。Claude Code 2.1.346 以降を[全画面表示](https://code.claude.com/docs/en/fullscreen)で使っているときに出ます。zsh から `claude` を起動していれば、設定は要りません。
+Claude Code 2.1.346 以降を[全画面表示](https://code.claude.com/docs/en/fullscreen)で使うと、貼った画像のサムネイルが会話と一緒にスクロールします。
 
-画像だけをコピーした状態で `⌘` + `V` を押すと、Claude Code に画像を貼れます。クリップボードの画像は Claude Code が読むので、SSH の接続先で動かしている Claude Code には貼れません。
+- Mac では zsh から `claude` を起動します。
+- Windows では「設定」→「Windows 連携」で「同梱版の ConPTY を使う（試験中）」をオンにします。新しいタブを開き、PowerShell から `claude` を直接起動します。OS 標準の ConPTY では画像データが届きません。
+
+サムネイルをクリックすると、Claude Code が画像を送り直します。Hayatty は届いた画像の 1 画素を画面の 1 画素で表示し、表示枠より大きいときだけ縦横比を保って縮めます。元画像が大きい場合は、Claude Code が送る前に縮小することがあります。もう一度クリックするとサムネイルに戻ります。
+
+画像だけをコピーした状態で、Mac では `⌘` + `V`、Windows では `Ctrl` + `Shift` + `V` を押すと、Claude Code に画像を貼れます。クリップボードの画像は Claude Code が読むので、SSH の接続先で動かしている Claude Code には貼れません。
 
 次のような起動のしかたでは、画像は自動では出ません。
 
-- zsh 以外のシェルや、SSH の接続先で起動する
-- 名前が `claude` で始まらない関数やスクリプトから起動する
+- 上記以外のシェルや、SSH の接続先で起動する
+- 別のコマンドやスクリプトを介して起動する
 
-その場合は、画像を表示できることを Claude Code に伝えて起動します。
+その場合は、画像を表示できることを Claude Code に伝えて起動します。以下は sh 系シェルの例です。
 
 ```sh
 CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1 CLAUDE_CODE_IMAGE_THUMBNAILS=1 claude

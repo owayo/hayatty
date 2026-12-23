@@ -122,6 +122,7 @@ const DRAG_TIMER: usize = SYNC_TIMER + 4;
 const BLINK_TIMER: usize = SYNC_TIMER + 5;
 const SYNC_TIMER: usize = 0x48594652;
 const UNICODE_TEXT: u32 = 13;
+const CF_DIB: u32 = 8;
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -1668,6 +1669,11 @@ fn clipboard(hwnd: HWND, copy: bool, part: Option<Part>) {
     }
     if let Some(text) = read_clipboard(hwnd) {
         paste_text(hwnd, text);
+    } else if unsafe {
+        IsClipboardFormatAvailable(CF_DIB) != 0 && IsClipboardFormatAvailable(UNICODE_TEXT) == 0
+    } {
+        // CF_DIB. Let the application read the image itself.
+        with_app(App::paste_image);
     }
 }
 

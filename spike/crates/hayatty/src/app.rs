@@ -189,6 +189,7 @@ pub struct Tab {
     pub id: usize,
     pub share: Option<Box<crate::mcp::Share>>,
     pub mouse_paused: bool,
+    pub(crate) image_click: Option<Box<crate::images::ImageClick>>,
     pub custom_name: Option<String>,
     pub title: String,
     title_refresh: Option<Box<title::Refresh>>,
@@ -452,6 +453,12 @@ impl Tab {
         update.bell_changed = had_bell != self.term.has_bell();
         update.progress_changed = progress != self.progress();
         update.images_grew = self.term.image_bytes() > images;
+        if update.received
+            && let Some(click) = &mut self.image_click
+            && !click.update(&self.term)
+        {
+            self.image_click = None;
+        }
         update.history_changed = installed || pushed != self.term.history().stats().pushed_rows;
         if update.received && (update.prompt || self.shell.is_none()) {
             self.term.history_mut().trim();
@@ -1324,6 +1331,7 @@ impl App {
             id,
             share: None,
             mouse_paused: false,
+            image_click: None,
             custom_name: None,
             title,
             folder,
@@ -2009,7 +2017,6 @@ impl App {
     }
     /// 画像しかないペーストボードを貼り付けるときに呼ぶ。端末は画像を渡せないので、貼り付けの操作が
     /// あったことだけを、中身のない貼り付けで伝える。画像を扱うアプリは自分で読みに行く。
-    #[cfg(target_os = "macos")]
     pub(crate) fn paste_image(&mut self) {
         let tab = self.tab();
         if self.terminal_input_active()
@@ -3366,6 +3373,7 @@ pub(crate) mod tests {
             id,
             share: None,
             mouse_paused: false,
+            image_click: None,
             custom_name: None,
             title: "test".into(),
             dir: PathBuf::new(),
@@ -4149,7 +4157,6 @@ pub(crate) mod tests {
         assert!(keys.try_recv().is_err());
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn pasting_an_image_only_reports_the_paste_to_apps_that_asked_for_it() {
         let mut a = app();

@@ -1486,7 +1486,12 @@ fn terminal_images(app: &App, c: &mut impl Canvas, rows: std::ops::Range<usize>)
         let Some((image, place)) = images.find(strip.image, strip.placement) else {
             continue;
         };
-        let fit = Fit::new(image, place, (px(cw), px(lh)));
+        let native = app
+            .tab()
+            .image_click
+            .as_ref()
+            .is_some_and(|click| click.native(image, strip.placement, place));
+        let fit = Fit::new(image, place, (px(cw), px(lh)), native);
         let Some(bitmap) = cache.get(image, fit.size, app.waker()) else {
             continue;
         };
@@ -1534,6 +1539,25 @@ fn image_strips(app: &App, rows: std::ops::Range<usize>) -> Vec<ImageStrip> {
         }
     }
     strips
+}
+
+/// 省略された画像番号を描画時と同じ方法で補う。マウス報告の位置は 0 始まりに変換済み。
+pub(crate) fn image_click(app: &App, col: usize, row: usize) -> Option<crate::images::ImageClick> {
+    let images = app.display_images()?;
+    let mut hit = None;
+    image_cells(app, row, |at, p| {
+        if at == col {
+            hit = Some(p);
+        }
+    });
+    let p = hit?;
+    let (_, thumbnail) = images.find(p.image, p.placement)?;
+    Some(crate::images::ImageClick::new(
+        p.image,
+        p.placement,
+        thumbnail,
+        images.version(),
+    ))
 }
 
 /// 1 行にある画像のセルを、左から順に渡す。
@@ -4676,6 +4700,111 @@ mod tests {
     fn put_image(a: &mut App, id: u8, cols: usize, rows: usize) {
         let cells = crate::images::tests::placeholders(id, cols, rows);
         a.tab_mut().term.feed(cells.as_bytes());
+    }
+
+    #[test]
+    fn a_click_uses_the_retransmitted_image_at_physical_size() {
+        use crate::shell::{Input, Output, Shell};
+        fn picture(a: &mut App) -> Picture {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                a.images.get_mut().collect();
+                if let Some(p) = Pictures::of(a, 0..20).pop() {
+                    return p;
+                }
+                assert!(std::time::Instant::now() < until && a.images.borrow().waiting() > 0);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        for scale in [1., 1.25, 1.75, 2.] {
+            let mut a = crate::app::tests::app();
+            a.set_display_scale(scale);
+            let (input, keys) = std::sync::mpsc::channel();
+            let (tx, output) = std::sync::mpsc::channel();
+            a.tab_mut().shell = Some(Shell::mock(input, output));
+            a.tab_mut().term.feed(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
+            send_image(&mut a, 1, 12, 4, (96, 64));
+            put_image(&mut a, 1, 12, 4);
+            let thumbnail = picture(&mut a);
+            let (cw, lh) = (a.font.cell_width(), a.font.line_height());
+            let (x, y) = (a.left() + PAD + 5 * cw, TOP + lh);
+            let click = |a: &mut App| {
+                assert!(a.mouse_down(x, y, MouseButton::Left, Default::default()));
+                assert!(a.mouse_up(x, y, MouseButton::Left));
+                for expected in [b"\x1b[<0;6;2M", b"\x1b[<0;6;2m"] {
+                    let Input::Write(data) = keys.try_recv().unwrap() else {
+                        panic!()
+                    };
+                    assert_eq!(data.as_slice(), expected);
+                }
+            };
+            let change = |a: &mut App, cols, rows, w: usize, h: usize| {
+                let command = crate::images::tests::transmit(
+                    &format!("i=1,c={cols},r={rows},s={w},v={h},f=24"),
+                    &vec![1; w * h * 3],
+                );
+                let cells = crate::images::tests::placeholders(1, cols, rows);
+                let data = [b"\x1b[H\x1b[J".as_slice(), &command, cells.as_bytes()].concat();
+                tx.send(Output::from_bytes(&data)).unwrap();
+                a.sync_output();
+            };
+            click(&mut a);
+            assert_eq!(picture(&mut a), thumbnail);
+            change(&mut a, 64, 20, 480, 320);
+            let full = picture(&mut a);
+            assert_eq!(full.size, (480, 320));
+            assert_eq!(
+                full.offset,
+                (
+                    ((64 * cw) as f32 * scale).round() as i32 / 2 - 240,
+                    ((20 * lh) as f32 * scale).round() as i32 / 2 - 160
+                )
+            );
+            click(&mut a);
+            assert_eq!(picture(&mut a), full);
+            change(&mut a, 12, 4, 96, 64);
+            assert_eq!(picture(&mut a), thumbnail);
+            assert!(a.tab().image_click.is_none());
+            click(&mut a);
+            change(&mut a, 24, 12, 768, 256);
+            let fitted = picture(&mut a);
+            let width = ((24 * cw) as f32 * scale).round() as i32;
+            assert_eq!(fitted.size, (width, width / 3));
+            tx.send(Output::from_bytes(b"\x1b_Ga=d,d=I,i=1,q=2\x1b\\"))
+                .unwrap();
+            a.sync_output();
+            assert!(a.tab().image_click.is_none());
+            assert!(Pictures::of(&a, 0..20).is_empty());
+        }
+    }
+
+    #[test]
+    fn an_unrelated_image_uses_its_requested_frame() {
+        let mut a = crate::app::tests::app();
+        let tx = crate::app::tests::connect_output(a.tab_mut());
+        a.tab_mut().term.feed(b"\x1b[?1000h");
+        send_image(&mut a, 3, 8, 2, (2, 1));
+        put_image(&mut a, 3, 8, 2);
+        let x = a.left() + PAD;
+        assert!(!a.mouse_down(
+            x,
+            TOP,
+            MouseButton::Left,
+            MouseModifiers {
+                local: true,
+                ..Default::default()
+            }
+        ));
+        assert!(a.tab().image_click.is_none());
+        assert!(a.mouse_down(x, TOP, MouseButton::Left, Default::default()));
+        assert!(a.mouse_up(x, TOP, MouseButton::Left));
+        let unrelated = crate::images::tests::transmit("i=4,c=16,r=4,f=24,s=2,v=1", &[0; 6]);
+        tx.send(crate::shell::Output::from_bytes(&unrelated))
+            .unwrap();
+        a.sync_output();
+        a.tab_mut().term.feed(b"\x1b[H\x1b[J");
+        put_image(&mut a, 4, 16, 4);
+        assert!(Pictures::of(&a, 0..20)[0].size.0 > 2);
     }
 
     #[test]

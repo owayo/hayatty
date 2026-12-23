@@ -806,6 +806,20 @@ fn run_conpty(
     use std::time::Duration;
     let mut env = EnvPlan::product();
     let exe = launch.command.to_string_lossy();
+    let backend = conpty_backend(crate::preferences::read(
+        crate::preferences::Setting::BundledConpty,
+    ));
+    // EnvPlan removes inherited Claude sessions. Preserve explicit preview preferences.
+    if matches!(backend, hayatty_pty::Backend::Bundled(_)) && launch.batch.is_none() {
+        for name in [
+            "CLAUDE_CODE_FORCE_TERMINAL_IMAGES",
+            "CLAUDE_CODE_IMAGE_THUMBNAILS",
+        ] {
+            if let Ok(value) = std::env::var(name) {
+                env.set.push((name.into(), value));
+            }
+        }
+    }
     let command = if let Some(batch) = &launch.batch {
         // cmd expands this variable once. Characters in the filename remain inside quotes.
         env.set.push((
@@ -819,12 +833,18 @@ fn run_conpty(
             "-NoLogo",
             "-NoExit",
             "-Command",
-            include_str!("integration.ps1"),
+            match backend {
+                hayatty_pty::Backend::Bundled(_) => concat!(
+                    "$global:HayattyKittyGraphics = $true\n",
+                    include_str!("integration.ps1")
+                ),
+                _ => concat!(
+                    "$global:HayattyKittyGraphics = $false\n",
+                    include_str!("integration.ps1")
+                ),
+            },
         ])
     };
-    let backend = conpty_backend(crate::preferences::read(
-        crate::preferences::Setting::BundledConpty,
-    ));
     let mut options = SessionOptions::new(&backend, &command, &env);
     options.cwd = Some(&launch.dir);
     options.cols = cols;
@@ -1029,6 +1049,64 @@ mod tests {
         ready.signal().unwrap();
         assert!(!ready.wait_for_input(&exited.handle, None).unwrap());
         assert!(ready.wait_for_input(&exited.handle, None).unwrap());
+    }
+
+    #[test]
+    fn only_direct_powershell_launches_using_bundled_conpty_offer_image_support() {
+        let script = concat!(
+            r#"
+            $ErrorActionPreference='Stop'
+            function global:prompt { 'test> ' }
+            function global:PSConsoleHostReadLine { $global:Example }
+            "#,
+            include_str!("integration.ps1"),
+            r#"
+            function Check-Line([string]$line, [string]$expected) {
+                $global:Example=$line
+                $received=PSConsoleHostReadLine
+                if ($received -cne $line) {throw 'editor changed line'}
+                if ("$env:CLAUDE_CODE_FORCE_TERMINAL_IMAGES$env:CLAUDE_CODE_IMAGE_THUMBNAILS" -cne $expected) {
+                    throw "unexpected environment for $line"
+                }
+                $null=prompt
+                if ($env:CLAUDE_CODE_IMAGE_THUMBNAILS) {throw 'leaked option'}
+            }
+            $global:HayattyKittyGraphics=$false
+            Check-Line 'claude' ''
+            $global:HayattyKittyGraphics=$true
+            foreach ($line in 'claude', ' CLAUDE.exe --continue', 'claude --resume "a b"') {
+                Check-Line $line '11'
+            }
+            foreach ($line in 'echo claude','ssh host claude','claudette','claude | cat','claude; echo x','claude $(whoami)','claude "incomplete') {
+                Check-Line $line ''
+            }
+            $env:TMUX='yes'
+            Check-Line 'claude' ''
+            Remove-Item -LiteralPath env:TMUX
+            $env:CLAUDE_CODE_FORCE_TERMINAL_IMAGES='0'
+            Check-Line 'claude' '01'
+            Check-Line 'echo' '0'
+            "#,
+        );
+        let output = std::process::Command::new(Launch::shell().command)
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ])
+            .env_remove("CLAUDE_CODE_FORCE_TERMINAL_IMAGES")
+            .env_remove("CLAUDE_CODE_IMAGE_THUMBNAILS")
+            .env_remove("TMUX")
+            .env_remove("STY")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
