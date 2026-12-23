@@ -112,6 +112,8 @@ mod mixed;
 mod narrow;
 #[path = "windows/repaint.rs"]
 mod repaint;
+#[path = "windows/rounded.rs"]
+mod rounded;
 #[path = "windows/styled.rs"]
 mod styled;
 const DATA: u32 = WM_APP + 1;
@@ -186,6 +188,7 @@ struct RenderResources {
     #[cfg(test)]
     sequential: bool,
     marks: Vec<CommandMark>,
+    tiles: Vec<rounded::Tile>,
     graphics: std::cell::OnceCell<Option<GdiPlus>>,
     emoji: Option<Box<EmojiRenderer>>,
     fonts: Option<GdiFonts>,
@@ -243,6 +246,7 @@ struct Surface<'a> {
     sequential: bool,
     graphics: &'a std::cell::OnceCell<Option<GdiPlus>>,
     marks: &'a mut Vec<CommandMark>,
+    tiles: &'a mut Vec<rounded::Tile>,
     origin: (i32, i32),
     ascii_widths: [std::cell::OnceCell<Option<[ABC; 95]>>; 2],
     cyrillic: std::cell::OnceCell<[u16; 96]>,
@@ -500,6 +504,7 @@ impl<'a> Surface<'a> {
             graphics: &resources.graphics,
             narrow: None,
             marks: &mut resources.marks,
+            tiles: &mut resources.tiles,
             emoji_renderer: &mut resources.emoji,
             ascii_widths: Default::default(),
             cyrillic: std::cell::OnceCell::new(),
@@ -1313,10 +1318,13 @@ impl Canvas for Surface<'_> {
         }
     }
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
+        let (l, t, right, bottom) = (self.x(x), self.y(y), self.x(x + w), self.y(y + h));
+        if r != 0 && self.rounded_rect([l, t, right - l, bottom - t], self.px(r), color) {
+            return;
+        }
         unsafe {
             let brush = GetStockObject(DC_BRUSH);
             SetDCBrushColor(self.dc, rgb(color));
-            let (l, t, right, bottom) = (self.x(x), self.y(y), self.x(x + w), self.y(y + h));
             if r == 0 {
                 FillRect(
                     self.dc,
@@ -1328,7 +1336,7 @@ impl Canvas for Surface<'_> {
                     },
                     brush,
                 );
-            } else if !self.rounded(self.dc, [l, t, right - l, bottom - t], self.px(r), color) {
+            } else {
                 SelectObject(self.dc, brush);
                 SelectObject(self.dc, GetStockObject(NULL_PEN));
                 RoundRect(self.dc, l, t, right, bottom, self.px(r * 2), self.px(r * 2));
@@ -3834,7 +3842,11 @@ mod tests {
                     for (w, h) in [(2, 19), (3, 3)] {
                         for n in 4..8 {
                             c.rect(0, 0, 64, 40, 0, bg);
-                            c.rect(n, n, w, h, 1, ink);
+                            // Compare the command mark with direct GDI+ drawing. The
+                            // general rounded-rectangle cache blends alpha separately.
+                            let (l, t) = (c.x(n), c.y(n));
+                            let bounds = [l, t, c.x(n + w) - l, c.y(n + h) - t];
+                            assert!(c.rounded(dc, bounds, c.px(1), ink));
                             c.command_mark([32 + n, n, w, h], ink, bg);
                             for y in c.px(n) - 1..=c.px(n + h) {
                                 for x in c.px(n) - 1..=c.px(n + w) {
