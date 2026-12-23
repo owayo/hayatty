@@ -7,12 +7,15 @@ use unicode_segmentation::UnicodeSegmentation;
 
 // Fit the tail so typing and the IME preedit stay visible. A query is capped
 // at 512 bytes, but the composed text is controlled by the input method.
-fn tail<'a>(c: &impl Canvas, text: &'a str, width: i32) -> &'a str {
-    if width <= 0 {
-        return "";
+fn tail<'a>(c: &impl Canvas, text: &'a str, width: i32) -> (&'a str, i32) {
+    if width <= 0 || text.is_empty() {
+        return ("", 0);
     }
-    if text.len() <= 512 && c.text_width(Font::Body, text) <= width {
-        return text;
+    if text.len() <= 512 {
+        let measured = c.text_width(Font::Body, text);
+        if measured <= width {
+            return (text, measured);
+        }
     }
     let mut start = text.len();
     let mut remaining = width;
@@ -23,7 +26,16 @@ fn tail<'a>(c: &impl Canvas, text: &'a str, width: i32) -> &'a str {
         }
         start = i;
     }
-    &text[start..]
+    // Shaping can change the width of adjacent glyphs. Measure the same
+    // run that we draw before placing the caret or fitting the query.
+    for (i, _) in text[start..].grapheme_indices(true) {
+        let shown = &text[start + i..];
+        let measured = c.text_width(Font::Body, shown);
+        if measured <= width {
+            return (shown, measured);
+        }
+    }
+    ("", 0)
 }
 
 impl App {
@@ -89,16 +101,19 @@ impl App {
             c.text(self.left() + 10, y, Font::Body, ink, label);
         }
         c.rect(left - 5, BAR + 5, right - left + 10, 31, 5, ui.base);
-        let marked = tail(c, &self.marked, right - left);
-        let available = right - left - c.text_width(Font::Body, marked);
-        let query = tail(c, &search.query, available);
+        let (marked, marked_width) = tail(c, &self.marked, right - left);
+        let (query, query_width) = if marked.len() == self.marked.len() {
+            tail(c, &search.query, right - left - marked_width)
+        } else {
+            ("", 0)
+        };
         c.text(left, y, Font::Body, ui.fg, query);
-        let x = left + c.text_width(Font::Body, query);
-        if self.focused {
-            c.rect(x, y, 2, 20, 0, ui.accent);
-        }
+        let x = left + query_width;
         if !marked.is_empty() {
             c.text(x, y, Font::Body, ui.accent, marked);
+        }
+        if self.focused {
+            c.rect(x + marked_width, y, 2, 20, 0, ui.accent);
         }
         for (x, width, action, label) in self.search_buttons() {
             if self.hover == Target::Search(action) {
