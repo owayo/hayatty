@@ -793,6 +793,8 @@ enum CloseScope {
     All,
     Right(usize),
     Others(usize),
+    WorkspacesBelow(u64),
+    OtherWorkspaces(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1470,6 +1472,20 @@ impl App {
     pub fn close_workspace(&self, i: usize) -> Action {
         self.request_close(i, CloseScope::All)
     }
+    // 一括操作の確認中は、同じ件数でも順序の変更やタブの入れ替わりを検出する。
+    // 閉じるときだけ走査し、選択中の行や端末の出力は比較しない。
+    fn workspace_layout(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut layout = DefaultHasher::new();
+        self.next_id.hash(&mut layout);
+        for ws in &self.spaces {
+            (ws.id, ws.next_tab, ws.tabs.len()).hash(&mut layout);
+            for tab in &ws.tabs {
+                tab.id.hash(&mut layout);
+            }
+        }
+        layout.finish()
+    }
     fn request_close(&self, space: usize, scope: CloseScope) -> Action {
         let ws = &self.spaces[space];
         Action::ConfirmClose(CloseRequest {
@@ -1491,6 +1507,27 @@ impl App {
                     request.count
                 );
             }
+            CloseScope::WorkspacesBelow(_) | CloseScope::OtherWorkspaces(_) => {
+                let below = matches!(request.scope, CloseScope::WorkspacesBelow(_));
+                let start = if below { request.space + 1 } else { 0 };
+                let (spaces, tabs) = self.spaces[start..]
+                    .iter()
+                    .filter(|ws| ws.id != request.id)
+                    .fold((0usize, 0), |(spaces, tabs), ws| {
+                        (spaces + 1, tabs + ws.tabs.len())
+                    });
+                let subject = match (below, spaces) {
+                    (true, 1) => tr!("下のワークスペース", "workspace below"),
+                    (true, _) => tr!("下のワークスペース", "workspaces below"),
+                    (false, 1) => tr!("その他のワークスペース", "other workspace"),
+                    (false, _) => tr!("その他のワークスペース", "other workspaces"),
+                };
+                let unit = if tabs == 1 { "tab" } else { "tabs" };
+                return tr_format!(
+                    "{subject} {spaces} 個を閉じますか？\n中のタブ {tabs} 個と実行中のプロセスも終了します。",
+                    "Close {spaces} {subject}?\nThis closes {tabs} {unit} and ends all processes running in those workspaces."
+                );
+            }
             CloseScope::Right(i) => (tr!("右のタブ", "tabs to the right"), request.count - i - 1),
             CloseScope::Others(_) => (tr!("その他のタブ", "other tabs"), request.count - 1),
         };
@@ -1510,6 +1547,21 @@ impl App {
         }
         let next = match request.scope {
             CloseScope::All => return self.remove_space(request.space),
+            CloseScope::WorkspacesBelow(layout) | CloseScope::OtherWorkspaces(layout) => {
+                if layout != self.workspace_layout() {
+                    return false;
+                }
+                let active = self.workspace().id;
+                let fallback = if matches!(request.scope, CloseScope::WorkspacesBelow(_)) {
+                    self.spaces.truncate(request.space + 1);
+                    request.space
+                } else {
+                    self.spaces.retain(|ws| ws.id == request.id);
+                    0
+                };
+                self.after_removing_spaces(active, fallback);
+                return false;
+            }
             _ if self.current != request.space => return false,
             CloseScope::Right(i) => {
                 ws.tabs.truncate(i + 1);
@@ -1529,13 +1581,21 @@ impl App {
         if self.spaces.len() == 1 {
             return true;
         }
+        let active = self.workspace().id;
         self.spaces.remove(i);
-        self.chrome_dirty |= self.notices.retain_live(&self.spaces);
-        if self.current > i {
-            self.current -= 1;
-        }
-        self.select(self.current.min(self.spaces.len() - 1));
+        self.after_removing_spaces(active, i.min(self.spaces.len() - 1));
         false
+    }
+    fn after_removing_spaces(&mut self, active: usize, fallback: usize) {
+        self.chrome_dirty |= self.notices.retain_live(&self.spaces);
+        // 表示中のタブを選び直すと選択範囲が消える。復元したシェルは最後の表示先だけで起動する。
+        if let Some(i) = self.spaces.iter().position(|ws| ws.id == active) {
+            self.current = i;
+            self.reveal_workspace();
+            self.hover = Target::None;
+        } else {
+            self.select(fallback);
+        }
     }
     pub fn toggle(&mut self) {
         self.sidebar = !self.sidebar;
@@ -2914,6 +2974,12 @@ impl App {
         }
         if self.menu.is_some() {
             self.finish_menu(Target::None);
+        }
+        if x < self.left()
+            && let Target::Workspace(i) | Target::CloseWorkspace(i) = self.hit(x, y)
+        {
+            self.show_workspace_menu(y, i);
+            return;
         }
         if (BAR..BAR + 42).contains(&y)
             && let Target::Tab(i) | Target::Close(i) | Target::Mcp(i) = self.hit(x, y)

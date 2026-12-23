@@ -376,7 +376,12 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
         {
             let y = LIST + ITEM * (i - app.first) as i32;
             let active = i == app.current;
-            let hover = app.hover == Target::Workspace(i) || app.hover == Target::CloseWorkspace(i);
+            let hover = app.hover == Target::Workspace(i)
+                || app.hover == Target::CloseWorkspace(i)
+                || app
+                    .menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.targets_workspace(i, space.id));
             if active || hover {
                 c.rect(
                     9,
