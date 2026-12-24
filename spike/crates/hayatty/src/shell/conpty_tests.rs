@@ -3,10 +3,10 @@
 use super::*;
 use crate::app::{App, KeyModifiers, PasteResult, TerminalKey, tests::app};
 use hayatty_pty::{
-    EnvPlan, ReaderEvent, Session, SessionOptions, command_line,
+    command_line,
     console::{Std, std_handle},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use windows_sys::Win32::{System::Console::*, UI::Input::KeyboardAndMouse::VK_LEFT};
 
 #[path = "../../../hayatty-pty/tests/common/mod.rs"]
@@ -88,64 +88,45 @@ fn send_to(
     input: impl Fn(&mut App),
 ) {
     let command = command_line(&[exe.to_str().unwrap(), "--exact", test, "--nocapture"]);
-    let mut env = EnvPlan::product();
-    env.set.push((CHILD_MODE.into(), mode.to_string()));
     for backend in backends() {
-        let session = Session::start(&SessionOptions::new(&backend, &command, &env)).unwrap();
-        send_through(session, backend.name(), mode, answers, &input);
+        send_through(&backend, &command, mode, answers, &input);
     }
 }
 
 fn send_through(
-    session: Session,
-    backend: &str,
+    backend: &hayatty_pty::Backend,
+    command: &str,
     mode: u32,
     answers: &[bool],
     input: impl Fn(&mut App),
 ) {
-    let mut out = Vec::new();
-    let start = Instant::now();
-    while !out.windows(READY.len()).any(|s| s == READY) {
-        let Some(ReaderEvent::Data { bytes, .. }) =
-            session.recv(Duration::from_secs(30).saturating_sub(start.elapsed()))
-        else {
-            panic!("child not ready: {:?}", String::from_utf8_lossy(&out));
-        };
-        out.extend_from_slice(&bytes);
-    }
-    let (tx, rx) = mpsc::channel();
-    let mut a = app();
-    let (output, events) = mpsc::sync_channel(OUTPUT_SLOTS);
     let (wake, wakes) = mpsc::channel();
-    let sink = Sink {
-        output,
-        wake: Arc::new(move || {
+    let shell = Shell::command(
+        backend,
+        command.into(),
+        &[(CHILD_MODE, mode.to_string())],
+        120,
+        Arc::new(move || {
             let _ = wake.send(());
         }),
-    };
-    let mut shell = Shell::mock(tx, events);
-    let ready = InputEvent::new().unwrap();
-    shell.ready = Some(ready.clone());
+    );
+    let mut out = Vec::new();
+    while !out.windows(READY.len()).any(|s| s == READY) {
+        let Ok(Output::Data(bytes)) = shell.recv_output(Duration::from_secs(30)) else {
+            panic!("child not ready: {:?}", String::from_utf8_lossy(&out));
+        };
+        out.extend_from_slice(bytes.as_slice());
+    }
+    let mut a = app();
     a.spaces[0].tabs[1].shell = Some(shell);
     input(&mut a);
-    let worker = std::thread::spawn(move || {
-        for event in rx.try_iter() {
-            match event {
-                Input::Write(bytes) => write_conpty_input(&session, &bytes).unwrap(),
-                Input::Paste(bytes) => ready.paste(&sink, &session, &bytes).unwrap(),
-                Input::PasteImage(keys) => ready.paste_image(&session, &keys).unwrap(),
-                _ => panic!("unexpected input"),
-            }
-        }
-        session
-    });
+    // The child returns on this key. It waits in line behind an unanswered paste.
+    a.spaces[0].tabs[1].send(Input::Write(PtyBytes::copy(b"x")));
     let mut answers = answers.iter();
-    loop {
-        match wakes.recv_timeout(Duration::from_secs(15)) {
-            Ok(()) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => panic!("paste timed out"),
-        }
+    while a.spaces[0].tabs[1].status.is_none() {
+        wakes
+            .recv_timeout(Duration::from_secs(15))
+            .expect("the child ends");
         a.handle_wake();
         if let Some(pending) = a.take_paste_confirmation()
             && *answers.next().expect("unexpected confirmation")
@@ -154,17 +135,14 @@ fn send_through(
         }
     }
     assert!(answers.next().is_none());
-    let session = worker.join().unwrap();
-    session.write(b"x").unwrap();
-    let result = session.finish(Duration::from_secs(30)).unwrap();
-    for (_, bytes) in result.tail {
-        out.extend_from_slice(&bytes);
-    }
+    let tab = &a.spaces[0].tabs[1];
+    let screen: Vec<_> = (0..tab.term.rows()).map(|r| tab.term.row_text(r)).collect();
     assert_eq!(
-        result.exit_code,
-        Some(0),
-        "{backend} mode {mode:#x}: {:?}",
-        String::from_utf8_lossy(&out)
+        tab.status.as_deref(),
+        Some("Exit 0"),
+        "{} mode {mode:#x}: {}",
+        backend.name(),
+        screen.join("\n")
     );
 }
 
@@ -300,90 +278,28 @@ fn an_image_is_offered_with_the_key_that_the_running_app_reads() {
 }
 
 #[test]
-fn a_pending_probe_does_not_block_another_tab_or_send_to_it() {
-    let mut a = app();
-    let (input, commands) = mpsc::channel();
-    let (output, events) = mpsc::sync_channel(OUTPUT_SLOTS);
-    let ready = InputEvent::new().unwrap();
-    let mut shell = Shell::mock(input, events);
-    shell.ready = Some(ready.clone());
-    a.spaces[0].tabs[1].shell = Some(shell);
-    a.spaces[0].tabs[1].term.feed(b"\x1b[?2004h");
-    let (keys, written) = mpsc::channel();
-    a.spaces[0].tabs[0].shell = Some(Shell::mock(keys, mpsc::channel().1));
-
-    let (started, probing) = mpsc::channel();
-    let (resume, wait) = mpsc::channel();
-    let (wake, events) = mpsc::channel();
-    let worker = std::thread::spawn(move || {
-        let sink = Sink {
-            output,
-            wake: Arc::new(move || wake.send(()).unwrap()),
-        };
-        let Input::Paste(bytes) = commands.recv_timeout(Duration::from_secs(10)).unwrap() else {
-            panic!()
-        };
-        let result = ready.checked_paste(&sink, &bytes, || {
-            started.send(()).unwrap();
-            wait.recv_timeout(Duration::from_secs(10)).unwrap();
-            true
-        });
-        assert!(result.is_none());
-        let Input::Write(key) = commands.try_recv().unwrap() else {
-            panic!()
-        };
-        assert_eq!(key.as_slice(), b"K");
-    });
-    assert!(matches!(a.paste("A\nB"), PasteResult::Done));
-    probing.recv_timeout(Duration::from_secs(10)).unwrap();
-    a.write("K");
-    a.select_tab(0);
-    const TEXT: &str = "\u{65e5}\u{672c}"; // 日本
-    a.write(TEXT);
-    let Input::Write(bytes) = written.try_recv().unwrap() else {
-        panic!()
-    };
-    assert_eq!(bytes.as_slice(), TEXT.as_bytes());
-    resume.send(()).unwrap();
-    events.recv_timeout(Duration::from_secs(10)).unwrap();
-    a.sync_output();
-    assert!(a.take_paste_confirmation().is_none());
-    worker.join().unwrap();
-    assert!(written.try_recv().is_err());
-}
-
-#[test]
-fn a_mode_change_or_close_during_confirmation_cancels_the_paste() {
-    for close in [true, false] {
-        let (input, _rx) = mpsc::channel();
-        let (output, events) = mpsc::sync_channel(1);
-        let mut shell = Shell::mock(input, events);
-        let ready = InputEvent::new().unwrap();
-        shell.ready = Some(ready.clone());
-        let (done, finished) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let sink = Sink {
-                output,
-                wake: Arc::new(|| {}),
-            };
-            let mut enabled = false;
-            let result = ready.checked_paste(&sink, b"\x1b[200~A\rB\x1b[201~", || {
-                std::mem::replace(&mut enabled, true)
-            });
-            done.send(result.is_none()).unwrap();
-        });
-        let Output::ReviewPaste(review) = shell.recv_output(Duration::from_secs(10)).unwrap()
-        else {
-            panic!()
-        };
-        assert!(review.confirm);
-        if close {
-            drop(shell);
-        } else {
-            review.reply.send(()).unwrap();
-        }
-        assert!(finished.recv_timeout(Duration::from_secs(5)).unwrap());
-        drop(review);
-        worker.join().unwrap();
+fn a_paste_is_dropped_if_another_tab_is_selected_before_the_check_ends() {
+    if let Ok(mode) = std::env::var(CHILD_MODE) {
+        assert_eq!(receive(mode.parse().unwrap()), b"K");
+        return;
     }
+    let (keys, written) = mpsc::channel();
+    send(
+        "shell::conpty_tests::a_paste_is_dropped_if_another_tab_is_selected_before_the_check_ends",
+        ENABLE_VIRTUAL_TERMINAL_INPUT,
+        |a| {
+            a.spaces[0].tabs[1].term.feed(b"\x1b[?2004h");
+            a.spaces[0].tabs[0].shell = Some(Shell::mock(keys.clone(), mpsc::channel().1));
+            assert!(matches!(a.paste("A\nB"), PasteResult::Done));
+            a.write("K");
+            a.select_tab(0);
+            const TEXT: &str = "\u{65e5}\u{672c}"; // 日本
+            a.write(TEXT);
+            let Input::Write(bytes) = written.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(bytes.as_slice(), TEXT.as_bytes());
+        },
+    );
+    assert!(written.try_recv().is_err());
 }

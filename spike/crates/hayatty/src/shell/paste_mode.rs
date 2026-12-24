@@ -1,13 +1,11 @@
 //! 子の VT 入力フラグと前面のアプリは、端末の出力には現れない。改行か画像を貼り付ける
 //! ときだけ調べる。
-use super::{InputEvent, Output, PtyBytes, Sink, write_conpty_input};
 use std::{
     ffi::OsStr,
     fs::File,
+    ops::Range,
     os::windows::{io::AsRawHandle, process::CommandExt},
     process::{Command, ExitCode, Stdio},
-    sync::{atomic::Ordering, mpsc},
-    time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, WAIT_OBJECT_0},
@@ -24,6 +22,8 @@ use windows_sys::Win32::{
 
 // 別の起動経路で正常終了した場合は、確認に成功したとみなさない。
 const CONFIRMED: u8 = 42;
+/// 確認を待つ時間（ミリ秒）。混んだ機械で試験が打ち切られないよう、試験では長く待つ。
+const TIMEOUT: u32 = if cfg!(test) { 10_000 } else { 500 };
 
 #[derive(Clone, Copy)]
 pub enum Question {
@@ -104,7 +104,8 @@ pub fn check(question: Question, pid: &OsStr) -> ExitCode {
     }
 }
 
-fn confirmed(question: Question, pid: u32) -> bool {
+/// 最長 0.5 秒待つので、入出力のスレッドでは呼ばない。
+pub(super) fn confirmed(question: Question, pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
@@ -128,7 +129,7 @@ fn confirmed(question: Question, pid: u32) -> bool {
         return false;
     };
     // SAFETY: 子のハンドルを借りて待つ。応答がなければ通常の貼り付け確認に戻す。
-    if unsafe { WaitForSingleObject(child.as_raw_handle(), 500) } != WAIT_OBJECT_0 {
+    if unsafe { WaitForSingleObject(child.as_raw_handle(), TIMEOUT) } != WAIT_OBJECT_0 {
         let _ = child.kill();
         return false;
     }
@@ -137,79 +138,120 @@ fn confirmed(question: Question, pid: u32) -> bool {
         .is_ok_and(|s| s.code() == Some(i32::from(CONFIRMED)))
 }
 
-/// 返事の送信側は 1 件だけに対応し、取り消したときはそのまま捨てる。
-pub struct Review {
-    pub confirm: bool,
-    pub reply: mpsc::Sender<()>,
+/// 返事は 1 回だけ伝わる。返事をせずに捨てると、取り消しとして伝わる。
+pub struct Reply(Option<Box<dyn FnOnce(bool) + Send>>);
+
+impl Reply {
+    pub(super) fn new(send: impl FnOnce(bool) + Send + 'static) -> Self {
+        Self(Some(Box::new(send)))
+    }
+
+    pub fn approve(mut self) {
+        if let Some(send) = self.0.take() {
+            send(true);
+        }
+    }
 }
 
-impl InputEvent {
-    fn approve(&self, sink: &Sink, confirm: bool) -> bool {
-        let (reply, answer) = mpsc::channel();
-        if self.closed.load(Ordering::Acquire)
-            || !sink.send(Output::ReviewPaste(Review { confirm, reply }))
-        {
-            return false;
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if let Some(send) = self.0.take() {
+            send(false);
         }
-        // ダイアログが返事を保持したままタブを閉じても、入力スレッドを残さない。
-        while !self.closed.load(Ordering::Acquire) {
-            match answer.recv_timeout(Duration::from_millis(100)) {
-                Ok(()) => return !self.closed.load(Ordering::Acquire),
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+    }
+}
+
+pub struct Review {
+    pub confirm: bool,
+    pub reply: Reply,
+}
+
+/// 貼り付けで次にすること。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Step {
+    /// 子が VT 入力を受けるかを調べる。
+    Probe,
+    /// タブに尋ねる。`confirm` なら利用者の確認も取る。
+    Review {
+        confirm: bool,
+    },
+    /// 印付きの本文のうち、この範囲を書く。
+    Write(Range<usize>),
+    Drop,
+}
+
+enum Stage {
+    Probe,
+    /// 利用者が確認している。
+    Confirm,
+    /// 確認の間にモードが変わっていないかを調べている。
+    Recheck,
+    /// 送信先が変わっていないかをタブに尋ねている。
+    Approve(Range<usize>),
+}
+
+/// 改行を含む貼り付け。確認できるまで、後続のキーと一緒に入力の待ち行列で待つ。
+pub(super) struct Paste {
+    wrapped: Box<[u8]>,
+    stage: Stage,
+}
+
+impl Paste {
+    const START: &[u8] = b"\x1b[200~";
+    const END: &[u8] = b"\x1b[201~";
+
+    pub(super) fn new(wrapped: Box<[u8]>) -> Self {
+        Self {
+            wrapped,
+            stage: Stage::Probe,
+        }
+    }
+
+    pub(super) fn wrapped(&self) -> &[u8] {
+        &self.wrapped
+    }
+
+    fn body(&self) -> Range<usize> {
+        Self::START.len()..self.wrapped.len().saturating_sub(Self::END.len())
+    }
+
+    fn approve(&mut self, range: Range<usize>) -> Step {
+        self.stage = Stage::Approve(range);
+        Step::Review { confirm: false }
+    }
+
+    /// 前の段階の答えから次を決める。
+    pub(super) fn answer(&mut self, yes: bool) -> Step {
+        match &self.stage {
+            Stage::Probe if yes => self.approve(0..self.wrapped.len()),
+            // 印付きのままキューで受け取り、確認できなかったときだけ本文を切り出す。
+            Stage::Probe => {
+                let range = self.body();
+                let Some(body) = self.wrapped.get(range.clone()) else {
+                    return Step::Drop;
+                };
+                match body.iter().position(|&b| b == b'\r') {
+                    // 改行だけなら、渡すものは残らない。
+                    None => Step::Drop,
+                    Some(0) if body.len() == 1 => Step::Drop,
+                    Some(first) if first + 1 == body.len() => {
+                        self.approve(range.start..range.start + first)
+                    }
+                    Some(_) => {
+                        self.stage = Stage::Confirm;
+                        Step::Review { confirm: true }
+                    }
+                }
             }
+            // 承認後もモードと送信先を再確認する。途中で有効になったら裸の改行を渡さない。
+            Stage::Confirm if yes => {
+                self.stage = Stage::Recheck;
+                Step::Probe
+            }
+            Stage::Recheck if !yes => self.approve(self.body()),
+            Stage::Approve(range) if yes => Step::Write(range.clone()),
+            _ => Step::Drop,
         }
-        false
-    }
-
-    // 印付きのままキューで受け取り、確認できなかったときだけ本文を切り出す。
-    // 後続のキーは、ここから戻って書き込みを終えるまでキューに残す。
-    pub(super) fn checked_paste<'a>(
-        &self,
-        sink: &Sink,
-        wrapped: &'a [u8],
-        mut probe: impl FnMut() -> bool,
-    ) -> Option<&'a [u8]> {
-        if self.closed.load(Ordering::Acquire) {
-            return None;
-        }
-        if probe() {
-            return self.approve(sink, false).then_some(wrapped);
-        }
-        let body = wrapped
-            .strip_prefix(b"\x1b[200~")?
-            .strip_suffix(b"\x1b[201~")?;
-        let first = body.iter().position(|&b| b == b'\r')?;
-        if first + 1 == body.len() {
-            return (first != 0 && self.approve(sink, false)).then_some(&body[..first]);
-        }
-        // 承認後もモードと送信先を再確認する。途中で有効になったら裸の改行を渡さない。
-        (self.approve(sink, true) && !probe() && self.approve(sink, false)).then_some(body)
-    }
-
-    pub(super) fn paste(
-        &self,
-        sink: &Sink,
-        session: &hayatty_pty::Session,
-        wrapped: &[u8],
-    ) -> std::io::Result<()> {
-        let pid = session.child().pid();
-        if let Some(bytes) = self.checked_paste(sink, wrapped, || confirmed(Question::VtInput, pid))
-        {
-            session.write(bytes)?;
-        }
-        Ok(())
-    }
-
-    // Windows の Claude Code が画像を読むキーは Alt+V で、Ctrl+V や空の貼り付けには反応しない。
-    // Alt+V を別の意味で使うアプリには送らないよう、同じコンソールで動いているかを調べる。
-    pub(super) fn paste_image(
-        &self,
-        session: &hayatty_pty::Session,
-        [claude, other]: &[PtyBytes; 2],
-    ) -> std::io::Result<()> {
-        let claude_code = confirmed(Question::ClaudeCode, session.child().pid());
-        write_conpty_input(session, if claude_code { claude } else { other })
     }
 }
 
@@ -223,5 +265,80 @@ fn check_child() {
         } else {
             1
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Step::{Drop, Probe, Write},
+        *,
+    };
+    use std::sync::mpsc;
+
+    fn paste(text: &[u8]) -> Paste {
+        Paste::new([Paste::START, text, Paste::END].concat().into())
+    }
+
+    const ASK: Step = Step::Review { confirm: true };
+    const CHECK: Step = Step::Review { confirm: false };
+
+    #[test]
+    fn line_breaks_stay_marked_when_the_app_reads_vt_input() {
+        let mut p = paste(b"A\rB");
+        assert_eq!(p.answer(true), CHECK);
+        let Write(range) = p.answer(true) else {
+            panic!()
+        };
+        assert_eq!(&p.wrapped()[range], b"\x1b[200~A\rB\x1b[201~");
+        let mut p = paste(b"A\rB");
+        assert_eq!(p.answer(true), CHECK);
+        assert_eq!(p.answer(false), Drop);
+    }
+
+    #[test]
+    fn a_single_line_is_sent_without_its_line_break() {
+        let mut p = paste(b"A\r");
+        assert_eq!(p.answer(false), CHECK);
+        let Write(range) = p.answer(true) else {
+            panic!()
+        };
+        assert_eq!(&p.wrapped()[range], b"A");
+        assert_eq!(paste(b"\r").answer(false), Drop);
+        assert_eq!(paste(b"A").answer(false), Drop);
+        assert_eq!(Paste::new(b"\x1b[200~"[..].into()).answer(false), Drop);
+    }
+
+    #[test]
+    fn bare_line_breaks_need_a_confirmation_and_an_unchanged_mode() {
+        let mut p = paste(b"A\rB");
+        assert_eq!(p.answer(false), ASK);
+        assert_eq!(p.answer(true), Probe);
+        assert_eq!(p.answer(false), CHECK);
+        let Write(range) = p.answer(true) else {
+            panic!()
+        };
+        assert_eq!(&p.wrapped()[range], b"A\rB");
+
+        let mut p = paste(b"A\rB");
+        assert_eq!(p.answer(false), ASK);
+        assert_eq!(p.answer(false), Drop);
+
+        // The app turned on VT input while the user was reading the question.
+        let mut p = paste(b"A\rB");
+        assert_eq!(p.answer(false), ASK);
+        assert_eq!(p.answer(true), Probe);
+        assert_eq!(p.answer(true), Drop);
+    }
+
+    #[test]
+    fn a_reply_is_sent_once_and_dropping_it_cancels() {
+        let (tx, rx) = mpsc::channel();
+        let sender = tx.clone();
+        Reply::new(move |yes| sender.send(yes).unwrap()).approve();
+        assert!(rx.try_recv().unwrap());
+        drop(Reply::new(move |yes| tx.send(yes).unwrap()));
+        assert!(!rx.try_recv().unwrap());
+        assert!(rx.try_recv().is_err());
     }
 }

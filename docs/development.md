@@ -202,7 +202,7 @@ foreach ($n in 1, 20) {
 
 ### Keep many terminals busy on Windows
 
-Run this after updating ConPTY or changing the PTY code. Twenty terminals keep writing numbered lines while the tool checks for missing, repeated or reordered lines, replies to input and exit codes. Half of the terminals stay open to the end. The rest close and reopen. The tool also resizes them and runs other processes inside.
+Run this after updating ConPTY or changing the PTY code. Twenty terminals share the I/O thread that tabs use. They keep writing numbered lines while the tool checks for missing, repeated or reordered lines, replies to input and exit codes. Half of the terminals stay open to the end. The rest close and reopen. The tool also resizes them and runs other processes inside.
 
 ```powershell
 . ./packaging/conpty.ps1
@@ -270,6 +270,14 @@ On macOS, run `HAYATTY_MEASURE_LOG=1 make measure-ui` to measure typing below a 
 Set `HAYATTY_MEASURE_STYLES` to `1` to add `offscreen` scenes to `make measure-ui`. Compare bold text, colored text on a background, six-color diffs (`diff-color`), diffs with Japanese and Latin text (`diff-japanese`), upper half blocks in 216 colors (`half-block`), Hangul (`hangul`), file names with decomposed and precomposed kana (`kana-decomposed` and `kana-composed`), a background extending to the right edge, tables with vertical rules, dense and sparse braille, horizontal rules on the live screen and in scrollback, rules with corners, a table with rules and text, heavy rules (`heavy`), double rules (`double`), a table that mixes heavy and light rules (`heavy-table`), Cyrillic text, overlined text, wavy underlines on the first eighth or the full length of each line of text, italics, bold italics and Japanese italics against `ascii` at the same size. Each scene reports its first draw in `first_draw_ms` and the median of the next 31 draws in `draw_ms.p50`. The `cpu_ms` field includes process CPU time for offscreen setup and all 32 draws when available. Unset the variable after the trial.
 
 Set `HAYATTY_MEASURE_HEADERS` to `1` and run `make measure-ui` to compare 19 idle background tabs (`idle`) with staggered updates to progress (`progress`) or titles (`title`) every 50 ms per tab. Git diff display is off. Each entry in `headers` records the requested window size (`requested_size`), actual drawing area (`size`), columns and rows (`grid`) and visible tab count (`visible_tabs`). The trial sends 40 keys to the foreground tab and waits for the row containing each echo to be painted. The increase in p99 over idle (`p99_delta_ms`) should stay within 2 ms. Compare full paints while typing (`events.full_paints`) and in the preceding half second (`without_input.full_paints`). Header changes alone should cause zero full paints. Unset the variable before other trials.
+
+On Windows, set `HAYATTY_MEASURE_TERMINALS=1` and run `make measure-ui` to compare typing in a window with one terminal and with 20, all connected to real ConPTY sessions. The trial sends 200 keys to the foreground terminal and times each one from sending the key to painting the row that contains its echo. Meanwhile the 19 background terminals wait (`idle`), redraw a few rows 30 times a second (`agent`), print 300 lines a second (`log`) and print without a pause (`flood`). Check these values under `terminals`:
+
+- `p99_delta_ms`: the increase in p99 over a single idle terminal, which should stay within 2 ms. This target excludes `flood`, where the child processes use up the CPU
+- `threads`: the thread count of the process, which should not depend on the number of terminals
+- `cpu_percent` and `background_mb_per_s`: CPU usage of the app (100% per core) and the rate at which it processed background output
+
+The trial uses inbox ConPTY by default. Set `HAYATTY_CONPTY_DIR` to a folder with `conpty.dll` and `OpenConsole.exe` to measure the bundled version. Unset both variables afterwards.
 
 On Windows, set `HAYATTY_MEASURE_DRAG=1` and run `make measure-ui` to select text with 250 mouse moves sent to the trial window over two seconds. Automatic copying is off. Add `HAYATTY_MEASURE_ROWS=1` to request 2510 × 1370. Verify the actual size and scale in `drag.window_px` and `drag.dpi`. Check `drag.ui_cpu_ms` for UI thread CPU time and `drag.full_paints` for full paints including the initial press. Keep the trial window in front and the pointer still. Unset both variables afterwards.
 

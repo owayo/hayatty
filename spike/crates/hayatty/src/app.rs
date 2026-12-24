@@ -351,6 +351,10 @@ impl Tab {
         pending: Option<&resize::Layout>,
     ) -> TabUpdate {
         let active = display.is_some();
+        #[cfg(windows)]
+        if let Some(shell) = &self.shell {
+            shell.set_foreground(active);
+        }
         let had_bell = self.term.has_bell();
         let progress = self.progress();
         let images = self.term.image_bytes();
@@ -378,7 +382,7 @@ impl Tab {
                 Output::Data(bytes) => {
                     let bytes = bytes.as_slice();
                     #[cfg(feature = "measure-ui")]
-                    crate::measure::received(bytes);
+                    crate::measure::received(bytes, active);
                     #[cfg(feature = "measure-ui")]
                     let start = crate::measure::pipeline::active().then(|| {
                         crate::measure::pipeline::consumed(bytes.len());
@@ -874,7 +878,7 @@ pub struct PendingPaste {
 enum PasteAction {
     Write(Vec<u8>),
     #[cfg(windows)]
-    Approve(std::sync::mpsc::Sender<()>),
+    Approve(crate::shell::paste_mode::Reply),
 }
 
 impl PendingPaste {
@@ -907,7 +911,10 @@ impl PendingPaste {
                 true
             }
             #[cfg(windows)]
-            PasteAction::Approve(reply) => reply.send(()).is_ok(),
+            PasteAction::Approve(reply) => {
+                reply.approve();
+                true
+            }
         }
     }
 }
@@ -1047,6 +1054,8 @@ impl App {
         app.new_space(launch);
         #[cfg(feature = "measure-ui")]
         crate::measure::headers::setup(&mut app);
+        #[cfg(all(windows, feature = "measure-ui"))]
+        crate::measure::terminals::setup(&mut app);
         app
     }
     pub(crate) fn empty(width: i32, height: i32, wake: Wake) -> Self {
@@ -1424,6 +1433,10 @@ impl App {
         self.spaces[self.current].active = i;
         self.sync_tab_size(self.current, i);
         let ws = &mut self.spaces[self.current];
+        #[cfg(windows)]
+        if let Some(shell) = &ws.tabs[i].shell {
+            shell.set_foreground(true);
+        }
         self.input_wakes_left = 0;
         self.follow_until = None;
         self.presentation.clear();
