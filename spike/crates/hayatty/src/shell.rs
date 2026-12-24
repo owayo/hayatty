@@ -1238,6 +1238,115 @@ mod tests {
     }
 
     #[test]
+    fn powershell_records_a_command_whose_prompt_is_drawn_again() {
+        for backend in conpty_tests::backends() {
+            shorten_prompts(&backend, &Launch::shell().command);
+        }
+    }
+
+    #[test]
+    fn windows_powershell_records_a_command_whose_prompt_is_drawn_again() {
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let exe = windows.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        for backend in conpty_tests::backends() {
+            shorten_prompts(&backend, &exe);
+        }
+    }
+
+    // Themes replace the prompt of the line being run with a short one, drawn in the same place.
+    fn shorten_prompts(backend: &hayatty_pty::Backend, exe: &std::path::Path) {
+        use crate::blocks::{Part, extract};
+        use hayatty_pty::command_line;
+        const RUN: &[&str] = &["133;C", "133;B"];
+        let script = concat!(
+            r#"
+            [Console]::OutputEncoding=[Text.Encoding]::UTF8
+            Import-Module PSReadLine
+            Set-PSReadLineOption -HistorySaveStyle SaveNothing
+            $global:Lines=1
+            function prompt {
+                if ($global:Short) { $global:Short=$false; '> ' }
+                elseif ($global:Lines -eq 1) { 'C:\project main PS> ' }
+                else { "C:\project main`nPS> " }
+            }
+            Set-PSReadLineKeyHandler -Key Enter -ScriptBlock {
+                $editor=[Microsoft.PowerShell.PSConsoleReadLine]
+                $errors=$null
+                $editor::GetBufferState([ref]$null, [ref]$null, [ref]$errors, [ref]$null)
+                if (!$errors.Count) { $global:Short=$true; $editor::InvokePrompt() }
+                $editor::AcceptLine()
+            }
+            "#,
+            include_str!("integration.ps1")
+        );
+        let command = command_line(&[
+            &exe.to_string_lossy(),
+            "-NoProfile",
+            "-NoLogo",
+            "-NoExit",
+            "-Command",
+            script,
+        ]);
+        let shell = Shell::command(backend, command, &[], 60, Arc::new(|| {}));
+        let mut term = hayatty_vt::Terminal::new(60, 40, Default::default());
+        // Type the keys and wait until the marks have arrived in this order.
+        let mut send = |keys: &str, marks: &[&str]| {
+            let keys = PtyBytes::copy(keys.as_bytes());
+            shell.send(Input::Write(keys)).unwrap();
+            let mut raw = Vec::new();
+            loop {
+                let text = String::from_utf8_lossy(&raw);
+                let arrived = marks.iter().try_fold(&*text, |rest, mark| {
+                    rest.split_once(mark).map(|(_, rest)| rest)
+                });
+                if arrived.is_some() {
+                    break;
+                }
+                let Ok(Output::Data(bytes)) = shell.recv_output(LIMIT) else {
+                    panic!("missing {marks:?} in {text:?}");
+                };
+                raw.extend_from_slice(bytes.as_slice());
+                term.feed(bytes.as_slice());
+            }
+            let block = term.commands().back()?.clone();
+            let parts = [Part::Prompt, Part::Command, Part::Output];
+            let [prompt, command, output] = parts.map(|part| extract(&mut term, &block, part));
+            Some((block, prompt, command, output))
+        };
+        send("", &["133;B"]);
+        for lines in [1, 2] {
+            let context = format!("{} {} {lines}", backend.name(), exe.display());
+            for (typed, output, status) in [
+                ("echo hello", "hello", 0),
+                ("echo 'longer than the prompt'", "longer than the prompt", 0),
+                ("cmd /c exit 3", "", 3),
+            ] {
+                let (block, prompt, command, shown) = send(&format!("{typed}\r"), RUN).unwrap();
+                assert_eq!((&*prompt, &*command), ("> ", typed), "{context}");
+                // PSReadLine erases a prompt of two lines by writing blanks over both.
+                assert_eq!(shown.trim_end(), output, "{context}");
+                assert_eq!(block.status, Some(status), "{context}");
+            }
+            // Clearing the screen draws the prompt at the top, with nothing above it.
+            assert!(send("\x0c", &["133;B"]).is_none(), "{context}");
+            let (block, prompt, command, _) = send("echo top\r", RUN).unwrap();
+            assert_eq!((&*prompt, &*command), ("> ", "echo top"), "{context}");
+            assert_eq!((block.prompt.line, block.prompt.cell), (0, 0), "{context}");
+            if lines == 1 {
+                send("if (1) {\r", &[">> "]);
+                let (block, prompt, command, output) = send("'日本語'\r}\r", RUN).unwrap();
+                assert_eq!((&*prompt, &*output), ("> ", "日本語"), "{context}");
+                assert_eq!(block.status, Some(0), "{context}");
+                // The same blanks can join the rows of the command.
+                assert!(command.starts_with("if (1) {"), "{context} {command:?}");
+                assert!(command.ends_with('}'), "{context} {command:?}");
+                let two = "$global:Lines=2; Set-PSReadLineOption -ExtraPromptLineCount 1\r";
+                send(two, RUN);
+            }
+        }
+    }
+
+    #[test]
     fn interactive_shell_marks_commands() {
         let shell = Shell::open(Launch::shell(), 100, 26, Arc::new(|| {}));
         let mut raw = Vec::new();

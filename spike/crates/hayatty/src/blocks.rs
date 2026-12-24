@@ -46,7 +46,11 @@ pub fn extract(term: &mut Terminal, block: &CommandBlock, part: Part) -> String 
 /// Read just the prompt suffix for this block. Never copy a username or path implicitly.
 pub fn with_prompt(term: &mut Terminal, block: &CommandBlock, part: Part, shell: &str) -> String {
     let mut text = extract(term, block, part);
-    if text.is_empty() || block.input.line < term.history().first_id() {
+    // The command is not part of the text if its position is unknown or it left the history.
+    if text.is_empty()
+        || block.input == block.output
+        || block.input.line < term.history().first_id()
+    {
         return text;
     }
     let prompt = extract(term, block, Part::Prompt);
@@ -1006,6 +1010,217 @@ mod tests {
             assert_eq!(copied, extract(&mut t, &screen, part));
             assert_eq!(copied, with_prompt(&mut t, &b, part, "zsh"));
         }
+    }
+
+    /// zsh 5.9 と同じ順に書いて、アプリの表示とコピーを確かめる。プロンプトを描く前に、そこから下を
+    /// 消す。`133;B` は `PROMPT` の最後にあるので、描き直すたびに届く。
+    struct Zsh {
+        app: crate::app::App,
+        prompt: &'static str,
+        /// 実行した行に描き直すプロンプト。`133;B` は無い。
+        short: Option<&'static str>,
+        right: &'static str,
+        marks_only: bool,
+    }
+
+    impl Zsh {
+        fn new(cols: usize, rows: usize, prompt: &'static str) -> Self {
+            let mut app = crate::app::tests::app();
+            app.tab_mut().term = Terminal::new(cols, rows, Default::default());
+            app.tab_mut().term.feed(b"\x1b]133;A;cwd=/tmp\x07");
+            let mut zsh = Self {
+                app,
+                prompt,
+                short: None,
+                right: "",
+                marks_only: false,
+            };
+            zsh.draw_prompt();
+            zsh
+        }
+
+        fn term(&mut self) -> &mut Terminal {
+            &mut self.app.tab_mut().term
+        }
+
+        fn feed(&mut self, text: &str) {
+            self.term().feed(text.as_bytes());
+        }
+
+        fn draw_prompt(&mut self) {
+            self.feed(&format!("\r\x1b[J{}\x1b]133;B\x07\x1b[K", self.prompt));
+            self.draw_right();
+        }
+
+        fn draw_right(&mut self) {
+            let (right, col) = (self.right, self.term().cursor().1);
+            if !right.is_empty() {
+                let edge = self.term().cols() - 1;
+                let (gap, back) = (edge - right.len() - col, edge - col);
+                self.feed(&format!("\x1b[{gap}C{right}\x1b[{back}D"));
+            }
+        }
+
+        /// `start` から描いたプロンプトを `short` に替えて、`line` と一緒に描き直す。
+        fn redraw(&mut self, start: TextPos, short: &str, line: &str) {
+            let t = self.term();
+            let first = t.row_starts().position(|s| s >= start).unwrap();
+            let up = t.cursor().0 - first;
+            let up = (up > 0).then(|| format!("\x1b[{up}A"));
+            self.feed(&format!("\r\r{}\x1b[J{short}", up.unwrap_or_default()));
+            if short != "for> " {
+                self.draw_right();
+            }
+            self.feed(&format!("{line}\x1b[K"));
+        }
+
+        /// `lines` を打って実行する。`output` を出して `status` で終わり、次のプロンプトを待つ。
+        fn run(&mut self, lines: &[&str], output: &str, status: i32) -> CommandBlock {
+            let up = self.prompt.matches('\n').count();
+            let (row, _) = self.term().cursor();
+            let mut start = self.term().text_pos_of(row - up, 0);
+            for (i, line) in lines.iter().enumerate() {
+                if i > 0 {
+                    start = self.term().cursor_position();
+                    self.feed("\r\x1b[Jfor> \x1b[K");
+                }
+                self.feed(line);
+                if let Some(short) = self.short {
+                    self.redraw(start, if i == 0 { short } else { "for> " }, line);
+                }
+                self.feed("\r\r\n");
+            }
+            let url = format!(";cmdline_url={}", encode(&lines.join("\n")));
+            let url = if self.marks_only { "" } else { &url };
+            // 出力の後に `%` と、画面の幅に足りない数の空白を書いて、行頭へ戻る。
+            let blanks = " ".repeat(self.term().cols() - 1);
+            self.feed(&format!(
+                "\x1b]133;C{url}\x07{output}%{blanks}\r \r\
+                 \x1b]133;D;{status}\x07\x1b]133;A;cwd=/tmp\x07"
+            ));
+            let block = self.term().commands().back().unwrap().clone();
+            self.draw_prompt();
+            block
+        }
+
+        fn copy(&mut self, b: &CommandBlock, part: Part) -> String {
+            extract(self.term(), b, part)
+        }
+
+        /// 左端の線が付く画面の行。
+        fn guided_rows(&self, b: &CommandBlock) -> Vec<usize> {
+            let guided = |row| self.app.block_at(row).is_some_and(|a| a.prompt == b.prompt);
+            let rows = 0..self.app.tab().term.rows();
+            rows.filter(|&row| guided(row)).collect()
+        }
+
+        /// コピーとフィルタの見出しに、打ったコマンドと出力だけが入り、その行に線が付くこと。
+        fn check(&mut self, b: &CommandBlock, prompt: &str, command: &str, output: &str) {
+            let both = format!("{command}\n{output}");
+            let context = format!("{prompt:?} {command:?}");
+            assert_eq!(self.copy(b, Part::Prompt), prompt, "{context}");
+            assert_eq!(self.copy(b, Part::Command), command, "{context}");
+            assert_eq!(self.copy(b, Part::Output), output, "{context}");
+            assert_eq!(self.copy(b, Part::Both), both, "{context}");
+            let symbol = prompt.trim_end().chars().next_back();
+            let symbol = symbol.filter(|c| "$%".contains(*c)).unwrap_or('$');
+            let [command_copy, both_copy] =
+                [Part::Command, Part::Both].map(|part| self.app.copy_part(part));
+            assert_eq!(command_copy, format!("{symbol} {command}"), "{context}");
+            assert_eq!(both_copy, format!("{symbol} {both}"), "{context}");
+            let cols = self.term().cols();
+            assert_eq!(Filter::new(self.term(), b, false, cols).command, command);
+            let range = b.prompt..b.end.unwrap();
+            let starts = self.term().row_starts().enumerate();
+            let rows: Vec<_> = starts
+                .filter(|(_, start)| range.contains(start))
+                .map(|(row, _)| row)
+                .collect();
+            assert_eq!(self.guided_rows(b), rows, "{context}");
+        }
+    }
+
+    fn numbers(count: usize) -> String {
+        let lines: Vec<_> = (1..=count).map(|n| n.to_string()).collect();
+        lines.join("\r\n") + "\r\n"
+    }
+
+    #[test]
+    fn a_command_after_clearing_the_screen_has_a_record_of_its_own() {
+        for prompt in ["~/project main $ ", "~/project main\r\n$ "] {
+            let shown = prompt.replace("\r\n", "\n");
+            // 消す前のプロンプトが、画面の途中、一番下、履歴へ流した後の一番下にある。
+            for count in [1, 5, 40] {
+                let mut z = Zsh::new(30, 9, prompt);
+                z.run(&["seq"], &numbers(count), 0);
+                z.feed("\x1b[H\x1b[2J");
+                z.draw_prompt();
+                // 消した行に、前のコマンドの線は残らない。
+                assert!((0..9).all(|row| z.app.block_at(row).is_none()));
+
+                let b = z.run(&["seq 4; false"], &numbers(4), 1);
+                z.check(&b, &shown, "seq 4; false", "1\n2\n3\n4");
+                assert_eq!(b.status, Some(1));
+                let height = shown.lines().count() + 4;
+                assert_eq!(z.guided_rows(&b), (0..height).collect::<Vec<_>>());
+
+                // 前の記録に残るのは、消す前に履歴へ流れた出力だけになる。
+                let old = z.term().commands()[0].clone();
+                assert_eq!(z.term().commands().len(), 1 + usize::from(count == 40));
+                if count == 40 {
+                    let kept = b.prompt.line - old.output.line;
+                    let kept = numbers(kept as usize).replace("\r\n", "\n");
+                    assert_eq!(z.copy(&old, Part::Output) + "\n", kept);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_keeps_its_record_when_its_prompt_is_shortened() {
+        for prompt in ["~/project main $ ", "~/project main\r\n$ "] {
+            for (short, right) in [
+                ("% ", ""),
+                ("❯ ", "12:34"),
+                ("[12:34:56] $ ", ""),
+                ("\r\n❯ ", ""),
+            ] {
+                for lines in [
+                    &["ls"][..],
+                    &["echo hello, a command longer than the prompt"],
+                    &["echo 日本語の長いコマンドは画面の右端で折り返して次の行に続く"],
+                    &["for i in 1 2; do", "echo $i", "done"],
+                ] {
+                    let mut z = Zsh::new(60, 16, prompt);
+                    (z.short, z.right) = (Some(short), right);
+                    for (count, status) in [(1, 0), (3, 1), (20, 2)] {
+                        let b = z.run(lines, &numbers(count), status);
+                        let output = numbers(count).replace("\r\n", "\n");
+                        let short = short.replace("\r\n", "\n");
+                        z.check(&b, &short, &lines.join("\n"), output.trim_end());
+                        assert_eq!(b.status, Some(status));
+                    }
+                    assert_eq!(z.term().commands().len(), 3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn output_is_recorded_even_if_the_start_of_the_command_is_unknown() {
+        let mut z = Zsh::new(40, 12, "~/project main\r\n$ ");
+        z.marks_only = true;
+        let b = z.run(&["for i in 1; do", "done"], "1\r\n", 1);
+        assert_eq!(z.copy(&b, Part::Command), "for i in 1; do\nfor> done");
+        // 短く描き直すと、印だけではコマンドの始まりが分からない。
+        z.short = Some("% ");
+        let b = z.run(&["echo hello"], "hello\r\n", 3);
+        assert_eq!(b.status, Some(3));
+        assert_eq!(z.copy(&b, Part::Command), "");
+        for part in [Part::Output, Part::Both] {
+            assert_eq!(z.app.copy_part(part), "hello");
+        }
+        assert_eq!(z.guided_rows(&b).len(), 2);
     }
 
     #[test]

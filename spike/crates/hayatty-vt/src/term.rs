@@ -1864,6 +1864,9 @@ impl Terminal {
                 for r in self.row + 1..self.rows {
                     self.erase_range(self.phys(r), 0, self.cols);
                 }
+                if self.col == 0 {
+                    self.rows_erased(self.row, false);
+                }
             }
             1 => {
                 for r in 0..self.row {
@@ -1875,6 +1878,7 @@ impl Terminal {
                 for r in 0..self.rows {
                     self.erase_range(self.phys(r), 0, self.cols);
                 }
+                self.rows_erased(0, true);
             }
             3 => {
                 // 代替画面には履歴がない。保持中の主画面の履歴には触れない。
