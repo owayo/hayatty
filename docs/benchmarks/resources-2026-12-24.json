@@ -1,0 +1,306 @@
+{
+  "mode": "resources",
+  "ghostty": "Ghostty 1.4.0",
+  "macos": "27.3",
+  "cpu": "Apple M2",
+  "memory_bytes": 25769803776,
+  "commit": "d1f7d16cc131d19f05ae7cc574b60bc3d455d29d",
+  "blocks": [
+    {
+      "Hayatty": {
+        "idle": {
+          "foreground": [
+            true,
+            true
+          ],
+          "bytes": 0,
+          "wall_ns": 5017444542,
+          "cpu_ns": 2891083,
+          "wakeups": 7,
+          "footprint_bytes": 49169368
+        },
+        "ascii_100k": {
+          "bytes": 6225748,
+          "seconds": 0.03204362500000002,
+          "foreground": [
+            true,
+            true
+          ],
+          "settled_bytes": 53969904,
+          "settled_foreground": true
+        },
+        "load": {
+          "foreground": [
+            true,
+            true
+          ],
+          "bytes": 1800004500,
+          "wall_ns": 5948364958,
+          "cpu_ns": 12368125459,
+          "wakeups": 468,
+          "footprint_bytes": 161481784,
+          "settled_bytes": 104891448,
+          "settled_foreground": true
+        }
+      },
+      "Ghostty": {
+        "idle": {
+          "foreground": [
+            true,
+            true
+          ],
+          "bytes": 0,
+          "wall_ns": 5023205875,
+          "cpu_ns": 20508000,
+          "wakeups": 89,
+          "footprint_bytes": 77104208
+        },
+        "ascii_100k": {
+          "bytes": 6225748,
+          "seconds": 0.025829958000000097,
+          "foreground": [
+            true,
+            true
+          ],
+          "settled_bytes": 81462352,
+          "settled_foreground": true
+        },
+        "load": {
+          "foreground": [
+            true,
+            true
+          ],
+          "bytes": 1800004500,
+          "wall_ns": 5817426000,
+          "cpu_ns": 14711135375,
+          "wakeups": 764,
+          "footprint_bytes": 100959336,
+          "settled_bytes": 85951592,
+          "settled_foreground": true
+        }
+      }
+    },
+    {
+      "Ghostty": {
+        "idle": {
+          "foreground": [
+            true,
+            true
+          ],
+          "bytes": 0,
+          "wall_ns": 5023058500,
+          "cpu_ns": 30603167,
+          "wakeups": 76,
+          "footprint_bytes": 77120568
+        },
+        "ascii_100k": {
+          "bytes": 6225748,
+          "seconds": 0.02426995899999973,
+          "foreground": [
+            true,
+            true
+          ],
+          "settled_bytes": 81593400,
+          "settled_foreground": true
+        },
+        "load": {
+          "foreground": [
+            true,
+            true
+          ],
+          "bytes": 1800004500,
+          "wall_ns": 5806455667,
+          "cpu_ns": 14618674292,
+          "wakeups": 780,
+          "footprint_bytes": 100959312,
+          "settled_bytes": 84968528,
+          "settled_foreground": true
+        }
+      },
+      "Hayatty": {
+        "idle": {
+          "foreground": [
+            true,
+            true
+          ],
+          "bytes": 0,
+          "wall_ns": 5023066750,
+          "cpu_ns": 2698375,
+          "wakeups": 7,
+          "footprint_bytes": 49120240
+        },
+        "ascii_100k": {
+          "bytes": 6225748,
+          "seconds": 0.030430625000000155,
+          "foreground": [
+            true,
+            true
+          ],
+          "settled_bytes": 53838832,
+          "settled_foreground": true
+        },
+        "load": {
+          "foreground": [
+            true,
+            true
+          ],
+          "bytes": 1800004500,
+          "wall_ns": 5697247500,
+          "cpu_ns": 12013830875,
+          "wakeups": 434,
+          "footprint_bytes": 161039368,
+          "settled_bytes": 103744520,
+          "settled_foreground": true
+        }
+      }
+    },
+    {
+      "Hayatty": {
+        "idle": {
+          "foreground": [
+            true,
+            true
+          ],
+          "bytes": 0,
+          "wall_ns": 5023532333,
+          "cpu_ns": 2600750,
+          "wakeups": 7,
+          "footprint_bytes": 49038320
+        },
+        "ascii_100k": {
+          "bytes": 6225748,
+          "seconds": 0.030316416999999873,
+          "foreground": [
+            true,
+            true
+          ],
+          "settled_bytes": 53724144,
+          "settled_foreground": true
+        },
+        "load": {
+          "foreground": [
+            true,
+            true
+          ],
+          "bytes": 1800004500,
+          "wall_ns": 5686330667,
+          "cpu_ns": 11991624166,
+          "wakeups": 452,
+          "footprint_bytes": 160810016,
+          "settled_bytes": 103367712,
+          "settled_foreground": true
+        }
+      },
+      "Ghostty": {
+        "idle": {
+          "foreground": [
+            true,
+            true
+          ],
+          "bytes": 0,
+          "wall_ns": 5023921625,
+          "cpu_ns": 30838875,
+          "wakeups": 78,
+          "footprint_bytes": 77464680
+        },
+        "ascii_100k": {
+          "bytes": 6225748,
+          "seconds": 0.025779333000000015,
+          "foreground": [
+            true,
+            true
+          ],
+          "settled_bytes": 81921128,
+          "settled_foreground": true
+        },
+        "load": {
+          "foreground": [
+            true,
+            true
+          ],
+          "bytes": 1800004500,
+          "wall_ns": 5797847417,
+          "cpu_ns": 14370105042,
+          "wakeups": 741,
+          "footprint_bytes": 102106624,
+          "settled_bytes": 86214144,
+          "settled_foreground": true
+        }
+      }
+    },
+    {
+      "Ghostty": {
+        "idle": {
+          "foreground": [
+            true,
+            true
+          ],
+          "bytes": 0,
+          "wall_ns": 5023421875,
+          "cpu_ns": 32984083,
+          "wakeups": 79,
+          "footprint_bytes": 76891216
+        },
+        "ascii_100k": {
+          "bytes": 6225748,
+          "seconds": 0.025652959000000308,
+          "foreground": [
+            true,
+            true
+          ],
+          "settled_bytes": 81298512,
+          "settled_foreground": true
+        },
+        "load": {
+          "foreground": [
+            true,
+            true
+          ],
+          "bytes": 1800004500,
+          "wall_ns": 5829421833,
+          "cpu_ns": 14763642000,
+          "wakeups": 762,
+          "footprint_bytes": 101631440,
+          "settled_bytes": 85755344,
+          "settled_foreground": true
+        }
+      },
+      "Hayatty": {
+        "idle": {
+          "foreground": [
+            true,
+            true
+          ],
+          "bytes": 0,
+          "wall_ns": 5024115959,
+          "cpu_ns": 3036833,
+          "wakeups": 7,
+          "footprint_bytes": 49202136
+        },
+        "ascii_100k": {
+          "bytes": 6225748,
+          "seconds": 0.030407249999999664,
+          "foreground": [
+            true,
+            true
+          ],
+          "settled_bytes": 53904344,
+          "settled_foreground": true
+        },
+        "load": {
+          "foreground": [
+            true,
+            true
+          ],
+          "bytes": 1800004500,
+          "wall_ns": 5661307042,
+          "cpu_ns": 11947091458,
+          "wakeups": 441,
+          "footprint_bytes": 160842736,
+          "settled_bytes": 103465968,
+          "settled_foreground": true
+        }
+      }
+    }
+  ]
+}
