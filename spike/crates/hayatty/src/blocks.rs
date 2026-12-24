@@ -14,14 +14,29 @@ pub enum Part {
 
 pub fn extract(term: &mut Terminal, block: &CommandBlock, part: Part) -> String {
     let end = block.end.unwrap_or_else(|| term.cursor_position());
-    let (start, end) = match part {
+    let (mut start, end) = match part {
         Part::Command => (block.input, block.output),
         Part::Output => (block.output, end),
         Part::Both => (block.input, end),
         Part::Prompt => (block.prompt, block.input),
         Part::Directory => return block.cwd.clone(),
     };
-    let mut text = term.extract_text(start, end);
+    let mut text = String::new();
+    // コマンドの行には、右側のプロンプトや続きの印も混ざっている。先頭の行が履歴から消えた後は、
+    // ほかのコマンドと同じように、残っている行だけを取り出す。
+    if let (Part::Command | Part::Both, Some(command)) = (part, &block.command)
+        && start.line >= term.history().first_id()
+    {
+        text = format!("{command}\n");
+        start = block.output;
+    }
+    let _ = term.visit_text(start, end, |newline, piece| {
+        if newline {
+            text.push('\n');
+        }
+        text.push_str(piece);
+        Some(())
+    });
     if text.ends_with('\n') {
         text.pop();
     }
@@ -860,6 +875,118 @@ mod tests {
             );
         }
     }
+
+    fn encode(command: &str) -> String {
+        command.bytes().map(|b| format!("%{b:02X}")).collect()
+    }
+
+    // 右側に `1 I` を出す zsh で `lines` を実行したときの出力。右側は、入力を待つ前に書いてある。
+    fn run_in_zsh(t: &mut Terminal, lines: &[&str], output: &str) -> CommandBlock {
+        let (right, back) = (t.cols() - 6, t.cols() - 3);
+        let typed = lines.join("\r\r\n\r\x1b[Jfor> \x1b[K");
+        let url = encode(&lines.join("\n"));
+        t.feed(
+            format!(
+                "\x1b]133;A;cwd=/tmp\x07$ \x1b]133;B\x07\x1b[K\x1b[{right}C1 I\x1b[{back}D{typed}\r\r\n\
+                 \x1b]133;C;cmdline_url={url}\x07{output}\x1b]133;D;0\x07"
+            )
+            .as_bytes(),
+        );
+        t.commands().back().unwrap().clone()
+    }
+
+    #[test]
+    fn right_and_continuation_prompts_are_left_out_of_a_copied_command() {
+        for lines in [
+            &["echo hello"][..],
+            &["echo 日本語 100%"],
+            &["for i in 1 2; do", "echo $i", "done"],
+            &[
+                "if true; then",
+                "",
+                "  echo 折り返して 2 行に分かれる長い行",
+                "fi",
+            ],
+        ] {
+            let mut t = Terminal::new(40, 12, Default::default());
+            let b = run_in_zsh(&mut t, lines, "one\r\n\r\ntwo\r\n");
+            let command = lines.join("\n");
+            let both = format!("{command}\none\n\ntwo");
+            assert_eq!(extract(&mut t, &b, Part::Command), command);
+            assert_eq!(extract(&mut t, &b, Part::Both), both);
+            assert_eq!(
+                with_prompt(&mut t, &b, Part::Command, "zsh"),
+                format!("$ {command}")
+            );
+            assert_eq!(
+                with_prompt(&mut t, &b, Part::Both, "zsh"),
+                format!("$ {both}")
+            );
+            assert_eq!(Filter::new(&mut t, &b, false, 40).command, command);
+            assert_eq!(extract(&mut t, &b, Part::Output), "one\n\ntwo");
+            assert_eq!(extract(&mut t, &b, Part::Prompt), "$ ");
+            assert_eq!(extract(&mut t, &b, Part::Directory), "/tmp");
+        }
+    }
+
+    #[test]
+    fn a_right_prompt_makes_no_other_difference_to_a_copy() {
+        const PARTS: [Part; 4] = [Part::Command, Part::Output, Part::Both, Part::Prompt];
+        for command in [
+            "ls",
+            "echo  日本語  ",
+            "echo 折り返して 2 行に分かれる長いコマンド",
+        ] {
+            for output in ["", "\r\n", "one", "one\r\n", "\r\none\r\n\r\n"] {
+                // シェルがコマンドを伝えても、右側のプロンプトが無ければ画面から取り出す。
+                let [before, plain] =
+                    ["", &format!(";cmdline_url={}", encode(command))].map(|info| {
+                        let mut t = Terminal::new(40, 8, Default::default());
+                        t.feed(format!("\x1b]133;A\x07$ \x1b]133;B\x07{command}\r\n").as_bytes());
+                        t.feed(format!("\x1b]133;C{info}\x07{output}\x1b]133;D;0\x07").as_bytes());
+                        let b = t.commands()[0].clone();
+                        assert!(b.command.is_none());
+                        PARTS.map(|part| extract(&mut t, &b, part))
+                    });
+                assert_eq!(plain, before);
+                assert_eq!(plain[0], command);
+
+                let mut t = Terminal::new(60, 8, Default::default());
+                let b = run_in_zsh(&mut t, &[command], output);
+                assert!(b.command.is_some());
+                assert_eq!(PARTS.map(|part| extract(&mut t, &b, part)), before);
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_whose_first_line_left_the_history_is_copied_like_any_other() {
+        let mut t = Terminal::new(
+            40,
+            4,
+            hayatty_vt::HistoryConfig {
+                block_bytes: 256,
+                ..Default::default()
+            },
+        );
+        let b = run_in_zsh(&mut t, &["if true; then", "seq 1 90", "fi"], "");
+        t.feed(&b"output\r\n".repeat(90));
+        while t.history().first_id() <= b.input.line {
+            t.history_mut().discard_oldest_block();
+        }
+        let end = Some(t.cursor_position());
+        let b = CommandBlock { end, ..b };
+        let screen = CommandBlock {
+            command: None,
+            ..b.clone()
+        };
+        for part in [Part::Command, Part::Both] {
+            let copied = extract(&mut t, &b, part);
+            assert_eq!(copied, extract(&mut t, &screen, part));
+            assert_eq!(copied, with_prompt(&mut t, &b, part, "zsh"));
+        }
+    }
+
     #[test]
     fn lowercase_shortcuts_hold_for_all_unicode_scalars() {
         // Unicode の表が更新されたときも、変換を省く範囲と例外を検証する。

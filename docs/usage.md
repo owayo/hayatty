@@ -275,7 +275,7 @@ limit-total = "256MiB"
 
 If you resize the window while reading a long line in history or filtered output, Hayatty keeps the part you were reading in view. Your text selection stays in place as long as the terminal keeps the same number of rows and columns.
 
-By default, copying a command with or without its output adds the last prompt symbol (`>`, `$`, `%` or `#`) once before the command. For example, `PS C:\work> git status` becomes `> git status`. If the symbol is unclear, Hayatty uses `>` for PowerShell and `$` for Unix shells. Turn off **Include prompt when copying commands** in Settings to copy commands for execution. Copying output or a text selection preserves the original text.
+By default, copying a command with or without its output adds the last prompt symbol (`>`, `$`, `%` or `#`) once before the command. For example, `PS C:\work> git status` becomes `> git status`. If the symbol is unclear, Hayatty uses `>` for PowerShell and `$` for Unix shells. Right-side prompts, such as `RPROMPT` in zsh, and the `for> ` or `>> ` shown on continuation lines are left out. Turn off **Include prompt when copying commands** in Settings to copy commands for execution. Copying output or a text selection preserves the original text.
 
 The bottom bar acts on the selected or latest block. Type in Filter to keep matching lines. **Aa** toggles case sensitivity and Omit excludes matches. Use Copy results to copy all matching lines and Esc to restore the terminal. Shell integration leaves your startup files intact.
 

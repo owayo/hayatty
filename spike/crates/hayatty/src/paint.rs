@@ -2837,7 +2837,10 @@ fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
         x,
         TOP,
         (ui.accent, ui.base),
-        &truncate_cells(&format!("> {}", f.command.replace('\n', " ")), cols - 4),
+        &truncate_cells(
+            &format!("> {}", f.command.replace(['\n', '\t'], " ")),
+            cols - 4,
+        ),
     );
     c.text(w - 34, TOP, Font::Strong, ui.fg, "×");
     c.rect(x, TOP + 28, w - x - 128, 32, 6, ui.hover);
@@ -4751,6 +4754,28 @@ mod tests {
         assert_eq!(a.cursor(), anchor);
         a.focused = false;
         assert!(!draw(&a).rects.iter().any(|r| r.2 == 2 && r.3 == 20));
+    }
+
+    #[test]
+    fn filter_title_puts_a_command_with_lines_and_tabs_on_one_line() {
+        let mut a = crate::app::tests::app();
+        // The screen shows a tab as blanks. The shell reports the tab itself.
+        a.tab_mut().term.feed(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07a   b\r\n> c\r\n\x1b]133;C;cmdline_url=a%09b%0Ac\x07",
+        );
+        a.toggle_filter();
+        let filter = a.tab().filter.as_ref().unwrap();
+        assert_eq!(filter.command, "a\tb\nc");
+        let mut grid = Grid::default();
+        filtered(&a, &mut grid, filter);
+        let left = a.left() + PAD;
+        let title: Vec<_> = grid
+            .glyphs
+            .iter()
+            .filter(|g| g.1 == TOP && g.2 == Font::Mono as usize)
+            .map(|g| ((g.0 - left) / a.font.cell_width(), g.4.as_str()))
+            .collect();
+        assert_eq!(title, [(0, ">"), (2, "a"), (4, "b"), (6, "c")]);
     }
 
     #[test]

@@ -1100,6 +1100,144 @@ mod tests {
     }
 
     #[test]
+    fn powershell_sends_each_command_with_its_mark() {
+        use crate::blocks::{Part, extract};
+        let lines = [
+            "echo hello",
+            "echo \"日本語 100%; a+b\"",
+            "foreach ($i in 1, 2) {\n    \"$i 番目\"\n}",
+        ];
+        let script = concat!(
+            r#"
+            $ErrorActionPreference='Stop'
+            function global:PSConsoleHostReadLine { $global:Example }
+            "#,
+            include_str!("integration.ps1"),
+            r#"
+            foreach ($i in 0..2) {
+                $global:Example=[Environment]::GetEnvironmentVariable("HAYATTY_TEST_LINE$i")
+                if ((PSConsoleHostReadLine) -cne $global:Example) {throw 'editor changed line'}
+            }
+            # Too long as it is, too long once encoded, and half of a surrogate pair.
+            foreach ($line in ('x' * 5000), ([string][char]0x3042 * 500), [string][char]0xd83c) {
+                $global:Example=$line
+                $null=PSConsoleHostReadLine
+            }
+            "#,
+        );
+        let inbox = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let mut shells = vec![inbox, Launch::shell().command];
+        shells.dedup();
+        for exe in shells {
+            let output = std::process::Command::new(&exe)
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    script,
+                ])
+                .envs((0..).map(|i| format!("HAYATTY_TEST_LINE{i}")).zip(lines))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let marks: Vec<_> = output.stdout.split_inclusive(|&b| b == 7).collect();
+            assert_eq!(marks.len(), 6);
+            for (line, mark) in lines.iter().zip(&marks) {
+                assert!(mark.is_ascii(), "{line}");
+                let mut term = hayatty_vt::Terminal::new(60, 8, Default::default());
+                // A theme draws its right prompt first. PSReadLine marks continued lines.
+                let typed = line.replace('\n', "\r\n>> ");
+                let screen = format!("\x1b7\x1b[50G12:34\x1b8> \x1b]133;B\x07{typed}\r\n");
+                term.feed(b"\x1b]133;A\x07");
+                term.feed(screen.as_bytes());
+                term.feed(mark);
+                let block = term.commands()[0].clone();
+                assert_eq!(extract(&mut term, &block, Part::Command), *line);
+            }
+            assert_eq!(marks[3..5], [b"\x1b]133;C\x07"; 2]);
+            assert!(marks[5].starts_with(b"\x1b]133;C"));
+        }
+    }
+
+    #[test]
+    fn a_command_typed_in_powershell_is_copied_without_its_prompts() {
+        for backend in conpty_tests::backends() {
+            copy_continued_command(&backend);
+        }
+    }
+
+    fn copy_continued_command(backend: &hayatty_pty::Backend) {
+        use crate::blocks::{Part, extract};
+        use hayatty_pty::command_line;
+        let script = concat!(
+            r#"
+            [Console]::OutputEncoding=[Text.Encoding]::UTF8
+            Import-Module PSReadLine
+            Set-PSReadLineOption -HistorySaveStyle SaveNothing
+            # Draw a right prompt the way themes do.
+            function prompt { "$([char]27)7$([char]27)[50G12:34$([char]27)8test> " }
+            "#,
+            include_str!("integration.ps1")
+        );
+        let exe = Launch::shell().command;
+        let command = command_line(&[
+            &exe.to_string_lossy(),
+            "-NoProfile",
+            "-NoLogo",
+            "-NoExit",
+            "-Command",
+            script,
+        ]);
+        let shell = Shell::command(backend, command, &[], 60, Arc::new(|| {}));
+        let mut term = hayatty_vt::Terminal::new(60, 40, Default::default());
+        let mut read_until = |mark: &str| {
+            let mut raw = Vec::new();
+            while !String::from_utf8_lossy(&raw).contains(mark) {
+                let Ok(Output::Data(bytes)) = shell.recv_output(Duration::from_secs(10)) else {
+                    panic!("missing {mark:?} in {:?}", String::from_utf8_lossy(&raw));
+                };
+                raw.extend_from_slice(bytes.as_slice());
+                term.feed(bytes.as_slice());
+            }
+        };
+        read_until("133;B");
+        let mut run = |lines: &[&str]| {
+            for (i, line) in lines.iter().enumerate() {
+                let line = PtyBytes::Owned(format!("{line}\r").into());
+                shell.send(Input::Write(line)).unwrap();
+                read_until(if i + 1 < lines.len() { ">> " } else { "133;D" });
+            }
+        };
+        run(&["if (1) {", "  '日本語 100%'", "}"]);
+        // Typed as far as the middle of the right prompt.
+        let long = format!("'{}'", "x".repeat(44));
+        run(&[&long]);
+
+        let [first, second] = [0, 1].map(|i| {
+            let block = term.commands()[i].clone();
+            [
+                term.extract_text(block.input, block.output),
+                extract(&mut term, &block, Part::Command),
+                extract(&mut term, &block, Part::Both),
+            ]
+        });
+        assert!(
+            first[0].contains(" 12:34\n>>   '日本語 100%'\n>> }"),
+            "{first:?}"
+        );
+        assert_eq!(first[1], "if (1) {\n  '日本語 100%'\n}");
+        assert_eq!(first[2], format!("{}\n日本語 100%", first[1]));
+        assert!(second[0].starts_with(&format!("{long}34")), "{second:?}");
+        assert_eq!(second[1], long);
+    }
+
+    #[test]
     fn interactive_shell_marks_commands() {
         let shell = Shell::open(Launch::shell(), 100, 26, Arc::new(|| {}));
         let mut raw = Vec::new();
@@ -1377,7 +1515,9 @@ exec /bin/zsh "$@"
         assert!(first.contains("\x1b]133;A;cwd=/"), "{expected}: {first:?}");
         enter(". ~/check");
         let output = read_until("\x1b]133;D;0\x07").replace("\r\n", "\n");
-        let (_, output) = output.split_once("\x1b]133;C\x07").unwrap();
+        let (_, output) = output
+            .split_once("\x1b]133;C;cmdline_url=.%20~/check\x07")
+            .unwrap();
         let expected = expected + "left:\n\"^I\" _hayatty_accept\n";
         assert!(output.starts_with(&expected), "{expected:?}\n{output:?}");
         enter("exit");
@@ -1391,6 +1531,119 @@ exec /bin/zsh "$@"
         }
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod zsh_tests {
+    use super::*;
+    use crate::blocks::{Part, extract};
+
+    #[test]
+    fn zsh_sends_each_command_with_its_mark() {
+        // zsh keeps some bytes of UTF-8 as two.
+        let lines = [
+            "echo hello",
+            "echo \"日本語 ムー 100%; a+b\"",
+            "for i in 1 2; do\n\techo $i\ndone",
+        ];
+        let check = concat!(
+            include_str!("integration.zsh"),
+            r#"
+        for line; do _hayatty_preexec "$line" '' ''; done
+        # Not in the history, too long as it is, and too long once encoded.
+        for line in '' ${(l:5000::x:)} ${(l:2000:: :)}; do _hayatty_preexec "$line" '' ''; done
+        # Options set in .zshrc change nothing.
+        setopt ksh_arrays sh_word_split no_unset no_multibyte
+        for line in "$@"; do _hayatty_preexec "$line" '' ''; done
+        [[ -z ${MATCH-}${MBEGIN-}${MEND-} ]] || exit 1
+        "#
+        );
+        let output = std::process::Command::new("/bin/zsh")
+            .args(["-fc", check, "zsh"])
+            .args(lines)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{output:?}"
+        );
+        let mut marks: Vec<_> = output.stdout.split_inclusive(|&b| b == 7).collect();
+        assert!(marks.drain(3..6).eq([b"\x1b]133;C\x07"; 3]));
+        assert_eq!(marks.len(), 6);
+        for (line, mark) in lines.iter().chain(&lines).zip(marks) {
+            assert!(mark.is_ascii(), "{line}");
+            let mut term = hayatty_vt::Terminal::new(60, 8, Default::default());
+            let typed = line.replace('\n', "\r\nfor> ");
+            let screen = format!("$ \x1b]133;B\x07\x1b[54C1 I\x1b[57D{typed}\r\n");
+            term.feed(b"\x1b]133;A\x07");
+            term.feed(screen.as_bytes());
+            term.feed(mark);
+            let block = term.commands()[0].clone();
+            assert_eq!(extract(&mut term, &block, Part::Command), *line);
+        }
+    }
+
+    #[test]
+    fn a_command_typed_in_zsh_is_copied_without_its_prompts() {
+        use std::os::unix::fs::PermissionsExt;
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+        let home = std::env::temp_dir().join(format!("hayatty-zsh-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&home).unwrap();
+        // A tab prepares any shell named zsh. This one enters a synthetic home first.
+        let command = home.join("zsh");
+        let script = r#"#!/bin/sh
+export HOME="$PWD" HAYATTY_ZDOTDIR= LC_ALL=en_US.UTF-8
+exec /bin/zsh "$@"
+"#;
+        std::fs::write(&command, script).unwrap();
+        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let zshrc = "PROMPT='$ ' RPROMPT='1 I' RPS2='<%_'\n";
+        std::fs::write(home.join(".zshrc"), zshrc).unwrap();
+        let launch = Launch {
+            command,
+            dir: home.clone(),
+            ..Launch::shell()
+        };
+        let shell = Shell::open(launch, 60, 24, Arc::new(|| {}));
+        let mut raw = Vec::new();
+        let mut seen = 0;
+        let mut read_until = |mark: &[u8]| loop {
+            if let Some(at) = raw[seen..].windows(mark.len()).position(|s| s == mark) {
+                seen += at + mark.len();
+                break;
+            }
+            match shell.recv_output(LIMIT) {
+                Ok(Output::Data(data)) => raw.extend_from_slice(data.as_slice()),
+                _ => panic!("no {mark:?} in {:?}", String::from_utf8_lossy(&raw)),
+            }
+        };
+        let lines = ["for i in 1 2; do", "  echo \"$i 番目 100%\"", "done"];
+        for line in lines {
+            // The line editor turns this on when it is ready for a line.
+            read_until(b"\x1b[?2004h");
+            let line = PtyBytes::Owned(format!("{line}\r").into());
+            shell.send(Input::Write(line)).unwrap();
+        }
+        read_until(b"\x1b]133;D;0\x07\x1b]133;A");
+        // zsh saves its history in the synthetic home before it exits.
+        shell.send(Input::Write(PtyBytes::copy(b"exit\r"))).unwrap();
+        while !matches!(shell.recv_output(LIMIT).unwrap(), Output::End(_)) {}
+        std::fs::remove_dir_all(home).unwrap();
+
+        let mut term = hayatty_vt::Terminal::new(60, 24, Default::default());
+        term.feed(&raw);
+        let block = term.commands()[0].clone();
+        let screen = term.extract_text(block.input, block.output);
+        assert!(
+            screen.contains(" 1 I\nfor>   echo ") && screen.contains("<for\nfor> done"),
+            "{screen:?}"
+        );
+        assert_eq!(extract(&mut term, &block, Part::Command), lines.join("\n"));
+        assert_eq!(
+            extract(&mut term, &block, Part::Both),
+            format!("{}\n1 番目 100%\n2 番目 100%", lines.join("\n"))
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
