@@ -45,16 +45,17 @@ fn emoji_groups() {
     use std::{env, fmt::Write, path::PathBuf};
     let windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     let mut groups = String::from("&[\n");
-    for (label, group) in [
-        ("表情", Group::SmileysAndEmotion),
-        ("人物", Group::PeopleAndBody),
-        ("自然", Group::AnimalsAndNature),
-        ("食事", Group::FoodAndDrink),
-        ("旅行", Group::TravelAndPlaces),
-        ("趣味", Group::Activities),
-        ("道具", Group::Objects),
-        ("記号", Group::Symbols),
-        ("旗", Group::Flags),
+    // The picker keeps the names and icons of these categories in the same order.
+    for group in [
+        Group::SmileysAndEmotion,
+        Group::PeopleAndBody,
+        Group::AnimalsAndNature,
+        Group::FoodAndDrink,
+        Group::TravelAndPlaces,
+        Group::Activities,
+        Group::Objects,
+        Group::Symbols,
+        Group::Flags,
     ] {
         let mut glyphs = String::new();
         for emoji in group.emojis() {
@@ -73,7 +74,7 @@ fn emoji_groups() {
                 .unwrap_or_default()
                 .write(emoji, &mut keywords);
         }
-        writeln!(groups, "({label:?}, {glyphs:?}),").unwrap();
+        writeln!(groups, "{glyphs:?},").unwrap();
     }
     groups.push(']');
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());

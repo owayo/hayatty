@@ -4121,6 +4121,35 @@ mod tests {
     }
 
     #[test]
+    fn emoji_category_names_stay_clear_of_the_numbers() {
+        use crate::{emoji, language::Choice};
+        let _graphics = GdiPlus::start().unwrap();
+        let mut app = App::empty(640, 400, Arc::new(|| {}));
+        // SAFETY: measure text with a memory DC, which is released below.
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            for language in [Choice::Japanese, Choice::English] {
+                language.apply();
+                for size in 12..=18 {
+                    app.font.size = size;
+                    let mut resources = RenderResources::default();
+                    let c = Surface::new(dc, 1.0, &app.font, &mut resources);
+                    for i in 0..emoji::CATEGORIES.len() {
+                        let mut picker = emoji::Picker::new("");
+                        picker.choose(emoji::Item::Category(i));
+                        for _ in 0..40 {
+                            picker.page(false);
+                        }
+                        let gap = picker.label_gap(&c);
+                        assert!(gap > 4, "{language:?}, size {size}, category {i}: {gap}");
+                    }
+                }
+            }
+            DeleteDC(dc);
+        }
+    }
+
+    #[test]
     fn emoji_uses_color_layers_inside_its_own_rectangle() {
         let app = App::empty(640, 400, Arc::new(|| {}));
         // SAFETY: use an offscreen DC and release all selected GDI resources.

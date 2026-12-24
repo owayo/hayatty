@@ -1,5 +1,6 @@
 //! Workspace emoji picker. Both platforms use their native color fonts.
 use crate::{
+    language::Label,
     paint::{Canvas, Font},
     theme::Theme,
 };
@@ -7,14 +8,27 @@ use unicode_segmentation::UnicodeSegmentation;
 
 include!("emoji_normalize.rs");
 const KEYWORDS: &str = include_str!(concat!(env!("OUT_DIR"), "/emoji_keywords.tsv"));
-const GROUPS: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/emoji_groups.rs"));
+const GROUPS: &[&str] = include!(concat!(env!("OUT_DIR"), "/emoji_groups.rs"));
 const WIDTH: i32 = 502;
 const HEIGHT: i32 = 350;
 const COLS: usize = 11;
 const PAGE: usize = COLS * 5;
 const STEP: i32 = 42;
 const TOP: i32 = 93;
-const CATEGORY_ICONS: [&str; 9] = ["😀", "👋", "🐾", "🍙", "🚗", "⚽", "💡", "💜", "🏁"];
+// Where the category name starts, and where the numbers beside it end.
+const NAME: i32 = 118;
+const RANGE: i32 = 304;
+pub(crate) const CATEGORIES: [(&str, Label); 9] = [
+    ("😀", label!("表情", "Smileys")),
+    ("👋", label!("人物", "People")),
+    ("🐾", label!("自然", "Nature")),
+    ("🍙", label!("食事", "Food")),
+    ("🚗", label!("旅行", "Travel")),
+    ("⚽", label!("趣味", "Activity")),
+    ("💡", label!("道具", "Objects")),
+    ("💜", label!("記号", "Symbols")),
+    ("🏁", label!("旗", "Flags")),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Item {
@@ -43,7 +57,7 @@ impl Picker {
             values: Vec::new(),
         };
         if !current.is_empty() {
-            for (category, (_, values)) in GROUPS.iter().enumerate() {
+            for (category, values) in GROUPS.iter().enumerate() {
                 if let Some(index) = values.split_ascii_whitespace().position(|s| s == current) {
                     p.category = category;
                     p.index = index;
@@ -52,8 +66,7 @@ impl Picker {
                 }
             }
         }
-        p.values
-            .extend(GROUPS[p.category].1.split_ascii_whitespace());
+        p.values.extend(GROUPS[p.category].split_ascii_whitespace());
         p
     }
     fn values(&self) -> &[&'static str] {
@@ -66,7 +79,7 @@ impl Picker {
         let q = normalize(self.query.trim());
         if q.is_empty() {
             self.values
-                .extend(GROUPS[self.category].1.split_ascii_whitespace());
+                .extend(GROUPS[self.category].split_ascii_whitespace());
             return;
         }
         let q = q
@@ -170,6 +183,17 @@ impl Picker {
         }
         None
     }
+    // The numbers of the shown entries, to the right of the category name.
+    fn range(&self) -> String {
+        let end = (self.first + PAGE).min(self.values.len());
+        format!("{}–{} / {}", self.first + 1, end, self.values.len())
+    }
+    /// The room left between the name of this category and the numbers.
+    #[cfg(all(test, windows))]
+    pub(crate) fn label_gap(&self, c: &impl Canvas) -> i32 {
+        let name = CATEGORIES[self.category].1.get();
+        RANGE - c.text_width(Font::Small, &self.range()) - NAME - c.text_width(Font::Body, name)
+    }
     pub fn origin(w: i32, h: i32) -> (i32, i32) {
         ((w - WIDTH) / 2, (h - HEIGHT) / 2)
     }
@@ -256,7 +280,7 @@ impl Picker {
             }
         } else {
             c.rect(x + 22, y + 49, 456, 38, 7, ui.side);
-            for (i, icon) in CATEGORY_ICONS.iter().enumerate() {
+            for (i, (icon, _)) in CATEGORIES.iter().enumerate() {
                 let left = x + 25 + 50 * i as i32;
                 let bg = if i == self.category {
                     ui.active
@@ -273,11 +297,17 @@ impl Picker {
                     c.rect(left + 15, y + 83, 20, 2, 1, ui.accent);
                 }
             }
-            let label = match hover {
-                Some(Item::Category(i)) => GROUPS[i].0,
-                _ => GROUPS[self.category].0,
+            let shown = match hover {
+                Some(Item::Category(i)) => i,
+                _ => self.category,
             };
-            c.text(x + 118, y + 310, Font::Body, ui.fg, label);
+            c.text(
+                x + NAME,
+                y + 310,
+                Font::Body,
+                ui.fg,
+                CATEGORIES[shown].1.get(),
+            );
         }
         for (j, s) in self
             .values()
@@ -302,10 +332,9 @@ impl Picker {
             c.emoji(left + 9, top + 8, ui.fg, bg, s);
         }
         if !self.values.is_empty() {
-            let end = (self.first + PAGE).min(self.values.len());
-            let range = format!("{}–{} / {}", self.first + 1, end, self.values.len());
+            let range = self.range();
             c.text(
-                x + 304 - c.text_width(Font::Small, &range),
+                x + RANGE - c.text_width(Font::Small, &range),
                 y + 312,
                 Font::Small,
                 ui.muted,
@@ -406,6 +435,54 @@ mod tests {
     }
 
     #[test]
+    fn category_names_follow_the_language() {
+        use crate::{language::Choice, paint::UiIcon};
+        #[derive(Default)]
+        struct Texts(Vec<String>);
+        impl Canvas for Texts {
+            fn rect(&mut self, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32) {}
+            fn ui_icon(&mut self, _: i32, _: i32, _: UiIcon, _: bool) {}
+            fn text_width(&self, _: Font, text: &str) -> i32 {
+                8 * text.chars().count() as i32
+            }
+            fn text(&mut self, _: i32, _: i32, _: Font, _: u32, text: &str) {
+                self.0.push(text.into());
+            }
+        }
+        let japanese = [
+            "表情", "人物", "自然", "食事", "旅行", "趣味", "道具", "記号", "旗",
+        ];
+        let english = [
+            "Smileys", "People", "Nature", "Food", "Travel", "Activity", "Objects", "Symbols",
+            "Flags",
+        ];
+        let mut picker = Picker::new("");
+        for (language, names, others) in [
+            (Choice::Japanese, japanese, english),
+            (Choice::English, english, japanese),
+        ] {
+            language.apply();
+            let shown = |picker: &Picker, hover| {
+                let mut c = Texts::default();
+                picker.draw(&mut c, &crate::theme::THEMES[0], 800, 600, hover, "");
+                assert!(!c.0.iter().any(|text| others.contains(&text.as_str())));
+                c.0
+            };
+            for (i, name) in names.iter().enumerate() {
+                // Both the open category and the one under the pointer show their name.
+                picker.choose(Item::Category(i));
+                assert!(shown(&picker, None).iter().any(|text| text == name));
+                picker.choose(Item::Category((i + 1) % names.len()));
+                assert!(
+                    shown(&picker, Some(Item::Category(i)))
+                        .iter()
+                        .any(|text| text == name)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn scroll_tracks_rows_and_keeps_the_selection_visible() {
         let mut p = Picker::new("");
         p.scroll(-1);
@@ -424,8 +501,8 @@ mod tests {
     #[test]
     fn groups_and_pages_only_offer_single_graphemes() {
         let mut p = Picker::new("");
-        assert_eq!(GROUPS.len(), 9);
-        for (i, (_, glyphs)) in GROUPS.iter().enumerate() {
+        assert_eq!(GROUPS.len(), CATEGORIES.len());
+        for (i, glyphs) in GROUPS.iter().enumerate() {
             let cat = p.hit(WIDTH, HEIGHT, 48 + i as i32 * 50, 68).unwrap();
             p.choose(cat);
             for (j, glyph) in glyphs.split_ascii_whitespace().enumerate() {
