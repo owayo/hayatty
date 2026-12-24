@@ -4,12 +4,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use hayatty_pty::{
-    Backend, ClosePath, EnvPlan, ReaderEvent, Session, SessionOptions, command_line,
-    open_process_for_query, wait_process,
-};
+use hayatty_pty::hub::Hub;
+use hayatty_pty::{Backend, command_line, open_process_for_query, wait_process};
 use hayatty_vt::{HistoryConfig, Terminal};
 
+use crate::console::{Console, Event};
 use crate::stream::{Checker, Lines, mix};
 use crate::usage::Latency;
 use crate::writer;
@@ -35,7 +34,7 @@ pub struct Totals {
     pub starting: Mutex<Latency>,
     /// 2 回目からの往復の時間。
     pub round_trips: Mutex<Latency>,
-    /// 途中で閉じる処理が戻るまでの時間。
+    /// 途中で閉じてから、書き手が終わるまでの時間。
     pub closing: Mutex<Latency>,
     pub failures: Mutex<Vec<String>>,
     pub stopping: AtomicBool,
@@ -69,6 +68,7 @@ impl Beat {
 }
 
 pub struct Plan<'a> {
+    pub hub: &'a Hub,
     pub backend: &'a Backend,
     pub exe: &'a str,
     pub seed: u64,
@@ -121,19 +121,10 @@ struct Receiver<'a> {
 }
 
 impl Receiver<'_> {
-    fn feed(
-        &mut self,
-        bytes: &[u8],
-        mut send: impl FnMut(&[u8]) -> Result<(), String>,
-    ) -> Result<(), String> {
+    fn feed(&mut self, bytes: &[u8], console: &Console) -> Result<(), String> {
         self.totals.bytes.fetch_add(bytes.len() as u64, Relaxed);
-        let mut sent = Ok(());
-        self.term.feed_with_replies(bytes, |reply| {
-            if sent.is_ok() {
-                sent = send(&reply);
-            }
-        });
-        sent?;
+        self.term
+            .feed_with_replies(bytes, |reply| console.write(&reply));
         let before = self.checker.next;
         let totals = self.totals;
         self.checker.feed(bytes, |id| {
@@ -171,12 +162,9 @@ pub fn run(plan: &Plan<'_>, totals: &Totals, beat: &Beat) -> Result<(), String> 
         &plan.burst.to_string(),
         plan.fault,
     ]);
-    let env = EnvPlan::product();
-    let mut options = SessionOptions::new(plan.backend, &command, &env);
-    (options.cols, options.rows) = (cols, rows);
     beat.enter("作成");
     let begun = Instant::now();
-    let session = Session::start(&options).map_err(|e| format!("始められない: {e}"))?;
+    let console = Console::open(plan.hub, plan.backend, command, (cols, rows))?;
     totals.opened.fetch_add(1, Relaxed);
     let inbox = matches!(plan.backend, Backend::Inbox);
     let lines = Lines {
@@ -191,7 +179,7 @@ pub fn run(plan: &Plan<'_>, totals: &Totals, beat: &Beat) -> Result<(), String> 
         answered: false,
         last_line: Instant::now(),
     };
-    let result = drive(plan, session, &mut receiver, &mut random, begun, beat);
+    let result = drive(plan, console, &mut receiver, &mut random, begun, beat);
     if !receiver.answered {
         totals.deaf.fetch_add(1, Relaxed);
     }
@@ -205,23 +193,18 @@ pub fn run(plan: &Plan<'_>, totals: &Totals, beat: &Beat) -> Result<(), String> 
 
 fn drive(
     plan: &Plan<'_>,
-    session: Session,
+    console: Console,
     receiver: &mut Receiver<'_>,
     random: &mut Random,
     begun: Instant,
     beat: &Beat,
 ) -> Result<(), String> {
     let totals = receiver.totals;
-    let send = |bytes: &[u8]| {
-        beat.enter("入力");
-        let sent = session.write(bytes);
-        beat.enter("受信");
-        sent.map_err(|e| format!("入力を書けない: {e}"))
-    };
+    beat.enter("受信");
     let (mut pings, mut quitting) = (0u64, false);
     let mut next_ping = Instant::now();
     let mut next_resize = next_ping + plan.resize;
-    let exited = loop {
+    let ended = loop {
         let now = Instant::now();
         if let Some((id, at)) = receiver.waiting
             && now - at > plan.limit
@@ -239,85 +222,60 @@ fn drive(
         let ending = receiver.answered
             && (totals.stopping.load(Relaxed) || plan.until.is_some_and(|at| now >= at));
         if ending && plan.close {
-            break false;
+            break None;
         }
         if ending && !quitting {
-            send(format!("!{EXIT_CODE};").as_bytes())?;
+            console.write(format!("!{EXIT_CODE};").as_bytes());
             quitting = true;
         }
         if !quitting && receiver.waiting.is_none() && now >= next_ping {
             pings += 1;
             receiver.waiting = Some((pings, if pings == 1 { begun } else { now }));
-            send(format!("?{pings};").as_bytes())?;
+            console.write(format!("?{pings};").as_bytes());
             next_ping = now + random.about(plan.ping);
         }
         if now >= next_resize {
             // ときどき、ウィンドウの端をドラッグしたときのように続けて変える。
             for _ in 0..if random.below(4) == 0 { 8 } else { 1 } {
                 let (cols, rows) = random.size();
-                beat.enter("大きさの変更");
-                session
-                    .resize(cols, rows)
-                    .map_err(|e| format!("大きさを変えられない: {e}"))?;
+                console.resize(cols, rows);
                 receiver.term.resize(cols.into(), rows.into());
                 totals.resizes.fetch_add(1, Relaxed);
             }
             next_resize = now + random.about(plan.resize);
         }
         beat.enter("受信");
-        match session.recv(Duration::from_millis(20)) {
-            Some(ReaderEvent::Data { bytes, .. }) => receiver.feed(&bytes, send)?,
-            Some(ReaderEvent::Eof { .. }) => break true,
-            Some(ReaderEvent::Failed { message, .. }) => {
-                return Err(format!("出力を読めない: {message}"));
-            }
-            None => {
-                if matches!(session.child().wait(0), Ok(Some(_)) | Err(_)) {
-                    break true;
-                }
-            }
+        match console.recv(Duration::from_millis(20)) {
+            Some(Event::Output(bytes)) => receiver.feed(&bytes, &console)?,
+            Some(Event::Ended(result)) => break Some(result),
+            None => {}
         }
     };
 
-    if !exited {
-        let child = open_process_for_query(session.child().pid()).map_err(|e| e.to_string())?;
+    let Some(result) = ended else {
+        let child = open_process_for_query(console.pid).map_err(|e| e.to_string())?;
         beat.enter("途中で閉じる処理");
         let start = Instant::now();
-        drop(session);
-        totals.closing.lock().unwrap().record(start.elapsed());
+        drop(console);
         totals.closed.fetch_add(1, Relaxed);
         return match wait_process(&child, plan.limit.as_millis() as u32) {
-            Ok(Some(_)) => Ok(()),
+            Ok(Some(_)) => {
+                totals.closing.lock().unwrap().record(start.elapsed());
+                Ok(())
+            }
             _ => Err("閉じた後も書き手が残っている".to_string()),
         };
-    }
-    beat.enter("終わりまで読む処理");
-    let released = session.released();
-    let finished = session.finish(plan.limit).map_err(|e| e.to_string())?;
+    };
     totals.exited.fetch_add(1, Relaxed);
-    for (_, bytes) in &finished.tail {
-        receiver.feed(bytes, |_| Ok(()))?;
-    }
-    let code = finished.exit_code;
+    let code = result.map_err(|e| format!("出力を読めない: {e}"))?;
     if code == Some(writer::UNEXPECTED_INPUT.into()) {
         return Err("頼んでいない入力が書き手に届いた".to_string());
     }
     if !quitting {
         return Err(format!("書き手が途中で終わった（終了コード {code:?}）"));
     }
-    if finished.killed || code != Some(EXIT_CODE.into()) {
+    if code != Some(EXIT_CODE.into()) {
         return Err(format!("終了コードが違う（{code:?}）"));
-    }
-    let expected = if released {
-        ClosePath::ReleasedThenEof
-    } else {
-        ClosePath::ClosedWhileReading
-    };
-    if finished.close_path != expected || finished.tail_dropped_bytes != 0 {
-        return Err(format!(
-            "読み取りの終わり方が違う（{:?}）",
-            finished.close_path
-        ));
     }
     receiver.checker.finish()
 }

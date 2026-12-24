@@ -2,7 +2,6 @@
 
 use std::io;
 use std::mem::zeroed;
-use std::ops::Range;
 use std::ptr::null;
 use std::time::Duration;
 
@@ -239,9 +238,9 @@ fn read(process: &OwnedHandle, threads: u32) -> Option<(Usage, u64)> {
     ok.then_some((usage, ticks(created)))
 }
 
-/// この道具と、その子で `host` という名前のプロセスを調べる。`oldest` の間に始まったものを、始めから
-/// 動くものとして数える。それより前からあるものは、この道具自身のコンソールなので除く。
-pub fn snapshot(host: &str, oldest: &Range<u64>) -> io::Result<Snapshot> {
+/// この道具と、その子で `host` という名前のプロセスを調べる。`before` より前に始まったものを、始めから
+/// 動くものとして数える。
+pub fn snapshot(host: &str, before: u64) -> io::Result<Snapshot> {
     // SAFETY: 引数は定数と 0 で、成功したハンドルを引き取る。
     let list = unsafe { OwnedHandle::from_raw(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)) }
         .ok_or_else(io::Error::last_os_error)?;
@@ -269,13 +268,13 @@ pub fn snapshot(host: &str, oldest: &Range<u64>) -> io::Result<Snapshot> {
             && let Ok(process) = open_process_for_query(entry.th32ProcessID)
             && let Some((usage, created)) = read(&process, entry.cntThreads)
         {
-            if !is_host {
-                result.own = usage;
-            } else if created >= oldest.start {
+            if is_host {
                 result.hosts.add(usage);
-                if created < oldest.end {
+                if created < before {
                     result.oldest_hosts.add(usage);
                 }
+            } else {
+                result.own = usage;
             }
         }
         // SAFETY: 同上。

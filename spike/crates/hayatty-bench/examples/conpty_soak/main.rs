@@ -1,4 +1,5 @@
-//! 端末を並べて長く動かし、出力の欠けや止まり、メモリの増え続けが無いかを調べる。画面描画を含まない。
+//! 端末を並べて長く動かし、出力の欠けや止まり、メモリの増え続けが無いかを調べる。本体のタブと同じ、
+//! 入出力の共有スレッドを通す。画面描画を含まない。
 //!
 //! 使い方: `conpty_soak <分 | quick> [端末の数] [1 端末の KB/秒]`
 //!
@@ -10,6 +11,8 @@ fn main() {
     eprintln!("Windows で実行してください。");
 }
 
+#[cfg(windows)]
+mod console;
 #[cfg(windows)]
 mod stream;
 #[cfg(windows)]
@@ -38,6 +41,7 @@ mod soak {
 
     use hayatty_bench::json::Json;
     use hayatty_bench::measure::{CpuSample, cpu_sample, fmt_bytes};
+    use hayatty_pty::hub::Hub;
     use hayatty_pty::{Backend, os_version_string, pinned_bundle, system_time_100ns};
     use windows_sys::Win32::System::Power::{
         ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
@@ -53,6 +57,7 @@ mod soak {
     const USAGE: &str = "使い方: conpty_soak <分 | quick> [端末の数] [1 端末の KB/秒]";
 
     struct Config {
+        hub: Hub,
         backend: Backend,
         exe: String,
         quick: bool,
@@ -72,6 +77,7 @@ mod soak {
             None => Some(default),
         };
         Some(Config {
+            hub: Hub::new().ok()?,
             backend: match std::env::var_os("HAYATTY_CONPTY_DIR") {
                 Some(path) => Backend::Bundled(pinned_bundle(path.as_ref()).unwrap()),
                 None => Backend::Inbox,
@@ -99,6 +105,7 @@ mod soak {
             };
             let until = (self.start.elapsed() + Duration::from_secs(life)).as_secs() + 1;
             Plan {
+                hub: &self.hub,
                 backend: &self.backend,
                 exe: &self.exe,
                 seed,
@@ -244,9 +251,8 @@ mod soak {
         let host = host.file_name().unwrap_or_default().to_string_lossy();
         let totals = Totals::default();
         let beats: Vec<Beat> = (0..config.terminals).map(|_| Beat::new()).collect();
-        // 始めの 5 秒に始まった実体を、始めから動くものとして数える。
-        let now = system_time_100ns();
-        let oldest = now..now + 50_000_000;
+        // この時刻より前に始まった実体を、始めから動くものとして数える。
+        let begun = system_time_100ns() + 50_000_000;
         let (start, first_cpu) = (Instant::now(), job.accounting().1);
         let every = Duration::from_secs(if config.quick { 5 } else { 60 });
         let mut samples: Vec<Sample> = Vec::new();
@@ -294,7 +300,7 @@ mod soak {
                         round_trips: trips.summary(),
                         cpu_percent: cpu_percent(cpu - last_cpu, part),
                         machine_cpu_percent: busy_percent(before, machine),
-                        usage: snapshot(&host, &oldest).unwrap_or_default(),
+                        usage: snapshot(&host, begun).unwrap_or_default(),
                     };
                     sample.print(&host);
                     samples.push(sample);
