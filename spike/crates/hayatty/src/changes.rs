@@ -232,7 +232,8 @@ struct Monitor {
     target: Option<Arc<Request>>,
     roots: Vec<PathBuf>,
     watches: Vec<watch::Watch>,
-    common_known: bool,
+    // The last check found every directory to watch and did not fail to count changes.
+    read_all: bool,
     link: Option<Link>,
     remote: Option<(RemoteKey, Option<String>)>,
 }
@@ -241,7 +242,7 @@ impl Monitor {
     // FindFirstChangeNotification may not report deletion of the watched root.
     // Keep these metadata checks on the Git thread, outside the shared lock.
     fn can_skip_prompt(&self, request: &Arc<Request>) -> bool {
-        self.common_known
+        self.read_all
             && self
                 .target
                 .as_ref()
@@ -287,18 +288,18 @@ impl Monitor {
             return Inspection::Skipped;
         }
         watch::rearm(&mut self.watches);
-        let value = read_status(request, |root, branch| {
+        let status = read_status(request, |root, branch| {
             let dot = root.join(".git");
             // A linked worktree stores HEAD and index in the common repo's
             // worktrees directory. Ask Git for the location only in that case.
             let (own, common) = if dot.is_file() {
                 let text = Link::read(root).unwrap_or_default();
                 let common = self.common_dir(root, &text, &request.path);
-                self.common_known = common.is_some();
+                self.read_all = common.is_some();
                 let own = Link::directory(root, &text).unwrap_or_else(|| dot.clone());
                 (own, common.unwrap_or(dot))
             } else {
-                self.common_known = dot.is_dir();
+                self.read_all = dot.is_dir();
                 (dot.clone(), dot)
             };
             let mut roots = vec![root.to_owned()];
@@ -341,10 +342,13 @@ impl Monitor {
             self.remote = Some((key, host.clone()));
             host
         });
-        if value.is_none() {
+        let Some((value, counted)) = status else {
             *self = Self::default();
-        }
-        Inspection::Read(value)
+            return Inspection::Read(None);
+        };
+        // Git can fail if a file is written while it reads. Let the next prompt try again.
+        self.read_all &= counted;
+        Inspection::Read(Some(value))
     }
 }
 
@@ -355,12 +359,14 @@ fn read(request: &Request) -> Option<Repository> {
             .as_deref()
             .and_then(remote_host)
     })
+    .map(|(value, _)| value)
 }
 
+/// The repository, and `false` if Git failed to count its changes.
 fn read_status(
     request: &Request,
     host_for: impl FnOnce(&Path, &str) -> Option<String>,
-) -> Option<Repository> {
+) -> Option<(Repository, bool)> {
     let path = &request.path;
     let (committed, info) = git_line(
         path,
@@ -396,7 +402,8 @@ fn read_status(
     };
     let name = Path::new(root).file_name()?.to_string_lossy().into_owned();
     let host = host_for(Path::new(root), &branch);
-    let changes = if request.diff && committed {
+    let count = request.diff && committed;
+    let changes = if count {
         run_git(
             path,
             &[
@@ -419,12 +426,14 @@ fn read_status(
     } else {
         None
     };
-    Some(Repository {
+    let counted = changes.is_some() || !count;
+    let value = Repository {
         name,
         host,
         branch,
         changes,
-    })
+    };
+    Some((value, counted))
 }
 
 const FILE_INTERVAL: Duration = Duration::from_secs(2);
@@ -435,6 +444,8 @@ const MIN_INTERVAL: Duration = Duration::from_millis(250);
 enum Trigger {
     Refresh,
     Prompt,
+    // FSEvents reported a write next to a prompt. The command probably made it.
+    PromptFiles,
     Files,
 }
 
@@ -451,6 +462,7 @@ struct Schedule {
     file_interval: Duration,
     earliest: Option<Instant>,
     next_file: Option<Instant>,
+    late_until: Option<Instant>,
     result: Option<Repository>,
     visible: bool,
     focused: bool,
@@ -465,6 +477,7 @@ impl Schedule {
             file_interval: FILE_INTERVAL,
             earliest: None,
             next_file: None,
+            late_until: None,
             result: None,
             visible: true,
             focused: true,
@@ -480,10 +493,14 @@ impl Schedule {
     }
 
     fn prompt(&mut self, now: Instant) {
+        // The watch may not know about the command's last writes yet.
+        let at = self
+            .earliest
+            .map_or(now, |earliest| earliest.max(now + watch::SETTLE));
         if let Some(check) = &mut self.due {
             if check.trigger == Trigger::Files {
                 check.trigger = Trigger::Refresh;
-                check.at = check.at.min(self.earliest.unwrap_or(now).max(now));
+                check.at = check.at.min(at);
             }
             return;
         }
@@ -491,10 +508,17 @@ impl Schedule {
         if let Some(check) = &mut self.due
             && self.earliest.is_some()
         {
+            check.at = at;
             check.trigger = Trigger::Prompt;
-            // FSEvents can deliver the command's writes after its prompt.
             self.next_file = None;
         }
+    }
+
+    fn start(&mut self, check: Check, now: Instant) {
+        self.due = None;
+        // If this prompt is skipped, a notification about its command can still arrive.
+        // The command has ended, so that needs no grouping delay.
+        self.late_until = (check.trigger == Trigger::Prompt).then(|| now + watch::LATE_LIMIT);
     }
 
     fn retarget(&mut self, target: Option<Arc<Request>>, now: Instant) {
@@ -502,6 +526,7 @@ impl Schedule {
         self.result = None;
         self.earliest = None;
         self.next_file = None;
+        self.late_until = None;
         self.file_interval = FILE_INTERVAL;
         self.refresh(now);
     }
@@ -523,15 +548,23 @@ impl Schedule {
         {
             if let Some(check) = &mut self.due {
                 if check.trigger == Trigger::Prompt {
-                    check.trigger = Trigger::Refresh;
+                    // Windows reports writes at once and keeps its usual intervals.
+                    check.trigger = if cfg!(windows) {
+                        Trigger::Refresh
+                    } else {
+                        Trigger::PromptFiles
+                    };
                 }
                 return;
             }
-            let due = now + MIN_INTERVAL;
-            self.due = Some(Check {
-                at: self.next_file.unwrap_or(due).max(due),
-                trigger: Trigger::Files,
-            });
+            let (at, trigger) = if self.late_until.take().is_some_and(|until| now < until) {
+                let at = self.earliest.unwrap_or(now).max(now);
+                (at, Trigger::PromptFiles)
+            } else {
+                let due = now + MIN_INTERVAL;
+                (self.next_file.unwrap_or(due).max(due), Trigger::Files)
+            };
+            self.due = Some(Check { at, trigger });
         }
     }
 
@@ -553,19 +586,30 @@ impl Schedule {
             return false;
         }
         let changed = self.result != value;
-        self.file_interval = if trigger == Trigger::Files && !changed {
+        // The command may have left work in the background. Look again early, but once.
+        let early = trigger == Trigger::PromptFiles && changed;
+        self.file_interval = if early {
+            // If that check finds no change, this doubles to the usual interval.
+            FILE_INTERVAL / 2
+        } else if matches!(trigger, Trigger::Files | Trigger::PromptFiles) && !changed {
             (self.file_interval * 2).min(MAX_FILE_INTERVAL)
         } else {
             FILE_INTERVAL
         };
+        let next_file = if early {
+            MIN_INTERVAL
+        } else {
+            self.file_interval
+        };
         self.earliest = Some(now + MIN_INTERVAL);
-        self.next_file = Some(now + self.file_interval);
+        self.next_file = Some(now + next_file);
+        self.late_until = None;
         // Apply the new interval to a file event received while Git was running.
         if let Some(check) = &mut self.due {
             check.at = now
                 + match check.trigger {
-                    Trigger::Files => self.file_interval,
-                    Trigger::Prompt => {
+                    Trigger::Files => next_file,
+                    Trigger::Prompt | Trigger::PromptFiles => {
                         self.next_file = None;
                         MIN_INTERVAL
                     }
@@ -620,12 +664,13 @@ impl Shared {
                 state = self.changed.wait(state).unwrap();
                 continue;
             };
-            let delay = due.at.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            let delay = due.at.saturating_duration_since(now);
             if !delay.is_zero() {
                 state = self.changed.wait_timeout(state, delay).unwrap().0;
                 continue;
             }
-            state.due = None;
+            state.start(due, now);
             let Some(request) = state.target.clone() else {
                 continue;
             };
@@ -1253,31 +1298,129 @@ mod tests {
             assert_eq!(s.file_interval, FILE_INTERVAL);
             assert_eq!(s.due, None);
         }
-        // The file notification may reach us just after the prompt.
-        s.prompt(now);
-        s.files_changed(&dir, now);
-        assert_eq!(s.due.take().unwrap().trigger, Trigger::Refresh);
-        s.prompt(now);
-        assert_eq!(s.due.take().unwrap().trigger, Trigger::Prompt);
-        s.files_changed(&dir, now + MIN_INTERVAL);
-        assert_eq!(s.due.take().unwrap().at, now + 2 * MIN_INTERVAL);
     }
 
     #[test]
-    fn external_edits_and_ref_changes_wake_the_selected_repo() {
-        let root = std::env::temp_dir().join(format!("hayatty-events-{}", std::process::id()));
-        let sub = root.join("nested");
-        std::fs::create_dir_all(&sub).unwrap();
-        git(&root, &["init", "-b", "main"]).unwrap();
+    fn a_notification_after_a_skipped_prompt_starts_one_early_check() {
+        let mut s = Schedule::new();
+        let dir = request("Work");
+        let mut now = Instant::now();
+        s.retarget(Some(dir.clone()), now);
+        let start = |s: &mut Schedule| {
+            let check = s.due.unwrap();
+            s.start(check, check.at);
+            assert_eq!(s.due, None);
+            check
+        };
+        start(&mut s);
+        assert!(s.complete(&dir, Some(sample()), Trigger::Refresh, now));
+
+        // Windows reports writes at once and keeps its usual delay.
+        let early = if cfg!(windows) {
+            MIN_INTERVAL
+        } else {
+            Duration::ZERO
+        };
+        for (delay, wait) in [
+            (Duration::ZERO, early),
+            (Duration::from_millis(200), early),
+            (Duration::from_secs(1), MIN_INTERVAL),
+        ] {
+            now += Duration::from_secs(60);
+            s.prompt(now);
+            let prompt = start(&mut s);
+            assert_eq!(prompt.at, now + watch::SETTLE);
+            assert_eq!(prompt.trigger, Trigger::Prompt);
+            let notified = prompt.at + delay;
+            for wait in [wait, MIN_INTERVAL] {
+                s.files_changed(&dir, notified);
+                assert_eq!(start(&mut s).at, notified + wait, "{delay:?}");
+            }
+        }
+
+        // If the prompt was not skipped, Git has read everything written so far.
+        now += Duration::from_secs(60);
+        s.prompt(now);
+        let prompt = start(&mut s);
+        assert!(!s.complete(&dir, Some(sample()), prompt.trigger, now));
+        s.files_changed(&dir, now + MIN_INTERVAL);
+        assert_eq!(start(&mut s).at, now + FILE_INTERVAL);
+
+        // The next command can end while Git is still reading.
+        s.prompt(now);
+        assert!(!s.complete(&dir, Some(sample()), Trigger::Files, now));
+        let prompt = start(&mut s);
+        assert_eq!(prompt.at, now + MIN_INTERVAL);
+        assert_eq!(prompt.trigger, Trigger::Prompt);
+
+        // Another folder has no finished command to wait for.
+        s.retarget(Some(dir.clone()), now);
+        start(&mut s);
+        s.files_changed(&dir, now);
+        assert_eq!(start(&mut s).at, now + MIN_INTERVAL);
+    }
+
+    #[test]
+    fn work_left_in_the_background_gets_one_early_check() {
+        let mut s = Schedule::new();
+        let dir = request("Work");
+        let now = Instant::now();
+        s.retarget(Some(dir.clone()), now);
+        s.due = None;
+        assert!(s.complete(&dir, Some(sample()), Trigger::Refresh, now));
+        let counts = |added| {
+            let mut value = sample();
+            value.changes = Some(Changes { added, removed: 0 });
+            Some(value)
+        };
+        let next = |s: &mut Schedule| {
+            s.files_changed(&dir, now);
+            s.due.take().unwrap().at - now
+        };
+        let twice = 2 * FILE_INTERVAL;
+        let (trigger, follow_up, unchanged, after_follow_up) = if cfg!(windows) {
+            (Trigger::Refresh, FILE_INTERVAL, FILE_INTERVAL, twice)
+        } else {
+            (Trigger::PromptFiles, MIN_INTERVAL, twice, FILE_INTERVAL)
+        };
+
+        // A notification makes the waiting prompt read, but does not move it.
+        s.prompt(now);
+        let at = s.due.unwrap().at;
+        s.files_changed(&dir, now);
+        assert_eq!(s.due.take(), Some(Check { at, trigger }));
+
+        // The next one can arrive while Git is running or after that.
+        s.files_changed(&dir, now);
+        assert!(s.complete(&dir, counts(11), trigger, now));
+        assert_eq!(s.due.take().unwrap().at - now, follow_up);
+        assert_eq!(next(&mut s), follow_up);
+        assert!(s.complete(&dir, counts(12), Trigger::Files, now));
+        assert_eq!(next(&mut s), FILE_INTERVAL);
+
+        // Writes to ignored files back off as they do without a prompt.
+        assert!(!s.complete(&dir, counts(12), trigger, now));
+        assert_eq!(next(&mut s), unchanged);
+
+        // An early check that finds nothing does not make the next one wait longer.
+        assert!(s.complete(&dir, counts(13), trigger, now));
+        for wait in [after_follow_up, 2 * after_follow_up] {
+            assert!(!s.complete(&dir, counts(13), Trigger::Files, now));
+            assert_eq!(next(&mut s), wait);
+        }
+    }
+
+    fn commit_one_line(root: &Path) -> PathBuf {
+        git(root, &["init", "-b", "main"]).unwrap();
         let file = root.join("file.txt");
         std::fs::write(&file, "one\n").unwrap();
         git(
-            &root,
+            root,
             &["-c", "core.hooksPath=.disabled", "add", "-f", "file.txt"],
         )
         .unwrap();
         git(
-            &root,
+            root,
             &[
                 "-c",
                 "core.hooksPath=.disabled",
@@ -1292,6 +1435,91 @@ mod tests {
             ],
         )
         .unwrap();
+        file
+    }
+
+    #[test]
+    fn a_failed_count_is_tried_again_at_the_next_prompt() {
+        let root = std::env::temp_dir().join(format!("hayatty-failed-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        commit_one_line(&root);
+        let tracker = Tracker::new(Arc::new(|| {}));
+        let mut monitor = Monitor::default();
+        let request = Arc::new(Request {
+            path: root.clone(),
+            diff: true,
+        });
+        let mut check = |trigger| {
+            let Inspection::Read(Some(value)) = monitor.inspect(&request, &tracker.shared, trigger)
+            else {
+                panic!("{trigger:?}");
+            };
+            (value.changes, monitor.read_all)
+        };
+        let index = root.join(".git").join("index");
+        let saved = std::fs::read(&index).unwrap();
+        std::fs::write(&index, "broken").unwrap();
+        assert_eq!(check(Trigger::Refresh), (None, false));
+        std::fs::write(&index, saved).unwrap();
+        assert_eq!(check(Trigger::Prompt), (Some(Changes::default()), true));
+        drop(monitor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_write_that_git_misses_is_always_reported() {
+        let root = std::env::temp_dir().join(format!("hayatty-missed-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let file = commit_one_line(&root);
+        // Git reads this file next. That gives a write enough time to get its number.
+        std::fs::write(root.join("large.txt"), "one\n".repeat(2_000_000)).unwrap();
+        let add = ["-c", "core.hooksPath=.disabled", "add", "-f", "large.txt"];
+        git(&root, &add).unwrap();
+        let tracker = Tracker::new(Arc::new(|| {}));
+        let mut monitor = Monitor::default();
+        let request = Arc::new(Request {
+            path: root.clone(),
+            diff: true,
+        });
+        let state = || tracker.shared.state.lock().unwrap();
+        state().target = Some(request.clone());
+        monitor.inspect(&request, &tracker.shared, Trigger::Refresh);
+        let start = Instant::now();
+        monitor.inspect(&request, &tracker.shared, Trigger::Refresh);
+        let length = start.elapsed();
+        for added in 1..=6 {
+            // Let the previous write get its number, so that only this one can be newer.
+            std::thread::sleep(Duration::from_millis(50));
+            state().due = None;
+            let inspection = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(length * added / 6);
+                    std::fs::write(&file, "one\n".repeat(added as usize + 1)).unwrap();
+                });
+                monitor.inspect(&request, &tracker.shared, Trigger::Refresh)
+            });
+            let Inspection::Read(Some(value)) = inspection else {
+                panic!("{added}");
+            };
+            let expected = 2_000_000 + u64::from(added);
+            let seen = value.changes.is_some_and(|c| c.added == expected);
+            let start = Instant::now();
+            while !seen && state().due.is_none() {
+                assert!(start.elapsed() < Duration::from_secs(10), "{added}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        drop(monitor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn external_edits_and_ref_changes_wake_the_selected_repo() {
+        let root = std::env::temp_dir().join(format!("hayatty-events-{}", std::process::id()));
+        let sub = root.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = commit_one_line(&root);
         let (tx, rx) = std::sync::mpsc::channel();
         let mut tracker = Tracker::new(Arc::new(move || {
             let _ = tx.send(());
