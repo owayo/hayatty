@@ -279,7 +279,35 @@ Package icons come from `assets/icons/app_512.png`. To keep the taskbar from fil
 
 The check activates the unpacked Explorer extension and verifies its initial state. It creates and removes a shortcut in a temporary folder and checks that edited and replacement files survive. With a signed package installed alongside the standalone edition, toggle both controls independently. Check that right-clicking a folder or its background opens the Store edition in a path containing spaces and Japanese characters. Repeat after restarting and after updating.
 
-For submission, set three environment variables from the reserved Hayatty product identity in Partner Center and run `make store` at the release commit.
+The unpacked manifest check also verifies `ja-jp` and `en-us`. Before submitting, restart to verify the saved language and the Explorer title, and verify that **Auto** selects English with only unsupported OS languages.
+
+#### Listing text and images
+
+[listings.toml](../packaging/store/listings.toml) holds the description, short description and feature list. When a feature changes, update both languages in the same change. A release copies the text to the Store.
+
+Manage images, keywords, the price and the privacy policy URL in Partner Center. Retake the images after a visible UI change.
+
+1. Select **日本語** and **English** in the submission build. Capture the main window, the emoji picker and the Theme and MCP settings at the same window size and scale. Use sample names and synthetic output. Check for personal paths, accounts, connection details and notifications. The README also uses the main window image. Save the other images outside the repository in a folder for each language.
+2. Start an update in Partner Center and replace the images for each language. Check for clipped labels, replace the MSIX and submit. Turn `store` off when you run Release for this version.
+
+#### Submitting from Release
+
+After a production Release run publishes to GitHub Releases, its `store` job submits an update to the Store. The job copies the published submission and replaces only the MSIX, the listing text and **What's new in this version**, which links to that version on GitHub Releases. It ends once the submission reaches certification. With the current publishing option, the update goes live as soon as it passes. Turn `store` off for versions you do not want in the Store.
+
+The job fails without submitting anything in these cases. GitHub Releases is not affected.
+
+- **The previous submission is in certification.** Wait until it is published, then rerun the failed job.
+- **There is a draft in Partner Center.** Submit or delete it, then rerun the job.
+- **The app is not free, or it has anything other than a single x64 package.** Submit in Partner Center.
+- **The same or a newer version is already published.** There is nothing to submit.
+
+A submission at `CommitFailed` stays there so that you can find the cause. Look it up in Partner Center, delete the submission and rerun the job. If you edit a submission from the job in Partner Center, [the API can no longer commit it](https://learn.microsoft.com/en-us/windows/uwp/monetize/create-and-manage-submissions-using-windows-store-services).
+
+The credentials are in the `microsoft-store` GitHub environment, and only a Release run on main can use them. Run `make test-store-submit` to check the script against a local stand-in. It does not connect to the Store.
+
+#### Building locally
+
+To submit by hand in Partner Center, set three environment variables from the reserved Hayatty product identity and run `make store` at the release commit.
 
 | Environment variable | Partner Center |
 |---|---|
@@ -287,13 +315,7 @@ For submission, set three environment variables from the reserved Hayatty produc
 | `STORE_PUBLISHER` | Package/Identity/Publisher (including `CN=`) |
 | `STORE_PUBLISHER_DISPLAY_NAME` | Package/Properties/PublisherDisplayName |
 
-The unpacked manifest check also verifies `ja-jp` and `en-us`. Prepare a listing for each language.
-
-1. For English, use “Hayatty is a lightweight terminal that groups tabs by workspace. Filter and copy command output and switch the interface between English and Japanese.” For Japanese, use “Hayatty は作業ごとにタブをまとめられる軽量ターミナルです。コマンドの出力を絞り込んでコピーでき、日本語と英語で操作できます。”
-2. Select **日本語** and **English** in the submission build. Capture workspaces, filtered output and General settings at the same window size and scale. Use sample names and synthetic output. Check for personal paths, accounts, connection details and notifications. Save each set outside the repository in a folder for that language.
-3. Pair each description with its matching screenshots in Partner Center. Check for clipped labels, restart to verify the saved choice and Explorer title, and verify that **Auto** selects English with only unsupported OS languages.
-
-The unsigned MSIX under `dist/store/` is for Partner Center. Configure the same GitHub Actions variables to save the submission file in the `store-msix` artifact on a production Release run. Dry runs and runs with all three variables absent only validate packaging. GitHub Releases continues to host the standalone installers and portable archives.
+The unsigned MSIX under `dist/store/` is for Partner Center. A production Release run builds the same file from the GitHub Actions variables of the same names and saves it in the `store-msix` artifact. Dry runs and runs with all three variables absent only validate packaging. GitHub Releases continues to host the standalone installers and portable archives.
 
 ## App icons
 

@@ -7,6 +7,10 @@ on:
         description: Build and verify all installers without a commit, tag or release
         type: boolean
         default: false
+      store:
+        description: Submit this version and its listing text to Microsoft Store
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -29,6 +33,7 @@ jobs:
     outputs:
       version: ${{ steps.next.outputs.version }}
       tag: ${{ steps.next.outputs.tag }}
+      commit: ${{ steps.source.outputs.commit }}
     steps:
       - name: Check the release branch
         if: ${{ !inputs.dry_run }}
@@ -99,9 +104,12 @@ jobs:
           git tag -a "${TAG}" -m "${TAG}"
           git push --atomic origin "HEAD:refs/heads/${DEFAULT_BRANCH}" "refs/tags/${TAG}"
       - name: Record the build source
+        id: source
         env:
           TAG: ${{ steps.next.outputs.tag }}
-        run: echo "Building Hayatty $TAG from $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Building Hayatty $TAG from $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ inputs.dry_run }}
         with:
@@ -300,3 +308,38 @@ jobs:
           gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes ./hayatty-* "./SHA256SUMS-$VERSION.txt"
           gh release view "$TAG" --json assets --jq '.assets[].name' | sort > actual
           (echo "SHA256SUMS-$VERSION.txt"; awk '{print $2}' "SHA256SUMS-$VERSION.txt") | sort | diff -u - actual
+
+  store:
+    name: Submit to Microsoft Store
+    needs: [prepare-release, release]
+    if: ${{ !inputs.dry_run && inputs.store && vars.STORE_IDENTITY_NAME != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment:
+      name: microsoft-store
+      url: https://apps.microsoft.com/detail/9n071wjwh4v2
+    env:
+      VERSION: ${{ needs.prepare-release.outputs.version }}
+    steps:
+      # Use the commit, not the tag. A moved tag must not choose the code that gets the secrets.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare-release.outputs.commit }}
+          persist-credentials: false
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          minimum_release_age: 14d
+          cache: false
+          install_args: python
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: store-msix
+          path: dist
+      - name: Send the MSIX and listing text to certification
+        env:
+          AZURE_AD_TENANT_ID: ${{ secrets.AZURE_AD_TENANT_ID }}
+          AZURE_AD_APPLICATION_CLIENT_ID: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+          AZURE_AD_APPLICATION_SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+        run: |
+          python3 packaging/store/submit.py "dist/hayatty-$VERSION-windows-x64.msix" \
+            --version "$VERSION" --product 9N071WJWH4V2

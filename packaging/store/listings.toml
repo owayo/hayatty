@@ -1,0 +1,64 @@
+# Text for the Microsoft Store listings. The Release workflow writes it to every submission,
+# so change it in the same pull request as the feature it describes and keep both languages
+# in step. Screenshots, keywords and legal fields stay in Partner Center.
+# {version} becomes the release version without a leading v.
+
+[ja-jp]
+shortDescription = "PowerShell のタブをプロジェクトごとにまとめ、Git の状態やコマンドの出力を確認できる軽量ターミナルです。"
+description = """
+Hayatty（はやて）は、複数のプロジェクトを行き来する人のためのターミナルです。ビルドのログを追うタブ、テストを動かすタブ、コーディングエージェントに相談するタブを、プロジェクトごとに並べておけます。
+
+長い出力から必要な部分を探すときは、キーワードで行を絞り込めます。コマンドだけ、出力だけ、または両方を選んでコピーできます。ウィンドウの幅に合わせて折り返された行も、余分な改行を入れずにコピーします。
+
+Git のリポジトリを開くと、作業中のブランチや変更行数をウィンドウ内で確認できます。テーマやフォントのほか、よく使う列数と行数も保存できます。
+
+MCP 対応のクライアントをお使いの場合は、選択した文字やタブの画面を共有できます。初期設定は読み取り専用です。コマンドの入力や実行は接続ごとに許可でき、共有中でも一時停止や切断ができます。
+
+フォルダの右クリックメニューとデスクトップのショートカットは、「設定」の「Windows 連携」で追加できます。どちらも初期状態はオフです。
+
+Windows 11 の x64 版に対応しています。表示言語は日本語と英語から選べます。Git の表示には Git、MCP 連携には対応クライアントが別途必要です。Microsoft Store 版には、バッチファイルの関連付けを変更する機能は含まれません。
+"""
+features = [
+  "ワークスペースに絵文字を設定して、プロジェクトごとにタブを整理",
+  "キーワードで出力を絞り込み、コマンドと出力を選んでコピー",
+  "作業中の Git ブランチと変更行数を表示",
+  "フォントやテーマ、ウィンドウの行数と列数を保存",
+  "MCP 対応クライアントごとにターミナルの読み取りや操作を許可",
+  "同じ LAN の PC で動く AI エージェント同士の会話を、相手ごとに許可",
+  "日本語と英語の表示を切り替え",
+  "フォルダの右クリックメニューやデスクトップから起動",
+]
+releaseNotes = """
+この版の変更点は GitHub Releases に載せています。
+https://github.com/owayo/hayatty/releases/tag/v{version}
+"""
+
+[en-us]
+shortDescription = "A lightweight terminal that keeps PowerShell tabs together by project and shows Git status and command output."
+description = """
+Hayatty is a terminal for people who move between several projects. For each project, keep the tab following a build log, the tab running your tests and the tab where you talk to a coding agent side by side.
+
+When you need one part of a long output, filter the lines by keyword. You can copy the command, the output or both. Lines wrapped to fit the window are copied without extra line breaks.
+
+Open a Git repository to see the current branch and the number of changed lines in the window. You can save your theme and fonts, along with the window sizes you use most.
+
+If you use an MCP client, you can share selected text or a tab's screen with it. Sharing is read-only by default. You can allow typing and running commands for each connection, and pause or disconnect at any time.
+
+To open Hayatty from a folder's right-click menu or a desktop shortcut, turn them on in Settings under Windows. Both are off by default.
+
+Hayatty runs on Windows 11 (x64). You can switch the interface between English and Japanese. Git status requires Git, and MCP sharing requires a compatible client. The Microsoft Store edition does not include the option to open batch files in Hayatty.
+"""
+features = [
+  "Group tabs by project and mark each workspace with an emoji",
+  "Filter output by keyword and copy a command, its output or both",
+  "See the current Git branch and the number of changed lines",
+  "Save your fonts, theme and window sizes",
+  "Choose what each MCP client can read or control",
+  "Let AI agents on PCs in the same LAN talk after you approve each peer",
+  "Switch the interface between English and Japanese",
+  "Open Hayatty from a folder's right-click menu or the desktop",
+]
+releaseNotes = """
+See what changed in this version on GitHub Releases.
+https://github.com/owayo/hayatty/releases/tag/v{version}
+"""

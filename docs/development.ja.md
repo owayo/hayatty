@@ -284,15 +284,39 @@ Windows 11 x64 と Windows SDK を使います。`make store-check` はテスト
 
 展開した Explorer 拡張の起動と初期状態を検査し、一時フォルダでショートカットの作成・解除、差し替えや編集後の保護を確認します。署名済みの版では、通常版と併用して両方のスイッチを個別に切り替えます。日本語と空白を含むフォルダ本体と空白部分から Store 版が開くことを、再起動後と更新後にも確認してください。
 
-`make store-check` は展開したマニフェストの `ja-jp` と `en-us` も確認します。掲載用の説明と画像は言語ごとに用意します。
+`make store-check` は展開したマニフェストの `ja-jp` と `en-us` も確認します。
 
 パッケージのアイコンは `assets/icons/app_512.png` から作ります。タスクバーなどが背景に色を敷かないよう、16〜256 px のサイズ別に背景なしの画像（`altform-unplated` とライトテーマ用の `altform-lightunplated`）を加え、Windows SDK の MakePri で `resources.pri` に登録します。検査では、展開した全画像の四隅が透明で、サイズと用途が正しく登録されていることを確かめます。更新後の版では、ピン留めと起動中のタスクバー、スタートメニュー、`Alt` + `Tab` の表示を、ライトとダークの両方で確認してください。
 
-1. 日本語の説明に「Hayatty は作業ごとにタブをまとめられる軽量ターミナルです。コマンドの出力を絞り込んでコピーでき、日本語と英語で操作できます。」を使います。英語には “Hayatty is a lightweight terminal that groups tabs by workspace. Filter and copy command output and switch the interface between English and Japanese.” を使います。
-2. 提出するビルドで「日本語」と「English」を順に選び、同じウィンドウサイズと倍率でワークスペース、出力フィルタ、一般設定を撮影します。サンプルの名前と合成した出力だけを使い、実際のパス、アカウント、接続情報や通知が写っていないことを確認します。画像はリポジトリの外で言語別に保存します。
-3. Partner Center で各言語の説明と対応する画像を組み合わせます。提出前にラベルの欠けがないこと、再起動後の選択とエクスプローラーの表示が一致すること、未対応言語だけで「自動判定」を選ぶと英語になることを確認します。
+提出する前に、再起動後の選択とエクスプローラーの表示が一致すること、未対応言語だけで「自動判定」を選ぶと英語になることを確認します。
 
-申請時は Partner Center で予約した Hayatty の「製品 ID」にある 3 項目を環境変数に設定し、リリース対象のコミットで `make store` を実行します。
+#### 掲載文と画像
+
+説明、短い説明、機能の一覧は [listings.toml](../packaging/store/listings.toml) で管理します。機能を変えたら、同じ変更の中で日本語と英語の両方を直してください。Release がこの文を Store に反映します。
+
+画像、キーワード、価格、プライバシーポリシーの URL は Partner Center で管理します。画面が大きく変わったら、画像を撮り直します。
+
+1. 提出するビルドで「日本語」と「English」を順に選び、同じウィンドウサイズと倍率で、作業画面、絵文字の選択、外観の設定、MCP の設定を撮影します。サンプルの名前と合成した出力だけを使い、実際のパス、アカウント、接続情報や通知が写っていないことを確認します。作業画面は README の画像にも使います。ほかの画像はリポジトリの外で言語別に保存します。
+2. Partner Center で更新の下書きを作り、言語ごとに画像を差し替えます。ラベルの欠けがないことを確かめ、MSIX も差し替えて提出します。この版の Release では `store` をオフにします。
+
+#### Release からの提出
+
+Release を本番で実行すると、GitHub Releases に公開した後、`store` ジョブが Store に更新を提出します。公開中の申請を複製し、MSIX と掲載文、「このバージョンの最新情報」だけを入れ替えます。最新情報は、その版の GitHub Releases へのリンクになります。ジョブは審査に渡した時点で終わります。今の公開オプションでは、審査を通るとすぐに公開されます。Store に出さない版では、実行時に `store` をオフにしてください。
+
+次のときは何も提出せずに失敗します。GitHub Releases の公開には影響しません。
+
+- **前の申請が審査中**　公開されるのを待ち、失敗したジョブだけを再実行します。
+- **Partner Center に下書きがある**　その下書きを提出するか削除してから再実行します。
+- **価格が無料でない、またはパッケージが x64 の 1 つだけでない**　Partner Center で提出します。
+- **同じ版か新しい版が公開済み**　提出は不要です。
+
+`CommitFailed` になった申請は、理由を調べられるよう残します。Partner Center で原因を確かめ、申請を削除してから再実行してください。ジョブが作った申請を画面で編集すると、[API から確定できなくなります](https://learn.microsoft.com/en-us/windows/uwp/monetize/create-and-manage-submissions-using-windows-store-services)。
+
+認証情報は GitHub の Environment `microsoft-store` に置き、main で実行した Release だけが使います。提出スクリプトは `make test-store-submit` で検査できます。模擬のサーバーを使うので、Store には接続しません。
+
+#### 手元での作成
+
+Partner Center に手動で提出するときは、予約した Hayatty の「製品 ID」にある 3 項目を環境変数に設定し、リリース対象のコミットで `make store` を実行します。
 
 | 環境変数 | Partner Center |
 |---|---|
@@ -300,7 +324,7 @@ Windows 11 x64 と Windows SDK を使います。`make store-check` はテスト
 | `STORE_PUBLISHER` | Package/Identity/Publisher（`CN=` を含む） |
 | `STORE_PUBLISHER_DISPLAY_NAME` | Package/Properties/PublisherDisplayName |
 
-`dist/store/` に出力した署名前の MSIX は Partner Center への提出用です。Release の本番実行で同名の GitHub Actions 変数を設定しておくと、提出用ファイルが `store-msix` 成果物に入ります。変数がすべて未設定の場合と `dry_run` では検査だけを行います。GitHub Releases には従来のインストーラーとポータブル版を掲載します。
+`dist/store/` に出力した署名前の MSIX は Partner Center への提出用です。Release の本番実行でも、同名の GitHub Actions 変数を使って同じファイルを作り、`store-msix` 成果物に保存します。変数がすべて未設定の場合と `dry_run` では検査だけを行います。GitHub Releases には従来のインストーラーとポータブル版を掲載します。
 
 ## アプリアイコン
 
