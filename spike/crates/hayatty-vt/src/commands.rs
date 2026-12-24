@@ -122,6 +122,11 @@ impl Terminal {
             return false;
         };
         let (mark, info) = text.split_once(';').unwrap_or((text, ""));
+        // zsh の連携は `D;%?` をプロンプトの変数に入れている。`env` などがその値をそのまま書いても、
+        // コマンドは終わっていない。
+        if mark == "D" && info.starts_with('%') {
+            return false;
+        }
         if matches!(mark, "A" | "D") {
             self.pext.progress = None;
         }
@@ -258,6 +263,17 @@ mod tests {
         );
         t.feed(b"\x1bc");
         assert!(t.commands().is_empty());
+    }
+
+    #[test]
+    fn a_mark_that_the_shell_has_not_expanded_does_not_end_a_command() {
+        let mut t = Terminal::new(40, 4, Default::default());
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07env\r\n\x1b]133;C\x07a=\x1b]133;D;%?\x07b\r\n");
+        assert!(t.commands()[0].end.is_none());
+        t.feed(b"\x1b]133;D;5\x07");
+        let b = t.commands()[0].clone();
+        assert_eq!(b.status, Some(5));
+        assert_eq!(t.extract_text(b.output, b.end.unwrap()).trim_end(), "a=b");
     }
 
     // 右側に `1 I` を出す zsh で `lines` を打ったときの出力。右側は、入力を待つ前に書いてある。

@@ -1583,8 +1583,8 @@ mod zsh_tests {
         }
     }
 
-    #[test]
-    fn a_command_typed_in_zsh_is_copied_without_its_prompts() {
+    /// Type each line when zsh is ready for one. Show what it sent until it was ready again.
+    fn type_in_zsh(zshrc: &str, lines: &[&str]) -> hayatty_vt::Terminal {
         use std::os::unix::fs::PermissionsExt;
         const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
         let home = std::env::temp_dir().join(format!("hayatty-zsh-{}", getrandom::u64().unwrap()));
@@ -1597,8 +1597,7 @@ exec /bin/zsh "$@"
 "#;
         std::fs::write(&command, script).unwrap();
         std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let zshrc = "PROMPT='$ ' RPROMPT='1 I' RPS2='<%_'\n";
-        std::fs::write(home.join(".zshrc"), zshrc).unwrap();
+        std::fs::write(home.join(".zshrc"), format!("PROMPT='$ '\n{zshrc}\n")).unwrap();
         let launch = Launch {
             command,
             dir: home.clone(),
@@ -1607,31 +1606,31 @@ exec /bin/zsh "$@"
         let shell = Shell::open(launch, 60, 24, Arc::new(|| {}));
         let mut raw = Vec::new();
         let mut seen = 0;
-        let mut read_until = |mark: &[u8]| loop {
-            if let Some(at) = raw[seen..].windows(mark.len()).position(|s| s == mark) {
-                seen += at + mark.len();
-                break;
-            }
-            match shell.recv_output(LIMIT) {
-                Ok(Output::Data(data)) => raw.extend_from_slice(data.as_slice()),
-                _ => panic!("no {mark:?} in {:?}", String::from_utf8_lossy(&raw)),
-            }
-        };
-        let lines = ["for i in 1 2; do", "  echo \"$i 番目 100%\"", "done"];
-        for line in lines {
+        for line in lines.iter().chain([&"exit"]) {
             // The line editor turns this on when it is ready for a line.
-            read_until(b"\x1b[?2004h");
+            let ready = b"\x1b[?2004h";
+            while !raw[seen..].windows(ready.len()).any(|s| s == ready) {
+                match shell.recv_output(LIMIT) {
+                    Ok(Output::Data(data)) => raw.extend_from_slice(data.as_slice()),
+                    _ => panic!("no prompt in {:?}", String::from_utf8_lossy(&raw)),
+                }
+            }
+            seen = raw.len();
             let line = PtyBytes::Owned(format!("{line}\r").into());
             shell.send(Input::Write(line)).unwrap();
         }
-        read_until(b"\x1b]133;D;0\x07\x1b]133;A");
         // zsh saves its history in the synthetic home before it exits.
-        shell.send(Input::Write(PtyBytes::copy(b"exit\r"))).unwrap();
         while !matches!(shell.recv_output(LIMIT).unwrap(), Output::End(_)) {}
         std::fs::remove_dir_all(home).unwrap();
-
         let mut term = hayatty_vt::Terminal::new(60, 24, Default::default());
         term.feed(&raw);
+        term
+    }
+
+    #[test]
+    fn a_command_typed_in_zsh_is_copied_without_its_prompts() {
+        let lines = ["for i in 1 2; do", "  echo \"$i 番目 100%\"", "done"];
+        let mut term = type_in_zsh("RPROMPT='1 I' RPS2='<%_'", &lines);
         let block = term.commands()[0].clone();
         let screen = term.extract_text(block.input, block.output);
         assert!(
@@ -1642,6 +1641,93 @@ exec /bin/zsh "$@"
         assert_eq!(
             extract(&mut term, &block, Part::Both),
             format!("{}\n1 番目 100%\n2 番目 100%", lines.join("\n"))
+        );
+    }
+
+    #[test]
+    fn the_mark_zsh_writes_after_an_unfinished_line_is_not_output() {
+        let full = "x".repeat(60);
+        let fill = format!("printf {full}");
+        let commands = [
+            ("printf hello", "hello", 0),
+            ("printf 100%%", "100%", 0),
+            ("printf '日本語\\nno'; (exit 7)", "日本語\nno", 7),
+            (fill.as_str(), full.as_str(), 0),
+            ("echo line; (exit 3)", "line", 3),
+        ];
+        let options = "setopt prompt_subst no_unset sh_word_split warn_create_global";
+        for (zshrc, mark) in [
+            ("", "%"),
+            ("PROMPT_EOL_MARK=", ""),
+            ("PROMPT_EOL_MARK='%F{red}no newline%f'", "no newline"),
+            (options, "%"),
+        ] {
+            let mut term = type_in_zsh(zshrc, &commands.map(|c| c.0));
+            let blocks = term.commands().clone();
+            assert_eq!(blocks.len(), commands.len());
+            for (block, (command, output, status)) in blocks.iter().zip(commands) {
+                assert_eq!(extract(&mut term, block, Part::Command), command);
+                assert_eq!(extract(&mut term, block, Part::Output), output, "{zshrc}");
+                assert_eq!(block.status, Some(status), "{command}");
+            }
+            // The mark is still on the screen, right after the output.
+            let shown = term.extract_text(blocks[0].output, blocks[1].prompt);
+            assert_eq!(shown.trim_end(), format!("hello{mark}"));
+        }
+    }
+
+    #[test]
+    fn an_exported_mark_does_not_end_a_running_command() {
+        // The first line writes the value as it is. A shell that does not read .zshrc inherits it.
+        let lines = [
+            "printenv PROMPT_EOL_MARK; echo last; (exit 3)",
+            "zsh -f",
+            "printf inner",
+            "exit 4",
+        ];
+        let mut term = type_in_zsh("export PROMPT_EOL_MARK=!", &lines);
+        let blocks = term.commands().clone();
+        assert_eq!(blocks.len(), 2);
+        for (block, (output, status)) in blocks.iter().zip([("!\nlast", 3), ("\ninner!", 4)]) {
+            let copied = extract(&mut term, block, Part::Output);
+            assert!(copied.contains(output), "{copied:?}");
+            assert_eq!(block.status, Some(status));
+        }
+    }
+
+    #[test]
+    fn the_mark_of_zsh_is_changed_once_and_only_if_it_can_be() {
+        let check = concat!(
+            include_str!("integration.zsh"),
+            r#"
+        wrong() { print -r -- "$1: ${(q+)PROMPT_EOL_MARK}"; exit 1; }
+        # The value before and after two prompts, and after the level of the shell has changed.
+        twice() {
+            _hayatty_precmd >/dev/null
+            (( SHLVL += 1 ))
+            _hayatty_precmd >/dev/null
+            [[ $PROMPT_EOL_MARK == "$1" ]] || wrong "$1"
+        }
+        setopt no_unset warn_create_global
+        twice "$_hayatty_end%B%S%#%s%b"
+        for value in '' '!' 'a b'; do
+            PROMPT_EOL_MARK=$value
+            twice "$_hayatty_end$value"
+        done
+        typeset -l PROMPT_EOL_MARK=lower
+        twice lower
+        typeset +l -r PROMPT_EOL_MARK
+        twice lower
+        "#
+        );
+        let output = std::process::Command::new("/bin/zsh")
+            .args(["-fc", check])
+            .env_remove("PROMPT_EOL_MARK")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{output:?}"
         );
     }
 }
