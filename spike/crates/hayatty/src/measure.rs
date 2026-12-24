@@ -2,7 +2,7 @@
 //! echo worker for the shell. Neither the input nor terminal contents are saved.
 use crate::{
     app::App,
-    platform,
+    measure_window, platform,
     shell::{Input, Launch, Output},
 };
 use serde_json::{Value, json};
@@ -79,8 +79,11 @@ fn collect(root: &Path, requested: Option<[i32; 2]>) -> io::Result<Value> {
         fs::write(config.join("window-size.json"), "[2510,1370]")?;
     }
     if requested.is_none() && fixed_log() {
-        // 120 列 × 40 行。painted がほかの大きさの結果を捨てる。
-        fs::write(config.join("window-size.json"), "[996,789]")?;
+        // painted がほかの大きさの結果を捨てる。
+        fs::write(
+            config.join("window-size.json"),
+            measure_window::saved_size(),
+        )?;
         settings.push_str(
             "show-sidebar = false\nterminal-font-size = 13\nterminal-font-latin = \"Menlo\"\n",
         );
@@ -426,9 +429,7 @@ pub fn painted(begin: Instant, app: &App) {
     // Only the fixed-log trial sends keys after its setup marker.
     if s.echoed
         && s.end_received
-        && (!app.focused
-            || (app.tab().term.cols(), app.tab().term.rows()) != (120, 40)
-            || app.display_cursor().0.0 != 39)
+        && (!app.focused || s.grid != measure_window::GRID || app.display_cursor().0.0 != 39)
     {
         // Reject the trial instead of timing a different scene.
         s.pending = None;

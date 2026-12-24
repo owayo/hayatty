@@ -17,6 +17,8 @@ mod images;
 mod mcp;
 #[cfg(feature = "measure-ui")]
 mod measure;
+#[cfg(any(feature = "measure-ui", test))]
+mod measure_window;
 #[cfg(any(target_os = "macos", test))]
 mod output_frames;
 mod paint;

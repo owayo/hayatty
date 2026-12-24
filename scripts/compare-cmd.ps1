@@ -78,14 +78,16 @@ function Invoke-ConsoleTrial($Name, $Index) {
             '[scrollback]', 'limit-per-terminal = "16MiB"'
         )
         [IO.File]::WriteAllLines("$config\config.toml", $settings, $utf8)
-        [IO.File]::WriteAllText("$config\window-size.json", '[1015,777]', $utf8)
+        [IO.File]::WriteAllText("$config\window-size.json", "[$($window -join ',')]", $utf8)
         $start.FileName = "$root\hayatty.exe"
         $start.Arguments = '--batch run.cmd'
     } else {
         # Launch a standalone console even when the driver has redirected I/O.
         $start.UseShellExecute = $true
         $batch += [Environment]::NewLine + '@"%SystemRoot%\System32\mode.com" con cols=120 lines=40'
-        $start.FileName = "$env:SystemRoot\System32\conhost.exe"
+        # A 32-bit make starts 32-bit PowerShell, where System32 has no conhost.exe.
+        $system = if ([Environment]::Is64BitProcess) { 'System32' } else { 'Sysnative' }
+        $start.FileName = "$env:SystemRoot\$system\conhost.exe"
         $start.Arguments = '"' + $env:SystemRoot + '\System32\cmd.exe" /d /v:off /c run.cmd'
     }
     $batch += [Environment]::NewLine + "..\writer.exe $Index $MixedRepeats"
@@ -143,6 +145,8 @@ function Invoke-ConsoleTrial($Name, $Index) {
 
 $targetDir = (Resolve-Path -LiteralPath $Target).Path
 $release = Join-Path $targetDir 'release'
+# Outer size for 120 x 40 in logical pixels. The tests check it against the app's layout.
+$window = (Get-Content -LiteralPath "$PSScriptRoot\measurement-window.json" -Raw | ConvertFrom-Json).windows_outer
 $root = Join-Path ([IO.Path]::GetTempPath()) ("hayatty-cmd-" + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($root)
 try {
