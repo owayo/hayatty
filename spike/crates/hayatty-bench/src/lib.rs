@@ -15,6 +15,7 @@ pub mod paths;
 pub mod ptyloss;
 #[cfg(windows)]
 pub mod ptystage;
+pub mod rain;
 pub mod replay;
 pub mod suite;
 pub mod tokens;
