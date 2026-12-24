@@ -2,23 +2,30 @@
 #include <dispatch/dispatch.h>
 #include <stdbool.h>
 
-extern void hayatty_git_changed(void *context, bool invalid);
+extern void hayatty_git_changed(void *context, uint64_t latest, bool invalid);
 
-static void changed(ConstFSEventStreamRef stream, void *context, size_t count,
-                    void *paths, const FSEventStreamEventFlags flags[],
-                    const FSEventStreamEventId ids[]) {
+void hayatty_git_events(ConstFSEventStreamRef stream, void *context, size_t count,
+                        void *paths, const FSEventStreamEventFlags flags[],
+                        const FSEventStreamEventId ids[]) {
     // Directory-level events suffice. No path or file content reaches the UI.
     (void)stream;
     (void)paths;
-    (void)ids;
+    uint64_t latest = 0;
     bool invalid = false;
     for (size_t i = 0; i < count; i++) {
         if (flags[i] & (kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagUnmount)) {
             invalid = true;
             break;
         }
+        // The number of such an event does not tell how new the changes are.
+        if (flags[i] & (kFSEventStreamEventFlagMustScanSubDirs |
+                        kFSEventStreamEventFlagEventIdsWrapped)) {
+            latest = UINT64_MAX;
+        } else if (ids[i] > latest) {
+            latest = ids[i];
+        }
     }
-    hayatty_git_changed(context, invalid);
+    hayatty_git_changed(context, latest, invalid);
 }
 
 FSEventStreamRef hayatty_watch_git(const char *path, const void *info,
@@ -31,7 +38,7 @@ FSEventStreamRef hayatty_watch_git(const char *path, const void *info,
     CFRelease(dir);
     if (!array) return NULL;
     FSEventStreamContext context = {0, (void *)info, retain, release, NULL};
-    FSEventStreamRef stream = FSEventStreamCreate(NULL, changed, &context, array,
+    FSEventStreamRef stream = FSEventStreamCreate(NULL, hayatty_git_events, &context, array,
         kFSEventStreamEventIdSinceNow, 0.2, kFSEventStreamCreateFlagWatchRoot);
     CFRelease(array);
     if (!stream) return NULL;

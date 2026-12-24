@@ -1,9 +1,12 @@
 //! Wait on the existing status thread. A signalled directory stays signalled
 //! through a burst of writes until the next Git read is about to begin.
 use super::{Arc, Path, Request, Shared};
-use std::os::windows::{
-    ffi::OsStrExt,
-    io::{AsRawHandle, FromRawHandle, OwnedHandle},
+use std::{
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
@@ -12,6 +15,10 @@ use windows_sys::Win32::{
         CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
     },
 };
+
+// A write signals its directory at once, so a prompt has nothing to wait for.
+pub(super) const SETTLE: Duration = Duration::ZERO;
+pub(super) const LATE_LIMIT: Duration = Duration::ZERO;
 
 pub(super) fn new_signal() -> Option<OwnedHandle> {
     // SAFETY: the unnamed auto-reset event is owned by Shared.
