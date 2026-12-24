@@ -1986,6 +1986,13 @@ pub(crate) fn status_bar(app: &App, c: &mut impl Canvas) {
     let size = format!("{cols} × {rows}");
     let width = c.text_width(Font::Status, &size);
     let notice = app.notices.latest();
+    // 終わったシェルの表示は、リポジトリ名や画面の大きさより先に場所を取る。
+    let exit = app
+        .exit_beside_actions()
+        .filter(|_| actions && notice.is_none());
+    let exit_room = exit
+        .as_ref()
+        .map_or(0, |label| exit_width(c.text_width(Font::Status, label)));
     let reserve = if notice.is_some() {
         268
     } else if repo.is_some() {
@@ -1993,7 +2000,7 @@ pub(crate) fn status_bar(app: &App, c: &mut impl Canvas) {
     } else {
         24
     };
-    if right - x >= reserve + width {
+    if right - x >= reserve + exit_room + width {
         right -= width;
         app.grid_button.set(Some((right - 7, right + width + 6)));
         let active = app.hover == Target::GridSize || app.grid_picker.is_some();
@@ -2038,9 +2045,9 @@ pub(crate) fn status_bar(app: &App, c: &mut impl Canvas) {
         return;
     }
     if let Some(repo) = repo
-        && right - x >= 62
+        && right - x >= 62 + exit_room
     {
-        let end = right - if actions { 0 } else { 102 };
+        let end = right - if actions { exit_room } else { 102 };
         // Two 16px icons, 6px before each name, 18px between groups.
         let available = (end - x - 62).max(0);
         let branch_width = c.text_width(Font::Status, &repo.branch);
@@ -2067,6 +2074,31 @@ pub(crate) fn status_bar(app: &App, c: &mut impl Canvas) {
         c.text(x + 22, text_top, Font::Status, ui.accent, &branch);
         x += 22 + c.text_width(Font::Status, &branch) + 24;
     }
+    // 点の色はシェルの有無を示す。操作が並ぶ間は、シェルが終わったときだけ出す。
+    let state = if actions {
+        exit.filter(|_| right - x >= exit_room - 24)
+    } else {
+        Some(tab.exit_label().unwrap_or(tab.title.as_str().into()))
+    };
+    if let Some(state) = state {
+        let label = fit_label(c, &state, right - x - 15);
+        c.rect(
+            x,
+            y + 13,
+            7,
+            7,
+            4,
+            if tab.shell.is_some() {
+                ui.accent
+            } else {
+                ui.warning
+            },
+        );
+        c.text(x + 15, text_top, Font::Status, ui.muted, &label);
+        if actions {
+            x += 15 + c.text_width(Font::Status, &label) + 24;
+        }
+    }
     if actions {
         let label = if app.mouse_status().is_some() {
             Some(if tab.mouse_paused {
@@ -2085,36 +2117,6 @@ pub(crate) fn status_bar(app: &App, c: &mut impl Canvas) {
         {
             c.text(x, text_top, Font::Status, ui.muted, label);
         }
-    } else {
-        // These are application status codes. Shell titles and output stay verbatim.
-        let exit;
-        let status = match tab.status.as_deref() {
-            None => &tab.title,
-            Some("Exited") => tr!("終了", "Exited"),
-            Some("Cancelled") => tr!("中止", "Cancelled"),
-            Some(reason) => {
-                if let Some(code) = reason.strip_prefix("Exit ") {
-                    exit = tr_format!("終了 {code}", "Exit {code}");
-                    &exit
-                } else {
-                    reason
-                }
-            }
-        };
-        let label = fit_label(c, status, right - x - 15);
-        c.rect(
-            x,
-            y + 13,
-            7,
-            7,
-            4,
-            if tab.shell.is_some() {
-                ui.accent
-            } else {
-                ui.warning
-            },
-        );
-        c.text(x + 15, text_top, Font::Status, ui.muted, &label);
     }
 }
 
@@ -4318,6 +4320,175 @@ mod tests {
                 assert!(deselect(&mut a));
             }
             assert_eq!(texts(&a), [size.as_str(), command, output, filter]);
+        }
+    }
+
+    #[test]
+    fn the_end_of_the_shell_is_named_beside_the_command_actions() {
+        use crate::{app::tests::connect_output, language::Choice, shell::Output};
+        let mut a = crate::app::tests::app();
+        a.width = 1280;
+        let tx = connect_output(a.tab_mut());
+        for mark in ["A", "D;0\x07\x1b]133;A"] {
+            let run = format!("\x1b]133;{mark}\x07> \x1b]133;B\x07run\r\n\x1b]133;C\x07ok\r\n");
+            tx.send(Output::from_bytes(run.as_bytes())).unwrap();
+        }
+        tx.send(Output::End("Exit 1".into())).unwrap();
+        a.sync_output();
+        // The labels from left to right, and the color of the dot before the first one.
+        let bar = |a: &App| {
+            let mut grid = Grid::default();
+            status_bar(a, &mut grid);
+            grid.glyphs.sort_by_key(|g| g.0);
+            let dot = (grid.glyphs[0].0 - 15, a.height - BOTTOM + 13);
+            let dot = grid.rects.iter().find(|r| (r.0, r.1) == dot);
+            let labels: Vec<_> = grid.glyphs.into_iter().map(|g| g.4).collect();
+            (labels.join(" | "), dot.map(|dot| dot.4))
+        };
+        let dot = Some(a.colors().warning);
+        let (cols, rows) = a.size();
+        let size = format!("{cols} × {rows}");
+        for (language, exit, selected, copy, actions) in [
+            (
+                Choice::English,
+                "Exit 1",
+                "Selected command",
+                "Copy results",
+                "Copy command | Copy output | Filter",
+            ),
+            (
+                Choice::Japanese,
+                "終了 1",
+                "選択したコマンド",
+                "結果をコピー",
+                "コマンドをコピー | 出力をコピー | フィルタ",
+            ),
+        ] {
+            language.apply();
+            assert_eq!(bar(&a), (format!("{exit} | {size} | {actions}"), dot));
+            a.click(a.left() + PAD, TOP);
+            let expected = format!("{exit} | {selected} | {size} | {actions}");
+            assert_eq!(bar(&a), (expected, dot));
+            a.toggle_filter();
+            assert_eq!(bar(&a), (format!("{exit} | {size} | {copy}"), dot));
+            a.toggle_filter();
+        }
+    }
+
+    #[test]
+    fn a_tab_without_commands_names_the_exit_in_place_of_its_title() {
+        let mut a = crate::app::tests::app();
+        a.width = 1280;
+        a.tab_mut().term.feed(&b"line\r\n".repeat(60));
+        let labels = |a: &App| {
+            let mut grid = Grid::default();
+            status_bar(a, &mut grid);
+            grid.glyphs.sort_by_key(|g| g.0);
+            let labels: Vec<_> = grid.glyphs.into_iter().map(|g| g.4).collect();
+            labels.join(" | ")
+        };
+        let (cols, rows) = a.size();
+        let size = format!("{cols} × {rows}");
+        for (status, label) in [
+            (None, "test"),
+            (Some("Exit 7"), "終了 7"),
+            (Some("Exited"), "終了"),
+            (Some("Cancelled"), "中止"),
+            (Some("cannot start"), "cannot start"),
+        ] {
+            a.tab_mut().status = status.map(String::from);
+            assert_eq!(labels(&a), format!("{label} | UTF-8 | {size}"));
+            a.scroll(false, 30);
+            assert_eq!(labels(&a), format!("{size} | 最新へ"));
+            a.scroll(false, -30);
+        }
+    }
+
+    #[test]
+    fn the_exit_comes_before_the_repository_and_the_size_in_a_narrow_bar() {
+        use crate::{changes::Repository, language::Choice, shell::Output};
+        let reason = "端末から読み取れません。".repeat(9);
+        for (n, status) in (0..4).flat_map(|n| ["Exit 1", "Exit 70000", &reason].map(|s| (n, s))) {
+            let em = [14, 18][n / 2];
+            let measure = move |text: &str| -> i32 {
+                let width = |c: char| if c.is_ascii() { em * 3 / 5 } else { em };
+                text.chars().map(width).sum()
+            };
+            [Choice::English, Choice::Japanese][n % 2].apply();
+            let mut a = crate::app::tests::app();
+            a.font.size = em;
+            let tx = crate::app::tests::connect_output(a.tab_mut());
+            let output = format!(
+                "\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07{}",
+                "line\r\n".repeat(60)
+            );
+            tx.send(Output::from_bytes(output.as_bytes())).unwrap();
+            tx.send(Output::End(status.into())).unwrap();
+            a.sync_output();
+            // A long reason is cut like the title of a running shell.
+            let needed = (15 + measure(&a.tab().exit_label().unwrap())).min(78);
+            for n in 0..8 {
+                let [repo, reading, sidebar] = [1, 2, 4].map(|bit| n & bit != 0);
+                a.sidebar = sidebar;
+                a.scroll(false, if reading { 30 } else { -i32::MAX });
+                a.changes.value = repo.then(|| Repository {
+                    name: "repository".into(),
+                    host: Some("github.com".into()),
+                    branch: "feature/status".into(),
+                    changes: None,
+                });
+                for width in 580..1300 {
+                    a.width = width;
+                    let mut grid = Grid {
+                        measure: Some(Box::new(move |_, text| measure(text))),
+                        ..Default::default()
+                    };
+                    status_bar(&a, &mut grid);
+                    let dots = grid.rects.iter().filter(|r| (r.2, r.3) == (7, 7));
+                    let mut spans: Vec<_> = dots.map(|r| (r.0, r.0 + 7, "dot")).collect();
+                    let shown = spans.len() == 1;
+                    spans.extend(grid.icons.iter().map(|i| (i.0, i.0 + 16, "icon")));
+                    let texts = grid.glyphs.iter();
+                    spans.extend(texts.map(|g| (g.0, g.0 + measure(&g.4), g.4.as_str())));
+                    spans.sort();
+                    let context = format!("{em} {repo} {reading} {sidebar} {width} {spans:?}");
+                    assert!(spans.windows(2).all(|s| s[0].1 <= s[1].0), "{context}");
+                    let actions = a.status_actions().map(|(x, ..)| x).min().unwrap();
+                    let room = actions - 6 - a.left() - PAD;
+                    assert_eq!(shown, room >= needed, "{context}");
+                    // The default font leaves room for a short code even in the smallest window.
+                    assert!(shown || reading || em > 14 || needed == 78, "{context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_exit_code_colors_the_line_of_the_last_command() {
+        use crate::{app::tests::connect_output, shell::Output};
+        for (status, failed) in [("Exit 1", true), ("Exit 0", false), ("Exited", false)] {
+            let mut a = crate::app::tests::app();
+            let tx = connect_output(a.tab_mut());
+            tx.send(Output::from_bytes(
+                b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07one\r\ntwo",
+            ))
+            .unwrap();
+            tx.send(Output::End(status.into())).unwrap();
+            a.sync_output();
+            let mut grid = Grid::default();
+            terminal_rows(&a, &mut grid, 0..a.tab().term.rows());
+            let guides = grid
+                .rects
+                .iter()
+                .filter(|r| (r.0, r.2) == (a.left() + 6, 2));
+            let ink = if failed {
+                a.colors().negative
+            } else {
+                a.colors().guide
+            };
+            // The command and its output. The line about the exit belongs to neither.
+            let expected = [0, 1, 2].map(|row| (TOP + row * a.font.line_height(), ink));
+            assert_eq!(guides.map(|r| (r.1, r.4)).collect::<Vec<_>>(), expected);
         }
     }
 

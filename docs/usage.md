@@ -36,6 +36,8 @@ By default, Hayatty asks for confirmation before closing a group of tabs, the la
 
 On Windows, the text beside the Hayatty icon tells you what will close and which running processes will stop. The confirmation dialog shows **Cancel** on the left and **Close** on the right. Close has focus by default. Press Enter to close or Esc to cancel.
 
+When a shell ends, for example after `exit`, its tab stays open. A line below the last output says that the shell has exited and which keys close the tab. If the exit code is not 0, the line shows it too. The left side of the status bar also shows how the shell ended, such as **Exit 1**. Copying or filtering a command’s output leaves this line out. Selecting the tab again does not restart the shell, so open a new tab to keep working. On Mac, the exit code of a shell ended by a signal is 128 plus the signal number.
+
 Double-click a workspace or tab name to rename it. In the workspace dialog, **Select emoji** opens an emoji-only grid. Click a category icon or press Tab to switch categories. Search by Japanese reading (`うれしなき`), synonym (`いいね`), English keyword (`deploy`) or shortcode (`:+1:`). Separate terms with spaces to narrow the results, as in `ねこ 顔`. Use the arrow keys to move and Enter to choose an emoji. On Windows, the grid and the search results leave out emoji that the emoji font on the PC does not have. You can also paste one directly. Choose **None** to return to the default icon. Click **Save**.
 
 Drag an edge or corner to resize the window, or click the dimensions in the status bar (for example, **73 × 14**). Choose a preset or enter the number of columns and rows. Press Tab to switch fields, Enter or **Apply** to apply, or Esc to close without resizing. Hayatty remembers the window size on exit.

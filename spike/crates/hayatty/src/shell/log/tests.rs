@@ -68,6 +68,7 @@ fn drains_both_streams_in_pipe_order_through_the_unterminated_tail() {
     assert_eq!(term.row_text(0).trim_end(), "start");
     assert_eq!(term.row_text(1).trim_end(), "日本語");
     assert_eq!(term.row_text(2).trim_end(), last);
+    assert!((3..term.rows()).all(|row| term.row_text(row).is_empty()));
     assert_eq!(
         term.style_of(term.row_cells(1)[0]).fg,
         hayatty_vt::Color::indexed(2)

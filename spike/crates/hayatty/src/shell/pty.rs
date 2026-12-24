@@ -4,8 +4,11 @@ use super::*;
 use std::{
     fs::File,
     io::{Read, Write},
-    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-    process::Child,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::process::ExitStatusExt,
+    },
+    process::{Child, ExitStatus},
     ptr,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::{Duration, Instant},
@@ -280,23 +283,25 @@ impl InputEvent {
         mut child: Child,
         input: Receiver<Input>,
         sink: &Sink,
-    ) -> io::Result<()> {
+    ) -> io::Result<ExitStatus> {
         let result = self
             .pump(&mut master, &mut child, input, sink)
             .and_then(|()| self.wait_for_exit(&master, &mut child, Duration::from_millis(100)));
         // Always reap our own child, including on setup, read and write errors.
-        if child.try_wait()?.is_none() {
+        let status = if let Some(status) = child.try_wait()? {
+            status
+        } else {
             hangup(master.as_raw_fd(), child.id() as i32);
             // A shell can write from its HUP handler. macOS may wait for that
             // output to drain during exit, but the read loop has already stopped.
             drop(master);
-            child.wait()?;
-        }
+            child.wait()?
+        };
         #[cfg(feature = "measure-ui")]
-        if crate::measure::pipeline::active() && !child.wait()?.success() {
+        if crate::measure::pipeline::active() && !status.success() {
             return Err(io::Error::other("measurement writer failed"));
         }
-        result
+        result.map(|()| status)
     }
 
     // An exiting shell closes its PTY shortly before it can be reaped. Wait for
@@ -473,6 +478,12 @@ impl InputEvent {
     }
 }
 
+/// How the shell ended. A signal counts as 128 plus its number, as `$?` does in shells.
+pub(super) fn exit_reason(status: ExitStatus) -> String {
+    let code = status.code().or_else(|| Some(128 + status.signal()?));
+    code.map_or_else(|| "Exited".into(), |code| format!("Exit {code}"))
+}
+
 // The child creates a fresh session with setsid. Signal only its group
 // and the foreground job still attached to this PTY, never a detached job.
 fn hangup(fd: RawFd, pid: i32) {
@@ -494,7 +505,7 @@ mod tests {
     use super::*;
     use std::{
         os::unix::{net::UnixStream, process::CommandExt},
-        process::{Command, ExitStatus},
+        process::Command,
     };
 
     #[test]
@@ -607,6 +618,19 @@ mod tests {
             status,
             elapsed,
             cpu,
+        }
+    }
+
+    #[test]
+    fn exit_codes_and_signals_are_reported_as_shells_do() {
+        for (script, reason) in [
+            ("exit", "Exit 0"),
+            ("exit 255", "Exit 255"),
+            ("kill -TERM $$", "Exit 143"),
+            ("kill -KILL $$", "Exit 137"),
+        ] {
+            let status = shell(script).wait().unwrap();
+            assert_eq!(exit_reason(status), reason, "{script}");
         }
     }
 

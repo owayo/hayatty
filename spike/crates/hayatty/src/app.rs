@@ -2,6 +2,7 @@ use crate::shell::{Input, Launch, Output, PtyBytes, Shell, Wake};
 mod blink;
 mod context_menu;
 mod directory_emojis;
+mod exit;
 mod grid_size;
 mod keyboard;
 mod links;
@@ -27,6 +28,7 @@ use crate::{
     theme::{Appearance, THEMES, Theme},
 };
 pub(crate) use blink::Caret;
+pub(crate) use exit::exit_width;
 use hayatty_vt::CommandBlock;
 use hayatty_vt::{HistoryConfig, Terminal, TextPos, ViewPos, ViewRows, wrap::Wrap};
 pub use keyboard::TerminalKey;
@@ -349,6 +351,7 @@ impl Tab {
         limit: usize,
         budget: &mut OutputBudget,
         pending: Option<&resize::Layout>,
+        muted: u32,
     ) -> TabUpdate {
         let active = display.is_some();
         #[cfg(windows)]
@@ -442,9 +445,13 @@ impl Tab {
                     if let Some(screen) = &mut display {
                         screen.clear();
                     }
-                    self.term.cancel_sync_output();
-                    self.term.cancel_clipboard_transfer();
-                    self.term.cancel_image_transfer();
+                    if self.shell.as_ref().is_some_and(Shell::is_log) {
+                        self.term.cancel_sync_output();
+                        self.term.cancel_clipboard_transfer();
+                        self.term.cancel_image_transfer();
+                    } else {
+                        self.show_exit(&status, muted);
+                    }
                     self.term.clear_title();
                     self.share = None;
                     self.status = Some(status);
@@ -1754,6 +1761,7 @@ impl App {
         }
         let expired = self.presentation.held() && self.expire_frame(Instant::now());
         let filter_rows = self.filtering().then(|| self.filter_rows());
+        let muted = self.appearance.selected.muted;
         let ws = &mut self.spaces[self.current];
         let tab = &mut ws.tabs[ws.active];
         let previous = tab.term.mouse_mode();
@@ -1767,13 +1775,14 @@ impl App {
         let foreground = if !self.presentation.hidden
             && (filter_rows.is_some() || !tab.history.rows.is_empty())
         {
-            tab.update_reading(&mut self.presentation, &mut budget, filter_rows)
+            tab.update_reading(&mut self.presentation, &mut budget, filter_rows, muted)
         } else {
             tab.update(
                 Some(&mut self.presentation),
                 OutputBudget::EVENTS,
                 &mut budget,
                 None,
+                muted,
             )
         };
         // Mixed history/live output can lose individual dirty flags
@@ -1882,7 +1891,7 @@ impl App {
                     break 'scan;
                 }
                 t.term.set_clipboard_writes(false);
-                let background = t.update(None, limit, &mut budget, pending.as_ref());
+                let background = t.update(None, limit, &mut budget, pending.as_ref(), muted);
                 if background.directory_changed
                     && let Some(emoji) = emoji
                 {
@@ -2343,7 +2352,11 @@ impl App {
                 + 64
                 + if self.changes.value.is_some() { 210 } else { 0 }
                 + if latest.is_some() { 3 * em + 18 } else { 0 }
-                + if mouse.is_some() { 6 * em + 18 } else { 0 };
+                + if mouse.is_some() { 6 * em + 18 } else { 0 }
+                // The full English labels take a little more than 18 em.
+                + self.exit_beside_actions().map_or(0, |label| {
+                    exit_width(action_width(&label, em)) + 3 * em / 2
+                });
         let buttons: &[_] = if self.filtering() {
             &[(
                 label!("結果をコピー", "Copy results"),

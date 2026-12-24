@@ -20,6 +20,17 @@ pub(crate) struct Commands {
     generation: u64,
 }
 
+impl Commands {
+    /// `at` から先に、コマンドの出力ではない文字を書く前に呼ぶ。画面を消しても記録は元の行を指すので、
+    /// `at` より先の範囲を切り詰め、出力が `at` より先で始まる記録は捨てる。
+    pub(crate) fn end_before(&mut self, at: TextPos) {
+        self.blocks.retain(|b| b.output <= at);
+        for b in &mut self.blocks {
+            b.end = b.end.map(|end| end.min(at));
+        }
+    }
+}
+
 fn decode_cwd(info: &str) -> Option<String> {
     // zsh sends a literal path. Only the explicit PowerShell format escapes '%'.
     let path = if let Some(path) = info.strip_prefix("cwd=") {

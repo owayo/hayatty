@@ -83,10 +83,10 @@ fn open(command: &Path) -> (Shell, Vec<i32>) {
     (shell, ids)
 }
 
-fn assert_exited(shell: &Shell) {
+fn assert_exited(shell: &Shell, expected: &str) {
     loop {
         match shell.recv_output(LIMIT).unwrap() {
-            Output::End(reason) => return assert_eq!(reason, "Exited"),
+            Output::End(reason) => return assert_eq!(reason, expected),
             Output::Data(_) => {}
             Output::Directory(_) => panic!("unexpected inherited directory"),
         }
@@ -115,6 +115,19 @@ fn shell_exit_is_reaped_without_another_keystroke_or_dropping_the_tab() {
 }
 
 #[test]
+fn the_tab_learns_the_exit_code_or_the_signal() {
+    for (end, reason) in [
+        ("exit 3", "Exit 3"),
+        ("false; exit", "Exit 1"),
+        ("kill -TERM $$", "Exit 143"),
+    ] {
+        let (shell, ids) = start(&format!("echo $$; {end}"));
+        assert_exited(&shell, reason);
+        assert_gone(&ids);
+    }
+}
+
+#[test]
 fn exit_is_reported_without_the_hangup_delay() {
     // Skip startup files and the history that bash would save on exit.
     let command = script(
@@ -138,7 +151,7 @@ exec /usr/bin/env -i HOME=/var/empty TERM=dumb PS1='ready> ' /bin/$shell",
         }
         let start = Instant::now();
         enter("exit");
-        assert_exited(&shell);
+        assert_exited(&shell, "Exit 0");
         // A hangup sleeps for 100 ms. Anything quicker did not signal the shell.
         let quick = start.elapsed() < Duration::from_millis(100);
         assert_gone(&ids);
@@ -187,7 +200,8 @@ echo $$ $!; exec </dev/null >/dev/null 2>&1; wait",
             std::thread::sleep(Duration::from_millis(30));
             drop(shell);
         } else {
-            assert_exited(&shell);
+            // Its terminal has gone, so it is killed after ignoring the hangup.
+            assert_exited(&shell, "Exit 137");
         }
         assert_gone(&ids);
     }
@@ -204,7 +218,7 @@ fn input_left_over_at_exit_does_not_delay_or_fail_it() {
             // Nothing reads all of this, so the shell exits with some still to write.
             let bytes = PtyBytes::Owned(vec![b'a'; 256 * 1024]);
             shell.send(Input::Write(bytes)).unwrap();
-            assert_exited(&shell);
+            assert_exited(&shell, "Exit 0");
             let quick = start.elapsed() < Duration::from_millis(100);
             assert_gone(&ids);
             quick
@@ -218,7 +232,7 @@ fn input_left_over_at_exit_does_not_delay_or_fail_it() {
 fn a_job_that_ignores_hangups_survives_the_exit_of_its_shell() {
     // Only closing the tab ends such a job, as nohup promises.
     let (shell, ids) = start("trap '' HUP; sleep 3 </dev/null >/dev/null 2>&1 & echo $$ $!; exit");
-    assert_exited(&shell);
+    assert_exited(&shell, "Exit 0");
     assert_gone(&ids[..1]);
     assert!(exists(ids[1]));
     // SAFETY: the job was started above and still runs under this PID.

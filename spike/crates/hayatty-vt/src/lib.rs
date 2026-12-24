@@ -20,6 +20,7 @@ pub mod clusters;
 mod commands;
 mod convert;
 mod directory;
+mod exit;
 mod graphics;
 pub mod history;
 mod hyperlinks;
