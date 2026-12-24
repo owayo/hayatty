@@ -107,7 +107,7 @@ fn remote_host(url: &str) -> Option<String> {
     })
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct Request {
     path: PathBuf,
     diff: bool,
@@ -234,8 +234,8 @@ struct Monitor {
     watches: Vec<watch::Watch>,
     // The last check found every directory to watch and did not fail to count changes.
     read_all: bool,
-    link: Option<Link>,
-    remote: Option<(RemoteKey, Option<String>)>,
+    links: Vec<Link>,
+    remotes: Vec<(RemoteKey, Option<String>)>,
 }
 
 impl Monitor {
@@ -258,10 +258,7 @@ impl Monitor {
 
     /// The common repository of a linked worktree. Ask Git only when the link changed.
     fn common_dir(&mut self, root: &Path, text: &str, path: &Path) -> Option<PathBuf> {
-        if let Some(link) = &self.link
-            && link.root == root
-            && link.text == text
-        {
+        if let Some(link) = self.links.iter().find(|l| l.root == root && l.text == text) {
             return Some(link.common.clone());
         }
         let common = git(
@@ -270,11 +267,15 @@ impl Monitor {
         )
         .map(PathBuf::from)
         .filter(|p| local_path(p))?;
-        self.link = Some(Link {
-            root: root.to_owned(),
-            text: text.to_owned(),
-            common: common.clone(),
-        });
+        self.links.retain(|link| link.root != root);
+        remember(
+            &mut self.links,
+            Link {
+                root: root.to_owned(),
+                text: text.to_owned(),
+                common: common.clone(),
+            },
+        );
         Some(common)
     }
 
@@ -330,8 +331,7 @@ impl Monitor {
                 branch: branch.to_owned(),
             };
             if key.modified.is_some()
-                && let Some((previous, host)) = &self.remote
-                && previous == &key
+                && let Some((_, host)) = self.remotes.iter().find(|(known, _)| *known == key)
             {
                 return host.clone();
             }
@@ -339,11 +339,20 @@ impl Monitor {
             let host = git(&request.path, &["ls-remote", "--get-url"])
                 .as_deref()
                 .and_then(remote_host);
-            self.remote = Some((key, host.clone()));
+            // An older entry for this branch can never match again.
+            self.remotes
+                .retain(|(known, _)| known.config != key.config || known.branch != key.branch);
+            if key.modified.is_some() {
+                remember(&mut self.remotes, (key, host.clone()));
+            }
             host
         });
         let Some((value, counted)) = status else {
-            *self = Self::default();
+            *self = Self {
+                links: std::mem::take(&mut self.links),
+                remotes: std::mem::take(&mut self.remotes),
+                ..Self::default()
+            };
             return Inspection::Read(None);
         };
         // Git can fail if a file is written while it reads. Let the next prompt try again.
@@ -436,6 +445,15 @@ fn read_status(
     Some((value, counted))
 }
 
+/// How many folders to remember results for, so that returning to one starts from them.
+const RECENT: usize = 8;
+
+/// Put `item` first in a short list, and drop the oldest entry when it is full.
+fn remember<T>(recent: &mut Vec<T>, item: T) {
+    recent.truncate(RECENT - 1);
+    recent.insert(0, item);
+}
+
 const FILE_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_FILE_INTERVAL: Duration = Duration::from_secs(30);
 const MIN_INTERVAL: Duration = Duration::from_millis(250);
@@ -521,9 +539,10 @@ impl Schedule {
         self.late_until = (check.trigger == Trigger::Prompt).then(|| now + watch::LATE_LIMIT);
     }
 
-    fn retarget(&mut self, target: Option<Arc<Request>>, now: Instant) {
+    /// `shown` is what the window displays for this target until the check completes.
+    fn retarget(&mut self, target: Option<Arc<Request>>, shown: Option<Repository>, now: Instant) {
         self.target = target;
-        self.result = None;
+        self.result = shown;
         self.earliest = None;
         self.next_file = None;
         self.late_until = None;
@@ -534,7 +553,8 @@ impl Schedule {
     fn focus(&mut self, focused: bool, now: Instant) {
         self.focused = focused;
         if focused {
-            self.refresh(now);
+            // The watches report every change, as they do between two prompts.
+            self.prompt(now);
         }
     }
 
@@ -693,6 +713,8 @@ pub struct Tracker {
     shared: Arc<Shared>,
     wake: Option<Wake>,
     current: Option<Arc<Request>>,
+    // The last results of the folders shown before.
+    recent: Vec<(Arc<Request>, Repository)>,
     pub value: Option<Repository>,
 }
 
@@ -708,6 +730,7 @@ impl Tracker {
             }),
             wake: Some(wake),
             current: None,
+            recent: Vec::new(),
             value: None,
         }
     }
@@ -760,15 +783,26 @@ impl Tracker {
             .is_none_or(|r| r.path != path || r.diff != diff);
         let mut repaint = false;
         if changed {
-            repaint = self.value.take().is_some();
+            let previous = self.value.take();
+            if let Some(request) = self.current.take() {
+                // A folder that has no result now must not show an old one later.
+                self.recent.retain(|(r, _)| **r != *request);
+                if let Some(value) = previous.clone() {
+                    remember(&mut self.recent, (request, value));
+                }
+            }
             let request = Arc::new(Request {
                 path: path.to_owned(),
                 diff,
             });
+            let known = self.recent.iter().find(|(r, _)| **r == *request);
+            self.value = known.map(|(_, value)| value.clone());
+            repaint = self.value != previous;
             self.current = Some(request.clone());
             let target = local_path(path).then_some(request);
             self.shared.ready.store(false, Ordering::Relaxed);
-            self.schedule(|state| state.retarget(target, Instant::now()));
+            let shown = self.value.clone();
+            self.schedule(|state| state.retarget(target, shown, Instant::now()));
         } else if refresh {
             self.schedule(|state| state.prompt(Instant::now()));
         }
@@ -1100,7 +1134,7 @@ mod tests {
         assert!(!monitor.can_skip_prompt(&linked_dir));
         let mut s = Schedule::new();
         let now = Instant::now();
-        s.retarget(Some(linked_dir.clone()), now);
+        s.retarget(Some(linked_dir.clone()), None, now);
         let first = s.due.take().unwrap();
         let initial = monitor.inspect(&linked_dir, &tracker.shared, first.trigger);
         assert_eq!(initial, Inspection::Read(Some(linked.clone())));
@@ -1186,10 +1220,10 @@ mod tests {
         let now = Instant::now();
         let old = request("Work");
         let latest = request("Work");
-        s.retarget(Some(old.clone()), now);
+        s.retarget(Some(old.clone()), None, now);
         s.due.take();
-        s.retarget(Some(request("Home")), now);
-        s.retarget(Some(latest.clone()), now);
+        s.retarget(Some(request("Home")), None, now);
+        s.retarget(Some(latest.clone()), None, now);
         assert!(!s.complete(&old, Some(sample()), Trigger::Refresh, now));
         assert!(s.result.is_none());
         assert_eq!(s.due.take().unwrap().at, now);
@@ -1198,18 +1232,174 @@ mod tests {
         s.files_changed(&old, now);
         assert_eq!(s.due, None);
         assert!(!s.complete(&latest, Some(sample()), Trigger::Files, now + FILE_INTERVAL));
-        s.retarget(None, now);
+        s.retarget(None, None, now);
         assert_eq!(s.file_interval, FILE_INTERVAL);
         assert_eq!(s.due, None);
         assert!(s.result.is_none());
     }
 
+    // Stand in for the status thread, which would ask Git.
+    fn finish(tracker: &mut Tracker, value: Option<Repository>) -> bool {
+        let request = tracker.current.clone().unwrap();
+        let mut state = tracker.shared.state.lock().unwrap();
+        let changed = state.complete(&request, value, Trigger::Refresh, Instant::now());
+        tracker.shared.ready.store(changed, Ordering::Release);
+        changed
+    }
+
+    #[test]
+    fn folders_shown_before_start_from_their_last_result() {
+        let mut tracker = Tracker::new(Arc::new(|| {}));
+        tracker.wake = None;
+        let dir = |name: &str| std::env::temp_dir().join(name);
+        let on = |branch: &str| {
+            Some(Repository {
+                branch: branch.into(),
+                ..sample()
+            })
+        };
+        let (one, two) = (dir("one"), dir("two"));
+        for (path, value) in [(&one, on("a")), (&two, on("b"))] {
+            // Nothing is known on the first visit.
+            tracker.switch(path, true, true);
+            assert_eq!(tracker.value, None);
+            assert!(finish(&mut tracker, value.clone()));
+            assert!(tracker.switch(path, true, false));
+            assert_eq!(tracker.value, value);
+        }
+        for _ in 0..3 {
+            for (path, value) in [(&one, on("a")), (&two, on("b"))] {
+                assert!(tracker.switch(path, true, true));
+                assert_eq!(tracker.value, value);
+                // The check still runs. The same result needs no repaint.
+                assert!(tracker.shared.state.lock().unwrap().due.take().is_some());
+                assert!(!finish(&mut tracker, value));
+                assert!(!tracker.switch(path, true, false));
+            }
+        }
+        // The branch changed while the other folder was open.
+        tracker.switch(&one, true, true);
+        assert!(finish(&mut tracker, on("c")));
+        assert!(tracker.switch(&one, true, false));
+        assert_eq!(tracker.value, on("c"));
+        // Leaving before the check completes keeps the last result.
+        tracker.switch(&two, true, true);
+        tracker.switch(&one, true, true);
+        assert_eq!(tracker.value, on("c"));
+        // The line count setting has results of its own.
+        tracker.switch(&one, false, true);
+        assert_eq!(tracker.value, None);
+        // A folder that is no longer a repository does not come back.
+        tracker.switch(&one, true, true);
+        assert!(finish(&mut tracker, None));
+        assert!(tracker.switch(&one, true, false));
+        tracker.switch(&two, true, true);
+        assert_eq!(tracker.value, on("b"));
+        tracker.switch(&one, true, true);
+        assert_eq!(tracker.value, None);
+        // Only a few folders are remembered.
+        for i in 0..2 * RECENT {
+            tracker.switch(&dir(&format!("other{i}")), true, true);
+            finish(&mut tracker, on("d"));
+            tracker.switch(&dir(&format!("other{i}")), true, false);
+        }
+        assert!(tracker.recent.len() <= RECENT);
+        tracker.switch(&two, true, true);
+        assert_eq!(tracker.value, None);
+    }
+
+    #[test]
+    fn returning_to_the_window_asks_git_only_after_a_change() {
+        let mut s = Schedule::new();
+        let dir = request("Work");
+        let now = Instant::now();
+        s.retarget(Some(dir.clone()), None, now);
+        // The first check has not run yet.
+        s.focus(true, now);
+        assert_eq!(s.due.take().unwrap().trigger, Trigger::Refresh);
+        assert!(s.complete(&dir, Some(sample()), Trigger::Refresh, now));
+        let later = now + Duration::from_secs(5);
+        s.focus(false, later);
+        assert_eq!(s.due, None);
+        // `Monitor::inspect` skips this trigger while its watches are quiet.
+        s.focus(true, later);
+        let check = s.due.take().unwrap();
+        assert_eq!(check.at, later + watch::SETTLE);
+        assert_eq!(check.trigger, Trigger::Prompt);
+        // A change that arrives before the check makes it read again.
+        s.focus(true, later);
+        s.files_changed(&dir, later);
+        assert_ne!(s.due.take().unwrap().trigger, Trigger::Prompt);
+    }
+
+    #[test]
+    fn moving_between_repositories_looks_up_each_remote_once() {
+        let root = std::env::temp_dir().join(format!("hayatty-remotes-{}", std::process::id()));
+        let names = ["one", "two", "tree"];
+        let [one, two, tree] = names.map(|name| root.join(name));
+        for repo in [&one, &two] {
+            std::fs::create_dir_all(repo).unwrap();
+            git(repo, &["init", "-b", "main"]).unwrap();
+            let url = format!(
+                "https://{}.example.org/project",
+                names[usize::from(repo == &two)]
+            );
+            git(repo, &["remote", "add", "origin", &url]).unwrap();
+            let commit = "-c core.hooksPath=.disabled -c user.name=Test \
+                -c user.email=test@example.invalid commit --no-gpg-sign --allow-empty -m initial";
+            git(repo, &commit.split_ascii_whitespace().collect::<Vec<_>>()).unwrap();
+        }
+        let add = [
+            "-c",
+            "core.hooksPath=.disabled",
+            "worktree",
+            "add",
+            "-b",
+            "next",
+        ];
+        git(&one, &[add.as_slice(), &[tree.to_str().unwrap()]].concat()).unwrap();
+        let tracker = Tracker::new(Arc::new(|| {}));
+        let mut monitor = Monitor::default();
+        let mut check = |path: &Path, processes: usize| {
+            let request = Arc::new(Request {
+                path: path.into(),
+                diff: true,
+            });
+            let starts = GIT_STARTS.get();
+            let value = monitor.inspect(&request, &tracker.shared, Trigger::Refresh);
+            assert_eq!(GIT_STARTS.get() - starts, processes, "{path:?}");
+            match value {
+                Inspection::Read(value) => value.map(|v| v.host.unwrap()),
+                Inspection::Skipped => panic!("{path:?}"),
+            }
+        };
+        let host = |name: &str| Some(format!("{name}.example.org"));
+        // rev-parse and diff, then the remote and the common folder of the worktree.
+        assert_eq!(check(&one, 3), host("one"));
+        assert_eq!(check(&two, 3), host("two"));
+        assert_eq!(check(&tree, 4), host("one"));
+        for _ in 0..2 {
+            // A folder outside any repository does not forget them.
+            assert_eq!(check(&root, 1), None);
+            assert_eq!(check(&one, 2), host("one"));
+            assert_eq!(check(&two, 2), host("two"));
+            assert_eq!(check(&tree, 2), host("one"));
+        }
+        let url = "https://new.example.org/project";
+        git(&two, &["remote", "set-url", "origin", url]).unwrap();
+        assert_eq!(check(&one, 2), host("one"));
+        assert_eq!(check(&two, 3), host("new"));
+        assert_eq!(check(&two, 2), host("new"));
+        assert_eq!((monitor.links.len(), monitor.remotes.len()), (1, 3));
+        drop(monitor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn prompts_coalesce_and_idle_windows_do_not_poll() {
         let mut s = Schedule::new();
         let now = Instant::now();
         let dir = request("Work");
-        s.retarget(Some(dir.clone()), now);
+        s.retarget(Some(dir.clone()), None, now);
         s.due.take();
         for _ in 0..1000 {
             s.prompt(now);
@@ -1230,7 +1420,7 @@ mod tests {
         assert_eq!(s.due.take().unwrap().at, now + MIN_INTERVAL + FILE_INTERVAL);
         let later = now + FILE_INTERVAL + Duration::from_secs(1);
         s.focus(true, later);
-        assert_eq!(s.due.take().unwrap().at, later);
+        assert_eq!(s.due.take().unwrap().at, later + watch::SETTLE);
         assert!(s.complete(&dir, None, Trigger::Refresh, later));
         assert_eq!(s.due, None);
     }
@@ -1240,7 +1430,7 @@ mod tests {
         let mut s = Schedule::new();
         let dir = request("Work");
         let mut now = Instant::now();
-        s.retarget(Some(dir.clone()), now);
+        s.retarget(Some(dir.clone()), None, now);
         let first = s.due.take().unwrap();
         assert!(s.complete(&dir, Some(sample()), first.trigger, now));
         for seconds in [2, 4, 8, 16, 30, 30] {
@@ -1273,7 +1463,7 @@ mod tests {
         let mut s = Schedule::new();
         let dir = request("Work");
         let mut now = Instant::now();
-        s.retarget(Some(dir.clone()), now);
+        s.retarget(Some(dir.clone()), None, now);
         s.due.take();
         assert!(s.complete(&dir, Some(sample()), Trigger::Refresh, now));
         for prompt in [true, false] {
@@ -1305,7 +1495,7 @@ mod tests {
         let mut s = Schedule::new();
         let dir = request("Work");
         let mut now = Instant::now();
-        s.retarget(Some(dir.clone()), now);
+        s.retarget(Some(dir.clone()), None, now);
         let start = |s: &mut Schedule| {
             let check = s.due.unwrap();
             s.start(check, check.at);
@@ -1354,7 +1544,7 @@ mod tests {
         assert_eq!(prompt.trigger, Trigger::Prompt);
 
         // Another folder has no finished command to wait for.
-        s.retarget(Some(dir.clone()), now);
+        s.retarget(Some(dir.clone()), None, now);
         start(&mut s);
         s.files_changed(&dir, now);
         assert_eq!(start(&mut s).at, now + MIN_INTERVAL);
@@ -1365,7 +1555,7 @@ mod tests {
         let mut s = Schedule::new();
         let dir = request("Work");
         let now = Instant::now();
-        s.retarget(Some(dir.clone()), now);
+        s.retarget(Some(dir.clone()), None, now);
         s.due = None;
         assert!(s.complete(&dir, Some(sample()), Trigger::Refresh, now));
         let counts = |added| {
