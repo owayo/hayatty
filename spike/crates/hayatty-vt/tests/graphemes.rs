@@ -107,9 +107,9 @@ fn cluster_growth_is_bounded_and_clear_releases_storage() {
         t.feed(b"\r");
         t.feed("👩‍💻".as_bytes());
         t.feed("\u{301}".repeat(1000).as_bytes());
-        let clusters = &t.row_extra(0).unwrap().clusters;
-        assert!(clusters.len() <= 16);
-        assert!(clusters.iter().all(|s| s.len() <= 64));
+        let extra = t.row_extra(0).unwrap();
+        assert!(extra.clusters().len() <= 16);
+        assert!(extra.clusters().all(|s| s.len() <= 64));
     }
     t.feed(b"\x1b[2J");
     assert!(t.row_extra(0).is_none());
@@ -137,6 +137,100 @@ fn run_boundaries_preserve_clusters_across_input_splits() {
             t.feed(&text.as_bytes()[..split]);
             t.feed(&text.as_bytes()[split..]);
             assert_eq!(t.debug_dump(), whole.debug_dump(), "{unit} at {split}");
+        }
+    }
+}
+
+#[test]
+fn combining_runs_keep_the_base_for_rep_and_match_scalar_input() {
+    // 1 バイトずつ渡すと、UTF-8 の状態機械から各文字を単独で書く。
+    // 一括で受け取った場合も、連結後のセル番号・スタイル・右端での保留まで一致すること。
+    for input in [
+        "カ\u{3099}イト\u{3099}ラインハ\u{309a}\x1b[b\x1b[6n",
+        "か\u{3099}\u{309a}き\u{3099}\x1b[31mく\x1b[0m\u{3099}け\u{3099}",
+        "か\u{3099}は\u{309a}👨‍👩‍👧‍👦🇯🇵🇦🇺👍🏽❤\u{fe0f}",
+        "\x1b[?2027lカ\u{3099}サ\u{3099}👨‍👩\x1b[?2027h👩\x1b[31m‍💻",
+        "か\u{3099}\u{093e}का가👩‍©👩‍⬛\x1b[6n",
+        "x\u{200d}👩👩\u{200d}あ\0👨\u{200d}\x1b[32m👩",
+        "\x1b[?7lか\u{3099}た\u{3099}猫\u{3099}犬\u{3099}\x1b[b",
+        "\x1b[4hケ\u{3099}フ\u{309a}\rは\u{309a}カ\u{3099}",
+    ] {
+        let bytes = input.as_bytes();
+        let mut expected = term(8, 5);
+        for b in bytes {
+            expected.feed(std::slice::from_ref(b));
+        }
+        let replies = expected.take_replies();
+        for split in 0..=bytes.len() {
+            let mut actual = term(8, 5);
+            actual.feed(&bytes[..split]);
+            actual.feed(&bytes[split..]);
+            let context = format!("{input:?}, split {split}");
+            assert_eq!(actual.take_replies(), replies, "{context}");
+            assert_eq!(actual.cursor(), expected.cursor(), "{context}");
+            assert_eq!(actual.pending_wrap(), expected.pending_wrap(), "{context}");
+            for row in 0..actual.rows() {
+                assert_eq!(actual.row_cells(row), expected.row_cells(row), "{context}");
+                assert_eq!(actual.row_extra(row), expected.row_extra(row), "{context}");
+                assert_eq!(actual.row_meta(row), expected.row_meta(row), "{context}");
+            }
+        }
+    }
+    let mut t = term(12, 1);
+    t.feed("ハ\u{309a}タ\u{3099}\x1b[2b".as_bytes());
+    assert_eq!(t.row_text(0), "ハ\u{309a}タ\u{3099}タタ");
+}
+
+#[test]
+fn scrolling_reuses_one_small_cluster_buffer_without_exposing_old_entries() {
+    let mut t = term(40, 1);
+    let base = t.screen_allocated_bytes();
+    let line = "カ\u{3099}ハ\u{309a}キ\u{3099}".repeat(3);
+    t.feed(line.as_bytes());
+    let first = t.row_extra(0).unwrap().cluster(0).as_ptr();
+    t.feed(b"\r\n");
+    assert!(t.row_extra(0).is_none());
+    assert!(t.screen_allocated_bytes() - base <= 768);
+
+    t.feed("ク\u{3099}".as_bytes());
+    let row = t.row_extra(0).unwrap();
+    assert!(row.clusters().eq(["ク\u{3099}"]));
+    assert_eq!(row.cluster(0).as_ptr(), first);
+    assert_eq!(t.logical_line_text(0).as_deref(), Some(line.as_str()));
+    t.feed(b"\x1bc");
+    assert_eq!(t.screen_allocated_bytes(), base);
+
+    // A row of long clusters is not worth keeping.
+    let big = format!("か{}", "\u{3099}".repeat(20)).repeat(20);
+    t.feed(big.as_bytes());
+    assert!(t.screen_allocated_bytes() - base > 768);
+    t.feed(b"\r\n");
+    assert!(t.row_extra(0).is_none());
+    assert_eq!(t.screen_allocated_bytes(), base);
+}
+#[test]
+fn malformed_four_byte_input_keeps_the_following_controls() {
+    for invalid in [
+        b"\xf0\x8f\xbf\xbf".as_slice(), // 過長
+        b"\xf4\x90\x80\x80",            // U+10FFFF を超える
+        b"\xf0\x9f",                    // 制御列で中断
+        b"\xf0\x9f\x91",
+        b"\xf1\x80\xff\x80",
+    ] {
+        let bytes = ["👩‍".as_bytes(), invalid, b"\x1b[6n", "🇯🇵👍🏽".as_bytes()].concat();
+        let mut scalar = term(24, 1);
+        for b in &bytes {
+            scalar.feed(std::slice::from_ref(b));
+        }
+        let replies = scalar.take_replies();
+        assert!(!replies.is_empty());
+        for split in 0..=bytes.len() {
+            let mut t = term(24, 1);
+            t.feed(&bytes[..split]);
+            t.feed(&bytes[split..]);
+            assert_eq!(t.take_replies(), replies);
+            assert_eq!(t.row_cells(0), scalar.row_cells(0));
+            assert_eq!(t.row_text(0), scalar.row_text(0));
         }
     }
 }

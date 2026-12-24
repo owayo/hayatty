@@ -10,7 +10,12 @@ fn a_short_row_moves_only_the_clusters_still_in_use() {
     let mut t = Terminal::new(12, 3, HistoryConfig::disabled());
     t.feed("a\u{301}b\u{308}\rZ\u{302}".as_bytes());
     t.resize(10, 4);
-    assert_eq!(t.row_extra(0).unwrap().clusters, ["Z\u{302}", "b\u{308}"]);
+    assert!(
+        t.row_extra(0)
+            .unwrap()
+            .clusters()
+            .eq(["Z\u{302}", "b\u{308}"])
+    );
     assert_eq!(t.row_text(0), "Z\u{302}b\u{308}");
     t.feed("\u{301}".as_bytes());
     assert_eq!(t.row_text(0), "Z\u{302}\u{301}b\u{308}");
@@ -62,7 +67,7 @@ fn narrowing_the_alternate_screen_releases_clipped_clusters() {
     t.feed("\x1b[?1049he\u{301}日\u{3099}a\u{301}Z\r\n12x\u{301}".as_bytes());
     t.resize(2, 3);
     assert_eq!(t.row_text(0), "e\u{301}");
-    assert_eq!(t.row_extra(0).unwrap().clusters, ["e\u{301}"]);
+    assert!(t.row_extra(0).unwrap().clusters().eq(["e\u{301}"]));
     assert_eq!(t.row_text(1), "12");
     assert!(t.row_extra(1).is_none());
     assert_eq!(t.row_meta(1).flags & row_flag::HAS_EXTRA, 0);

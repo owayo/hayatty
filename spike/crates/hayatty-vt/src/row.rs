@@ -127,21 +127,89 @@ impl RowMeta {
     }
 }
 
-/// 行ごとの追加の表。結合文字を含むセルの文字列を置く。ほとんどの行は持たない。
+/// 行ごとの追加の表。結合文字を含むセルの文字列を、1 本のバッファに続けて置く。
+/// ほとんどの行は持たない。
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct RowExtra {
-    pub clusters: Vec<String>,
+    text: String,
+    /// それぞれの文字列の終わりの位置。始まりは 1 つ前の終わりである。
+    ends: Vec<u32>,
 }
 
 impl RowExtra {
     /// 1 セルに結び付ける文字列の長さの上限（バイト）。結合文字を際限なく重ねる入力への備え。
     pub const MAX_CLUSTER_BYTES: usize = 64;
 
+    fn range(&self, index: u32) -> Option<std::ops::Range<usize>> {
+        let index = index as usize;
+        let end = *self.ends.get(index)?;
+        let start = index.checked_sub(1).map_or(0, |i| self.ends[i]);
+        Some(start as usize..end as usize)
+    }
+
     #[inline]
     pub fn cluster(&self, index: u32) -> &str {
-        self.clusters
-            .get(index as usize)
-            .map(String::as_str)
-            .unwrap_or("")
+        self.range(index).map_or("", |range| &self.text[range])
+    }
+
+    pub fn clusters(&self) -> impl ExactSizeIterator<Item = &str> {
+        (0..self.ends.len()).map(|i| self.cluster(i as u32))
+    }
+
+    /// 文字列を足して、セルに入れる番号を返す。
+    pub fn push(&mut self, text: &str) -> u32 {
+        self.text.push_str(text);
+        self.finish()
+    }
+
+    /// 単独の文字に、最初の結合文字を付ける。
+    pub(crate) fn push_pair(&mut self, base: char, mark: char) -> u32 {
+        self.text.push(base);
+        self.text.push(mark);
+        self.finish()
+    }
+
+    fn finish(&mut self) -> u32 {
+        self.ends.push(self.text.len() as u32);
+        self.ends.len() as u32 - 1
+    }
+
+    /// 文字列の終わりに 1 文字を足す。上限を超えるなら捨てる。
+    pub(crate) fn append(&mut self, index: u32, c: char) {
+        let Some(range) = self.range(index) else {
+            return;
+        };
+        if range.len() + c.len_utf8() > Self::MAX_CLUSTER_BYTES {
+            return;
+        }
+        // 足す相手は、ほぼ必ず最後の文字列である。カーソルを戻した後だけ、後ろがずれる。
+        if range.end == self.text.len() {
+            self.text.push(c);
+        } else {
+            self.text.insert(range.end, c);
+        }
+        for end in &mut self.ends[index as usize..] {
+            *end += c.len_utf8() as u32;
+        }
+    }
+
+    pub(crate) fn truncate(&mut self, count: usize) {
+        self.ends.truncate(count);
+        self.text
+            .truncate(self.ends.last().map_or(0, |&end| end as usize));
+    }
+
+    /// 写したときに使うバイト数。
+    pub fn stored_bytes(&self) -> usize {
+        size_of::<Self>() + self.text.len() + size_of_val(self.ends.as_slice())
+    }
+
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        size_of::<Self>() + self.text.capacity() + self.ends.capacity() * size_of::<u32>()
+    }
+
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.text.shrink_to_fit();
+        self.ends.shrink_to_fit();
     }
 }

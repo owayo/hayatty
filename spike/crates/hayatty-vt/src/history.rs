@@ -1313,17 +1313,20 @@ impl History {
                 run_from = pos;
             }
             if c.is_cluster() {
-                // 結合文字つきのセル。長さが決まっていないので、ここだけ伸ばし直す。
+                // 結合文字つきのセル。4 バイトを超えるので、残りのセルの分が足りなければ広げる。
                 let s = extra.map_or("", |e| e.cluster(c.codepoint()));
                 let s = if s.is_empty() { " " } else { s };
                 if !s.is_ascii() {
                     self.active.clusters.push(Cluster::new(at, s, c));
                 }
                 ascii &= s.is_ascii();
-                self.active.text.truncate(at);
-                self.active.text.extend_from_slice(s.as_bytes());
-                at = self.active.text.len();
-                self.active.text.resize(at + (src.len() - index) * 4 + 4, 0);
+                let end = at + s.len();
+                let needed = end + (src.len() - index) * 4 + 4;
+                if self.active.text.len() < needed {
+                    self.active.text.resize(needed, 0);
+                }
+                self.active.text[at..end].copy_from_slice(s.as_bytes());
+                at = end;
             } else {
                 let mut cp = c.codepoint();
                 // UTF-8 の 1〜4 バイトを、下位から順に詰めた 32 ビットの値にする。
