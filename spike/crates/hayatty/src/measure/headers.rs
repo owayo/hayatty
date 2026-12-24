@@ -31,7 +31,7 @@ pub(super) fn suite(root: &Path) -> io::Result<Value> {
     for size in [[1120, 710], [2510, 1370]] {
         let dir = root.join(format!("hayatty-ui-{}", size[0]));
         fs::create_dir(&dir)?;
-        let mut run = super::collect(&dir, Some(size))?;
+        let mut run = super::collect(&dir, Some(size), false)?;
         run["requested_size"] = json!(size);
         runs.push(run);
     }
