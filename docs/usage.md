@@ -72,7 +72,7 @@ When an editor requests italics (SGR 3), characters keep their cell widths. Ital
 
 **Reset** resets both terminal fonts and the terminal size while preserving the UI settings. On Mac, it also turns off **Prefer bundled**. To reset a single font, choose the first entry marked **Default** in its list.
 
-Emoji sequences such as 👩‍💻 occupy two cells by default. Terminal applications can send `CSI ? 2027 l` to count individual character widths and `CSI ? 2027 h` to restore grapheme mode. The system version of ConPTY on Windows may reposition text or intercept queries for mode and cursor position.
+Emoji sequences such as 👩‍💻 occupy two cells by default. Terminal applications can send `CSI ? 2027 l` to count individual character widths and `CSI ? 2027 h` to restore grapheme mode. On Windows, switching to the system version of ConPTY may reposition text or intercept queries for mode and cursor position.
 
 ## Configuration file
 
@@ -88,7 +88,7 @@ prefer-bundled-fonts = false # Mac
 single-window = true
 match-first-tab-folder = false
 restore-workspaces = false
-bundled-conpty = false # Windows
+bundled-conpty = true # Windows
 copy-on-select = true
 paste-with-ctrl-v = true # Windows
 clipboard-write = true
@@ -112,7 +112,7 @@ Themes change the interface and the terminal’s default background and text. Co
 
 A program can override the color with `OSC 12`. `OSC 112` brings back the one in your settings. To set the color in the configuration file, add a line such as `cursor-color = "#FF8000"` and reopen the app.
 
-When an editor queries the terminal, Hayatty reports the saved text, background and cursor colors and whether the theme is light or dark. Previewing changes keeps the previous replies. The Windows system version of ConPTY can intercept color queries. If your editor misses them, enable bundled ConPTY under **Windows** and start a new shell.
+When an editor queries the terminal, Hayatty reports the saved text, background and cursor colors and whether the theme is light or dark. Previewing changes keeps the previous replies. If your editor misses the colors on Windows, check that **Use bundled ConPTY** is on under **Windows** and start a new shell. The system version of ConPTY can intercept color queries.
 
 The terminal cursor blinks while it waits for input. Pressing a key or receiving output lights it up right away. After a while with neither, it stops blinking and stays lit. To keep it lit all the time, turn off **Settings → Theme → Blink the cursor**.
 
@@ -196,7 +196,7 @@ On Windows you can use another tab while Hayatty checks the input mode. Keys typ
 In Claude Code 2.1.346 or later with [fullscreen rendering](https://code.claude.com/docs/en/fullscreen), thumbnails of pasted images scroll with the conversation.
 
 - On Mac, start `claude` from zsh.
-- On Windows, enable bundled ConPTY under **Settings → Windows**. Open a new tab and run `claude` directly in PowerShell. The system version of ConPTY drops the image data.
+- On Windows, run `claude` directly in PowerShell. If **Use bundled ConPTY** is off under **Settings → Windows**, turn it on and open a new tab. The system version of ConPTY drops the image data.
 
 Click a thumbnail to request the larger image from Claude Code. Hayatty shows each pixel it receives as one physical screen pixel. If the image exceeds its frame, Hayatty shrinks it proportionally. Claude Code may downsize a large image before sending it. Click again to return to the thumbnail.
 
@@ -227,7 +227,7 @@ Click **Mouse on** to pause reporting for the current tab and **Mouse off** to r
 
 If an app enables mode 1007 on the alternate screen, scrolling sends up and down arrow keys while mouse tracking is off. The mode is off by default. Hayatty suppresses these keys when reporting is paused, while you hold `Shift`, or during IME composition.
 
-In our Windows tests, the system ConPTY filtered out mode 1007 commands and queries. The bundled ConPTY passed both through. Enable it under **Settings → Windows** and open a new tab.
+On Windows, bundled ConPTY, the default, passes mode 1007 commands and queries through. The system version filtered out both in our tests.
 
 By default, moving the pointer without pressing a button sends nothing. If an app responds when you hover over an item, enable **Send pointer motion without clicks** in **Input**. This also requires **Send mouse events to terminal apps** to be on.
 
@@ -367,7 +367,11 @@ end tell
 
 ## Open Hayatty from Windows File Explorer
 
-Enable **Use bundled ConPTY (experimental)** under **Windows** to try the bundled version for new shells. It can process large amounts of output faster. Turn it off to use the system version. Keep the `ConPTY` folder next to `hayatty.exe` when extracting the ZIP. Missing files or a SHA-256 mismatch also select the system version.
+Hayatty runs shells through its own copy of ConPTY. It handles heavy output faster than the system version and passes color queries and images from apps straight to Hayatty. Turn off **Use bundled ConPTY** under **Windows** to use the system version for new shells.
+
+Settings files created by 26.12.109 or earlier may contain `bundled-conpty = false`. Those copies stay on the system version after an update. Turn the setting on to use bundled ConPTY.
+
+Keep the `ConPTY` folder next to `hayatty.exe` when extracting the ZIP. Hayatty also falls back to the system version if those files are missing, fail the SHA-256 check or are blocked from running.
 
 ### Microsoft Store edition
 

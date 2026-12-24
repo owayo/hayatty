@@ -48,7 +48,7 @@ mise exec -- make uninstall INSTALL_DIR="spike/target/local bin"
 
 Windows でソースから導入するときや、導入テスト、配布物の作成では、初回に NuGet から `Microsoft.Windows.Console.ConPTY` を取得します。版と SHA-256 は [packaging/Directory.Packages.props](../packaging/Directory.Packages.props) にあります。オフラインでビルドする場合は、その版の `microsoft.windows.console.conpty.<版>.nupkg` を `spike/target/conpty-pkg/` に置きます。`packaging/conpty.ps1` はパッケージと x64 の DLL・EXE の SHA-256 および両ファイルの Microsoft 署名を照合し、MIT ライセンスと一緒にセットアップ EXE と ZIP に入れます。
 
-通常の依存更新で ConPTY も対象になります。ConPTY だけを確認するには、リポジトリのルートで `mise exec -- depup --nuget --dry-run --diff` を実行します。適用するには `mise exec -- depup --nuget` を実行します。公開期間を満たす安定版があれば、`PackageVersion` の `Version` と depup 独自の `DepupSha256` の3行が一緒に更新されます。`.` はパッケージ全体、残りの2行はその中のファイルです。変更後はライセンスとパスを確認し、`make test-install` で本体が新しいファイルを受け入れることを確認してください。NuGet 対応の depup は初回に mise がソースからビルドします。
+通常の依存更新で ConPTY も対象になります。ConPTY だけを確認するには、リポジトリのルートで `mise exec -- depup --nuget --dry-run --diff` を実行します。適用するには `mise exec -- depup --nuget` を実行します。公開期間を満たす安定版があれば、`PackageVersion` の `Version` と depup 独自の `DepupSha256` の3行が一緒に更新されます。`.` はパッケージ全体、残りの2行はその中のファイルです。変更後はライセンスとパスを確認し、`make test-install` で本体が新しいファイルを受け入れることを確認してください。OpenConsole の起動のしかたは公開されていないため、同じ版の [microsoft/terminal](https://github.com/microsoft/terminal) にある `src/winconpty/winconpty.cpp` と [launch.rs](../spike/crates/hayatty-pty/src/launch.rs) を見比べます。最後に、[端末を並べて長く動かす道具](#windows-で端末を並べて長く動かす)で新しい版を 60 分動かします。NuGet 対応の depup は初回に mise がソースからビルドします。
 
 インストーラーの **右クリックに「Hayatty で開く」を追加** は初回はオンです。インストール後も「設定」で変更でき、更新時にはその選択を引き継ぎます。ローカルでは `mise exec -- make install EXPLORER_MENU=0` でオフに、`1` でオンにできます。
 
@@ -178,7 +178,7 @@ make compare-cmd ARGS="-Both -Rounds 5 -Megabytes 20 -MixedRepeats 1"
 powershell.exe -NoProfile -File scripts/compare-cmd.ps1 -Report docs/benchmarks/cmd-conpty-2026-12-24.json
 ```
 
-[スクリプト](../scripts/compare-cmd.ps1)は通常のリリースビルドの Hayatty と Windows の conhost.exe に、それぞれ cmd.exe を接続します。同じ[書き込みプログラム](../scripts/console-usage.cs)を使い、120 列 × 40 行、UTF-8、VT 出力で測ります。Hayatty の履歴は一時設定で 16 MiB に固定します。既定は OS 標準の ConPTY、`-Bundled` は同梱版、`-Both` はその両方をコマンドプロンプトと比較します。同梱版は配布時と同じ検証を通して一時ディレクトリに配置し、Hayatty が OpenConsole.exe を起動したことを確認します。
+[スクリプト](../scripts/compare-cmd.ps1)は通常のリリースビルドの Hayatty と Windows の conhost.exe に、それぞれ cmd.exe を接続します。同じ[書き込みプログラム](../scripts/console-usage.cs)を使い、120 列 × 40 行、UTF-8、VT 出力で測ります。Hayatty の履歴は一時設定で 16 MiB に固定します。引数を付けなければ OS 標準の ConPTY、`-Bundled` では同梱版、`-Both` ではその両方をコマンドプロンプトと比較します。同梱版は配布時と同じ検証を通して一時ディレクトリに配置し、Hayatty が OpenConsole.exe を起動したことを確認します。
 
 既定は 5 組です。約 5 秒の待機、ASCII 10 万行、各約 150 MB の ASCII・日本語・ANSI 色付き・ゲージ、4 種類を 3 巡する連続出力の順に測ります。組ごとに最初に起動する端末と、最初に出力するログを変えます。`-Megabytes` は 1〜150、`-MixedRepeats` は 1〜3 です。速度の終点は 64 KiB 単位の同期書き込みの完了です。ConPTY が問い合わせに応答する場合があるため、macOS のカーソル位置応答と同じ意味にはなりません。
 
@@ -199,6 +199,25 @@ foreach ($n in 1, 20) {
     }
 }
 ```
+
+### Windows で端末を並べて長く動かす
+
+ConPTY の版を更新したときと、PTY の処理を変えたときに実行します。端末 20 個に番号つきの行を書き続け、行の欠け・重複・順番、入力への応答、終了コードを確かめます。半分の端末は最後まで動かし、残りは開閉を繰り返します。途中で大きさを変え、端末の中で別のプロセスも動かします。
+
+```powershell
+. ./packaging/conpty.ps1
+New-HayattyConPty "$env:TEMP/hayatty-conpty" # 前に取り出したフォルダがあれば、先に消す
+$env:HAYATTY_CONPTY_DIR = "$env:TEMP/hayatty-conpty" # 指定しなければ OS 標準で動かす
+mise exec -- cargo build --locked --release --manifest-path spike/Cargo.toml -p hayatty-bench --example conpty_soak
+./spike/target/release/examples/conpty_soak.exe quick
+./spike/target/release/examples/conpty_soak.exe 60 > spike/target/conpty-soak.json
+```
+
+`quick` は 1 分以内に終わります。わざと起こした異常を見つけられるかを確かめた後、すべての動作を 30 秒で一巡します。長く動かすときは分数を指定します。続けて端末の数（既定は 20）と、1 端末が 1 秒間に書く量（KB、既定は 64）も指定できます。ConPTY の版を更新したときは 60 分動かしてください。端末を 2,500 回以上開くので、500 回に 1 回ほどしか起きない起動時の異常も見つけられます。
+
+異常が 1 つでもあれば終了コード 1 で終わり、内容が標準エラー出力と JSON の `failures` に残ります。JSON の `opened` は開いた端末の数、`deaf` は入力が一度も処理されなかった端末の数、`ungreeted` は同梱版で始まりの問い合わせが届かなかった端末の数です。メモリ、ハンドル、スレッドは 1 分ごとに `samples` に記録し、増え続けた場合は異常とみなします。OpenConsole のメモリは、漏れがなくても数 GB 流すまでは増えます。そのため、始めの 2 倍を超えて増え続けた場合だけ異常とします。
+
+入力の往復時間（`round_trips`）は、ほかのプロセスの負荷でも延びます。比べるときは、`samples` のうち機械全体の CPU 使用率（`machine_cpu_percent`）が低い記録を使ってください。途中で止めても、子プロセスは残りません。
 
 ### PTY と描画の処理時間を分けて測る
 

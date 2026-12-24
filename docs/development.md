@@ -48,7 +48,7 @@ On Windows a custom `INSTALL_DIR` uses a standalone copy without shortcuts or an
 
 Windows source installs, installation tests and packaging scripts fetch `Microsoft.Windows.Console.ConPTY` from NuGet on first use. [packaging/Directory.Packages.props](../packaging/Directory.Packages.props) pins the version and SHA-256 values. For an offline build, place the matching `microsoft.windows.console.conpty.<version>.nupkg` in `spike/target/conpty-pkg/`. The packaging script checks the archive and both x64 binaries against those hashes and verifies both Microsoft signatures. The setup executable and ZIP include the binaries and their MIT license.
 
-Regular dependency updates include ConPTY. To preview just NuGet updates, run `mise exec -- depup --nuget --dry-run --diff` at the repository root. Apply with `mise exec -- depup --nuget`. For eligible stable releases, depup updates the `PackageVersion` version and the three checksums under its custom `DepupSha256` element together. The dot denotes the entire archive. The other two lines identify members. Review paths and licensing, then run `make test-install` to check that the app accepts the updated files. On first use mise builds the NuGet-capable depup from source.
+Regular dependency updates include ConPTY. To preview just NuGet updates, run `mise exec -- depup --nuget --dry-run --diff` at the repository root. Apply with `mise exec -- depup --nuget`. For eligible stable releases, depup updates the `PackageVersion` version and the three checksums under its custom `DepupSha256` element together. The dot denotes the entire archive. The other two lines identify members. Review paths and licensing, then run `make test-install` to check that the app accepts the updated files. The way OpenConsole is started is undocumented, so compare `src/winconpty/winconpty.cpp` from the matching [microsoft/terminal](https://github.com/microsoft/terminal) release with [launch.rs](../spike/crates/hayatty-pty/src/launch.rs). Finish with a 60-minute run of the [soak test](#keep-many-terminals-busy-on-windows) on the new version. On first use mise builds the NuGet-capable depup from source.
 
 The installer selects **Add "Open in Hayatty" to Explorer** by default. You can change this in Settings (右クリックに「Hayatty で開く」を追加). Updates retain your choice. For local builds, run `mise exec -- make install EXPLORER_MENU=0` to disable the menu or use `1` to enable it.
 
@@ -178,7 +178,7 @@ make compare-cmd ARGS="-Both -Rounds 5 -Megabytes 20 -MixedRepeats 1"
 powershell.exe -NoProfile -File scripts/compare-cmd.ps1 -Report docs/benchmarks/cmd-conpty-2026-12-24.json
 ```
 
-The [driver](../scripts/compare-cmd.ps1) runs cmd.exe and the same [writer](../scripts/console-usage.cs) in release Hayatty and in a standalone conhost.exe at 120 × 40 with UTF-8 and VT processing. Hayatty uses temporary settings with a 16 MiB scrollback limit. The default compares inbox ConPTY with Command Prompt. Use `-Bundled` for bundled ConPTY or `-Both` to include both versions in each round. The driver verifies the bundled binaries using the distribution checks, stages them in a temporary directory and checks that Hayatty starts OpenConsole.exe.
+The [driver](../scripts/compare-cmd.ps1) runs cmd.exe and the same [writer](../scripts/console-usage.cs) in release Hayatty and in a standalone conhost.exe at 120 × 40 with UTF-8 and VT processing. Hayatty uses temporary settings with a 16 MiB scrollback limit. Without a switch it compares inbox ConPTY with Command Prompt. Use `-Bundled` for bundled ConPTY or `-Both` to include both versions in each round. The driver verifies the bundled binaries using the distribution checks, stages them in a temporary directory and checks that Hayatty starts OpenConsole.exe.
 
 Each of five rounds includes five idle seconds, 100k ASCII lines, four ~150 MB logs (ASCII, Japanese, ANSI color and gauges), then three passes of the four logs together. Set `-Megabytes` (1–150) and `-MixedRepeats` (1–3) to adjust the load. The first terminal and the first input rotate each round. Timing ends when the synchronous 64 KiB writes return. ConPTY can handle cursor queries itself, so this endpoint differs from the Mac comparison.
 
@@ -199,6 +199,25 @@ foreach ($n in 1, 20) {
     }
 }
 ```
+
+### Keep many terminals busy on Windows
+
+Run this after updating ConPTY or changing the PTY code. Twenty terminals keep writing numbered lines while the tool checks for missing, repeated or reordered lines, replies to input and exit codes. Half of the terminals stay open to the end. The rest close and reopen. The tool also resizes them and runs other processes inside.
+
+```powershell
+. ./packaging/conpty.ps1
+New-HayattyConPty "$env:TEMP/hayatty-conpty" # delete the folder first if it exists
+$env:HAYATTY_CONPTY_DIR = "$env:TEMP/hayatty-conpty" # omit to use inbox ConPTY
+mise exec -- cargo build --locked --release --manifest-path spike/Cargo.toml -p hayatty-bench --example conpty_soak
+./spike/target/release/examples/conpty_soak.exe quick
+./spike/target/release/examples/conpty_soak.exe 60 > spike/target/conpty-soak.json
+```
+
+`quick` finishes within a minute. It first checks that the tool catches faults it injects, then exercises everything for 30 seconds. For a longer run, pass the number of minutes. You can add the number of terminals (20 by default) and the output per terminal in KB/s (64 by default). After updating ConPTY, run it for 60 minutes. It opens more than 2,500 terminals, enough to catch a startup fault that shows up once in about 500.
+
+Any fault makes the tool exit with code 1 and appears on standard error and under `failures` in the JSON. `opened` counts the terminals opened. `deaf` counts those that never processed any input, and `ungreeted` counts bundled terminals whose startup query never arrived. `samples` records memory, handles and threads every minute. Steady growth counts as a fault. OpenConsole keeps some freed memory, so its usage climbs for the first few gigabytes of output even without a leak. Only growth beyond twice the initial size counts there.
+
+Load from other processes also lengthens the input round trips in `round_trips`. Compare `samples` whose `machine_cpu_percent` is low. Stopping the tool early leaves no child processes behind.
 
 ### Measure PTY and rendering stages
 
