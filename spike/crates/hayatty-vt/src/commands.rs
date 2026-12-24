@@ -76,9 +76,13 @@ impl Terminal {
     pub fn shell_directory(&self) -> (&str, u64) {
         (&self.commands.cwd, self.commands.generation)
     }
+    /// 次の文字が入る位置。右端まで書いて折り返しを保留している間は、最後の文字の次を返す。
     pub fn cursor_position(&self) -> TextPos {
-        let (row, col) = self.cursor();
-        self.text_pos_of(row, col)
+        self.text_pos_of(self.row, self.next_col())
+    }
+
+    fn next_col(&self) -> usize {
+        self.col + usize::from(self.pending_wrap)
     }
 
     /// `OSC 133;C` に付いたコマンドを画面と照らし合わせて返す。画面から取り出せば済むときは返さない。
@@ -97,7 +101,7 @@ impl Terminal {
     /// カーソルの右側に書いてある文字の範囲。間の空白は含めない。
     fn text_right_of_cursor(&self, at: TextPos) -> Range<usize> {
         let row = self.cur_phys * self.cols;
-        let cells = &self.cells[row + self.col..row + self.cols];
+        let cells = &self.cells[row + self.next_col()..row + self.cols];
         let gap = cells
             .iter()
             .take_while(|c| c.is_unwritten() || (c.codepoint() == 0x20 && !c.is_cluster()))
@@ -211,6 +215,28 @@ mod tests {
         }
         t.feed(b"\x1b]133;A;cwd=/tmp/%20\x07");
         assert_eq!(t.shell_directory().0, "/tmp/%20");
+    }
+
+    #[test]
+    fn marks_at_the_right_edge_include_the_last_character() {
+        for output in ["1234567890", "日本語日本", "12345678901234567890"] {
+            for (prompt, command) in [("$ ", "run"), ("12345678$ ", "run"), ("$ ", "run 1234")] {
+                let mut t = Terminal::new(10, 8, Default::default());
+                t.feed(format!("\x1b]133;A\x07{prompt}\x1b]133;B\x07{command}").as_bytes());
+                t.feed(format!("\r\n\x1b]133;C\x07{output}").as_bytes());
+                assert!(t.pending_wrap());
+                let running = t.cursor_position();
+                t.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07next\r\n\x1b]133;C\x07");
+                let [first, second] = [0, 1].map(|i| t.commands()[i].clone());
+                assert_eq!(first.end, Some(running));
+                let mut read = |from, to| t.extract_text(from, to);
+                assert_eq!(read(first.prompt, first.input), prompt);
+                assert_eq!(read(first.input, first.output).trim_end(), command);
+                assert_eq!(read(first.output, running), output);
+                assert_eq!(read(second.prompt, second.input), "$ ");
+                assert_eq!(read(second.input, second.output), "next\n");
+            }
+        }
     }
 
     #[test]

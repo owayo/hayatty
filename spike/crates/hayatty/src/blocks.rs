@@ -896,6 +896,27 @@ mod tests {
     }
 
     #[test]
+    fn output_that_ends_at_the_right_edge_is_copied_to_the_last_character() {
+        for output in ["1234567890", "日本語日本", "12345678901234567890"] {
+            let mut t = Terminal::new(10, 8, Default::default());
+            t.feed(
+                format!("\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07{output}").as_bytes(),
+            );
+            for mark in ["", "\x1b]133;D;0\x07"] {
+                t.feed(mark.as_bytes());
+                let b = t.commands()[0].clone();
+                assert_eq!(extract(&mut t, &b, Part::Output), output);
+                assert_eq!(extract(&mut t, &b, Part::Both), format!("run\n{output}"));
+                let mut filter = Filter::new(&mut t, &b, false, 10);
+                assert_eq!(filter.result(), output);
+                filter.query = output.into();
+                filter.apply(10);
+                assert_eq!(filter.result(), output);
+            }
+        }
+    }
+
+    #[test]
     fn right_and_continuation_prompts_are_left_out_of_a_copied_command() {
         for lines in [
             &["echo hello"][..],
