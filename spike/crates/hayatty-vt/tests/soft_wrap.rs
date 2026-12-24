@@ -201,6 +201,30 @@ fn erasing_through_the_end_of_the_line_clears_the_mark() {
     assert_eq!(line_of_row(&mut t, 1), "WRAP");
 }
 
+// ----- プロンプトの始まりと出力の始まり -----
+
+#[test]
+fn a_prompt_or_output_at_the_start_of_a_row_begins_a_line() {
+    for mark in ["A", "A;cwd=/tmp", "C", "C;cmdline_url=ls"] {
+        let mark = format!("\x1b]133;{mark}\x07");
+        for before in ["\x1b[2;1H", "\r"] {
+            assert!(
+                !mark_after(format!("{before}{mark}").as_bytes()),
+                "{mark:?}"
+            );
+        }
+        // 行の途中では、上の行とのつながりは変わらない。折り返しの保留も、行頭とはみなさない。
+        for before in ["", "\x1b[2;2H", "\x1b[1;1H", "\x1b[2;1Habcdefghij"] {
+            assert!(mark_after(format!("{before}{mark}").as_bytes()), "{mark:?}");
+        }
+    }
+    // 入力の始まりと、出力の終わりでは切らない。
+    for mark in ["B", "D;0"] {
+        let bytes = format!("\x1b[2;1H\x1b]133;{mark}\x07");
+        assert!(mark_after(bytes.as_bytes()), "{mark}");
+    }
+}
+
 // ----- 右端に届かない消去、右端に届かない上書き -----
 
 #[test]
