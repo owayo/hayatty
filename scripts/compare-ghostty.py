@@ -180,8 +180,28 @@ def measure_resources(data, pid, block):
     def probe():
         return json.loads(output(data.parent / "terminal-usage", str(pid)))
 
+    def buffers():
+        """Count window buffers. Give 0 if vmmap fails or names them differently."""
+        args = ["/usr/bin/vmmap", "-w", str(pid)]
+        try:
+            done = subprocess.run(args, check=False, capture_output=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            return 0
+        return done.stdout.count(b"'CA Whippet Drawable'")
+
     def settled(run):
+        """Read memory once Core Animation has dropped its spare window buffers.
+
+        It keeps two of them for up to 45 seconds after the last frame. Do not wait for
+        Ghostty, which holds three of its own for as long as its window is visible.
+        """
+        start = time.monotonic()
         time.sleep(2)
+        if output("/bin/ps", "-p", str(pid), "-o", "comm=").endswith("/hayatty"):
+            while (count := buffers()) > 1 and time.monotonic() - start < 60:
+                time.sleep(1)
+            run["settled_buffers"] = count
+        run["settled_seconds"] = time.monotonic() - start
         run["settled_bytes"] = probe()["footprint_bytes"]
         run["settled_foreground"] = foreground(pid)
 
@@ -294,7 +314,8 @@ def launch(root, app, block, mode="throughput"):
 
     result = case / "result.json"
     try:
-        deadline = time.monotonic() + 150
+        # Leave room for waiting a minute for the window buffers, twice.
+        deadline = time.monotonic() + 270
         while (
             proc.poll() is None and not result.exists() and time.monotonic() < deadline
         ):
@@ -365,6 +386,11 @@ def report_resources(blocks):
     if not pairs:
         raise RuntimeError("No foreground pairs. Leave the test windows in front.")
 
+    def unsettled(stage):
+        """Point out runs that kept spare window buffers or could not count them."""
+        runs = sum(h[stage].get("settled_buffers", 1) != 1 for h, _ in pairs)
+        return f" (Hayatty buffers unsettled in {runs}/{len(pairs)})" if runs else ""
+
     def row(label, stage, value, digits=1):
         h, g = (
             spread([value(app[stage]) for app in group], digits)
@@ -382,8 +408,9 @@ def report_resources(blocks):
     print("| Metric | Hayatty | Ghostty |")
     print("|---|---:|---:|")
     row("Idle MiB", "idle", lambda r: r["footprint_bytes"] / 2**20)
-    row("After 100k lines MiB", "ascii_100k", lambda r: r["settled_bytes"] / 2**20)
-    row("After mixed logs MiB", "load", lambda r: r["settled_bytes"] / 2**20)
+    for label, stage in [("100k lines", "ascii_100k"), ("mixed logs", "load")]:
+        label = f"After {label} MiB{unsettled(stage)}"
+        row(label, stage, lambda r: r["settled_bytes"] / 2**20)
     row("Idle CPU %", "idle", cpu, 2)
     row("Idle interrupt wakeups/s", "idle", lambda r: r["wakeups"] * 1e9 / r["wall_ns"])
     row("Mixed logs CPU %", "load", cpu)

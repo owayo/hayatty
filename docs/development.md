@@ -120,14 +120,18 @@ The default output path for all runs is `spike/target/throughput-*.json`. To rec
 Use the same setup as the throughput test and run `make compare-ghostty-resources` separately. Each app starts four times in a fresh process. The launch order alternates between pairs. Each run uses one window and one tab with the cursor hidden.
 
 1. Clear the screen and wait one second. Measure CPU usage and interrupt wakeups per second over about five idle seconds. Record memory at the end of that interval.
-2. Output the first 100,000 lines of the ASCII log and record memory about two seconds later.
-3. Stream all four logs three times in a single `cat` invocation, rotating their order for a total of about 1.8 GB. Measure CPU usage and CPU time from just before launch until just after the cursor position reply. Record memory again about two seconds later.
+2. Output the first 100,000 lines of the ASCII log, wait for the window buffers to settle and record memory.
+3. Stream all four logs three times in a single `cat` invocation, rotating their order for a total of about 1.8 GB. Measure CPU usage and CPU time from just before launch until just after the cursor position reply. Record memory again after the same wait.
 4. Show a rainbow video at 30 frames per second for three seconds and measure CPU usage. Every frame rewrites the whole screen with upper half blocks (`▀`), each in its own pair of 24-bit colors.
 5. Scroll a six-color diff on a colored background at 60 lines per second for three seconds and measure CPU usage.
 
 The [sampling helper](../scripts/terminal-usage.c) reads the terminal process counters with macOS `proc_pid_rusage`. Each memory sample is the physical footprint (`ri_phys_footprint`) at that point. CPU time adds user and system time. CPU usage divides that sum by elapsed time. These measurements exclude `cat`, the benchmark processes and WindowServer. Ghostty draws on the GPU, and that load is not included either.
 
 The video and the diff wait for the terminal to process each frame or line before sending the next. If `Rainbow video frames/s` falls well below 30 or `Scrolling diff lines/s` well below 60, the terminal cannot keep up, and CPU usage alone is not a fair comparison. Both rates count processed output. A terminal that draws on another thread may skip frames, so 30 does not mean that every frame was shown.
+
+Memory after each output stage is read once the spare window buffers are gone. Core Animation keeps two extra buffers after Hayatty's last frame and releases them 1 to 45 seconds later. Two seconds after the output ends, the script counts the buffers with `vmmap` and waits until at most one is left. After 60 seconds it reads memory anyway.
+
+Ghostty holds three buffers of its own for as long as its window is visible, so its memory is read after two seconds. The JSON file records the wait as `settled_seconds` and the last count for Hayatty as `settled_buffers`. The count is 0 if `vmmap` fails or if macOS names the buffers differently, and memory is then read right away. Any count other than 1 adds a label to the table row, for example `Hayatty buffers unsettled in 1/4`.
 
 If either app is in the background at the start or end of any interval or during a memory sample, the whole pair is excluded from all metrics. All runs are saved to `spike/target/resources-*.json` by default. To recalculate the README table, run the following command.
 
