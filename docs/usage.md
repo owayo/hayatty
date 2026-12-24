@@ -371,7 +371,7 @@ Enable **Use bundled ConPTY (experimental)** under **Windows** to try the bundle
 
 ### Microsoft Store edition
 
-Use **Settings → Windows** to enable the **Hayatty (Microsoft Store)** desktop shortcut and the **Open with Hayatty (Microsoft Store)** menu independently. Both start off. Right-click a folder or its background to open the Store edition there. The standalone edition retains its own settings. A file with the same name prevents shortcut creation. If you edit or replace the shortcut, turning the option off leaves that file in place.
+Use **Settings → Windows** to enable the **Hayatty (Microsoft Store)** desktop shortcut and the **Open with Hayatty (Microsoft Store)** menu independently. Both start off. Right-click a folder or its background to open the Store edition there. The standalone edition retains its own settings. The desktop option shows as on whenever **Hayatty (Microsoft Store)** on the desktop points to the Store edition, and turning it off deletes that shortcut. This includes a shortcut with a changed icon and one created before you reinstalled the app. Any other file with the same name prevents shortcut creation and is never changed or deleted.
 
 ### Standalone edition
 
