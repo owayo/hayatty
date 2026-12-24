@@ -3164,7 +3164,10 @@ fn next_message_with(hwnd: HWND, msg: &mut MSG, wait: impl Fn(HANDLE) -> u32) ->
             |msg: &mut MSG, first, last| PeekMessageW(msg, null_mut(), first, last, PM_REMOVE) != 0;
         let system = |msg: &mut MSG| take(msg, 0, WM_USER - 1);
         let due = msg.message == WM_TIMER && msg.wParam == frames::TIMER;
-        if (msg.message == DATA || due) && system(msg) {
+        // 文字のキーは、押した後に投稿される WM_CHAR で端末へ送る。待っている DATA を
+        // 挟むと、打鍵が出力の処理 1 回分遅れる。
+        let key = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if (msg.message == DATA || due || key) && system(msg) {
             return msg.message != WM_QUIT;
         }
         // 速いマウスの移動などが続くと、上の 1 件は入力で埋まる。頼んである描画は、
@@ -3333,8 +3336,15 @@ pub fn run(launch: Launch) -> ExitCode {
             let mut pid = 0;
             GetWindowThreadProcessId(addr as HWND, &mut pid);
             if pid == std::process::id() {
-                let msg = if key.is_some() { WM_CHAR } else { WM_CLOSE };
-                PostMessageW(addr as HWND, msg, key.unwrap_or_default() as usize, 0);
+                let (msg, key, data) = match key {
+                    // Start where a real key does, and let TranslateMessage post the character.
+                    Some(b'x') if crate::measure::terminals::active() => {
+                        (WM_KEYDOWN, usize::from(b'X'), 0x2d_0001)
+                    }
+                    Some(key) => (WM_CHAR, usize::from(key), 0),
+                    None => (WM_CLOSE, 0, 0),
+                };
+                PostMessageW(addr as HWND, msg, key, data);
             }
         });
         let mut msg = MSG::default();
@@ -3721,16 +3731,22 @@ mod tests {
         // テスト専用スレッドのメッセージキューだけを使う。
         std::thread::spawn(|| {
             let mut msg = MSG::default();
-            // SAFETY: NULL はこのスレッド宛て。メッセージにポインタは含めない。
-            unsafe {
-                PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
-                for message in [DATA, DATA, WM_CHAR] {
-                    assert_ne!(PostMessageW(null_mut(), message, 0, 0), 0);
+            for (posted, expected) in [
+                ([DATA, DATA, WM_CHAR], [DATA, WM_CHAR, DATA]),
+                // 打鍵を処理する間に、出力の後ろへ文字が投稿される。
+                ([WM_KEYDOWN, DATA, WM_CHAR], [WM_KEYDOWN, WM_CHAR, DATA]),
+            ] {
+                // SAFETY: NULL はこのスレッド宛て。メッセージにポインタは含めない。
+                unsafe {
+                    PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+                    for message in posted {
+                        assert_ne!(PostMessageW(null_mut(), message, 0, 0), 0);
+                    }
                 }
-            }
-            for expected in [DATA, WM_CHAR, DATA] {
-                assert!(next_message(null_mut(), &mut msg));
-                assert_eq!(msg.message, expected);
+                for expected in expected {
+                    assert!(next_message(null_mut(), &mut msg));
+                    assert_eq!(msg.message, expected);
+                }
             }
             unsafe { PostQuitMessage(0) };
             assert!(!next_message(null_mut(), &mut msg));

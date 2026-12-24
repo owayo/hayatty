@@ -1,5 +1,5 @@
 //! Foreground echo while 19 synthetic shells update their tab headers.
-use super::{CHANGED, Samples, samples, typing_trial, wait};
+use super::{CHANGED, KEYS, Samples, samples, typing_trial, wait};
 use crate::{
     app::App,
     shell::{Input, Output, PtyBytes},
@@ -134,20 +134,29 @@ impl Frame {
     }
 }
 
+// A paint of another tab's header, or of the window frame, is not an echo.
+fn tracking() -> bool {
+    #[cfg(windows)]
+    if super::terminals::active() {
+        return true;
+    }
+    active()
+}
+
 pub fn rows_painted(app: &App, rows: &Range<usize>) {
-    if active() {
+    if tracking() {
         samples().headers.frame.rows(app.display_cursor().0.0, rows);
     }
 }
 
 pub fn full_paint() {
-    if active() {
+    if tracking() {
         samples().headers.frame.full();
     }
 }
 
 pub(super) fn painted(s: &mut Samples, app: &App) -> bool {
-    if !active() {
+    if !tracking() {
         return true;
     }
     let frame = std::mem::take(&mut s.headers.frame);
@@ -188,7 +197,7 @@ pub(super) fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
         if scene.is_some() && after.header_updates == before.header_updates {
             return None;
         }
-        let mut typing = typing_trial(post, |i| 35 + (i * 13 % 31) as u64)?;
+        let mut typing = typing_trial(post, KEYS, |i| 35 + (i * 13 % 31) as u64)?;
         typing["without_input"] = after.delta(before);
         typing["without_input"]["seconds"] = json!(elapsed.as_secs_f64());
         if scene.is_some() {

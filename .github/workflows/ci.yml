@@ -155,7 +155,7 @@ jobs:
         working-directory: spike
         env:
           HAYATTY_CONPTY_DIR: ${{ runner.temp }}/Hayatty App/ConPTY
-        run: cargo test --locked -p hayatty-pty --test conpty --test host
+        run: cargo test --locked -p hayatty-pty --test conpty --test host --test hub
       # The workspace test above has already built both of these.
       - name: Test app input with installed ConPTY
         if: runner.os == 'Windows'

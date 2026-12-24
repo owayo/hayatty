@@ -23,6 +23,8 @@ pub mod drag;
 mod echo_frames;
 pub mod headers;
 pub mod pipeline;
+#[cfg(windows)]
+pub mod terminals;
 mod updates;
 mod video;
 #[cfg(windows)]
@@ -112,10 +114,17 @@ fn collect(root: &Path, requested: Option<[i32; 2]>, video: bool) -> io::Result<
     {
         return Err(io::Error::other("git init failed"));
     }
-    child.arg("--measure-ui-trial").env("XDG_CONFIG_HOME", root);
     if video {
         child.env(video::TRIAL, "1");
     }
+    run_trial(&mut child, root)
+}
+
+fn run_trial(child: &mut Command, root: &Path) -> io::Result<Value> {
+    child
+        .arg("--measure-ui-trial")
+        .current_dir(root)
+        .env("XDG_CONFIG_HOME", root);
     if !child.env(STAMP, now_ns().to_string()).status()?.success() {
         return Err(io::Error::other(
             "trial did not complete; keep the window visible and untouched",
@@ -126,7 +135,15 @@ fn collect(root: &Path, requested: Option<[i32; 2]>, video: bool) -> io::Result<
 }
 
 fn launch(root: &Path, report: &Path) -> io::Result<()> {
-    let mut data = if headers::enabled() {
+    #[cfg(windows)]
+    let terminals = terminals::enabled()
+        .then(|| terminals::suite(root))
+        .transpose()?;
+    #[cfg(not(windows))]
+    let terminals = None;
+    let mut data = if let Some(report) = terminals {
+        report
+    } else if headers::enabled() {
         headers::suite(root)?
     } else {
         collect(root, None, false)?
@@ -186,6 +203,8 @@ struct Samples {
     wheel: wheel::Trial,
     #[cfg(windows)]
     commands: commands::Timing,
+    #[cfg(windows)]
+    terminals: terminals::Trial,
     counts: Counts,
     prompt_received: bool,
     first_ns: Option<u128>,
@@ -210,6 +229,15 @@ pub fn active() -> bool {
     START.get().is_some()
 }
 
+/// Whether a synthetic worker stands in for the shell.
+pub fn synthetic() -> bool {
+    #[cfg(windows)]
+    if terminals::active() {
+        return false;
+    }
+    active() && !pipeline::active()
+}
+
 pub fn trial() -> ExitCode {
     let Some(start) = env::var(STAMP).ok().and_then(|s| s.parse().ok()) else {
         return ExitCode::FAILURE;
@@ -227,7 +255,14 @@ pub fn trial() -> ExitCode {
     {
         return ExitCode::FAILURE;
     }
-    let Ok(launch) = Launch::directory("repo".into()) else {
+    let launch = Launch::directory("repo".into());
+    #[cfg(windows)]
+    let launch = if terminals::enabled() {
+        terminals::launch()
+    } else {
+        launch
+    };
+    let Ok(launch) = launch else {
         return ExitCode::FAILURE;
     };
     START.set(start).unwrap();
@@ -400,14 +435,28 @@ pub fn notification() {
 
 pub fn key() {
     // These trials time from posting the key, including the queue.
-    if active() && !headers::enabled() && !echo_frames::enabled() {
+    if active() && !timed_from_post() && !echo_frames::enabled() {
         samples().pending = Some(Instant::now());
     }
 }
 
-pub fn received(bytes: &[u8]) {
+// Include any time spent waiting behind the output or paint of a background tab.
+fn timed_from_post() -> bool {
+    #[cfg(windows)]
+    if terminals::enabled() {
+        return true;
+    }
+    headers::enabled()
+}
+
+pub fn received(bytes: &[u8], foreground: bool) {
     if active() && !pipeline::active() {
         let mut s = samples();
+        #[cfg(windows)]
+        if terminals::enabled() {
+            return terminals::received(&mut s, bytes, foreground);
+        }
+        let _ = foreground;
         if headers::enabled() && bytes.starts_with(b"\x1b]") {
             s.counts.header_updates += 1;
         }
@@ -500,11 +549,14 @@ fn quiet(seconds: u64) -> Option<Value> {
     }))
 }
 
-fn typing_trial(post: &impl Fn(Option<u8>), pause_ms: impl Fn(usize) -> u64) -> Option<Value> {
+fn typing_trial(
+    post: &impl Fn(Option<u8>),
+    count: usize,
+    pause_ms: impl Fn(usize) -> u64,
+) -> Option<Value> {
     let start = samples().counts;
-    for i in 1..=KEYS {
-        if headers::enabled() {
-            // Include any time spent waiting behind a background tab's paint.
+    for i in 1..=count {
+        if timed_from_post() {
             samples().pending = Some(Instant::now());
         }
         post(Some(b'x'));
@@ -512,13 +564,13 @@ fn typing_trial(post: &impl Fn(Option<u8>), pause_ms: impl Fn(usize) -> u64) -> 
         thread::sleep(Duration::from_millis(pause_ms(i)));
     }
     let mut s = samples();
-    if s.keys.len() != KEYS {
+    if s.keys.len() != count {
         return None;
     }
     let keys = std::mem::take(&mut s.keys);
     Some(json!({
-        "count": KEYS, "echo_ms": distribution(keys),
-        "paints_per_key": (s.counts.paints - start.paints) as f64 / KEYS as f64,
+        "count": count, "echo_ms": distribution(keys),
+        "paints_per_key": (s.counts.paints - start.paints) as f64 / count as f64,
         "events": s.counts.delta(start)
     }))
 }
@@ -561,9 +613,9 @@ fn typing_under_load(post: &impl Fn(Option<u8>)) -> Option<Value> {
 fn row_session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     post(Some(b'@'));
     thread::sleep(Duration::from_millis(200));
-    let single = typing_trial(post, |_| 40)?;
+    let single = typing_trial(post, KEYS, |_| 40)?;
     post(Some(b'+'));
-    let pair = typing_trial(post, |_| 40)?;
+    let pair = typing_trial(post, KEYS, |_| 40)?;
     let mut report = json!({"schema": 1, "grid": samples().grid, "single": single, "pair": pair});
     for (key, name) in [(b'A', "ascii"), (b'J', "japanese")] {
         let before = {
@@ -591,6 +643,10 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
         return commands::session(post);
     }
     wait(|s| s.first_ns.is_some())?;
+    #[cfg(windows)]
+    if terminals::enabled() {
+        return terminals::session(post);
+    }
     if headers::enabled() {
         return headers::session(post);
     }
@@ -629,15 +685,15 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
             post(Some(b'0' + scene));
             wait(|s| s.end_painted)?;
             thread::sleep(Duration::from_millis(100));
-            let typing = typing_trial(post, |i| 8 + (i * 13 % 7) as u64)?;
+            let typing = typing_trial(post, KEYS, |i| 8 + (i * 13 % 7) as u64)?;
             let (colors, symbols) = log_case(scene);
             runs.push(json!({"colors": colors, "symbols": symbols, "typing": typing}));
         }
         return Some(json!({"schema": 1, "fixed_log": runs}));
     }
-    let typing = typing_trial(post, |i| 35 + (i * 13 % 31) as u64)?;
+    let typing = typing_trial(post, KEYS, |i| 35 + (i * 13 % 31) as u64)?;
     // On a 60 Hz display, these echoes can arrive within the previous frame interval.
-    let rapid_typing = typing_trial(post, |i| 8 + (i * 13 % 7) as u64)?;
+    let rapid_typing = typing_trial(post, KEYS, |i| 8 + (i * 13 % 7) as u64)?;
     thread::sleep(Duration::from_millis(35));
     let before = {
         let mut s = samples();
@@ -693,7 +749,7 @@ pub fn offscreen(app: &mut App) {
         return;
     }
     #[cfg(windows)]
-    if drag::requested() {
+    if drag::requested() || terminals::enabled() {
         return;
     }
     if !active()

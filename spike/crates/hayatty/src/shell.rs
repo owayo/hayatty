@@ -11,7 +11,7 @@ use std::{
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
-// Closing a tab never joins its worker on the UI thread. On final exit,
+// Closing a tab never waits for its children on the UI thread. On final exit,
 // include workers whose tabs have already disappeared from the layout.
 struct Worker;
 static ACTIVE: Mutex<usize> = Mutex::new(0);
@@ -34,15 +34,21 @@ impl Drop for Worker {
 }
 
 pub fn wait_for_shutdown() {
+    let start = std::time::Instant::now();
+    let limit = std::time::Duration::from_secs(2);
+    #[cfg(windows)]
+    console::wait_for_shutdown(limit);
     let _result = FINISHED
         .wait_timeout_while(
             ACTIVE.lock().unwrap(),
-            std::time::Duration::from_secs(2),
+            limit.saturating_sub(start.elapsed()),
             |n| *n != 0,
         )
         .unwrap();
 }
 
+#[cfg(windows)]
+mod console;
 #[cfg(target_os = "macos")]
 mod directory;
 mod log;
@@ -52,6 +58,8 @@ mod macos_tests;
 mod pty;
 #[cfg(target_os = "macos")]
 use pty::InputEvent;
+#[cfg(windows)]
+mod mailbox;
 #[cfg(windows)]
 mod output_wake;
 
@@ -78,6 +86,13 @@ impl PtyBytes {
         match self {
             Self::Inline { len, bytes } => &bytes[..*len as usize],
             Self::Owned(data) => data,
+        }
+    }
+    #[cfg(windows)]
+    fn append(&mut self, more: &[u8]) {
+        match self {
+            Self::Owned(data) => data.extend_from_slice(more),
+            Self::Inline { .. } => *self = Self::copy(&[self.as_slice(), more].concat()),
         }
     }
 }
@@ -110,8 +125,6 @@ pub enum Input {
     PasteImage(Box<[PtyBytes; 2]>),
     Motion(Motion),
     Resize(u16, u16),
-    #[cfg(windows)]
-    Close,
 }
 
 // PTY への書き込み中にたまったリサイズだけをまとめる。次の操作が来るのは待たず、
@@ -198,17 +211,6 @@ fn queued_sizes_do_not_cross_a_key_or_pointer_event() {
     };
     assert_eq!(latest_queued_size((w, h), &rx, &mut deferred), (101, 42));
     assert!(deferred.is_none());
-}
-
-#[cfg(windows)]
-#[test]
-fn the_last_size_precedes_the_close_request() {
-    let (tx, rx) = mpsc::channel();
-    tx.send(Input::Resize(110, 41)).unwrap();
-    tx.send(Input::Close).unwrap();
-    let mut deferred = None;
-    assert_eq!(latest_queued_size((100, 40), &rx, &mut deferred), (110, 41));
-    assert!(matches!(deferred, Some(Input::Close)));
 }
 
 #[test]
@@ -460,29 +462,40 @@ enum Destination {
 pub struct Shell {
     input: Destination,
     motion: Cell<Option<Motion>>,
+    /// The console that delivers the output instead of the queue.
     #[cfg(windows)]
-    ready: Option<Arc<InputEvent>>,
+    ready: Option<console::Console>,
     #[cfg(target_os = "macos")]
     ready: Option<InputEvent>,
     output: Receiver<Output>,
 }
 impl Shell {
     pub fn try_output(&self) -> Option<Output> {
+        #[cfg(windows)]
+        if let Some(console) = &self.ready {
+            return console.take();
+        }
         let event = self.output.try_recv().ok();
         #[cfg(target_os = "macos")]
-        {
-            let event = event.or_else(|| {
-                if self.ready.as_ref()?.retry_after_empty() {
-                    self.output.try_recv().ok()
-                } else {
-                    None
-                }
-            })?;
-            self.consumed(&event);
-            Some(event)
+        let event = event.or_else(|| {
+            if self.ready.as_ref()?.retry_after_empty() {
+                self.output.try_recv().ok()
+            } else {
+                None
+            }
+        });
+        let event = event?;
+        #[cfg(target_os = "macos")]
+        self.consumed(&event);
+        Some(event)
+    }
+
+    /// Output of the selected tab is shown at once. Other tabs share fewer wakes.
+    #[cfg(windows)]
+    pub fn set_foreground(&self, foreground: bool) {
+        if let Some(ready) = &self.ready {
+            ready.set_foreground(foreground);
         }
-        #[cfg(windows)]
-        event
     }
 
     #[cfg(any(test, feature = "measure-ui"))]
@@ -490,6 +503,10 @@ impl Shell {
         &self,
         timeout: std::time::Duration,
     ) -> Result<Output, mpsc::RecvTimeoutError> {
+        #[cfg(windows)]
+        if let Some(console) = &self.ready {
+            return console.wait(timeout).ok_or(mpsc::RecvTimeoutError::Timeout);
+        }
         let event = self.output.recv_timeout(timeout)?;
         #[cfg(target_os = "macos")]
         self.consumed(&event);
@@ -529,11 +546,11 @@ impl Shell {
     }
 
     pub fn send_reply(&self, bytes: Vec<u8>) {
-        // Only a live ConPTY has an input event. Keep synthetic shells and
-        // user input (including pasted escape sequences) byte-for-byte intact.
+        // Keep synthetic shells and user input (including pasted escape
+        // sequences) byte-for-byte intact.
         #[cfg(windows)]
-        let bytes = if self.ready.is_some() {
-            conpty_reply(bytes)
+        let bytes = if self.is_conpty() {
+            console::reply(bytes)
         } else {
             bytes
         };
@@ -567,8 +584,13 @@ impl Shell {
             return Err(io::ErrorKind::Unsupported.into());
         };
         input.send(command).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        #[cfg(target_os = "macos")]
         if let Some(ready) = &self.ready {
             ready.signal()?;
+        }
+        #[cfg(windows)]
+        if let Some(ready) = &self.ready {
+            ready.notify();
         }
         Ok(())
     }
@@ -578,10 +600,10 @@ impl Shell {
             return log::open(launch.command, args, launch.dir, wake);
         }
         let (input, commands) = mpsc::channel();
-        let (tx, output) = mpsc::sync_channel(OUTPUT_SLOTS);
-        let sink = Sink { output: tx, wake };
         #[cfg(feature = "measure-ui")]
-        if crate::measure::active() && !crate::measure::pipeline::active() {
+        if crate::measure::synthetic() {
+            let (tx, output) = mpsc::sync_channel(OUTPUT_SLOTS);
+            let sink = Sink { output: tx, wake };
             std::thread::spawn(move || crate::measure::echo(commands, |event| sink.send(event)));
             return Self {
                 input: Destination::Pty(input),
@@ -590,25 +612,32 @@ impl Shell {
                 ready: None,
             };
         }
-        let event = InputEvent::new();
-        let ready = event.as_ref().ok().cloned();
-        let worker = Worker::start();
-        std::thread::spawn(move || {
-            let _worker = worker;
-            #[cfg(feature = "measure-ui")]
-            if !crate::measure::pipeline::wait_for_window() {
-                return;
-            }
-            #[cfg(windows)]
-            let result = event
-                .and_then(|event| run_conpty(launch, cols, rows, commands, sink.clone(), event));
-            #[cfg(target_os = "macos")]
-            let result =
-                event.and_then(|event| run_pty(launch, cols, rows, commands, sink.clone(), event));
-            if let Err(err) = result {
-                sink.send(Output::End(err.to_string()));
-            }
-        });
+        #[cfg(windows)]
+        let (ready, output) = {
+            let console = console::open(launch, cols, rows, commands, wake);
+            (Some(console), mpsc::channel().1)
+        };
+        #[cfg(target_os = "macos")]
+        let (ready, output) = {
+            let (tx, output) = mpsc::sync_channel(OUTPUT_SLOTS);
+            let sink = Sink { output: tx, wake };
+            let event = InputEvent::new();
+            let ready = event.as_ref().ok().cloned();
+            let worker = Worker::start();
+            std::thread::spawn(move || {
+                let _worker = worker;
+                #[cfg(feature = "measure-ui")]
+                if !crate::measure::pipeline::wait_for_window() {
+                    return;
+                }
+                let result = event
+                    .and_then(|event| run_pty(launch, cols, rows, commands, sink.clone(), event));
+                if let Err(err) = result {
+                    sink.send(Output::End(err.to_string()));
+                }
+            });
+            (ready, output)
+        };
         Self {
             input: Destination::Pty(input),
             motion: Cell::new(None),
@@ -621,76 +650,11 @@ impl Shell {
 impl Drop for Shell {
     fn drop(&mut self) {
         self.cancel_log();
-        // タブを閉じたときも、子プロセスと入力を待っているスレッドを起こす。
+        // タブを閉じたら、読み書きをしているスレッドに子プロセスの後始末を頼む。
+        // Windows では Console を捨てるときに頼む。
         #[cfg(target_os = "macos")]
         if let Some(ready) = &self.ready {
             ready.close();
-        }
-        #[cfg(windows)]
-        if let Some(ready) = &self.ready {
-            ready
-                .closed
-                .store(true, std::sync::atomic::Ordering::Release);
-            let _ = self.send(Input::Close);
-        }
-    }
-}
-
-#[cfg(windows)]
-struct InputEvent {
-    handle: hayatty_pty::OwnedHandle,
-    closed: std::sync::atomic::AtomicBool,
-}
-
-#[cfg(windows)]
-impl InputEvent {
-    fn new() -> io::Result<Arc<Self>> {
-        use std::ptr::null;
-        use windows_sys::Win32::System::Threading::CreateEventW;
-        // SAFETY: 名前なしで継承しない自動リセットイベント。所有権を一度だけ移す。
-        let event =
-            unsafe { hayatty_pty::OwnedHandle::from_raw(CreateEventW(null(), 0, 0, null())) };
-        Ok(Arc::new(Self {
-            handle: event.ok_or_else(io::Error::last_os_error)?,
-            closed: Default::default(),
-        }))
-    }
-
-    fn signal(&self) -> io::Result<()> {
-        use windows_sys::Win32::System::Threading::SetEvent;
-        // SAFETY: 呼び出し中は Arc がイベントを保持する。
-        if unsafe { SetEvent(self.handle.as_raw()) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    fn wait_for_input(
-        &self,
-        child: &hayatty_pty::OwnedHandle,
-        timer: Option<&output_wake::Timer>,
-    ) -> io::Result<bool> {
-        use windows_sys::Win32::{
-            Foundation::{WAIT_FAILED, WAIT_OBJECT_0},
-            System::Threading::{INFINITE, WaitForMultipleObjects},
-        };
-        // 同時に通知されたら、終了した子プロセスに入力を書き込まないよう終了を優先する。
-        let mut handles = [child.as_raw(), self.handle.as_raw(), std::ptr::null_mut()];
-        let count = if let Some(t) = timer {
-            handles[2] = t.handle.as_raw();
-            3
-        } else {
-            2
-        };
-        loop {
-            // SAFETY: 先頭 count 個はすべて待ち終わるまで借用する。
-            match unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, INFINITE) } {
-                WAIT_OBJECT_0 => return Ok(false),
-                n if n == WAIT_OBJECT_0 + 1 => return Ok(true),
-                n if n == WAIT_OBJECT_0 + 2 => timer.unwrap().expire(),
-                WAIT_FAILED => return Err(io::Error::last_os_error()),
-                _ => return Err(io::Error::other("Unexpected process wait result")),
-            }
         }
     }
 }
@@ -738,52 +702,6 @@ mod conpty_tests;
 pub mod paste_mode;
 
 #[cfg(windows)]
-const ESC: &[u8] = b"\x1b[0;0;27;1;0;1_";
-
-#[cfg(windows)]
-fn conpty_reply(data: Vec<u8>) -> Vec<u8> {
-    // The system ConPTY consumes OSC 4 responses as console commands. Send
-    // the opening ESC as a key event and keep BEL/ST and adjacent replies intact.
-    let mut start = 0;
-    let mut encoded = Vec::new();
-    for (i, seq) in data.windows(4).enumerate() {
-        if seq == b"\x1b]4;" {
-            if start == 0 {
-                encoded.reserve(data.len() + ESC.len());
-            }
-            encoded.extend_from_slice(&data[start..i]);
-            encoded.extend_from_slice(ESC);
-            start = i + 1;
-        }
-    }
-    if start == 0 {
-        return data;
-    }
-    encoded.extend_from_slice(&data[start..]);
-    encoded
-}
-
-#[cfg(windows)]
-fn write_conpty_input(session: &hayatty_pty::Session, bytes: &PtyBytes) -> io::Result<()> {
-    let data = bytes.as_slice();
-    if matches!(bytes, PtyBytes::Inline { .. })
-        && matches!(
-            data,
-            [27, b'[', .., b'u'] | [27, b'[', b'2', b'7', b';', .., b'~']
-        )
-    {
-        // VT 入力が無効だと ConPTY が未対応の CSI を消費する。先頭の ESC だけを
-        // win32-input-mode の文字イベントにして、後続を CSI として解釈させない。
-        let mut buf = [0; ESC.len() + INLINE - 1];
-        let len = ESC.len() + data.len() - 1;
-        buf[..ESC.len()].copy_from_slice(ESC);
-        buf[ESC.len()..len].copy_from_slice(&data[1..]);
-        return session.write(&buf[..len]);
-    }
-    session.write(data)
-}
-
-#[cfg(windows)]
 fn conpty_backend(bundled: bool) -> hayatty_pty::Backend {
     use hayatty_pty::{Backend, BundledFiles, pinned_bundle};
     // Hashing both files takes several milliseconds. Keep the verified files open,
@@ -800,127 +718,6 @@ fn conpty_backend(bundled: bool) -> hayatty_pty::Backend {
         *verified = pinned_bundle(&dir.join("ConPTY")).ok();
     }
     verified.clone().map_or(Backend::Inbox, Backend::Bundled)
-}
-
-#[cfg(windows)]
-fn start_conpty(
-    backend: &hayatty_pty::Backend,
-    launch: &Launch,
-    cols: u16,
-    rows: u16,
-    sink: &Sink,
-) -> io::Result<(hayatty_pty::Session, Option<Arc<output_wake::Timer>>)> {
-    use hayatty_pty::{EnvPlan, Session, SessionOptions, command_line};
-    let mut env = EnvPlan::product();
-    let exe = launch.command.to_string_lossy();
-    // EnvPlan removes inherited Claude sessions. Preserve explicit preview preferences.
-    if matches!(backend, hayatty_pty::Backend::Bundled(_)) && launch.batch.is_none() {
-        for name in [
-            "CLAUDE_CODE_FORCE_TERMINAL_IMAGES",
-            "CLAUDE_CODE_IMAGE_THUMBNAILS",
-        ] {
-            if let Ok(value) = std::env::var(name) {
-                env.set.push((name.into(), value));
-            }
-        }
-    }
-    let command = if let Some(batch) = &launch.batch {
-        // cmd expands this variable once. Characters in the filename remain inside quotes.
-        env.set.push((
-            "HAYATTY_BATCH_PATH".into(),
-            batch.to_string_lossy().into_owned(),
-        ));
-        format!(r#""{exe}" /d /v:off /s /c ""%HAYATTY_BATCH_PATH%"""#)
-    } else {
-        command_line(&[
-            exe.as_ref(),
-            "-NoLogo",
-            "-NoExit",
-            "-Command",
-            match backend {
-                hayatty_pty::Backend::Bundled(_) => concat!(
-                    "$global:HayattyKittyGraphics = $true\n",
-                    include_str!("integration.ps1")
-                ),
-                _ => concat!(
-                    "$global:HayattyKittyGraphics = $false\n",
-                    include_str!("integration.ps1")
-                ),
-            },
-        ])
-    };
-    let mut options = SessionOptions::new(backend, &command, &env);
-    options.cwd = Some(&launch.dir);
-    options.cols = cols;
-    options.rows = rows;
-    let timer = output_wake::Timer::new(sink.wake.clone());
-    let reader = output_wake::Reader::new(sink.clone(), timer.clone());
-    let session = Session::start_with_sink(&options, Some(Box::new(reader)))?;
-    Ok((session, timer))
-}
-
-#[cfg(windows)]
-fn run_conpty(
-    launch: Launch,
-    cols: u16,
-    rows: u16,
-    commands: Receiver<Input>,
-    sink: Sink,
-    ready: Arc<InputEvent>,
-) -> io::Result<()> {
-    use hayatty_pty::{Backend, console_failed};
-    use std::time::Duration;
-    let backend = conpty_backend(crate::preferences::read(
-        crate::preferences::Setting::BundledConpty,
-    ));
-    let (session, timer) = match start_conpty(&backend, &launch, cols, rows, &sink) {
-        // App control or antivirus software can block the verified files. The shell
-        // has not started yet, so nothing runs twice.
-        Err(err) if matches!(backend, Backend::Bundled(_)) && console_failed(&err) => {
-            start_conpty(&Backend::Inbox, &launch, cols, rows, &sink)?
-        }
-        started => started?,
-    };
-    while ready.wait_for_input(session.child().handle(), timer.as_deref())? {
-        if let Some(t) = &timer {
-            t.begin_input();
-        }
-        // 自動リセットイベントでは複数の送信が一つの通知にまとまる。
-        let mut deferred = None;
-        while let Some(input) = deferred.take().or_else(|| commands.try_recv().ok()) {
-            match input {
-                Input::Write(bytes) => write_conpty_input(&session, &bytes)?,
-                Input::PasteImage(keys) => ready.paste_image(&session, &keys)?,
-                Input::Paste(bytes) => {
-                    ready.paste(&sink, &session, &bytes)?;
-                    if ready.closed.load(std::sync::atomic::Ordering::Acquire) {
-                        return Ok(());
-                    }
-                }
-                Input::Motion(motion) => {
-                    if let Some(bytes) = motion.take() {
-                        session.write(bytes.as_slice())?;
-                    }
-                }
-                Input::Resize(w, h) => {
-                    let (w, h) = latest_queued_size((w, h), &commands, &mut deferred);
-                    session.resize(w, h)?;
-                }
-                Input::Close => return Ok(()),
-            }
-        }
-        if let Some(t) = &timer {
-            t.end_input();
-        }
-    }
-    // Closing ConPTY drains the reader before publishing the exit code.
-    let result = session.finish(Duration::from_secs(1))?;
-    let status = result.read_error.unwrap_or_else(|| match result.exit_code {
-        Some(code) => format!("Exit {code}"),
-        None => "Exited".into(),
-    });
-    sink.send(Output::End(status));
-    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -1041,44 +838,93 @@ fn run_pty(
 }
 
 #[cfg(all(test, windows))]
+impl Shell {
+    /// Run a command in a console of its own, on the I/O thread that tabs use.
+    fn command(
+        backend: &hayatty_pty::Backend,
+        command: String,
+        vars: &[(&str, String)],
+        cols: u16,
+        wake: Wake,
+    ) -> Self {
+        use hayatty_pty::{EnvPlan, SessionOptions, hub::Connection};
+        let backend = backend.clone();
+        let mut env = EnvPlan::product();
+        env.set
+            .extend(vars.iter().map(|(k, v)| (k.to_string(), v.clone())));
+        let (input, commands) = mpsc::channel();
+        let console = console::start(commands, wake, move || {
+            let mut options = SessionOptions::new(&backend, &command, &env);
+            options.cols = cols;
+            Connection::open(&options)
+        });
+        Self {
+            input: Destination::Pty(input),
+            motion: Cell::new(None),
+            ready: Some(console),
+            output: mpsc::channel().1,
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use std::time::Duration;
 
     #[test]
-    fn input_event_merges_writes_wakes_on_close_and_prefers_child_exit() {
-        use windows_sys::Win32::{
-            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
-            System::Threading::WaitForSingleObject,
-        };
+    fn a_tab_that_stops_taking_output_resumes_in_order() {
+        for backend in conpty_tests::backends() {
+            stop_and_resume(&backend);
+        }
+    }
 
-        let ready = InputEvent::new().unwrap();
-        let (input, commands) = mpsc::channel();
-        let (_, output) = mpsc::channel();
-        let shell = Shell {
-            input: Destination::Pty(input),
-            motion: Cell::new(None),
-            output,
-            ready: Some(ready.clone()),
+    fn stop_and_resume(backend: &hayatty_pty::Backend) {
+        const LAST: usize = 12_000;
+        let text = "0123456789".repeat(6);
+        let command =
+            format!("cmd.exe /d /q /c for /l %i in (1,1,{LAST}) do @echo [line %i] {text}");
+        let (tx, wakes) = mpsc::channel();
+        let shell = Shell::command(
+            backend,
+            command,
+            &[],
+            80,
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        );
+        wakes.recv_timeout(Duration::from_secs(20)).unwrap();
+        if matches!(backend, hayatty_pty::Backend::Bundled(_)) {
+            // Let the mailbox fill up. The program then blocks until the tab catches up.
+            let start = std::time::Instant::now();
+            while !shell.ready.as_ref().unwrap().stopped() {
+                assert!(start.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // The system ConPTY sends only what is visible, which is too little to fill it.
+        std::thread::sleep(Duration::from_millis(300));
+        let mut raw = Vec::new();
+        let status = loop {
+            match shell.recv_output(Duration::from_secs(20)).unwrap() {
+                Output::Data(bytes) => raw.extend_from_slice(bytes.as_slice()),
+                Output::End(status) => break status,
+                Output::ReviewPaste(_) => panic!("unexpected paste"),
+            }
         };
-        // SAFETY: ready がハンドルを所有している。テストでは通知を待たずに判定する。
-        let poll = || unsafe { WaitForSingleObject(ready.handle.as_raw(), 0) };
-        assert_eq!(poll(), WAIT_TIMEOUT);
-        shell.send(Input::Resize(80, 25)).unwrap();
-        shell.send(Input::Write(PtyBytes::copy(b"x"))).unwrap();
-        assert_eq!(poll(), WAIT_OBJECT_0);
-        assert_eq!(poll(), WAIT_TIMEOUT);
-        assert!(matches!(commands.try_recv(), Ok(Input::Resize(80, 25))));
-        assert!(matches!(commands.try_recv(), Ok(Input::Write(_))));
-        drop(shell);
-        assert_eq!(poll(), WAIT_OBJECT_0);
-        assert!(matches!(commands.try_recv(), Ok(Input::Close)));
-
-        let exited = InputEvent::new().unwrap();
-        exited.signal().unwrap();
-        ready.signal().unwrap();
-        assert!(!ready.wait_for_input(&exited.handle, None).unwrap());
-        assert!(ready.wait_for_input(&exited.handle, None).unwrap());
+        assert_eq!(status, "Exit 0");
+        let text = String::from_utf8_lossy(&raw);
+        let mut previous = 0;
+        for part in text.split("[line ").skip(1) {
+            if let Some((n, _)) = part.split_once(']')
+                && let Ok(n) = n.parse::<usize>()
+            {
+                assert!(n > previous, "{n} after {previous}");
+                previous = n;
+            }
+        }
+        assert_eq!(previous, LAST);
     }
 
     #[test]
@@ -1158,7 +1004,7 @@ mod tests {
     }
 
     fn accept_predictions(backend: &hayatty_pty::Backend) {
-        use hayatty_pty::{EnvPlan, Session, SessionOptions, command_line};
+        use hayatty_pty::command_line;
         let exe = Launch::shell().command;
         let script = concat!(
             r#"
@@ -1192,19 +1038,15 @@ mod tests {
             "-Command",
             script,
         ]);
-        let env = EnvPlan::product();
-        let mut options = SessionOptions::new(backend, &command, &env);
-        options.cols = 140;
-        let (tx, rx) = mpsc::sync_channel(OUTPUT_SLOTS);
-        let sink = Sink {
-            output: tx,
-            wake: Arc::new(|| {}),
+        let shell = Shell::command(backend, command, &[], 140, Arc::new(|| {}));
+        let write = |bytes: &[u8]| {
+            shell
+                .send(Input::Write(PtyBytes::Owned(bytes.to_vec())))
+                .unwrap();
         };
-        let reader = output_wake::Reader::new(sink, None);
-        let session = Session::start_with_sink(&options, Some(Box::new(reader))).unwrap();
         let wait_for = |needle: &str| {
             let mut raw = Vec::new();
-            while let Ok(Output::Data(bytes)) = rx.recv_timeout(Duration::from_secs(5)) {
+            while let Ok(Output::Data(bytes)) = shell.recv_output(Duration::from_secs(5)) {
                 raw.extend_from_slice(bytes.as_slice());
                 let text = String::from_utf8_lossy(&raw);
                 if text.contains("NO_PREDICTIONS") {
@@ -1220,16 +1062,16 @@ mod tests {
             return;
         }
         let reset = || {
-            session.write(b"\x10").unwrap();
+            write(b"\x10");
             assert!(wait_for("READY[History]"));
         };
         let check = |key: &[u8], line: &str, cursor: usize| {
-            session.write(key).unwrap();
-            session.write(b"\x07").unwrap();
+            write(key);
+            write(b"\x07");
             assert!(wait_for(&format!("BUF[{line}]@{cursor}!")));
         };
         reset();
-        session.write(b"echo haya").unwrap();
+        write(b"echo haya");
         assert!(wait_for("two words"));
         check(b"\x1b[C", "echo hayatty42", 14);
         check(b"\x1b[C", r"echo hayatty42 C:\", 18);
@@ -1247,7 +1089,7 @@ mod tests {
         check(b"\x1b[C", full, full.len());
         check(b"\x1b[C", full, full.len());
         reset();
-        session.write(b"echo haya").unwrap();
+        write(b"echo haya");
         assert!(wait_for("two words"));
         check(b"\t", full, full.len());
         reset();
