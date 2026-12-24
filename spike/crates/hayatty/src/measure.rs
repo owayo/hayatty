@@ -24,6 +24,7 @@ mod echo_frames;
 pub mod headers;
 pub mod pipeline;
 mod updates;
+mod video;
 #[cfg(windows)]
 pub mod wheel;
 
@@ -66,7 +67,7 @@ pub fn run(target: &Path) -> ExitCode {
     }
 }
 
-fn collect(root: &Path, requested: Option<[i32; 2]>) -> io::Result<Value> {
+fn collect(root: &Path, requested: Option<[i32; 2]>, video: bool) -> io::Result<Value> {
     let config = root.join("hayatty");
     fs::create_dir(&config)?;
     let mut settings = format!(
@@ -78,8 +79,8 @@ fn collect(root: &Path, requested: Option<[i32; 2]>) -> io::Result<Value> {
     } else if row_trial() {
         fs::write(config.join("window-size.json"), "[2510,1370]")?;
     }
-    if requested.is_none() && fixed_log() {
-        // painted がほかの大きさの結果を捨てる。
+    if video || requested.is_none() && fixed_log() {
+        // 120 列 × 40 行で開く。固定ログでは、ほかの大きさの結果を painted が捨てる。
         fs::write(
             config.join("window-size.json"),
             measure_window::saved_size(),
@@ -112,6 +113,9 @@ fn collect(root: &Path, requested: Option<[i32; 2]>) -> io::Result<Value> {
         return Err(io::Error::other("git init failed"));
     }
     child.arg("--measure-ui-trial").env("XDG_CONFIG_HOME", root);
+    if video {
+        child.env(video::TRIAL, "1");
+    }
     if !child.env(STAMP, now_ns().to_string()).status()?.success() {
         return Err(io::Error::other(
             "trial did not complete; keep the window visible and untouched",
@@ -125,8 +129,14 @@ fn launch(root: &Path, report: &Path) -> io::Result<()> {
     let mut data = if headers::enabled() {
         headers::suite(root)?
     } else {
-        collect(root, None)?
+        collect(root, None, false)?
     };
+    if data.get("idle").is_some() {
+        // Runs only after the app above has closed, so the video cannot affect its samples.
+        let dir = root.join("hayatty-ui-video");
+        fs::create_dir(&dir)?;
+        data["video"] = collect(&dir, None, true)?;
+    }
     if let Ok(head) = Command::new("git")
         .args(["rev-parse", "--short=12", "HEAD"])
         .output()
@@ -363,6 +373,7 @@ pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
                 }
                 send(Output::from_bytes(END));
             }
+            b"V" => video::play(&send),
             _ => {}
         }
     }
@@ -601,6 +612,9 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     if wheel::enabled() {
         return wheel::session(post);
     }
+    if video::enabled() {
+        return video::session(post);
+    }
     if row_trial() {
         return row_session(post);
     }
@@ -686,6 +700,7 @@ pub fn offscreen(app: &mut App) {
         || pipeline::active()
         || headers::enabled()
         || echo_frames::enabled()
+        || video::enabled()
         || row_trial()
         || samples().report.is_none()
     {
@@ -753,7 +768,8 @@ pub fn offscreen(app: &mut App) {
         ];
         let styles = env::var_os("HAYATTY_MEASURE_STYLES").is_some();
         for scene in [
-            "prompt", "ascii", "color", "gauge", "japanese", "grouped", "mixed", "markers", "emoji",
+            "prompt", "ascii", "color", "gauge", "japanese", "grouped", "mixed", "markers",
+            "rainbow", "emoji",
         ]
         .into_iter()
         .chain(extra.into_iter().filter(|_| styles))
@@ -835,6 +851,8 @@ pub fn offscreen(app: &mut App) {
                     );
                     term.feed(gauge.as_bytes());
                 }
+            } else if scene == "rainbow" {
+                term.feed(video::frame(width, rows, 0).as_bytes());
             } else {
                 term.feed(
                     vec![line; if scene == "prompt" { 1 } else { rows }]

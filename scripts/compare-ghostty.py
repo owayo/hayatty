@@ -16,6 +16,9 @@ from statistics import median
 
 INPUTS = ("ascii", "japanese", "sgr", "gauge")
 REPEATS = 3
+PLAY_SECONDS = 3
+VIDEO_FPS = 30
+DIFF_LINES = 60  # Per second.
 GHOSTTY = Path("/Applications/Ghostty.app")
 WINDOW = Path(__file__).with_name("measurement-window.json")
 CONFIG = """\
@@ -100,9 +103,48 @@ def measure(path, pid):
     return {"bytes": size, "seconds": seconds, "foreground": [before, after]}
 
 
-def resource_interval(probe, pid, paths=()):
-    """Sample process counters around five idle seconds or one continuous stream."""
+def rainbow(shift):
+    """Give every cell its own pair of 24-bit colors, as image viewers do."""
+
+    def cell(c, r):
+        top = (c + shift, c * 2 + r + shift, c * 3 + r)
+        bottom = (c * 5 + shift, c + r * 3 + shift, r + shift)
+        top, bottom = (";".join(str(n % 256) for n in rgb) for rgb in (top, bottom))
+        return f"\x1b[38;2;{top};48;2;{bottom}m▀"
+
+    # Keep the colors in step with measure/video.rs. Stay on the last row at the end.
+    rows = ("".join(cell(c, r) for c in range(120)) + "\x1b[0m" for r in range(40))
+    return ("\x1b[H" + "\r\n".join(rows) + "\r").encode()
+
+
+def diff_line(number):
+    """Color a changed line every four cells on a green background."""
+    words = "\x1b[31mabc \x1b[32mdef \x1b[33mghi \x1b[34mjkl \x1b[35mmno \x1b[36mpqr "
+    return f"\x1b[48;5;22m{number:08d}{words * 4}\x1b[0m\r\n".encode()
+
+
+def show(frame):
+    """Write one frame and wait until the terminal has processed it."""
+    sys.stdout.buffer.write(frame)
+    sys.stdout.buffer.flush()
+    expect_cursor(40, 1)
+
+
+def play(frames, rate):
+    """Repeat the frames at a fixed rate. A slow terminal lowers the rate."""
+    start = time.perf_counter()
+    for i in range(rate * PLAY_SECONDS):
+        show(frames[i % len(frames)])
+        time.sleep(max(0, start + (i + 1) / rate - time.perf_counter()))
+
+
+def resource_interval(probe, pid, paths=(), frames=(), rate=0):
+    """Sample counters around idle seconds, one continuous stream or paced frames."""
     reset_screen()
+    if frames:
+        os.write(1, b"\x1b[40H")
+        for frame in frames:
+            show(frame)  # Start from a full screen.
     if not paths:
         time.sleep(1)  # Let the window settle after clearing the screen.
     before = foreground(pid)
@@ -110,6 +152,8 @@ def resource_interval(probe, pid, paths=()):
     if paths:
         subprocess.run(["/bin/cat", *paths], check=True)
         expect_cursor(40, 1)
+    elif frames:
+        play(frames, rate)
     else:
         time.sleep(5)
     end = probe()
@@ -119,6 +163,7 @@ def resource_interval(probe, pid, paths=()):
     return {
         "foreground": [before, after],
         "bytes": sum(path.stat().st_size for path in paths),
+        "frames": rate * PLAY_SECONDS,
         "wall_ns": end["wall_ns"] - start["wall_ns"],
         "cpu_ns": end["cpu_ns"] - start["cpu_ns"],
         "wakeups": end["wakeups"] - start["wakeups"],
@@ -127,7 +172,10 @@ def resource_interval(probe, pid, paths=()):
 
 
 def measure_resources(data, pid, block):
-    """Record idle use, memory after 100k lines and load from 12 mixed logs."""
+    """Record idle use, memory after 100k lines and load from 12 mixed logs.
+
+    Finish with a video and a scrolling diff, which would disturb the memory samples.
+    """
 
     def probe():
         return json.loads(output(data.parent / "terminal-usage", str(pid)))
@@ -146,7 +194,17 @@ def measure_resources(data, pid, block):
         paths.extend(data / f"{name}.log" for name in INPUTS[i:] + INPUTS[:i])
     load = resource_interval(probe, pid, paths)
     settled(load)
-    return {"idle": idle, "ascii_100k": warm, "load": load}
+    frames = [rainbow(i * 3) for i in range(12)]
+    video = resource_interval(probe, pid, frames=frames, rate=VIDEO_FPS)
+    lines = [diff_line(i) for i in range(DIFF_LINES)]
+    diff = resource_interval(probe, pid, frames=lines, rate=DIFF_LINES)
+    return {
+        "idle": idle,
+        "ascii_100k": warm,
+        "load": load,
+        "video": video,
+        "diff": diff,
+    }
 
 
 def run_in_terminal(case, executable, offset, mode="throughput"):
@@ -289,6 +347,8 @@ def spread(rates, digits=1):
 
 def report_resources(blocks):
     """Use the same eligible pairs for all resource metrics in each session."""
+    # Reports saved before the paced stages were added end with the mixed logs.
+    paced = [name for name in ("video", "diff") if name in blocks[0]["Hayatty"]]
     pairs = []
     for block in blocks:
         pair = block["Hayatty"], block["Ghostty"]
@@ -297,9 +357,9 @@ def report_resources(blocks):
                 raise ValueError(f"Different input sizes for {stage}")
         if all(
             app[stage]["foreground"] == [True, True]
-            and (stage == "idle" or app[stage]["settled_foreground"])
+            and app[stage].get("settled_foreground", True)
             for app in pair
-            for stage in ("idle", "ascii_100k", "load")
+            for stage in ("idle", "ascii_100k", "load", *paced)
         ):
             pairs.append(pair)
     if not pairs:
@@ -315,6 +375,9 @@ def report_resources(blocks):
     def cpu(run):
         return 100 * run["cpu_ns"] / run["wall_ns"]
 
+    def rate(run):
+        return run["frames"] * 1e9 / run["wall_ns"]
+
     print(f"Foreground pairs: {len(pairs)}/{len(blocks)}")
     print("| Metric | Hayatty | Ghostty |")
     print("|---|---:|---:|")
@@ -326,6 +389,11 @@ def report_resources(blocks):
     row("Mixed logs CPU %", "load", cpu)
     row("Mixed logs CPU seconds", "load", lambda r: r["cpu_ns"] / 1e9, 2)
     row("Mixed logs elapsed seconds", "load", lambda r: r["wall_ns"] / 1e9, 2)
+    if paced:
+        row("Rainbow video CPU %", "video", cpu)
+        row("Rainbow video frames/s", "video", rate)
+        row("Scrolling diff CPU %", "diff", cpu)
+        row("Scrolling diff lines/s", "diff", rate)
 
 
 def print_report(data):
