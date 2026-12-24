@@ -218,6 +218,7 @@ impl Tab {
         screen: &mut Presentation,
         budget: &mut OutputBudget,
         filter_rows: Option<usize>,
+        muted: u32,
     ) -> TabUpdate {
         let before = ReadingView::new(self);
         let filtered = filter_rows.and_then(|rows| {
@@ -234,7 +235,7 @@ impl Tab {
         if mixed {
             self.term.clear_dirty_rows();
         }
-        let mut update = self.update(Some(screen), OutputBudget::EVENTS, budget, None);
+        let mut update = self.update(Some(screen), OutputBudget::EVENTS, budget, None, muted);
         if update.repaint || !update.received {
             return update;
         }

@@ -1,7 +1,7 @@
 //! テスト実行ファイル自身をコンソールの子にして、ConPTY が渡した入力を調べる。同梱版は
 //! `HAYATTY_CONPTY_DIR` で場所を指定したときに、OS 標準と同じ内容で確かめる。
 use super::*;
-use crate::app::{App, KeyModifiers, PasteResult, TerminalKey, tests::app};
+use crate::app::{App, KeyModifiers, Part, PasteResult, TerminalKey, tests::app};
 use hayatty_pty::{
     command_line,
     console::{Std, std_handle},
@@ -275,6 +275,58 @@ fn an_image_is_offered_with_the_key_that_the_running_app_reads() {
         });
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_exit_is_shown_below_the_output_of_a_console() {
+    const TEST: &str = "shell::conpty_tests::the_exit_is_shown_below_the_output_of_a_console";
+    if let Ok(mode) = std::env::var(CHILD_MODE) {
+        let out = std_handle(Std::Out).unwrap();
+        out.set_console_mode(ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+            .unwrap();
+        out.write_all(b"\x1b]133;A\x07> \x1b]133;B\x07run\r\n\x1b]133;C\x07one\r\ntwo")
+            .unwrap();
+        if mode == "full screen" {
+            out.write_all(b"\r\n\x1b[?1049h\x1b[2J\x1b[3;5r\x1b[4;2Hhidden")
+                .unwrap();
+        }
+        std::process::exit(3);
+    }
+    crate::language::Choice::English.apply();
+    let exe = std::env::current_exe().unwrap();
+    let command = command_line(&[exe.to_str().unwrap(), "--exact", TEST, "--nocapture"]);
+    for backend in backends() {
+        for mode in ["line", "full screen"] {
+            let (wake, wakes) = mpsc::channel();
+            let mut a = app();
+            a.tab_mut().term.resize(100, 20);
+            a.tab_mut().shell = Some(Shell::command(
+                &backend,
+                command.clone(),
+                &[(CHILD_MODE, mode.into())],
+                100,
+                Arc::new(move || {
+                    let _ = wake.send(());
+                }),
+            ));
+            while a.tab().status.is_none() {
+                wakes
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("the child ends");
+                a.sync_output();
+            }
+            let term = &a.tab().term;
+            let rows = (0..term.rows()).map(|row| term.row_text(row));
+            // The first line names the running test.
+            let rows: Vec<_> = rows.filter(|row| !row.is_empty()).skip(1).collect();
+            let context = format!("{} {mode}: {rows:?}", backend.name());
+            let exit = "The shell has exited (exit code 3). Press Ctrl+Shift+W to close this tab.";
+            assert_eq!(rows, ["> run", "one", "two", exit], "{context}");
+            assert_eq!(a.block().unwrap().status, Some(3), "{context}");
+            assert_eq!(a.copy_part(Part::Output), "one\ntwo", "{context}");
+        }
+    }
+    crate::language::Choice::Japanese.apply();
 }
 
 #[test]

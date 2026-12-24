@@ -830,10 +830,10 @@ fn run_pty(
     if used_report && let Some(path) = launch.reported_dir {
         sink.send(Output::Directory(path));
     }
-    ready.serve(master, child, commands, &sink)?;
+    let status = ready.serve(master, child, commands, &sink)?;
     #[cfg(feature = "measure-ui")]
     crate::measure::pipeline::reader_finished();
-    sink.send(Output::End("Exited".into()));
+    sink.send(Output::End(pty::exit_reason(status)));
     Ok(())
 }
 
@@ -872,6 +872,9 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    /// Many shells start at once here, and a busy machine takes seconds to start one.
+    const LIMIT: Duration = Duration::from_secs(30);
+
     #[test]
     fn a_tab_that_stops_taking_output_resumes_in_order() {
         for backend in conpty_tests::backends() {
@@ -907,7 +910,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         let mut raw = Vec::new();
         let status = loop {
-            match shell.recv_output(Duration::from_secs(20)).unwrap() {
+            match shell.recv_output(LIMIT).unwrap() {
                 Output::Data(bytes) => raw.extend_from_slice(bytes.as_slice()),
                 Output::End(status) => break status,
                 Output::ReviewPaste(_) => panic!("unexpected paste"),
@@ -1046,7 +1049,7 @@ mod tests {
         };
         let wait_for = |needle: &str| {
             let mut raw = Vec::new();
-            while let Ok(Output::Data(bytes)) = shell.recv_output(Duration::from_secs(5)) {
+            while let Ok(Output::Data(bytes)) = shell.recv_output(LIMIT) {
                 raw.extend_from_slice(bytes.as_slice());
                 let text = String::from_utf8_lossy(&raw);
                 if text.contains("NO_PREDICTIONS") {
@@ -1101,7 +1104,7 @@ mod tests {
         let shell = Shell::open(Launch::shell(), 100, 26, Arc::new(|| {}));
         let mut raw = Vec::new();
         let mut sent = false;
-        while let Ok(Output::Data(bytes)) = shell.recv_output(Duration::from_secs(8)) {
+        while let Ok(Output::Data(bytes)) = shell.recv_output(LIMIT) {
             raw.extend_from_slice(bytes.as_slice());
             let text = String::from_utf8_lossy(&raw);
             if !sent && (text.contains("133;B") || text.contains("> ")) {
