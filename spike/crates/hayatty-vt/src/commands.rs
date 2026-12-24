@@ -9,6 +9,8 @@ mod typed;
 const TYPED_MAX_BYTES: usize = 64 * 1024;
 /// 打ったコマンドを読み取るために、画面から取り出す長さの上限。
 const SCREEN_MAX_BYTES: usize = 64 * 1024;
+/// 描き直したプロンプトの後ろで、画面と照らし合わせる回数の上限。
+const FIND_MAX_TRIES: usize = 4;
 
 #[derive(Clone, Debug)]
 pub struct CommandBlock {
@@ -25,19 +27,38 @@ pub struct CommandBlock {
 pub(crate) struct Commands {
     prompt: Option<TextPos>,
     input: Option<TextPos>,
-    /// 入力の始まりの行で、打つ前から右側にあった文字の範囲（論理行のセル）。
+    /// 入力の始まりの列と、その右側に打つ前からあった文字の列の範囲。
+    column: usize,
     right: Range<usize>,
+    /// 実行しないうちに次の `133;A` が届いたときの、前のプロンプトの始まり。
+    previous: Option<TextPos>,
+    /// プロンプトを出した後で、画面のどこから下が消されたか。
+    erased: Option<TextPos>,
+    /// 画面の全体が消されて、打った文字も見えなくなったか。
+    cleared: bool,
     cwd: String,
     blocks: VecDeque<CommandBlock>,
     generation: u64,
 }
 
+/// 打ったコマンドの始まりと、`CommandBlock::command` に持つ文字列。
+type Typed = (TextPos, Option<Arc<str>>);
+
 impl Commands {
+    /// `133;B` の後でプロンプトを描き直したときの、描き直した位置。
+    fn redrawn(&self) -> Option<TextPos> {
+        let input = self.input?;
+        self.erased.filter(|&erased| erased < input)
+    }
+
     /// `at` から先に、コマンドの出力ではない文字を書く前に呼ぶ。画面を消しても記録は元の行を指すので、
     /// `at` より先の範囲を切り詰め、出力が `at` より先で始まる記録は捨てる。
     pub(crate) fn end_before(&mut self, at: TextPos) {
-        self.blocks.retain(|b| b.output <= at);
-        for b in &mut self.blocks {
+        while self.blocks.back().is_some_and(|b| b.output > at) {
+            self.blocks.pop_back();
+        }
+        // 記録を足す前にも呼ぶので、範囲は重ならない。それより前の記録は、`at` までに終わっている。
+        if let Some(b) = self.blocks.back_mut() {
             b.end = b.end.map(|end| end.min(at));
         }
     }
@@ -85,29 +106,159 @@ impl Terminal {
         self.col + usize::from(self.pending_wrap)
     }
 
-    /// `OSC 133;C` に付いたコマンドを画面と照らし合わせて返す。画面から取り出せば済むときは返さない。
-    fn typed_command(&mut self, info: &str, input: TextPos, at: TextPos) -> Option<Arc<str>> {
-        let encoded = info
-            .split(';')
-            .find_map(|field| field.strip_prefix("cmdline_url="))?;
-        let command = percent_decode(encoded)?;
-        let screen = self.extract_text_bounded(input, at, SCREEN_MAX_BYTES, usize::MAX)?;
-        let screen = screen.strip_suffix('\n').unwrap_or(&screen);
-        let (col, right) = (input.cell as usize, self.commands.right.clone());
-        let typed = typed::read(&command, screen, col, self.cols, right)?;
-        (typed != screen && typed.len() <= OSC_MAX_BYTES).then(|| typed.into())
+    /// 画面の `row` 行目から下を、行頭から消した。`all` は、画面の全体を消す指示だったか。
+    ///
+    /// zsh は、プロンプトを描く前に、その始まりから下を消す。描き直すときは `133;A` を送らず、
+    /// `PROMPT` を差し替えていれば `133;B` も送らないので、消した位置を覚えておく。
+    pub(crate) fn rows_erased(&mut self, row: usize, all: bool) {
+        if self.commands.prompt.is_none() || self.alternate_screen() {
+            return;
+        }
+        self.commands.cleared |= all;
+        // 描き直したプロンプトの下に続きの行を描くときにも、そこから下を消す。
+        if all || self.commands.redrawn().is_none() {
+            self.commands.erased = Some(self.text_pos_of(row, 0));
+        }
     }
 
-    /// カーソルの右側に書いてある文字の範囲。間の空白は含めない。
-    fn text_right_of_cursor(&self, at: TextPos) -> Range<usize> {
-        let row = self.cur_phys * self.cols;
-        let cells = &self.cells[row + self.next_col()..row + self.cols];
-        let gap = cells
+    /// `at` に `133;B` が届いたプロンプトの始まり。
+    fn prompt_start(&self, at: TextPos) -> Option<TextPos> {
+        let c = &self.commands;
+        let marked = c.prompt?;
+        let erased = c.erased.map(|erased| match c.input {
+            // 同じプロンプトをもう一度描いた。`133;A` は古い位置を指している。
+            Some(_) => erased,
+            // テーマが、プロンプトの途中の行から下を消すこともある。
+            None => erased.min(marked),
+        });
+        // OS 標準の ConPTY は、カーソルの移動を次の文字と一緒に送る。同じ場所に描き直すプロンプトの
+        // `133;A` は移動の前に届き、`at` より後ろを指すので、前のプロンプトの始まりを使う。
+        [erased, Some(marked), c.previous]
+            .into_iter()
+            .flatten()
+            .find(|&start| start <= at)
+            .or_else(|| Some(self.text_pos_of(self.row, 0)))
+    }
+
+    /// `at` に `133;C` が届いたコマンドの記録を作る。打った文字の始まりが分からなくても、出力の範囲は
+    /// 記録する。
+    fn started_command(&mut self, info: &str, at: TextPos) -> Option<CommandBlock> {
+        let c = &mut self.commands;
+        let redrawn = c.redrawn();
+        let cleared = std::mem::take(&mut c.cleared);
+        c.erased = None;
+        let (prompt, input) = (c.prompt.take(), c.input.take());
+        let (prompt, input) = (prompt?, input?);
+        let command = info
+            .split(';')
+            .find_map(|field| field.strip_prefix("cmdline_url="))
+            .and_then(percent_decode);
+        if input == at && command.is_none() {
+            return None;
+        }
+        let redrawn = redrawn.or((input > at).then_some(prompt));
+        let mut block = CommandBlock {
+            prompt: redrawn.unwrap_or(prompt).min(at),
+            input: input.min(at),
+            output: at,
+            end: None,
+            status: None,
+            cwd: c.cwd.clone(),
+            command: None,
+        };
+        let Some(command) = command else {
+            return Some(block);
+        };
+        let (column, right) = (c.column, c.right.clone());
+        let marked = self.typed_command(&command, block.input, at, column, right);
+        (block.input, block.command) = if redrawn.is_none() {
+            marked.unwrap_or((block.input, None))
+        } else {
+            // 見つからなければ、打った文字の一部をコマンドとして残さないように、空にする。
+            self.find_command(&command, block.prompt, at, marked, cleared)
+                .unwrap_or((at, None))
+        };
+        Some(block)
+    }
+
+    /// `133;C` に付いた `command` を、`input` からの画面と照らし合わせる。合わなければ `None`。画面から
+    /// 取り出せば済むときは、文字列を持たない。
+    ///
+    /// `column` は `input` の列、`right` はその右側に打つ前からあった文字の列の範囲。
+    fn typed_command(
+        &mut self,
+        command: &str,
+        input: TextPos,
+        at: TextPos,
+        column: usize,
+        right: Range<usize>,
+    ) -> Option<Typed> {
+        let screen = self.extract_text_bounded(input, at, SCREEN_MAX_BYTES, usize::MAX)?;
+        let screen = screen.strip_suffix('\n').unwrap_or(&screen);
+        let typed = typed::read(command, screen, column, self.cols, right)?;
+        let differs = typed != screen && typed.len() <= OSC_MAX_BYTES;
+        Some((input, differs.then(|| typed.into())))
+    }
+
+    /// `prompt` から描き直したプロンプトの後ろで、`command` を探す。
+    ///
+    /// `marked` は、描き直す前の `133;B` の位置で合ったもの。シェルのフックが、そこに同じコマンドを
+    /// 表示していることもあるので、見つからないときにだけ使う。
+    fn find_command(
+        &mut self,
+        command: &str,
+        prompt: TextPos,
+        at: TextPos,
+        marked: Option<Typed>,
+        cleared: bool,
+    ) -> Option<Typed> {
+        let screen = self.extract_text_bounded(prompt, at, SCREEN_MAX_BYTES, usize::MAX)?;
+        // `prompt` は行頭にある。長い行の続きなら、セルの番号は 0 から始まらない。
+        let row_start = |row: usize| TextPos {
+            line: prompt.line + row as u64,
+            cell: if row == 0 { prompt.cell } else { 0 },
+        };
+        let mut starts = typed::starts(command, &screen).take(FIND_MAX_TRIES);
+        let found = starts.find_map(|(row, bytes)| {
+            let row = row_start(row);
+            let input = self.text_pos_after(row, bytes)?;
+            let column = (input.cell - row.cell) as usize;
+            self.typed_command(command, input, at, column, 0..0)
+        });
+        // `!!` の展開などで画面と違えば、描き直していないときと同じように、画面のまま取り出す。画面を
+        // 消した後は、見えているのが途中の行からかもしれない。
+        found.or(marked).or_else(|| {
+            let (row, bytes) = typed::typing(&screen).filter(|_| !cleared)?;
+            Some((self.text_pos_after(row_start(row), bytes)?, None))
+        })
+    }
+
+    /// `start` から、同じ論理行の文字を `bytes` バイトぶん進んだ位置。
+    fn text_pos_after(&mut self, start: TextPos, mut bytes: usize) -> Option<TextPos> {
+        self.with_logical_line(start.line, |text, _, clusters| {
+            let mut cell = 0;
+            for (unit, width) in clusters.cells(text) {
+                if cell >= start.cell {
+                    if bytes == 0 {
+                        break;
+                    }
+                    bytes = bytes.checked_sub(unit.len())?;
+                }
+                cell += u32::from(width);
+            }
+            let cell = cell.max(start.cell);
+            (bytes == 0).then_some(TextPos { cell, ..start })
+        })?
+    }
+
+    /// カーソルの右側に書いてある文字の列の範囲。間の空白は含めない。
+    fn text_right_of_cursor(&self) -> Range<usize> {
+        let (row, col) = (self.cur_phys * self.cols, self.next_col());
+        let gap = self.cells[row + col..row + self.cols]
             .iter()
             .take_while(|c| c.is_unwritten() || (c.codepoint() == 0x20 && !c.is_cluster()))
             .count();
-        let col = at.cell as usize;
-        col + gap..col + cells.len()
+        col + gap..self.cols
     }
 
     pub(crate) fn shell_mark(&mut self, data: &[u8]) -> bool {
@@ -156,35 +307,32 @@ impl Terminal {
                     c.cwd = path;
                 }
                 c.generation = c.generation.wrapping_add(1);
-                c.prompt = Some(at);
+                c.previous = c.prompt.replace(at);
                 c.input = None;
             }
             "B" => {
-                c.input = Some(at);
-                self.commands.right = self.text_right_of_cursor(at);
+                let prompt = self.prompt_start(at);
+                let (column, right) = (self.next_col(), self.text_right_of_cursor());
+                let c = &mut self.commands;
+                if let Some(prompt) = prompt {
+                    // 画面を消して描き直すと、前のコマンドの出力は、ここから先には残っていない。
+                    c.end_before(prompt);
+                }
+                (c.prompt, c.input) = (prompt, Some(at));
+                (c.column, c.right) = (column, right);
+                (c.previous, c.erased, c.cleared) = (None, None, false);
             }
             "C" => {
-                if let (Some(prompt), Some(input)) = (c.prompt.take(), c.input.take())
-                    && prompt <= input
-                    && input < at
-                {
-                    let command = self.typed_command(info, input, at);
+                if let Some(block) = self.started_command(info, at) {
                     let c = &mut self.commands;
-                    while c.blocks.back().is_some_and(|b| b.prompt >= prompt) {
+                    c.end_before(block.prompt);
+                    while c.blocks.back().is_some_and(|b| b.prompt >= block.prompt) {
                         c.blocks.pop_back();
                     }
                     if c.blocks.len() >= 1024 {
                         c.blocks.pop_front();
                     }
-                    c.blocks.push_back(CommandBlock {
-                        prompt,
-                        input,
-                        output: at,
-                        end: None,
-                        status: None,
-                        cwd: c.cwd.clone(),
-                        command,
-                    });
+                    c.blocks.push_back(block);
                     // 上限を超えたら、古いものから捨てる。捨てたものは画面から取り出す。
                     let mut bytes = 0;
                     for b in c.blocks.iter_mut().rev() {
@@ -366,6 +514,231 @@ mod tests {
             t.feed(format!("\x1b]133;C;cmdline_url={}\x07", encode(reported)).as_bytes());
             assert_eq!(typed(&t), kept.then_some(reported), "{line}");
         }
+    }
+
+    fn run(t: &mut Terminal, command: &str, output: &str) -> CommandBlock {
+        let url = encode(command);
+        t.feed(
+            format!("\r\r\n\x1b]133;C;cmdline_url={url}\x07{output}\x1b]133;D;3\x07").as_bytes(),
+        );
+        t.commands().back().unwrap().clone()
+    }
+
+    /// プロンプト、コマンド、出力としてコピーする文字列。
+    fn copied(t: &mut Terminal, b: &CommandBlock) -> [String; 3] {
+        let screen = t.extract_text(b.input, b.output);
+        let typed = b.command.as_deref().unwrap_or(&screen);
+        [
+            t.extract_text(b.prompt, b.input),
+            typed.strip_suffix('\n').unwrap_or(typed).to_owned(),
+            t.extract_text(b.output, b.end.unwrap()),
+        ]
+    }
+
+    fn at(line: u64, cell: u32) -> TextPos {
+        TextPos { line, cell }
+    }
+
+    #[test]
+    fn a_command_after_a_shortened_prompt_is_only_what_was_typed() {
+        for (shown, reported, command) in [
+            ("❯ ls", "ls", "ls"),
+            ("[12:34] $ ls   12:34", "ls", "ls"),
+            ("→ a\r\nfor> b", "a\nb", "a\nb"),
+            // 画面と違えば、プロンプトの末尾だと言い切れる記号の後ろから、画面のまま取り出す。
+            ("❯ sudo !!\r\nsudo ls", "sudo ls", "sudo !!\nsudo ls"),
+            ("$ # rm x", "rm x", "# rm x"),
+            ("❯ sudo rm x", "rm x", "sudo rm x"),
+            ("❯ echo a", "rm x", "echo a"),
+            ("❯ a\r\nfor> c", "a\nb", "a\nfor> c"),
+            // 言い切れなければ、一部だけを残さずに、空にする。
+            ("~/x $ !!\r\nls", "ls", ""),
+            ("~/x $ # rm x", "rm x", ""),
+            ("→ sudo rm x", "rm x", ""),
+            ("→ a\r\nfor> c", "a\nb", ""),
+            ("run rm x", "rm x", ""),
+            ("→ rm x", "rm \u{200b}x", ""),
+            ("", "rm x", ""),
+        ] {
+            // 1 行と 2 行のプロンプトから、続きを打っているうちに短くする。
+            for prompt in ["~/project main $ ", "~/project main\r\n$ "] {
+                let mut t = Terminal::new(40, 12, Default::default());
+                t.feed(format!("\x1b]133;A\x07\r\x1b[J{prompt}\x1b]133;B\x07typed").as_bytes());
+                t.feed(format!("\x1b[H\x1b[J{shown}").as_bytes());
+                let b = run(&mut t, reported, "out\r\n");
+                let context = format!("{prompt:?} {shown:?} {reported:?}");
+                let [_, typed, output] = copied(&mut t, &b);
+                assert_eq!((&*typed, &*output), (command, "out\n"), "{context}");
+                assert_eq!((b.prompt, b.status), (at(0, 0), Some(3)), "{context}");
+            }
+        }
+        // 描き直す前の入力の位置に、シェルのフックが同じコマンドを表示した。
+        let mut t = Terminal::new(40, 12, Default::default());
+        t.feed("\x1b]133;A\x07~\r\n$ \x1b]133;B\x07\x1b[H\x1b[J❯ ls\r\n+ ls".as_bytes());
+        let b = run(&mut t, "ls", "");
+        assert_eq!((b.prompt, b.input), (at(0, 0), at(0, 2)));
+        assert_eq!(copied(&mut t, &b)[1], "ls");
+        // 描き直していなければ、`133;B` の位置から取り出す。
+        let mut t = Terminal::new(40, 12, Default::default());
+        t.feed("\x1b]133;A\x07\r\x1b[J→ \x1b]133;B\x07\x1b[Jsudo !!\r\nsudo ls".as_bytes());
+        let b = run(&mut t, "sudo ls", "");
+        assert_eq!(copied(&mut t, &b)[1], "sudo !!\nsudo ls");
+    }
+
+    #[test]
+    fn a_shortened_prompt_is_measured_in_the_cells_it_was_drawn_in() {
+        const COLS: usize = 21;
+        // zsh は、右端に入り切らない全角文字の前に空白を書いて折り返す。
+        fn wrapped(mut col: usize, text: &str) -> String {
+            let mut shown = String::new();
+            for c in text.chars() {
+                let width = usize::from(crate::width::char_width(c));
+                if width == 2 && col % COLS == COLS - 1 {
+                    shown.push(' ');
+                    col += 1;
+                }
+                shown.push(c);
+                col += width;
+            }
+            shown
+        }
+        for mode in ["\x1b[?2027l", "\x1b[?2027h"] {
+            for prompt in ["% ", "❤️ ❯ ", "👨‍👩‍👧 ❯ ", "🇯🇵 e\u{301}% "] {
+                for command in ["echo 日本語日本語日本語", "echo a日本語日本語日本語"]
+                {
+                    for mark in ["\x1b]133;B\x07", ""] {
+                        let mut t = Terminal::new(COLS, 6, Default::default());
+                        // 画面の先頭の行は、履歴へ流れた長い行の続きになる。右端に入り切らない文字の
+                        // ぶん、セルの番号は画面の幅の倍数からずれる。
+                        t.feed(format!("{mode}{}\r\n", "日".repeat(65)).as_bytes());
+                        t.feed(b"\x1b]133;A\x07\x1b[Jproject $ \x1b]133;B\x07typed");
+                        t.feed(format!("\x1b[H\x1b[2J\x1b[J{prompt}{mark}").as_bytes());
+                        let (row, input) = (t.text_pos_of(0, 0), t.cursor_position());
+                        assert_ne!(row.cell as usize % COLS, 0);
+                        t.feed(wrapped(t.cursor().1, command).as_bytes());
+                        let b = run(&mut t, command, "");
+                        assert_eq!((b.prompt, b.input), (row, input), "{prompt:?} {mark:?}");
+                        assert_eq!(copied(&mut t, &b)[..2], [prompt, command]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_starts_where_its_prompt_was_last_drawn() {
+        const A: &str = "\x1b]133;D;0\x07\x1b]133;A\x07";
+        // テーマは、プロンプトの最後でも下を消すことがある。
+        const P: &str = "~\r\n$ \x1b[J\x1b]133;B\x07";
+        let blanks = " ".repeat(40);
+        // 前の出力の後に届く文字と、プロンプト、入力、前の出力の終わりの位置。
+        for (name, bytes, prompt, input, end) in [
+            (
+                "zsh without PROMPT_SP, after an unfinished line",
+                format!("{A}\r\x1b[J{P}"),
+                at(3, 0),
+                at(4, 2),
+                Some(at(3, 0)),
+            ),
+            (
+                "zsh, with a theme that erases below each row",
+                format!("\r\n{A}\r\x1b[J~\r\n\x1b[J$ \x1b]133;B\x07"),
+                at(4, 0),
+                at(5, 2),
+                Some(at(4, 0)),
+            ),
+            (
+                "zsh, below the notice of a finished job",
+                format!("\r\n{A}\r\x1b[J{P}l\r\r\n[1]  + done\r\n\x1b[J{P}"),
+                at(7, 0),
+                at(8, 2),
+                Some(at(4, 0)),
+            ),
+            (
+                "zsh, on a cleared screen",
+                format!("\r\n{A}\r\x1b[J{P}l\x1b[H\x1b[2J\x1b[J{P}"),
+                at(0, 0),
+                at(1, 2),
+                None,
+            ),
+            (
+                "bash, on a cleared screen",
+                format!("\r\n{A}{P}l\x1b[H\x1b[2J{P}"),
+                at(0, 0),
+                at(1, 2),
+                None,
+            ),
+            // OS 標準の ConPTY では、カーソルを動かす前の位置に `133;A` が届く。
+            (
+                "PowerShell, in the same place",
+                format!("\r\n{A}{P}l\x1b[5;1H{blanks}\x1b[6;121H{A}\x1b[5;1H{P}"),
+                at(4, 0),
+                at(4, 22),
+                Some(at(4, 0)),
+            ),
+            (
+                "PowerShell, on a cleared screen",
+                format!("\r\n{A}{P}l\x1b[2J\x1b[H\x1b[K\x1b[6;4H{A}\x1b[H{P}"),
+                at(0, 0),
+                at(1, 2),
+                None,
+            ),
+            (
+                "PowerShell, on a screen cleared twice",
+                format!("\r\n{A}{P}\x1b[2J{A}\x1b[H{P}\x1b[2J\x1b[H\x1b[2;3H{A}\x1b[H{P}"),
+                at(0, 0),
+                at(1, 2),
+                None,
+            ),
+        ] {
+            let mut t = Terminal::new(20, 12, Default::default());
+            t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07seq\r\n\x1b]133;C\x071\r\n2\r\nend");
+            t.feed(bytes.as_bytes());
+            // 消した行にあった出力は、入力を待つ間も記録に残さない。
+            let ends: Vec<_> = t.commands().iter().filter_map(|b| b.end).collect();
+            assert_eq!(ends, Vec::from_iter(end), "{name}");
+            t.feed(b"ls");
+            let b = run(&mut t, "ls", "out\r\n");
+            assert_eq!((b.prompt, b.input), (prompt, input), "{name}");
+            assert_eq!(copied(&mut t, &b)[1..], ["ls", "out\n"], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_continuation_line_on_a_cleared_screen_is_not_a_whole_command() {
+        // 続きの行で Ctrl+L を押すと、zsh はその行だけを描き直す。1 行目は、もう見えない。
+        for mark in ["for> ", "> "] {
+            let mut t = Terminal::new(40, 12, Default::default());
+            type_in_zsh(&mut t, &["for i in 1 2; do", "echo $i"]);
+            t.feed(format!("\r\x1b[J{mark}d\x1b[H\x1b[2J\x1b[J{mark}d\x1b[Kone").as_bytes());
+            let b = run(&mut t, "for i in 1 2; do\necho $i\ndone", "1\r\n2\r\n");
+            assert_eq!(copied(&mut t, &b)[1..], ["", "1\n2\n"], "{mark:?}");
+            assert_eq!((b.prompt, b.status), (at(0, 0), Some(3)), "{mark:?}");
+        }
+    }
+
+    #[test]
+    fn a_shell_that_sends_only_marks_is_recorded_from_them() {
+        let mut t = Terminal::new(40, 12, Default::default());
+        let mut record = |bytes: &str| {
+            let count = t.commands().len();
+            t.feed(bytes.as_bytes());
+            let b = t.commands().back()?;
+            (t.commands().len() > count).then_some([b.prompt, b.input, b.output])
+        };
+        let run = "\x1b]133;C\x07out\r\n\x1b]133;D;0\x07";
+        // プロンプトの行に、打った文字のほかの文字があっても、`133;B` の位置から始まる。
+        let bytes = format!("\x1b]133;A\x07\x1b[J~\r\n$ \x1b]133;B\x07> ls\r\n{run}");
+        assert_eq!(record(&bytes), Some([at(0, 0), at(1, 2), at(2, 0)]));
+        // 入力の始まりが届かないか、何も打っていなければ、記録しない。
+        assert_eq!(record(&format!("\x1b]133;A\x07$ ls\r\n{run}")), None);
+        assert_eq!(record(&format!("\x1b]133;B\x07ls\r\n{run}")), None);
+        assert_eq!(record("\x1b]133;A\x07$ \x1b]133;B\x07\x1b]133;C\x07"), None);
+        // 入力の始まりより上で実行したら、出力だけを記録する。
+        let bytes = format!("\r\n\x1b]133;A\x07~\r\n$ \x1b]133;B\x07ls\r\x1b[A\x1b[J% ls\r\n{run}");
+        let [prompt, input, output] = record(&bytes).unwrap();
+        assert_eq!((prompt.cell, input), (0, output));
+        assert_eq!(output.line, prompt.line + 1);
     }
 
     #[test]

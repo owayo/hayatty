@@ -7,8 +7,12 @@
 use crate::width::{char_width, str_width};
 use std::{iter, ops::Range};
 
-/// 続きの印とみなす長さの上限（文字数）。長くすると、照らし合わせる回数も増える。
+/// プロンプトや続きの印とみなす長さの上限（1 行の文字数）。長くすると、照らし合わせる回数も増える。
 const PROMPT_MAX_CHARS: usize = 64;
+/// 描き直したプロンプトとみなす行数の上限。
+const PROMPT_MAX_ROWS: usize = 3;
+/// プロンプトの末尾によく使う記号。空白を空けて続く文字は、打ったものとみなす。
+const PROMPT_ENDS: [char; 5] = ['$', '%', '#', '>', '❯'];
 
 /// `screen` から `command` を読み取る。
 ///
@@ -40,6 +44,87 @@ pub(super) fn read(
         typed += &read_continuation(line, rows.next()?, cols)?;
     }
     Some(typed)
+}
+
+/// 描き直したプロンプトの始まりからの `screen` で、打った `command` の始まりとみなせる所を、確からしい
+/// 順に返す。何行目かと、その行の中のバイト位置の組で表す。
+///
+/// 描き直したプロンプトの形は分からない。次をどれも満たす所を選ぶ。
+///
+/// - そこから `command` の 1 行目が見えている。空白の数は、後で `read` が確かめる
+/// - 行頭か、空白の後ろにある。空白の前の語は、記号で終わるか、1 文字だけである。`sudo ls` の `ls`
+///   は選ばない
+/// - 打った文字とみなせる文字が、その前に見えていない。`$ # rm x` の `rm x` は選ばない
+/// - その前にあるものが、プロンプトとして長過ぎない
+///
+/// 行は上から順に見る。下の行には、シェルのフックが同じコマンドを表示することがある。同じ行では
+/// 右から順に見る。プロンプトの中にも、コマンドと同じ文字が見えることがある。
+pub(super) fn starts<'a>(
+    command: &'a str,
+    screen: &'a str,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let visible = |text: &'a str| text.chars().filter(|c| !c.is_whitespace());
+    let line = command.split('\n').next().unwrap_or_default();
+    let mut typing = None;
+    let rows = screen.split('\n').take(PROMPT_MAX_ROWS).enumerate();
+    rows.map_while(move |(row, text)| {
+        if typing.is_some() {
+            return None;
+        }
+        typing = typing_in(text);
+        let last = typing.unwrap_or(text.len());
+        let found: Vec<_> = text
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain([text.len()])
+            .take(PROMPT_MAX_CHARS)
+            .take_while(|&i| i <= last)
+            .filter(|&i| {
+                let mut shown = visible(&text[i..]);
+                may_precede(&text[..i]) && visible(line).all(|c| shown.next() == Some(c))
+            })
+            .map(|i| (row, i))
+            .collect();
+        Some(found.into_iter().rev())
+    })
+    .flatten()
+}
+
+/// 描き直したプロンプトの始まりからの `screen` で、打った文字が見え始める所。`starts` と同じ組で返す。
+///
+/// 打った文字の途中を返さないように、プロンプトの末尾だと言い切れる記号だけを使う。前に何も見えて
+/// いない記号と、打つことのない `❯` である。
+pub(super) fn typing(screen: &str) -> Option<(usize, usize)> {
+    let mut before = String::new();
+    for (row, text) in screen.split('\n').take(PROMPT_MAX_ROWS).enumerate() {
+        if let Some(start) = typing_in(text) {
+            before += text[..start].trim();
+            let alone = before.chars().nth(1).is_none();
+            return (alone || before.ends_with('❯')).then_some((row, start));
+        }
+        before += text.trim();
+    }
+    None
+}
+
+/// `row` の中で、プロンプトの末尾の記号と空白の後ろに、打った文字が見え始める所。
+fn typing_in(row: &str) -> Option<usize> {
+    let mut chars = row.char_indices().take(PROMPT_MAX_CHARS);
+    let (start, _) = chars.find(|&(i, c)| {
+        let before = &row[..i];
+        (c.is_ascii_graphic() || c.is_alphanumeric())
+            && before.ends_with(char::is_whitespace)
+            && before.trim_end().ends_with(PROMPT_ENDS)
+    })?;
+    Some(start)
+}
+
+/// 行の `before` までがプロンプトで、その後ろから打ったとみなしてよいか。
+fn may_precede(before: &str) -> bool {
+    let word = before.split_whitespace().next_back().unwrap_or_default();
+    before.is_empty()
+        || before.ends_with(char::is_whitespace)
+            && (word.chars().nth(1).is_none() || !word.ends_with(char::is_alphanumeric))
 }
 
 /// 行の残りが、打った文字の続きではないか。右側のプロンプトは、空白を空けて書かれる。
@@ -172,6 +257,60 @@ mod tests {
         );
         // 折り返しが無ければ、打った空白である。
         assert_eq!(read(&row(" ", 17), &row(" ", 17)), Some(row(" ", 17)));
+    }
+
+    #[test]
+    fn a_command_can_start_only_after_what_looks_like_a_prompt() {
+        let long = format!("{} ls", "-".repeat(super::PROMPT_MAX_CHARS));
+        for (screen, expected) in [
+            ("ls", &[(0, 0)][..]),
+            ("% ls", &[(0, 2)]),
+            ("[12:34] $ ls    1 I", &[(0, 10)]),
+            ("λ ls", &[(0, 3)]),
+            ("80% main) ❯ ls", &[]),
+            ("(80%) ❯ ls", &[(0, 10)]),
+            // 同じ行では、右を先にする。
+            ("ls ❯ ls", &[(0, 7), (0, 0)]),
+            // 行は上から見る。打った文字が見えた行より下は見ない。
+            ("~/x main\n❯ ls\n+ ls", &[(1, 4)]),
+            ("→ ls\n+ ls", &[(0, 4), (1, 2)]),
+            ("\n\n❯ ls", &[(2, 4)]),
+            ("\n\n\n❯ ls", &[]),
+            // 打った文字の途中からは始まらない。
+            ("$ # ls", &[]),
+            ("$ sudo ls", &[]),
+            ("→ sudo ls", &[]),
+            ("→ xls", &[]),
+            ("% echo\nls", &[]),
+            // 空白の数だけが違うものは、`read` が確かめる。
+            ("% l s", &[(0, 2)]),
+            (&long, &[]),
+        ] {
+            let found: Vec<_> = super::starts("ls", screen).collect();
+            assert_eq!(found, expected, "{screen:?}");
+        }
+        // 1 行目が空なら、行の最後から始まる。
+        assert_eq!(super::starts("\nls", "% \nls").next(), Some((0, 2)));
+    }
+
+    #[test]
+    fn typed_text_begins_only_after_a_symbol_that_cannot_be_typed() {
+        for (screen, expected) in [
+            ("% !!\nls", Some((0, 2))),
+            ("\n❯  !!\nls", Some((1, 5))),
+            ("~/x main ❯ 日本語", Some((0, 13))),
+            ("(80%) main\n❯ ls", Some((1, 4))),
+            // 記号より前に何かあれば、打った文字の途中かもしれない。
+            ("~/x $ !!", None),
+            ("→ echo $ a", None),
+            ("→ echo '\n# a'", None),
+            ("% ", None),
+            ("%ls", None),
+            ("→ ls", None),
+            ("\n\n\n❯ ls", None),
+        ] {
+            assert_eq!(super::typing(screen), expected, "{screen:?}");
+        }
     }
 
     #[test]

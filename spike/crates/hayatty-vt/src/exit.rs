@@ -267,7 +267,7 @@ mod tests {
             (
                 format!("1\r\n2\r\n3\r\n{done}\x1b[3H\x1b[J{prompt}"),
                 &["$ run", "1", "$ ", "bye"],
-                &[("run", "1\n$")],
+                &[("run", "1")],
             ),
             // 知らせを、コマンドの文字があった行に書く。
             ("1\r\n\x1b[H\x1b[2J".into(), &["bye"], &[]),
