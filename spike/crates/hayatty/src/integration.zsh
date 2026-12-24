@@ -7,8 +7,22 @@ _hayatty_precmd() {
   [[ "$PROMPT" == *"$mark" ]] || PROMPT+="$mark"
 }
 _hayatty_preexec() {
-  printf '\033]133;C\a'
+  _hayatty_mark_command "$1"
   [[ $3 != *claude* ]] || _hayatty_offer_images "$3"
+}
+# On screen, the right prompt and the continuation prompts are mixed in with the command.
+# Send the command as well, so that the terminal can tell them apart. The mark itself is
+# always sent.
+_hayatty_mark_command() {
+  emulate -L zsh -o extendedglob -o no_multibyte
+  local url MATCH MBEGIN MEND
+  {
+    (( ${#1} > 4000 )) || url=${1//(#m)[^a-zA-Z0-9\/._~-]/%${(l:2::0:)$(( [##16] #MATCH ))}}
+  } always {
+    # The terminal ignores a mark of more than 4096 bytes.
+    (( ${#url} > 4000 )) && url=
+    printf '\033]133;C%s\a' "${url:+;cmdline_url=$url}"
+  }
 }
 # Claude Code previews images only in terminals it knows by name, unless told that the
 # terminal can draw them and that previews are wanted. Say so for a direct launch only: the

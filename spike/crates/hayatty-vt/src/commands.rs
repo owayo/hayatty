@@ -1,6 +1,14 @@
-//! OSC 133 の印を画面の座標から論理行に変換する。本文は端末の既存の履歴だけに残す。
-use crate::{Terminal, TextPos};
-use std::collections::VecDeque;
+//! OSC 133 の印を画面の座標から論理行に変換する。本文は端末の既存の履歴だけに残す。打ったコマンドは、
+//! そこからそのまま取り出せないときだけ別に持つ。
+use crate::{OSC_MAX_BYTES, Terminal, TextPos};
+use std::{collections::VecDeque, ops::Range, sync::Arc};
+
+mod typed;
+
+/// 端末ごとに持つ、打ったコマンドの合計の上限。1 件の長さは OSC の上限（4 KiB）に合わせる。
+const TYPED_MAX_BYTES: usize = 64 * 1024;
+/// 打ったコマンドを読み取るために、画面から取り出す長さの上限。
+const SCREEN_MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct CommandBlock {
@@ -10,11 +18,15 @@ pub struct CommandBlock {
     pub end: Option<TextPos>,
     pub status: Option<i32>,
     pub cwd: String,
+    /// 打ったコマンド。画面から取り出した文字列と同じなら持たない。
+    pub command: Option<Arc<str>>,
 }
 #[derive(Default)]
 pub(crate) struct Commands {
     prompt: Option<TextPos>,
     input: Option<TextPos>,
+    /// 入力の始まりの行で、打つ前から右側にあった文字の範囲（論理行のセル）。
+    right: Range<usize>,
     cwd: String,
     blocks: VecDeque<CommandBlock>,
     generation: u64,
@@ -68,6 +80,32 @@ impl Terminal {
         let (row, col) = self.cursor();
         self.text_pos_of(row, col)
     }
+
+    /// `OSC 133;C` に付いたコマンドを画面と照らし合わせて返す。画面から取り出せば済むときは返さない。
+    fn typed_command(&mut self, info: &str, input: TextPos, at: TextPos) -> Option<Arc<str>> {
+        let encoded = info
+            .split(';')
+            .find_map(|field| field.strip_prefix("cmdline_url="))?;
+        let command = percent_decode(encoded)?;
+        let screen = self.extract_text_bounded(input, at, SCREEN_MAX_BYTES, usize::MAX)?;
+        let screen = screen.strip_suffix('\n').unwrap_or(&screen);
+        let (col, right) = (input.cell as usize, self.commands.right.clone());
+        let typed = typed::read(&command, screen, col, self.cols, right)?;
+        (typed != screen && typed.len() <= OSC_MAX_BYTES).then(|| typed.into())
+    }
+
+    /// カーソルの右側に書いてある文字の範囲。間の空白は含めない。
+    fn text_right_of_cursor(&self, at: TextPos) -> Range<usize> {
+        let row = self.cur_phys * self.cols;
+        let cells = &self.cells[row + self.col..row + self.cols];
+        let gap = cells
+            .iter()
+            .take_while(|c| c.is_unwritten() || (c.codepoint() == 0x20 && !c.is_cluster()))
+            .count();
+        let col = at.cell as usize;
+        col + gap..col + cells.len()
+    }
+
     pub(crate) fn shell_mark(&mut self, data: &[u8]) -> bool {
         // 画像を送っていたアプリが途中で終わり、シェルへ戻った。
         if matches!(data, [b'A' | b'D', ..]) {
@@ -112,12 +150,17 @@ impl Terminal {
                 c.prompt = Some(at);
                 c.input = None;
             }
-            "B" => c.input = Some(at),
+            "B" => {
+                c.input = Some(at);
+                self.commands.right = self.text_right_of_cursor(at);
+            }
             "C" => {
                 if let (Some(prompt), Some(input)) = (c.prompt.take(), c.input.take())
                     && prompt <= input
                     && input < at
                 {
+                    let command = self.typed_command(info, input, at);
+                    let c = &mut self.commands;
                     while c.blocks.back().is_some_and(|b| b.prompt >= prompt) {
                         c.blocks.pop_back();
                     }
@@ -131,7 +174,16 @@ impl Terminal {
                         end: None,
                         status: None,
                         cwd: c.cwd.clone(),
+                        command,
                     });
+                    // 上限を超えたら、古いものから捨てる。捨てたものは画面から取り出す。
+                    let mut bytes = 0;
+                    for b in c.blocks.iter_mut().rev() {
+                        bytes += b.command.as_ref().map_or(0, |s| s.len());
+                        if bytes > TYPED_MAX_BYTES {
+                            b.command = None;
+                        }
+                    }
                 }
             }
             "D" => {}
@@ -180,5 +232,149 @@ mod tests {
         );
         t.feed(b"\x1bc");
         assert!(t.commands().is_empty());
+    }
+
+    // 右側に `1 I` を出す zsh で `lines` を打ったときの出力。右側は、入力を待つ前に書いてある。
+    fn type_in_zsh(t: &mut Terminal, lines: &[&str]) {
+        let (right, back) = (t.cols() - 6, t.cols() - 3);
+        let typed = lines.join("\r\r\n\r\x1b[Jfor> \x1b[K");
+        t.feed(
+            format!(
+                "\x1b]133;A;cwd=/\x07$ \x1b]133;B\x07\x1b[K\x1b[{right}C1 I\x1b[{back}D{typed}\r\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+
+    fn encode(command: &str) -> String {
+        let escape = |b: u8| match b {
+            b'a'..=b'z' => char::from(b).to_string(),
+            _ => format!("%{b:02X}"),
+        };
+        command.bytes().map(escape).collect()
+    }
+
+    fn typed(t: &Terminal) -> Option<&str> {
+        t.commands().back().unwrap().command.as_deref()
+    }
+
+    #[test]
+    fn a_command_is_kept_only_if_the_screen_does_not_show_it_alone() {
+        let command = "echo 日本語の長いコマンド";
+        let url = encode(command);
+        let expected = Some(command);
+        for (info, kept) in [
+            (format!(";cmdline_url={url}"), expected),
+            (format!(";aid=1;cmdline_url={url};k=v"), expected),
+            (String::new(), None),
+            (format!(";cmdline={url}"), None),
+            (format!(";cmdline_url={url}%"), None),
+            (format!(";cmdline_url={url}%ff"), None),
+            (format!(";cmdline_url={url}%00"), None),
+            (format!(";cmdline_url={}", encode("rm x")), None),
+        ] {
+            let mut t = Terminal::new(40, 5, Default::default());
+            type_in_zsh(&mut t, &[command]);
+            t.feed(format!("\x1b]133;C{info}\x07").as_bytes());
+            assert_eq!(typed(&t), kept, "{info}");
+        }
+        // 右側のプロンプトが無ければ、折り返しても画面から取り出せる。
+        for cols in [80, 12, 11] {
+            let mut t = Terminal::new(cols, 5, Default::default());
+            t.feed(format!("\x1b]133;A\x07$ \x1b]133;B\x07{command}\r\n").as_bytes());
+            t.feed(format!("\x1b]133;C;cmdline_url={url}\x07").as_bytes());
+            assert_eq!(typed(&t), None);
+            let b = t.commands()[0].clone();
+            assert_eq!(t.extract_text(b.input, b.output), format!("{command}\n"));
+        }
+        // zsh は、右端に入り切らない全角文字の前に空白を書いて折り返す。
+        let mut t = Terminal::new(12, 5, Default::default());
+        let shown = command.replace("日本", "日本 ");
+        t.feed(format!("\x1b]133;A\x07$ \x1b]133;B\x07{shown}\r\n").as_bytes());
+        t.feed(format!("\x1b]133;C;cmdline_url={url}\x07").as_bytes());
+        assert_eq!(typed(&t), expected);
+    }
+
+    #[test]
+    fn a_pasted_line_that_fills_the_width_ends_where_it_was_typed() {
+        // zsh は、右端まで書いた後に空白を 1 つ書いて折り返し、次の行へ移る。
+        for full in ["x".repeat(20), "日本".repeat(5)] {
+            let command = format!("echo a\n{full}\n  b");
+            let mut t = Terminal::new(20, 8, Default::default());
+            t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b[K\x1b[14C1 I\x1b[17Decho a\r\r\n");
+            t.feed(format!("{full} \x1b[K\r\r\n  b\x1b[K\r\r\n").as_bytes());
+            let screen = t.extract_text(t.commands.input.unwrap(), t.cursor_position());
+            assert_eq!(screen, format!("echo a        1 I\n{full} \n  b\n"));
+            t.feed(format!("\x1b]133;C;cmdline_url={}\x07", encode(&command)).as_bytes());
+            assert_eq!(typed(&t), Some(&*command));
+        }
+    }
+
+    #[test]
+    fn a_command_typed_over_the_right_prompt_is_told_from_a_cut_word() {
+        for (line, reported, kept) in [
+            ("echo hello", "echo hello", true),
+            ("echo hello-12345", "echo hello-12345", true),
+            ("echo hello", "echo hell", false),
+        ] {
+            let mut t = Terminal::new(20, 5, Default::default());
+            // PowerShell のテーマは、右側のプロンプトを入力の前に書いてカーソルを戻す。
+            t.feed(b"\x1b]133;A\x07\x1b7\x1b[16G12:34\x1b8> \x1b]133;B\x07");
+            t.feed(format!("{line}\r\n").as_bytes());
+            t.feed(format!("\x1b]133;C;cmdline_url={}\x07", encode(reported)).as_bytes());
+            assert_eq!(typed(&t), kept.then_some(reported), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_typed_command_survives_scrolling_and_resizing() {
+        let lines = ["for i in a b; do", "", "  echo 日本語の長い行 $i", "done"];
+        let command = lines.join("\n");
+        // 3 行の画面では、実行するまでに先頭が履歴へ移る。
+        let mut t = Terminal::new(24, 3, Default::default());
+        type_in_zsh(&mut t, &lines);
+        assert!(t.history().next_id() > 0);
+        t.feed(format!("\x1b]133;C;cmdline_url={}\x07", encode(&command)).as_bytes());
+        assert_eq!(typed(&t), Some(&*command));
+        for cols in [11, 60, 24] {
+            t.feed(&b"output\r\n".repeat(20));
+            t.resize(cols, 4);
+            assert_eq!(typed(&t), Some(&*command));
+        }
+        // 行が履歴から消えたら、記録と一緒に手放す。
+        let kept = Arc::downgrade(t.commands()[0].command.as_ref().unwrap());
+        t.feed(b"\x1b]133;D;0\x07\r\n\r\n\r\n\r\n\x1b[3J\x1b]133;A\x07");
+        assert!(t.commands().is_empty());
+        assert_eq!(kept.strong_count(), 0);
+    }
+
+    #[test]
+    fn typed_commands_share_a_limit_and_the_oldest_lose_their_text() {
+        let long = "x".repeat(4000);
+        let mut t = Terminal::new(80, 5, Default::default());
+        let mut run = |lines: &[&str]| {
+            type_in_zsh(&mut t, lines);
+            let url = encode(&lines.join("\n"));
+            t.feed(format!("\x1b]133;C;cmdline_url={url}\x07\x1b]133;D;0\x07").as_bytes());
+            t.commands()
+                .iter()
+                .map(|b| b.command.as_ref().map_or(0, |s| s.len()))
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..20 {
+            run(&["a", &long]);
+        }
+        let sizes = run(&["ls"]);
+        let kept = TYPED_MAX_BYTES / 4002;
+        assert_eq!(sizes.len(), 21);
+        assert_eq!(sizes[..20 - kept], vec![0; 20 - kept]);
+        assert_eq!(sizes[20 - kept..20], vec![4002; kept]);
+        assert_eq!(sizes[20], 2);
+
+        // 画面の空白をそのまま取り出すと長くなり過ぎるものは持たない。
+        let gap = " ".repeat(OSC_MAX_BYTES);
+        t.feed(format!("\x1b]133;A\x07$ \x1b]133;B\x07a{gap}b  1 I\r\n").as_bytes());
+        t.feed(b"\x1b]133;C;cmdline_url=a%20b\x07");
+        assert_eq!(typed(&t), None);
     }
 }

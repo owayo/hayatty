@@ -52,7 +52,16 @@ if ($global:HayattyReadLine) {
             if ($line -like '*claude*' -and $global:HayattyKittyGraphics) {
                 Enable-HayattyImagePreview $line
             }
-            [Console]::Write("$([char]27)]133;C$([char]7)")
+            # On screen, the right prompt and the continuation prompts are mixed in with the
+            # command. Send the command as well, so that the terminal can tell them apart.
+            $url = ''
+            if ($line.Length -le 4000) {
+                # Windows PowerShell throws on half of a surrogate pair.
+                try { $url = ';cmdline_url=' + [Uri]::EscapeDataString($line) } catch {}
+                # The terminal ignores a mark of more than 4096 bytes.
+                if ($url.Length -gt 4000) { $url = '' }
+            }
+            [Console]::Write("$([char]27)]133;C$url$([char]7)")
         }
         $line
     }
