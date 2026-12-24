@@ -377,6 +377,37 @@ fn covers(rect: &RECT, update: &RECT) -> bool {
         && update.bottom <= rect.bottom
 }
 
+/// 1 回の描画でここまでに描いた帯を、すべて収めるビットマップの大きさと種類。
+#[derive(Default)]
+struct Extent {
+    width: i32,
+    height: i32,
+    direct: bool,
+}
+
+/// 直近 1〜2 秒の描画で使った、一番高い帯。
+#[derive(Default)]
+struct Tallest {
+    since: Option<Instant>,
+    before: i32,
+    current: i32,
+}
+
+impl Tallest {
+    fn add(&mut self, now: Instant, height: i32) -> i32 {
+        let since = *self.since.get_or_insert(now);
+        // 描画の間隔によらず同じ早さで忘れるように、最初の描画から 1 秒ごとに区切る。
+        let seconds = now.duration_since(since).as_secs();
+        if seconds > 0 {
+            self.since = Some(since + Duration::from_secs(seconds));
+            let last = std::mem::take(&mut self.current);
+            self.before = if seconds == 1 { last } else { 0 };
+        }
+        self.current = self.current.max(height);
+        self.current.max(self.before)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Repaint {
     damage: OutputDamage,
@@ -387,6 +418,8 @@ pub(super) struct Repaint {
     previous: Vec<u16>,
     pending: Option<Pending>,
     buffer: Option<Buffer>,
+    drawn: Extent,
+    tallest: Tallest,
     /// 点滅のために無効にした範囲。
     cursor: Option<Band>,
     /// カーソルの範囲だけの、点灯と消灯の絵。点滅が続く間だけ持つ。
@@ -729,10 +762,17 @@ impl Repaint {
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
         let rows = band.map_or_else(|| 0..app.tab().term.rows(), |b| b.rows.clone());
         let direct = cell_cache::needed(app, rows);
-        if self.buffer.as_ref().is_none_or(|b| {
-            b.width < w || b.height < h || b.height > 4 * h || (direct && !b.dib.accessible())
-        }) {
-            self.buffer = Buffer::create(dst, w, h, direct);
+        let drawn = &mut self.drawn;
+        drawn.width = drawn.width.max(w);
+        drawn.height = drawn.height.max(h);
+        drawn.direct |= direct;
+        if self
+            .buffer
+            .as_ref()
+            .is_none_or(|b| b.width < w || b.height < h || (direct && !b.dib.accessible()))
+        {
+            // いまの帯だけに合わせると、先に描いた帯のために次の描画でも作り直す。
+            self.buffer = Buffer::create(dst, drawn.width, drawn.height, drawn.direct);
         }
         if let Some(buffer) = &mut self.buffer {
             buffer.draw(resources, app, dpi, band);
@@ -742,6 +782,15 @@ impl Repaint {
             }
         }
         draw(dst, resources, app, dpi, None);
+    }
+
+    /// 1 回の描画を終えるたびに呼ぶ。最近の帯に比べて大きすぎるビットマップは手放す。
+    fn trim(&mut self, now: Instant) {
+        let drawn = std::mem::take(&mut self.drawn);
+        let tallest = self.tallest.add(now, drawn.height);
+        if self.buffer.as_ref().is_some_and(|b| b.height > 4 * tallest) {
+            self.buffer = None;
+        }
     }
 
     pub(super) fn release(&mut self, hwnd: HWND, resources: &mut RenderResources) {
@@ -754,6 +803,7 @@ impl Repaint {
         }
         unsafe { KillTimer(hwnd, RELEASE) };
         self.buffer = None;
+        self.tallest = Tallest::default();
     }
 
     pub(super) fn paint(&mut self, hwnd: HWND, app: &mut App, resources: &mut RenderResources) {
@@ -797,6 +847,7 @@ impl Repaint {
                     GetClientRect(hwnd, &mut rect);
                     self.copy(dst, resources, app, dpi, rect, None);
                 }
+                self.trim(Instant::now());
                 if SetTimer(hwnd, RELEASE, 1000, None) == 0 {
                     self.release(hwnd, resources);
                 }
@@ -807,7 +858,7 @@ impl Repaint {
     }
 }
 
-#[cfg(feature = "measure-ui")]
+#[cfg(any(test, feature = "measure-ui"))]
 impl Repaint {
     /// Paint the changes as `invalidate` and `paint` do, with a bitmap in place
     /// of the window. Return the number of rows, or `None` after a full paint.
@@ -846,6 +897,7 @@ impl Repaint {
             };
             self.copy(dst, resources, app, dpi, window, None);
         }
+        self.trim(Instant::now());
         self.presented(app, dpi);
         band.map(|_| parts.iter().map(Range::len).sum())
     }
@@ -1775,6 +1827,7 @@ mod tests {
                 "\x1b[r\x1b[?1049h",
                 "alternate\r\nabc\x1b[20;1H",
                 "\r\nmore",
+                "\r\n1\r\n2 \x1b[42m日本\x1b[0m\r\n3\r\n4\r\n5\r\n6",
                 "\x1b[?1049l",
                 "\x1b[1;1H\x1b]133;A\x07prompt\x1b]133;B\x07",
                 "\x1b[20;1H\r\noutput",
@@ -1794,6 +1847,11 @@ mod tests {
                         assert!(slide.is_some(), "step {step}");
                         assert!(parts.iter().map(Range::len).sum::<usize>() <= 6);
                     }
+                    if step == 9 {
+                        // 速いログと同じく、先頭の行と、下に空いた行に分かれる。
+                        assert_eq!(slide.as_ref().map(|s| s.shift), Some(-6));
+                        assert_eq!(parts, [0..1, 13..20]);
+                    }
                     apply_updates(
                         &a,
                         dpi,
@@ -1811,12 +1869,177 @@ mod tests {
                         mismatch.map(|i| (i % w, i / w))
                     );
                 } else {
-                    assert!(matches!(step, 6 | 9 | 10));
+                    assert!(matches!(step, 6 | 10 | 11));
                     screen = full;
                 }
                 repaint.presented(&mut a, dpi);
             }
         }
+    }
+
+    #[test]
+    fn the_tallest_band_is_kept_for_one_to_two_seconds() {
+        let start = Instant::now();
+        let mut tallest = Tallest::default();
+        for (ms, height, expected) in [
+            (0, 900, 900),
+            (999, 16, 900),
+            (1000, 16, 900),
+            (1999, 16, 900),
+            (2000, 16, 16),
+            (2700, 80, 80),
+            (3990, 16, 80),
+            // 前の描画が遅れても、忘れる時刻はずれない。
+            (4000, 16, 16),
+            (4100, 80, 80),
+            // 描画のない 1 秒の区間を挟んだら、その前の高さは数えない。
+            (6000, 16, 16),
+        ] {
+            let now = start + Duration::from_millis(ms);
+            assert_eq!(tallest.add(now, height), expected, "{ms} ms");
+        }
+    }
+
+    #[test]
+    fn the_bands_of_a_paint_share_one_bitmap() {
+        let mut a = app();
+        let _tx = connect_output(a.tab_mut());
+        // 最後の行だけが、画素を直接扱えるビットマップを必要とする。
+        let text = "log\x1b[20;1H日本語で進み具合を示す行";
+        a.tab_mut().term.feed(text.as_bytes());
+        assert!(!cell_cache::needed(&a, 0..19) && cell_cache::needed(&a, 19..20));
+        let rows = |rows| Band::new(&a, 1., rows);
+        let title = || Band::bar(&a, 1., true);
+        let status = || Band::bar(&a, 1., false);
+        for (case, bands) in [
+            ("scrolled log", vec![rows(0..1), rows(12..19)]),
+            ("tall band first", vec![rows(5..12), rows(0..1)]),
+            (
+                "Japanese status row",
+                vec![rows(0..1), rows(12..18), rows(19..20)],
+            ),
+            ("tab header", vec![Band::headers(&a, 1., 0..1), rows(3..4)]),
+            ("bars", vec![title(), rows(3..4), status()]),
+        ] {
+            let mut repaint = Repaint::default();
+            let mut resources = RenderResources::default();
+            let now = Instant::now();
+            let mut used = Vec::new();
+            capture(a.width, a.height, |dc| {
+                for _ in 0..3 {
+                    for band in &bands {
+                        repaint.copy(dc, &mut resources, &a, 1., band.rect, Some(band));
+                        used.push(repaint.buffer.as_ref().unwrap().dc);
+                    }
+                    repaint.trim(now);
+                }
+            });
+            // 最初の描画で大きさが決まれば、後の描画のどの帯でも作り直さない。
+            let settled = &used[bands.len() - 1..];
+            assert!(settled.iter().all(|dc| *dc == settled[0]), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_tall_bitmap_goes_after_two_seconds_of_short_updates() {
+        let mut a = app();
+        let _tx = connect_output(a.tab_mut());
+        a.tab_mut().term.feed(b"log");
+        let window = RECT {
+            left: 0,
+            top: 0,
+            right: a.width,
+            bottom: a.height,
+        };
+        let row = Band::new(&a, 1., 0..1);
+        let one = row.rect.bottom - row.rect.top;
+        let height = |repaint: &Repaint| repaint.buffer.as_ref().map(|b| b.height);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut resources = RenderResources::default();
+        capture(a.width, a.height, |dc| {
+            // 解放のタイマーに届かない間隔なら、どの速さで更新しても同じように縮む。
+            for gap in [16, 300, 990] {
+                let mut repaint = Repaint::default();
+                repaint.copy(dc, &mut resources, &a, 1., window, None);
+                repaint.trim(start);
+                let mut ms = 0;
+                while height(&repaint) == Some(a.height) && ms < 3000 {
+                    ms += gap;
+                    repaint.copy(dc, &mut resources, &a, 1., row.rect, Some(&row));
+                    repaint.trim(at(ms));
+                }
+                assert!((2000..3000).contains(&ms), "every {gap} ms: {ms}");
+                assert_eq!(height(&repaint), None);
+                repaint.copy(dc, &mut resources, &a, 1., row.rect, Some(&row));
+                repaint.trim(at(ms + gap));
+                assert_eq!(height(&repaint), Some(one));
+            }
+            let mut repaint = Repaint::default();
+            repaint.copy(dc, &mut resources, &a, 1., window, None);
+            repaint.trim(start);
+            repaint.release(null_mut(), &mut resources);
+            assert_eq!(height(&repaint), None);
+            assert_eq!(repaint.tallest.add(start, one), one);
+        });
+    }
+
+    #[test]
+    fn a_window_paint_keeps_a_tall_bitmap_only_while_it_is_recent() {
+        crate::platform::tests::Pump::run(|p| {
+            let height = || state(|s| s.repaint.buffer.as_ref().map(|b| b.height)).flatten();
+            let full = height();
+            assert_eq!(full, with_app(|a| a.height));
+            p.show("x");
+            assert_eq!(height(), full);
+            // 全面を描いたのが、2 秒より前だったことにする。
+            state(|s| {
+                let since = s.repaint.tallest.since.as_mut().unwrap();
+                *since -= Duration::from_secs(2);
+            });
+            p.show("y");
+            assert_eq!(height(), None);
+        });
+    }
+
+    #[test]
+    fn a_fast_log_drawn_through_one_bitmap_matches_full_paint() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        let (w, h) = (a.width, a.height);
+        let mut resources = RenderResources::default();
+        let mut repaint = Repaint::default();
+        capture(w, h, |dc| {
+            assert_eq!(repaint.draw_update(dc, &mut a, &mut resources), None);
+            for (step, lines) in [19, 6, 1, 9, 5, 2, 10, 6].into_iter().enumerate() {
+                let text = (0..lines).map(|line| {
+                    // 帯ごとに要るビットマップの種類が変わるように、書式のない行を混ぜる。
+                    let text = match (step + line) % 4 {
+                        0 => "\x1b[32m処理が終わりました\x1b[0m、残り 12 件 ✅",
+                        1 => "\x1b[36mINFO\x1b[0m compiled module in 12 ms",
+                        _ => "plain text without any color",
+                    };
+                    format!("\r\n{step}/{line:02} {text}")
+                });
+                let text: String = text.collect();
+                tx.send(Output::from_bytes(text.as_bytes())).unwrap();
+                assert!(a.handle_wake());
+                let rows = repaint.draw_update(dc, &mut a, &mut resources);
+                assert_eq!(repaint.drawn.height, 0, "step {step}");
+                if step > 0 {
+                    // 先頭の行と、移動後の旧カーソル行と、下に空いた行。
+                    assert_eq!(rows, Some(lines + 2), "step {step}");
+                }
+                // SAFETY: どちらの DC も、この大きさのビットマップを選んでいる。
+                let shown = capture(w, h, |copy| unsafe {
+                    assert_ne!(BitBlt(copy, 0, 0, w, h, dc, 0, 0, SRCCOPY), 0);
+                });
+                let full = pixels(&a, 1., None);
+                let wrong = shown.iter().zip(full).position(|(a, b)| *a != b);
+                let at = wrong.map(|i| (i % w as usize, i / w as usize));
+                assert_eq!(at, None, "step {step}");
+            }
+        });
     }
 
     #[test]

@@ -3143,26 +3143,48 @@ fn char_input<'a>(pending: &mut Option<u16>, next: u16, buf: &'a mut [u8; 8]) ->
 }
 
 fn next_message(hwnd: HWND, msg: &mut MSG) -> bool {
+    next_message_with(hwnd, msg, wait_for_frame)
+}
+
+// Return at the frame deadline or as soon as a message is available. The
+// message wins if both are ready.
+fn wait_for_frame(timer: HANDLE) -> u32 {
+    // SAFETY: the window thread owns the timer for the entire wait.
+    unsafe { MsgWaitForMultipleObjectsEx(1, &timer, u32::MAX, QS_ALLINPUT, MWMO_INPUTAVAILABLE) }
+}
+
+fn next_message_with(hwnd: HWND, msg: &mut MSG, wait: impl Fn(HANDLE) -> u32) -> bool {
     // 通知を再投稿し続けると GetMessageW はキー入力や描画まで進めない。
-    // 出力を処理した直後だけ、次の DATA より先にシステムのメッセージを 1 件受ける。
+    // 出力を処理した直後と描画の期限が来た直後だけ、次の DATA より先にシステムの
+    // メッセージを 1 件受ける。期限で頼んだ描画より先に次の DATA を処理すると、
+    // 未描画の範囲が残って画素を移せず、端末の全行を描き直すことになる。
     // SAFETY: msg はこのスレッドの MSG。フィルタ指定時にも WM_QUIT は返り得る。
     unsafe {
-        if msg.message == DATA && PeekMessageW(msg, null_mut(), 0, WM_USER - 1, PM_REMOVE) != 0 {
+        let take =
+            |msg: &mut MSG, first, last| PeekMessageW(msg, null_mut(), first, last, PM_REMOVE) != 0;
+        let system = |msg: &mut MSG| take(msg, 0, WM_USER - 1);
+        let due = msg.message == WM_TIMER && msg.wParam == frames::TIMER;
+        if (msg.message == DATA || due) && system(msg) {
+            return msg.message != WM_QUIT;
+        }
+        // 速いマウスの移動などが続くと、上の 1 件は入力で埋まる。頼んである描画は、
+        // 入力の次に受ける。
+        if state(|s| s.frames.requested()) == Some(true) && take(msg, WM_PAINT, WM_PAINT) {
             return msg.message != WM_QUIT;
         }
         // Wait for short frame deadlines alongside queued messages. Drop
         // the State borrow before dispatching any synchronous window messages.
-        while let Some(handle) = state(|s| s.frames.wait_handle()).flatten() {
-            let result =
-                MsgWaitForMultipleObjectsEx(1, &handle, u32::MAX, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        while let Some(timer) = state(|s| s.frames.wait_handle()).flatten() {
+            let result = wait(timer);
             #[cfg(feature = "measure-ui")]
             MESSAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if result == WAIT_OBJECT_0 {
+            let due = result == WAIT_OBJECT_0;
+            if due {
                 state(|s| s.request_output(hwnd, frames::Request::Timer));
             } else if result == WAIT_FAILED {
                 break; // WM_TIMER is still queued by the window timer.
             }
-            if PeekMessageW(msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+            if (due && system(msg)) || take(msg, 0, 0) {
                 return msg.message != WM_QUIT;
             }
         }
@@ -3715,6 +3737,407 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// 合成した出力を本物のメッセージループに流し、1 件ずつ進める。
+    pub(super) struct Pump {
+        hwnd: HWND,
+        msg: MSG,
+        output: std::sync::mpsc::Sender<crate::shell::Output>,
+    }
+
+    impl Pump {
+        const SIZE: (i32, i32) = (1000, 600);
+        /// 来るはずのメッセージが来ないときに、待ち続けずに失敗させるタイマー。
+        const LIMIT: usize = 1;
+
+        /// キューも State もスレッドごとに分かれるので、専用のスレッドで動かす。
+        pub(super) fn run(test: impl FnOnce(&mut Self) + Send + 'static) {
+            std::thread::spawn(|| test(&mut Self::new()))
+                .join()
+                .unwrap();
+        }
+
+        fn new() -> Self {
+            use crate::app::tests::{app_with_wake, connect_output};
+            let (width, height) = Self::SIZE;
+            // 非表示や画面の外にあるだけでは、更新範囲とスクロールの扱いが表示中と変わる。
+            // 完全に透明にして、見せずにフォーカスも奪わずに表示する。
+            // SAFETY: OS のクラスのウィンドウを、作ったスレッドだけで扱う。
+            let hwnd = unsafe {
+                let hwnd = CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    null(),
+                    WS_POPUP,
+                    -30000,
+                    -30000,
+                    width,
+                    height,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                );
+                assert!(!hwnd.is_null());
+                assert_ne!(SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA), 0);
+                let flags =
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
+                assert_ne!(SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, flags), 0);
+                assert_ne!(GetForegroundWindow(), hwnd);
+                assert_ne!(
+                    GetUpdateRect(hwnd, null_mut(), 0),
+                    0,
+                    "no painting in this session"
+                );
+                assert_ne!(SetTimer(hwnd, Self::LIMIT, 60_000, None), 0);
+                hwnd
+            };
+            let addr = hwnd as usize;
+            let mut app = app_with_wake(Arc::new(move || {
+                // SAFETY: 通知はポインタを含まない。
+                unsafe { PostMessageW(addr as HWND, DATA, 0, 0) };
+            }));
+            assert_eq!((app.width, app.height), Self::SIZE);
+            app.focused = false; // 点滅の起床を混ぜない。
+            let output = connect_output(app.tab_mut());
+            let ready = State {
+                app,
+                double_click: None,
+                frames: frames::Frames::new(),
+                repaint: repaint::Repaint::default(),
+                font_warmup: None,
+                resources: RenderResources::default(),
+                surrogate: None,
+                composing: false,
+            };
+            STATE.with(|s| *s.borrow_mut() = Some(ready));
+            let mut pump = Self {
+                hwnd,
+                msg: MSG::default(),
+                output,
+            };
+            while pump.step().0 != WM_PAINT {}
+            pump
+        }
+
+        fn next(&mut self) -> (u32, WPARAM) {
+            self.next_with(wait_for_frame)
+        }
+
+        fn next_with(&mut self, wait: impl Fn(HANDLE) -> u32) -> (u32, WPARAM) {
+            assert!(next_message_with(self.hwnd, &mut self.msg, wait));
+            let received = (self.msg.message, self.msg.wParam);
+            assert_ne!(received, (WM_TIMER, Self::LIMIT), "nothing arrived");
+            received
+        }
+
+        /// `procedure` はクラスに登録せず、受け取ったものだけを渡す。閉じるときの保存は動かない。
+        fn dispatch(&self) {
+            let m = self.msg;
+            // SAFETY: ポインタを含むメッセージは、このウィンドウのキューに入れていない。
+            unsafe { procedure(self.hwnd, m.message, m.wParam, m.lParam) };
+        }
+
+        fn step(&mut self) -> (u32, WPARAM) {
+            let received = self.next();
+            self.dispatch();
+            received
+        }
+
+        /// 要求済みか、期限を待っている描画を済ませる。
+        fn settle(&mut self) {
+            while state(|s| s.frames.pending()) == Some(true) {
+                self.step();
+            }
+        }
+
+        /// 出力を届ける口。読み取りのスレッドと同じように、どこからでも呼べる。
+        fn writer(&self) -> impl Fn(&str) + Send + 'static {
+            let output = self.output.clone();
+            let wake = with_app(|a| a.waker().clone()).unwrap();
+            move |text| {
+                let bytes = crate::shell::Output::from_bytes(text.as_bytes());
+                output.send(bytes).unwrap();
+                wake();
+            }
+        }
+
+        fn print(&self, text: &str) {
+            self.writer()(text);
+        }
+
+        /// 出力を取り込み、描き終えるまで進める。
+        pub(super) fn show(&mut self, text: &str) {
+            self.print(text);
+            while self.step().0 != DATA {}
+            self.settle();
+        }
+
+        /// 出力を取り込み、その描画を次の更新時刻まで待たせる。
+        fn print_between_frames(&mut self, text: &str) {
+            for _ in 0..100 {
+                self.print(text);
+                while self.next().0 != DATA {
+                    self.dispatch();
+                }
+                state(|s| s.frames.painting(self.hwnd)); // いま描き始めたことにする。
+                self.dispatch();
+                if state(|s| s.frames.waiting()) == Some(true) {
+                    // 1 秒後の解放が、遅い機械で期限のタイマーと並ばないようにする。
+                    unsafe { KillTimer(self.hwnd, repaint::RELEASE) };
+                    return;
+                }
+                // 処理の途中で更新時刻を過ぎたら、描いてからやり直す。
+                self.settle();
+            }
+            panic!("no frame deadline");
+        }
+
+        /// 描画の期限が来た直後に、次の出力も待っている状態から 1 件受け取る。
+        /// 期限は、待っている間は高精度タイマーで、出力を処理した直後は WM_TIMER で届く。
+        fn next_at_the_deadline(&mut self, after_output: bool, text: &str) -> (u32, WPARAM) {
+            if after_output {
+                self.print(text);
+                std::thread::sleep(Duration::from_millis(100));
+                self.msg.message = DATA;
+                assert_eq!(self.step(), (WM_TIMER, frames::TIMER));
+                return self.next();
+            }
+            // 高精度タイマーだけを残し、WM_TIMER が先に届かないようにする。
+            unsafe { KillTimer(self.hwnd, frames::TIMER) };
+            self.msg.message = WM_NULL;
+            let print = self.writer();
+            self.next_with(|timer| {
+                let result = wait_for_frame(timer);
+                if result == WAIT_OBJECT_0 {
+                    print(text); // 起きてから描画を頼むまでの間に届く。
+                }
+                result
+            })
+        }
+
+        /// 描き直しを待っている端末の行。
+        fn stale_rows(&self) -> Vec<usize> {
+            let (left, right, height, rows) = with_app(|a| {
+                let rows = a.tab().term.rows();
+                (a.left(), a.width, a.font.line_height(), rows)
+            })
+            .unwrap();
+            // SAFETY: 領域は、この関数の中だけで使う。
+            unsafe {
+                let region = CreateRectRgn(0, 0, 0, 0);
+                GetUpdateRgn(self.hwnd, region, 0);
+                let stale = (0..rows).filter(|&row| {
+                    let top = TOP + row as i32 * height;
+                    let rect = RECT {
+                        left,
+                        top,
+                        right,
+                        bottom: top + height,
+                    };
+                    RectInRegion(region, &rect) != 0
+                });
+                let stale = stale.collect();
+                DeleteObject(region);
+                stale
+            }
+        }
+
+        /// ウィンドウに描かれている画素。
+        fn pixels(&self) -> Vec<u32> {
+            let (width, height) = Self::SIZE;
+            let mut pixels = vec![0u32; (width * height) as usize];
+            let bytes = size_of_val(&*pixels) as i32;
+            // SAFETY: ビットマップの大きさはウィンドウと同じで、1 画素は 4 バイト。
+            unsafe {
+                let window = GetDC(self.hwnd);
+                let copy = repaint::Buffer::new(window, width, height).unwrap();
+                assert_ne!(
+                    BitBlt(copy.dc, 0, 0, width, height, window, 0, 0, SRCCOPY),
+                    0
+                );
+                ReleaseDC(self.hwnd, window);
+                GdiFlush();
+                let bitmap = copy.dib.bitmap();
+                assert_eq!(
+                    GetBitmapBits(bitmap, bytes, pixels.as_mut_ptr().cast()),
+                    bytes
+                );
+            }
+            pixels
+        }
+    }
+
+    impl Drop for Pump {
+        fn drop(&mut self) {
+            // SAFETY: このスレッドで作ったウィンドウ。予約したタイマーも一緒に消える。
+            unsafe { DestroyWindow(self.hwnd) };
+            STATE.with(|s| s.borrow_mut().take());
+        }
+    }
+
+    #[test]
+    fn a_due_frame_is_painted_before_more_output_moves_the_rows() {
+        for after_output in [false, true] {
+            Pump::run(move |p| {
+                p.show(&"log\r\n".repeat(40));
+                p.print_between_frames("\r\nfirst");
+                assert!(state(|s| s.frames.wait_handle()).flatten().is_some());
+                assert!(p.stale_rows().is_empty());
+                let next = p.next_at_the_deadline(after_output, "\r\nsecond");
+                assert_eq!(next.0, WM_PAINT, "after output: {after_output}");
+                // 画素を移したので、先頭の行と、移動後の旧カーソル行と、空いた行だけが残る。
+                assert_eq!(p.stale_rows(), [0, 18, 19]);
+                p.dispatch();
+                assert!(p.stale_rows().is_empty());
+                assert_eq!(p.next().0, DATA);
+            });
+        }
+    }
+
+    #[test]
+    fn a_deadline_that_paints_nothing_hands_over_the_waiting_output() {
+        for after_output in [false, true] {
+            Pump::run(move |p| {
+                p.print_between_frames("first");
+                let cloak = 1i32;
+                // SAFETY: このスレッドのウィンドウの属性に、大きさの合う値を渡す。
+                let result = unsafe {
+                    let value = (&raw const cloak).cast();
+                    DwmSetWindowAttribute(p.hwnd, DWMWA_CLOAK as u32, value, 4)
+                };
+                assert_eq!(result, S_OK);
+                // 見えない間は描かず、1 秒後に WM_TIMER だけで確かめ直す。
+                let next = p.next_at_the_deadline(after_output, "second");
+                assert_eq!(next.0, DATA, "after output: {after_output}");
+                p.dispatch();
+                assert!(p.stale_rows().is_empty());
+                assert_eq!(state(|s| s.frames.waiting()), Some(true));
+                assert!(state(|s| s.frames.wait_handle()).flatten().is_none());
+
+                // 取り消した後に届いた WM_TIMER でも、待っている出力をそのまま渡す。
+                state(|s| s.frames.reset(p.hwnd));
+                p.print("third");
+                (p.msg.message, p.msg.wParam) = (WM_TIMER, frames::TIMER);
+                p.dispatch();
+                assert_eq!(p.next().0, DATA);
+            });
+        }
+    }
+
+    #[test]
+    fn a_steady_log_repaints_only_the_rows_that_did_not_move() {
+        Pump::run(|p| {
+            p.show(&"log\r\n".repeat(40));
+            let print = p.writer();
+            let writer = std::thread::spawn(move || {
+                for line in 0..100 {
+                    let text = match line % 3 {
+                        0 => "\x1b[32m処理が終わりました\x1b[0m、残り 12 件 ✅",
+                        1 => "\x1b[36mINFO\x1b[0m compiled module in 12 ms",
+                        _ => "plain text",
+                    };
+                    print(&format!("\r\n{line:04} {text}"));
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+                print("\r\nend");
+            });
+            let scrolled = || with_app(|a| a.tab().term.scroll_generation()).unwrap();
+            let mut shown = scrolled();
+            let mut partial = 0;
+            while with_app(|a| a.tab().term.row_text(19)).as_deref() != Some("end") {
+                if p.next().0 == WM_PAINT {
+                    let lines = scrolled().wrapping_sub(shown) as usize;
+                    shown = scrolled();
+                    // 画面の半分を超えて動いた回は、どちらに動いたか決められず全行を描く。
+                    if lines <= 10 {
+                        let stale = p.stale_rows();
+                        assert!(stale.len() <= lines + 2, "{lines} lines: {stale:?}");
+                        partial += 1;
+                    }
+                }
+                p.dispatch();
+            }
+            writer.join().unwrap();
+            assert!(partial > 0);
+            p.settle();
+            let pixels = p.pixels();
+            unsafe { InvalidateRect(p.hwnd, null(), 0) };
+            while p.step().0 != WM_PAINT {}
+            assert!(pixels == p.pixels());
+        });
+    }
+
+    #[test]
+    fn endless_output_shares_the_loop_with_paints_timers_and_characters() {
+        Pump::run(|p| {
+            let hwnd = p.hwnd;
+            // SAFETY: タイマーはポインタを含まず、このスレッドのウィンドウに届く。
+            let arm = || assert_ne!(unsafe { SetTimer(hwnd, SYNC_TIMER, 10, None) }, 0);
+            arm();
+            let limit = Instant::now() + Duration::from_secs(60);
+            let [mut outputs, mut paints, mut timers, mut characters] = [0; 4];
+            let mut posted = None;
+            let mut others = 0;
+            while paints < 10 || timers < 5 || characters < 20 {
+                let counts = [outputs, paints, timers, characters];
+                assert!(Instant::now() < limit, "{counts:?}");
+                // 1 回の上限を超える量を足し続け、処理のたびに次の通知を投稿させる。
+                for _ in 0..40 {
+                    p.print("\r\noutput 0123456789");
+                }
+                let (message, id) = p.step();
+                if message == DATA {
+                    (outputs, others) = (outputs + 1, 0);
+                    if posted.is_none() && outputs % 8 == 0 {
+                        // SAFETY: 文字のメッセージはポインタを含まない。
+                        assert_ne!(unsafe { PostMessageW(hwnd, WM_CHAR, 0x78, 0) }, 0);
+                        posted = Some(outputs);
+                    }
+                    continue;
+                }
+                // 期限のタイマーが重なっても、システムのメッセージだけが続くことはない。
+                others += 1;
+                assert!(others <= 3, "{message:#x} after {others}");
+                match message {
+                    WM_PAINT => paints += 1,
+                    WM_CHAR => {
+                        // 文字は、次の出力より先に受け取る。
+                        assert_eq!(posted.take(), Some(outputs));
+                        characters += 1;
+                    }
+                    WM_TIMER if id == SYNC_TIMER => {
+                        timers += 1;
+                        arm();
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_character_after_every_output_does_not_hold_back_the_paints() {
+        Pump::run(|p| {
+            let limit = Instant::now() + Duration::from_secs(20);
+            let [mut outputs, mut paints] = [0; 2];
+            while paints < 5 {
+                assert!(Instant::now() < limit, "{paints} paints, {outputs} outputs");
+                for _ in 0..40 {
+                    p.print("\r\noutput 0123456789");
+                }
+                match p.step().0 {
+                    WM_PAINT => paints += 1,
+                    DATA => {
+                        outputs += 1;
+                        // SAFETY: 文字のメッセージはポインタを含まない。
+                        assert_ne!(unsafe { PostMessageW(p.hwnd, WM_CHAR, 0x78, 0) }, 0);
+                    }
+                    _ => {}
+                }
+            }
+        });
     }
 
     #[test]
