@@ -1383,7 +1383,6 @@ fn zsh_steps_keep_quoted_paths_and_escaped_spaces_together() {
     );
     let output = std::process::Command::new("/bin/zsh")
         .args(["-fc", check])
-        .env("HAYATTY_ZDOTDIR", "/dev/null")
         .output()
         .unwrap();
     assert!(
@@ -1426,6 +1425,127 @@ fn zsh_keeps_its_history_where_other_terminals_do() {
         assert!(!private.exists(), "{expected}");
     }
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn zsh_runs_the_users_startup_files_before_the_integration() {
+    use std::os::unix::fs::PermissionsExt;
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+    let root = std::env::temp_dir().join(format!("hayatty-zsh-{}", getrandom::u64().unwrap()));
+    std::fs::create_dir(&root).unwrap();
+    // A tab prepares any shell named zsh. This one enters a synthetic home first.
+    let command = root.join("zsh");
+    let script = r#"#!/bin/sh
+export HOME="$PWD" HAYATTY_ZDOTDIR=
+[ ! -e outer ] || HAYATTY_ZDOTDIR="$PWD/dot"
+echo "$ZDOTDIR" >private
+exec /bin/zsh "$@"
+"#;
+    std::fs::write(&command, script).unwrap();
+    std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Print which files ran, where zsh keeps things, what the startup left and what Tab does.
+    let check = r#"() {
+  emulate -L zsh
+  print -r -- $ran
+  print -r -- ${(D)ZDOTDIR-unset} ${(t)ZDOTDIR}
+  print -r -- ${(D)HISTFILE}
+  print -r -- left: ${(k)parameters[(I)HAYATTY*|PERIOD]} ${(k)functions[(I)_hayatty_(first*|integrate)]}
+  bindkey '^I'
+}
+"#;
+    // A line of its own for one of the files, where zsh finds each file, and ZDOTDIR.
+    let (h, d) = ("~", "~/dot");
+    let names = [".zshenv", ".zprofile", ".zshrc", ".zlogin"];
+    let tabs = [
+        ("", "", [h; 4], "unset"),
+        // Hayatty itself runs with ZDOTDIR.
+        ("outer", "", [d; 4], "~/dot scalar-export"),
+        (".zshenv", "ZDOTDIR=$HOME/dot", [h, d, d, d], "~/dot scalar"),
+        (
+            ".zshenv",
+            "export ZDOTDIR=${ZDOTDIR:-$HOME/dot}",
+            [h, d, d, d],
+            "~/dot scalar-export",
+        ),
+        (
+            ".zprofile",
+            "ZDOTDIR=$HOME/dot",
+            [h, h, d, d],
+            "~/dot scalar",
+        ),
+        // Hooks that are replaced, a prompt that is built anew, aliases and options.
+        (
+            ".zshrc",
+            "precmd() { PROMPT='1> ' }; hook() { PROMPT='2> ' }; precmd_functions=(hook)
+            alias printf=false local=false; setopt ksh_arrays",
+            [h; 4],
+            "unset",
+        ),
+    ];
+    let tabs = tabs.into_iter().enumerate().map(|(i, tab)| {
+        let (file, line, dirs, zdotdir) = tab;
+        let home = root.join(i.to_string());
+        for dir in [home.clone(), home.join("dot")] {
+            std::fs::create_dir(&dir).unwrap();
+            for name in names {
+                let mut text = "ran+=(${(D)${(%):-%x}})\n".to_owned();
+                if dir == home && name == file {
+                    text += line;
+                }
+                std::fs::write(dir.join(name), text).unwrap();
+            }
+        }
+        std::fs::write(home.join("check"), check).unwrap();
+        if file == "outer" {
+            std::fs::write(home.join(file), "").unwrap();
+        }
+        let launch = Launch {
+            command: command.clone(),
+            dir: home.clone(),
+            ..Launch::shell()
+        };
+        let shell = Shell::open(launch, 80, 24, Arc::new(|| {}));
+        let ran = std::array::from_fn::<_, 4, _>(|i| format!("{}/{}", dirs[i], names[i]));
+        let ran = ran.join(" ");
+        let expected = format!("{ran}\n{zdotdir}\n{}/.zsh_history\n", dirs[2]);
+        (shell, home, expected)
+    });
+    // Start them all at once.
+    for (shell, home, expected) in tabs.collect::<Vec<_>>() {
+        let read_until = |mark: &str| {
+            let mut text = String::new();
+            while !text.contains(mark) {
+                match shell.recv_output(LIMIT) {
+                    Ok(Output::Data(data)) => text += &String::from_utf8_lossy(data.as_slice()),
+                    _ => panic!("{expected}: no {mark:?} in {text:?}"),
+                }
+            }
+            text
+        };
+        let enter = |line: &str| {
+            let line = PtyBytes::Owned(format!("{line}\r").into());
+            shell.send(Input::Write(line)).unwrap();
+        };
+        // The very first prompt is marked.
+        let first = read_until("\x1b]133;B\x07");
+        assert!(first.contains("\x1b]133;A;cwd=/"), "{expected}: {first:?}");
+        enter(". ~/check");
+        let output = read_until("\x1b]133;D;0\x07").replace("\r\n", "\n");
+        let (_, output) = output.split_once("\x1b]133;C\x07").unwrap();
+        let expected = expected + "left:\n\"^I\" _hayatty_accept\n";
+        assert!(output.starts_with(&expected), "{expected:?}\n{output:?}");
+        enter("exit");
+        while !matches!(shell.recv_output(LIMIT).unwrap(), Output::End(_)) {}
+        // The tab removes its own directory once the shell is gone.
+        let private = std::fs::read_to_string(home.join("private")).unwrap();
+        let start = std::time::Instant::now();
+        while std::path::Path::new(private.trim_end()).exists() {
+            assert!(start.elapsed() < LIMIT, "{private} is still there");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -1483,7 +1603,6 @@ fn zsh_offers_images_only_to_a_direct_launch_of_claude_code() {
     );
     let output = std::process::Command::new("/bin/zsh")
         .args(["-fc", check])
-        .env("HAYATTY_ZDOTDIR", "/dev/null")
         .env_remove("CLAUDE_CODE_FORCE_TERMINAL_IMAGES")
         .env_remove("CLAUDE_CODE_IMAGE_THUMBNAILS")
         .env_remove("TMUX")
@@ -1515,16 +1634,16 @@ impl ZshStartup {
         ));
         std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let startup = Self(dir);
-        for name in [".zshenv", ".zprofile"] {
-            std::fs::write(
-                startup.0.join(name),
-                format!(
-                    r#"if [[ -r "${{HAYATTY_ZDOTDIR:-$HOME}}/{name}" ]]; then source "${{HAYATTY_ZDOTDIR:-$HOME}}/{name}"; fi
-"#
-                ),
-            )?;
-        }
-        std::fs::write(startup.0.join(".zshrc"), include_str!("integration.zsh"))?;
+        // A function is parsed here, before the user's aliases can change what it means.
+        std::fs::write(
+            startup.0.join(".zshenv"),
+            concat!(
+                "_hayatty_integrate() {\n",
+                include_str!("integration.zsh"),
+                "}\n",
+                include_str!("zshenv.zsh")
+            ),
+        )?;
         cmd.env(
             "HAYATTY_ZDOTDIR",
             std::env::var_os("ZDOTDIR").unwrap_or_default(),
@@ -1536,9 +1655,7 @@ impl ZshStartup {
 #[cfg(target_os = "macos")]
 impl Drop for ZshStartup {
     fn drop(&mut self) {
-        for name in [".zshenv", ".zprofile", ".zshrc"] {
-            let _ = std::fs::remove_file(self.0.join(name));
-        }
+        let _ = std::fs::remove_file(self.0.join(".zshenv"));
         let _ = std::fs::remove_dir(&self.0);
     }
 }

@@ -1,16 +1,3 @@
-# ZDOTDIR is private to this new shell. Do not edit the user's startup files.
-# /etc/zshrc on macOS has already named the history file after ZDOTDIR. Move it back to
-# the user's own directory before .zshrc, which may read or replace the name.
-if [[ -n $ZDOTDIR && ${HISTFILE-} == "$ZDOTDIR"/* ]]; then
-  HISTFILE=${HAYATTY_ZDOTDIR:-$HOME}/${HISTFILE#"$ZDOTDIR"/}
-fi
-if [[ -n $HAYATTY_ZDOTDIR ]]; then
-  export ZDOTDIR=$HAYATTY_ZDOTDIR
-else
-  unset ZDOTDIR
-fi
-unset HAYATTY_ZDOTDIR
-[[ -r "${ZDOTDIR:-$HOME}/.zshrc" ]] && source "${ZDOTDIR:-$HOME}/.zshrc"
 autoload -Uz add-zsh-hook
 _hayatty_precmd() {
   local code=$?
