@@ -14,6 +14,13 @@
 //!
 //! Windows でない OS では、このライブラリは空である。
 
+// 単体テストでも `tests/common` を使う。その中の `use` のために、自分をこの名前で見せる。
+#[cfg(all(test, windows))]
+extern crate self as hayatty_pty;
+#[cfg(all(test, windows))]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
 #[cfg(windows)]
 mod conpty;
 #[cfg(windows)]
@@ -23,13 +30,17 @@ mod fileinfo;
 #[cfg(windows)]
 mod handle;
 #[cfg(windows)]
+mod launch;
+#[cfg(windows)]
 mod process;
 #[cfg(windows)]
 mod session;
 pub mod sha256;
 
 #[cfg(windows)]
-pub use conpty::{Backend, BundledFiles, PseudoConsole, PtyEnds, pinned_bundle};
+pub use conpty::{
+    Backend, BundledFiles, ConsoleError, PseudoConsole, PtyEnds, console_failed, pinned_bundle,
+};
 #[cfg(windows)]
 pub use fileinfo::{file_version, os_version_string};
 #[cfg(windows)]

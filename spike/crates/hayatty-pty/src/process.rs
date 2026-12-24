@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::io;
+use std::marker::PhantomData;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
@@ -18,12 +19,12 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetCurrentThread, GetExitCodeProcess,
     GetProcessTimes, GetThreadTimes, InitializeProcThreadAttributeList, OpenProcess,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use crate::conpty::{PseudoConsole, hpcon_as_ptr};
@@ -456,12 +457,14 @@ pub fn wait_process(process: &OwnedHandle, timeout_ms: u32) -> io::Result<Option
 }
 
 /// 属性の一覧。捨てるときに後始末をする。
-struct AttributeList {
+pub(crate) struct AttributeList<'a> {
     /// 整列のために、ポインタの幅の整数で確保する。
     buf: Vec<usize>,
+    /// 一覧が指す値。使い終えるまで、動かしても捨ててもいけない。
+    values: PhantomData<&'a [HANDLE]>,
 }
 
-impl AttributeList {
+impl<'a> AttributeList<'a> {
     /// 属性 `attributes` 個ぶんの一覧に要る、領域の大きさ（バイト）を尋ねる。
     fn required_bytes(attributes: u32) -> io::Result<usize> {
         let mut size = 0usize;
@@ -491,21 +494,33 @@ impl AttributeList {
         }
         // 初期化に成功した。ここから先は、捨てるときに後始末が要る。`Vec` を移しても、領域の
         // 場所は変わらない。
-        Ok(AttributeList { buf })
+        Ok(AttributeList {
+            buf,
+            values: PhantomData,
+        })
     }
 
-    fn with_pseudoconsole(hpc: HPCON) -> io::Result<Self> {
+    /// 属性を 1 つだけ持つ一覧を作る。
+    ///
+    /// # Safety
+    ///
+    /// `value` と `bytes` は、`attribute` の決まりどおりであること。`value` が指す領域は、一覧を
+    /// 使い終えるまで有効であること。
+    unsafe fn with_attribute(
+        attribute: u32,
+        value: *const c_void,
+        bytes: usize,
+    ) -> io::Result<Self> {
         let size = Self::required_bytes(1)?;
         let mut list = Self::initialize(vec![0usize; size.div_ceil(size_of::<usize>())], 1)?;
-        // SAFETY: 一覧は初期化済みである。疑似コンソールの属性は、値そのもの（HPCON）を
-        // ポインタの位置に渡す決まりである。大きさは HPCON の大きさを渡す。
+        // SAFETY: 一覧は初期化済みである。値と大きさは、呼び出し側が決まりどおりに渡す。
         let ok = unsafe {
             UpdateProcThreadAttribute(
                 list.ptr(),
                 0,
-                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-                hpcon_as_ptr(hpc),
-                size_of::<HPCON>(),
+                attribute as usize,
+                value,
+                bytes,
                 null_mut(),
                 null(),
             )
@@ -516,12 +531,36 @@ impl AttributeList {
         Ok(list)
     }
 
-    fn ptr(&mut self) -> *mut c_void {
+    fn with_pseudoconsole(hpc: HPCON) -> io::Result<Self> {
+        // SAFETY: 疑似コンソールの属性は、値そのもの（HPCON）をポインタの位置に渡す決まりである。
+        // 大きさは HPCON の大きさを渡す。
+        unsafe {
+            Self::with_attribute(
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                hpcon_as_ptr(hpc),
+                size_of::<HPCON>(),
+            )
+        }
+    }
+
+    /// 子プロセスへ渡すハンドルを、並びにあるものだけに限る。
+    pub(crate) fn with_handles(handles: &'a [HANDLE]) -> io::Result<Self> {
+        // SAFETY: 並びの先頭と、並び全体の大きさを渡す決まりである。並びは一覧より長く生きる。
+        unsafe {
+            Self::with_attribute(
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handles.as_ptr().cast(),
+                size_of_val(handles),
+            )
+        }
+    }
+
+    pub(crate) fn ptr(&mut self) -> *mut c_void {
         self.buf.as_mut_ptr().cast()
     }
 }
 
-impl Drop for AttributeList {
+impl Drop for AttributeList<'_> {
     fn drop(&mut self) {
         // SAFETY: 初期化に成功した一覧だけが、ここへ来る。
         unsafe { DeleteProcThreadAttributeList(self.ptr()) };
@@ -555,6 +594,11 @@ impl Drop for AttributeList {
 /// conhost.exe 10.0.26100.10248 で確かめた）。ほかの版の Windows では、確かめていない。
 /// この指定を変えるとき（印を外す、継承を有効にする）は、対象の版で、この試験が通ることを
 /// 確かめること。
+///
+/// # 準備を待つ
+///
+/// 同梱版では、子を止めた状態で作り、OpenConsole の準備が終わってから動かす。準備より先に
+/// つながると、その端末には何も入力できないからである（ADR-122）。子を作る時間と準備の時間は重なる。
 pub fn spawn(pc: &PseudoConsole, options: &SpawnOptions<'_>) -> io::Result<Child> {
     // コマンドラインと作業ディレクトリは、NUL で終わる文字列として渡す。途中に NUL があると、
     // そこで切れて、違うコマンドや、違う場所になる。
@@ -599,6 +643,7 @@ pub fn spawn(pc: &PseudoConsole, options: &SpawnOptions<'_>) -> io::Result<Child
     // への参照から作ったポインタは、その欄の範囲しか読めないと見なされうる。構造体の全体から
     // 作ったポインタを、先頭の欄の型に読み替えて渡す。
     let startup_ptr = std::ptr::from_ref(&startup).cast::<STARTUPINFOW>();
+    let suspend = if pc.starting() { CREATE_SUSPENDED } else { 0 };
     // SAFETY: コマンドラインは書き換えてよい NUL 終わりの領域である。環境のブロックは NUL 2 つで
     // 終わる UTF-16 で、その印（CREATE_UNICODE_ENVIRONMENT）を付けている。起動の情報は拡張版で、
     // その印（EXTENDED_STARTUPINFO_PRESENT）を付けている。ポインタは、拡張版の構造体の全体を
@@ -610,7 +655,10 @@ pub fn spawn(pc: &PseudoConsole, options: &SpawnOptions<'_>) -> io::Result<Child
             null(),
             null(),
             0,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | options.priority_class,
+            EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_UNICODE_ENVIRONMENT
+                | options.priority_class
+                | suspend,
             block.as_ptr().cast(),
             cwd.as_ref().map_or(null(), |c| c.as_ptr()),
             startup_ptr,
@@ -620,20 +668,35 @@ pub fn spawn(pc: &PseudoConsole, options: &SpawnOptions<'_>) -> io::Result<Child
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: 成功したので、2 つとも、いま作られた自分のハンドルである。スレッドのほうは使わない。
+    // SAFETY: 成功したので、2 つとも、いま作られた自分のハンドルである。
     let (process, thread) = unsafe {
         (
             OwnedHandle::from_raw(info.hProcess),
             OwnedHandle::from_raw(info.hThread),
         )
     };
-    drop(thread);
     let process = process.ok_or_else(|| io::Error::other("プロセスのハンドルが無効"))?;
-    Ok(Child {
+    let child = Child {
         process,
         pid: info.dwProcessId,
         removed_env,
-    })
+    };
+    if suspend != 0 {
+        let thread = thread.ok_or_else(|| io::Error::other("スレッドのハンドルが無効"));
+        let started = pc.wait_ready().and(thread).and_then(|thread| {
+            // SAFETY: いま止めた状態で作った、子の最初のスレッドである。
+            match unsafe { ResumeThread(thread.as_raw()) } {
+                u32::MAX => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            }
+        });
+        if let Err(err) = started {
+            // 止まったままの子を残さない。
+            child.kill(1);
+            return Err(err);
+        }
+    }
+    Ok(child)
 }
 
 /// プロセスの一覧の 1 件。

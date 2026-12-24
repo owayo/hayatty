@@ -1,13 +1,17 @@
 //! 疑似コンソール。OS 標準と同梱版の 2 通りを、同じ形で扱う。
 
 use std::ffi::c_void;
+use std::fs::File;
 use std::io;
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Foundation::{
-    FreeLibrary, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, HMODULE,
+    FreeLibrary, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, HMODULE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
 };
@@ -15,10 +19,12 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use windows_sys::core::HRESULT;
 
 use crate::fileinfo::file_version;
 use crate::handle::{OwnedHandle, pipe};
+use crate::launch::launch;
 use crate::process::{HostProcess, ProcessEntry, child_processes, open_process_for_query};
 use crate::sha256;
 
@@ -33,6 +39,8 @@ pub struct BundledFiles {
     /// `conpty.dll` と `OpenConsole.exe` の SHA-256（16 進の小文字）。
     pub dll_sha256: String,
     pub exe_sha256: String,
+    /// 照合した 2 つのファイル。この組か複製がある間は開いておき、書き換え、削除、名前の変更を防ぐ。
+    _files: Arc<[File; 2]>,
 }
 
 impl BundledFiles {
@@ -52,10 +60,18 @@ impl BundledFiles {
 /// `dir` にある `conpty.dll` と `OpenConsole.exe` が、確かめた版と同じかを照合する。
 ///
 /// 同じでなければ誤りを返す。読み込む前に必ずここを通るので、確かめていないファイルは実行されない。
+/// 照合には数ミリ秒かかる。返り値を持っていれば中身は変わらないので、複製して使い回せる。
 pub fn pinned_bundle(dir: &Path) -> io::Result<BundledFiles> {
     let dir = dir.canonicalize()?;
-    let dll_sha256 = sha256::file_hex(&dir.join("conpty.dll"))?;
-    let exe_sha256 = sha256::file_hex(&dir.join("OpenConsole.exe"))?;
+    let open = |name| {
+        File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(dir.join(name))
+    };
+    let files = [open("conpty.dll")?, open("OpenConsole.exe")?];
+    let dll_sha256 = sha256::reader_hex(&files[0])?;
+    let exe_sha256 = sha256::reader_hex(&files[1])?;
     if dll_sha256 != PINNED_DLL_SHA256 || exe_sha256 != PINNED_EXE_SHA256 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -68,6 +84,7 @@ pub fn pinned_bundle(dir: &Path) -> io::Result<BundledFiles> {
         dir,
         dll_sha256,
         exe_sha256,
+        _files: Arc::new(files),
     })
 }
 
@@ -112,7 +129,11 @@ fn system_directory() -> PathBuf {
     PathBuf::from(String::from_utf16_lossy(&buf[..len]))
 }
 
-type CreateFn = unsafe extern "system" fn(COORD, HANDLE, HANDLE, u32, *mut HPCON) -> HRESULT;
+/// 実体の準備を待つ長さの上限。ふつうは 10 ミリ秒ほどで終わる。
+const READY_TIMEOUT_MS: u32 = 30_000;
+
+/// 起動済みの実体（プロセス、参照、合図のパイプ）を、`HPCON` にまとめる関数。
+type PackFn = unsafe extern "system" fn(HANDLE, HANDLE, HANDLE, *mut HPCON) -> HRESULT;
 type ResizeFn = unsafe extern "system" fn(HPCON, COORD) -> HRESULT;
 type CloseFn = unsafe extern "system" fn(HPCON);
 type ReleaseFn = unsafe extern "system" fn(HPCON) -> HRESULT;
@@ -134,7 +155,8 @@ impl Drop for Library {
 
 /// ConPTY の関数の組。
 struct Api {
-    create: CreateFn,
+    /// 同梱版だけが使う。OS 標準は `CreatePseudoConsole` で作る。
+    pack: Option<PackFn>,
     resize: ResizeFn,
     close: CloseFn,
     /// 参照を手放す関数。無い版がある。
@@ -179,7 +201,7 @@ impl Api {
                     })
                 };
                 Ok(Api {
-                    create: CreatePseudoConsole,
+                    pack: None,
                     resize: ResizePseudoConsole,
                     close: ClosePseudoConsole,
                     release,
@@ -210,13 +232,13 @@ impl Api {
                         ))
                     })
                 };
-                // SAFETY: 3 つとも、パッケージのヘッダ（inc/conpty.h）に書かれた形の関数である。
+                // SAFETY: 3 つとも、パッケージのソース（winconpty.cpp）に書かれた形の関数である。
                 // 関数ポインタどうしの、形だけの読み替えである。
-                let (create, resize, close) = unsafe {
+                let (pack, resize, close) = unsafe {
                     (
-                        std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateFn>(
-                            need(b"ConptyCreatePseudoConsole\0")?,
-                        ),
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, PackFn>(need(
+                            b"ConptyPackPseudoConsole\0",
+                        )?),
                         std::mem::transmute::<unsafe extern "system" fn() -> isize, ResizeFn>(
                             need(b"ConptyResizePseudoConsole\0")?,
                         ),
@@ -232,7 +254,7 @@ impl Api {
                     }
                 });
                 Ok(Api {
-                    create,
+                    pack: Some(pack),
                     resize,
                     close,
                     release,
@@ -283,6 +305,8 @@ pub struct PseudoConsole {
     /// 疑似コンソールの側の端。子プロセスを起動した後で閉じる。
     pty_ends: Option<(OwnedHandle, OwnedHandle)>,
     host: Option<HostProcess>,
+    /// 同梱版の、最初のスレッド。準備を終えると終わる。
+    starting: Option<OwnedHandle>,
     released: bool,
     closed: bool,
 }
@@ -314,6 +338,80 @@ fn find_host(before: Vec<ProcessEntry>) -> Option<HostProcess> {
     })
 }
 
+/// 疑似コンソールを作れなかったときの誤り。[`console_failed`] で見分ける。
+#[derive(Debug)]
+pub struct ConsoleError(io::Error);
+
+impl std::fmt::Display for ConsoleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for ConsoleError {}
+
+/// 疑似コンソールを作る段階で失敗したか。真なら子はまだ動いていないので、別の実体でやり直せる。
+pub fn console_failed(err: &io::Error) -> bool {
+    err.get_ref().is_some_and(|e| e.is::<ConsoleError>())
+}
+
+/// 作った疑似コンソールの値、実体のプロセス、準備を終えると終わるスレッド。
+type Created = (HPCON, Option<HostProcess>, Option<OwnedHandle>);
+
+fn create_inbox(
+    size: COORD,
+    flags: u32,
+    (input, output): &(OwnedHandle, OwnedHandle),
+    track_host: bool,
+) -> io::Result<Created> {
+    let guard = track_host.then(|| CREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+    let before = guard
+        .as_ref()
+        .and_then(|_| child_processes(std::process::id()).ok());
+    let mut hpc: HPCON = 0;
+    // SAFETY: 2 つのハンドルは開いたパイプの端で、`hpc` は有効な出力先である。
+    // 疑似コンソールは、渡したハンドルを自分用に複製する。
+    let hr = unsafe { CreatePseudoConsole(size, input.as_raw(), output.as_raw(), flags, &mut hpc) };
+    check(hr, "疑似コンソールの作成")?;
+    Ok((hpc, before.and_then(find_host), None))
+}
+
+fn create_bundled(
+    pack: PackFn,
+    exe: &Path,
+    size: COORD,
+    flags: u32,
+    (input, output): &(OwnedHandle, OwnedHandle),
+    track_host: bool,
+) -> io::Result<Created> {
+    let started = launch(exe, (size.X, size.Y), flags, input, output)?;
+    let host = if track_host {
+        Some(HostProcess {
+            pid: started.pid,
+            exe: "OpenConsole.exe".into(),
+            handle: open_process_for_query(started.pid)?,
+        })
+    } else {
+        None
+    };
+    let mut hpc: HPCON = 0;
+    // SAFETY: 3 つとも開いている自分のハンドルで、`hpc` は有効な出力先である。
+    let hr = unsafe {
+        pack(
+            started.process.as_raw(),
+            started.reference.as_raw(),
+            started.signal.as_raw(),
+            &mut hpc,
+        )
+    };
+    check(hr, "疑似コンソールの作成")?;
+    // 成功したら、閉じる関数が 3 つとも閉じる。
+    started.process.into_raw();
+    started.reference.into_raw();
+    started.signal.into_raw();
+    Ok((hpc, host, Some(started.starting)))
+}
+
 impl PseudoConsole {
     /// 実体のプロセスを追跡せずに疑似コンソールを作る。
     ///
@@ -338,46 +436,77 @@ impl PseudoConsole {
         pipe_buffer: u32,
         track_host: bool,
     ) -> io::Result<(PseudoConsole, PtyEnds)> {
-        let api = Arc::new(Api::load(backend)?);
         // 入力: 端末が書き、疑似コンソールが読む。出力: 疑似コンソールが書き、端末が読む。
         let (in_read, in_write) = pipe(pipe_buffer)?;
         let (out_read, out_write) = pipe(pipe_buffer)?;
-
-        let guard = track_host.then(|| CREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
-        let before = guard
-            .as_ref()
-            .and_then(|_| child_processes(std::process::id()).ok());
-        let mut hpc: HPCON = 0;
-        // SAFETY: 2 つのハンドルは開いたパイプの端で、`hpc` は有効な出力先である。
-        // 疑似コンソールは、渡したハンドルを自分用に複製する。
-        let hr = unsafe {
-            (api.create)(
-                coord(cols, rows),
-                in_read.as_raw(),
-                out_write.as_raw(),
-                flags,
-                &mut hpc,
-            )
+        let ends = PtyEnds {
+            input: in_write,
+            output: out_read,
         };
-        check(hr, "疑似コンソールの作成")?;
-        let host = before.and_then(find_host);
-        drop(guard);
+        let pc = Self::create_on(backend, cols, rows, flags, (in_read, out_write), track_host)?;
+        Ok((pc, ends))
+    }
 
-        Ok((
-            PseudoConsole {
-                api,
-                hpc,
-                backend: backend.name(),
-                pty_ends: Some((in_read, out_write)),
-                host,
-                released: false,
-                closed: false,
-            },
-            PtyEnds {
-                input: in_write,
-                output: out_read,
-            },
-        ))
+    /// 渡されたパイプの端（入力を読む側、出力を書く側）につなぐ。どちらも同期の端であること。
+    ///
+    /// 失敗は、すべて [`ConsoleError`] に包んで返す。
+    pub fn create_on(
+        backend: &Backend,
+        cols: u16,
+        rows: u16,
+        flags: u32,
+        (in_read, out_write): (OwnedHandle, OwnedHandle),
+        track_host: bool,
+    ) -> io::Result<PseudoConsole> {
+        let size = coord(cols, rows);
+        let ends = (in_read, out_write);
+        let open = || -> io::Result<(Api, Created)> {
+            let api = Api::load(backend)?;
+            let created = match (backend, api.pack) {
+                (Backend::Bundled(files), Some(pack)) => {
+                    create_bundled(pack, &files.host_exe(), size, flags, &ends, track_host)?
+                }
+                _ => create_inbox(size, flags, &ends, track_host)?,
+            };
+            Ok((api, created))
+        };
+        let (api, (hpc, host, starting)) =
+            open().map_err(|err| io::Error::new(err.kind(), ConsoleError(err)))?;
+        let api = Arc::new(api);
+        Ok(PseudoConsole {
+            api,
+            hpc,
+            backend: backend.name(),
+            pty_ends: Some(ends),
+            host,
+            starting,
+            released: false,
+            closed: false,
+        })
+    }
+
+    /// 実体がまだ準備をしているか。
+    pub(crate) fn starting(&self) -> bool {
+        // SAFETY: 開いている自分のハンドルである。待たずに、終わったかだけを見る。
+        self.starting
+            .as_ref()
+            .is_some_and(|t| unsafe { WaitForSingleObject(t.as_raw(), 0) } != WAIT_OBJECT_0)
+    }
+
+    /// 実体の準備が終わるのを待つ。子プロセスを動かす前に呼ぶ。
+    pub(crate) fn wait_ready(&self) -> io::Result<()> {
+        let Some(thread) = &self.starting else {
+            return Ok(());
+        };
+        // SAFETY: 開いている自分のハンドルである。
+        match unsafe { WaitForSingleObject(thread.as_raw(), READY_TIMEOUT_MS) } {
+            WAIT_OBJECT_0 => Ok(()),
+            WAIT_TIMEOUT => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "OpenConsole の準備が終わらない",
+            )),
+            _ => Err(io::Error::last_os_error()),
+        }
     }
 
     /// 子プロセスの起動に渡す値。
@@ -484,8 +613,81 @@ pub(crate) fn hpcon_as_ptr(hpc: HPCON) -> *const c_void {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EnvPlan, Session, SessionOptions};
+    use crate::common;
+    use crate::{EnvPlan, Session, SessionOptions, SpawnOptions, spawn};
+    use std::thread;
     use std::time::Duration;
+    use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
+
+    /// 準備より先につながった端末は、入力を読むスレッドを持たない。
+    #[test]
+    fn the_child_waits_until_the_bundled_host_is_ready() {
+        let backends = common::backends();
+        let Some(backend) = backends.iter().find(|b| matches!(b, Backend::Bundled(_))) else {
+            return;
+        };
+        let env = EnvPlan::product();
+        let options = SpawnOptions {
+            command_line: "cmd.exe /d /c exit 0",
+            cwd: None,
+            env: &env,
+            priority_class: 0,
+        };
+        // 止める前に準備が終わることがあるので、止められるまで作り直す。
+        for _ in 0..20 {
+            let (console, _ends) = PseudoConsole::create(backend, 80, 24, 0, 0).unwrap();
+            let starting = console.starting.as_ref().unwrap();
+            // SAFETY: 開いている自分のハンドルである。
+            unsafe { SuspendThread(starting.as_raw()) };
+            let (stopped, early, child) = thread::scope(|scope| {
+                let worker = scope.spawn(|| spawn(&console, &options));
+                thread::sleep(Duration::from_millis(300));
+                let (stopped, early) = (console.starting(), worker.is_finished());
+                // SAFETY: 同上。
+                unsafe { ResumeThread(starting.as_raw()) };
+                (stopped, early, worker.join().unwrap().unwrap())
+            });
+            assert_eq!(child.wait(10_000).unwrap(), Some(0));
+            if stopped {
+                assert!(!early, "準備の前に子が動いた");
+                assert!(!console.starting());
+                return;
+            }
+        }
+        panic!("準備の途中で止められない");
+    }
+
+    #[test]
+    fn only_failures_before_the_child_starts_are_console_failures() {
+        let env = EnvPlan::product();
+        let fail = |backend: &Backend, command: &str| {
+            let started = Session::start(&SessionOptions::new(backend, command, &env));
+            started.err().expect("始められない")
+        };
+        let me = std::env::current_exe().unwrap();
+        let dir = std::env::temp_dir().join(format!("hayatty-conpty-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        // 照合の後でファイルを読み込めなくなった同梱版。
+        let broken = Backend::Bundled(BundledFiles {
+            dir: dir.clone(),
+            dll_sha256: String::new(),
+            exe_sha256: String::new(),
+            _files: Arc::new([File::open(&me).unwrap(), File::open(&me).unwrap()]),
+        });
+        let err = fail(&broken, "cmd.exe /d /c exit 0");
+        assert!(console_failed(&err), "conpty.dll が無い: {err}");
+        for backend in common::backends() {
+            if let Backend::Bundled(files) = &backend {
+                std::fs::copy(files.dll(), dir.join("conpty.dll")).unwrap();
+                let err = fail(&broken, "cmd.exe /d /c exit 0");
+                assert!(console_failed(&err), "OpenConsole.exe が無い: {err}");
+                assert_eq!(err.kind(), io::ErrorKind::NotFound);
+            }
+            let err = fail(&backend, r"C:\no-such-directory\no-such-program.exe");
+            assert!(!console_failed(&err), "{}: {err}", backend.name());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn ordinary_sessions_skip_both_snapshots_and_the_tracking_lock() {

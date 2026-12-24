@@ -135,12 +135,15 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// ファイルの SHA-256 を、16 進の小文字で返す。
 pub fn file_hex(path: &std::path::Path) -> std::io::Result<String> {
-    use std::io::Read as _;
-    let mut file = std::fs::File::open(path)?;
+    reader_hex(std::fs::File::open(path)?)
+}
+
+/// 終わりまで読んだ内容の SHA-256 を、16 進の小文字で返す。
+pub fn reader_hex(mut input: impl std::io::Read) -> std::io::Result<String> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf)?;
+        let n = input.read(&mut buf)?;
         if n == 0 {
             break;
         }

@@ -42,6 +42,11 @@ impl OwnedHandle {
     pub fn as_raw(&self) -> HANDLE {
         self.0
     }
+
+    /// 生のハンドルを渡す。受け取った側が閉じる。
+    pub(crate) fn into_raw(self) -> HANDLE {
+        std::mem::ManuallyDrop::new(self).0
+    }
 }
 
 impl Drop for OwnedHandle {

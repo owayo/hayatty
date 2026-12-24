@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use hayatty_pty::{
     Backend, ClosePath, EnvPlan, Finished, ReaderEvent, Session, SessionOptions, command_line,
+    pinned_bundle,
 };
 
 const CHILD: &str = env!("CARGO_BIN_EXE_hayatty-ptychild");
@@ -463,6 +464,49 @@ fn the_same_variable_set_twice_reaches_the_child_once_with_the_later_value() {
 }
 
 #[test]
+fn verified_files_cannot_change_until_the_last_copy_is_dropped() {
+    let Some(files) = backends().into_iter().find_map(|b| match b {
+        Backend::Bundled(files) => Some(files),
+        Backend::Inbox => None,
+    }) else {
+        return;
+    };
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("ConPTY 照合 {}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let paths = [dir.join("conpty.dll"), dir.join("OpenConsole.exe")];
+    std::fs::copy(files.dll(), &paths[0]).unwrap();
+    std::fs::copy(files.host_exe(), &paths[1]).unwrap();
+
+    let first = pinned_bundle(&dir).expect("写しを照合できる");
+    let backend = Backend::Bundled(first.clone());
+    drop(first);
+    for path in &paths {
+        let write = std::fs::File::options().write(true).open(path);
+        assert!(write.is_err(), "{path:?} を書き換えられる");
+        assert!(std::fs::rename(path, path.with_extension("old")).is_err());
+        assert!(std::fs::remove_file(path).is_err());
+    }
+    // 開いたままでも、ほかのプロセスでの照合と、読み込みと起動はできる。
+    assert!(pinned_bundle(&dir).is_ok());
+    let run = run_child(&backend, "locked", &["lines", "10"], false);
+    assert_eq!(run.finished.exit_code, Some(0));
+    assert!(find(&run.output, b"L000010:", 0).is_some());
+
+    drop(backend);
+    // 実体のプロセスが消えるまでのわずかな間は、まだ書き換えられないことがある。
+    let start = std::time::Instant::now();
+    for path in &paths {
+        while let Err(e) = std::fs::write(path, b"changed") {
+            assert!(start.elapsed() < Duration::from_secs(10), "{path:?}: {e}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    assert!(pinned_bundle(&dir).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn closing_the_input_pipe_ends_the_session() {
     // 端末の側が入力のパイプを閉じると、疑似コンソールはその場で終わり、動いているクライアントは
     // 終了させられる。だから、出力を読み切るまで、入力のパイプは閉じてはいけない。
@@ -479,6 +523,11 @@ fn closing_the_input_pipe_ends_the_session() {
         let options = SessionOptions::new(&backend, &line, &env);
         let mut session = Session::start(&options).expect("始められる");
         assert!(session.host().is_none());
+        // 参照を手放す関数が無い版の OS 標準には、入力と出力の両方が閉じるまで終わらないものがある
+        // （Windows Server 2022 の世代のソースで確かめた）。
+        if !session.released() {
+            continue;
+        }
         // 子がコンソールにつながるのを待つ。
         std::thread::sleep(Duration::from_millis(400));
         assert!(session.child().wait(0).unwrap().is_none(), "{name}");
