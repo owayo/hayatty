@@ -281,7 +281,9 @@ impl InputEvent {
         input: Receiver<Input>,
         sink: &Sink,
     ) -> io::Result<()> {
-        let result = self.pump(&mut master, &mut child, input, sink);
+        let result = self
+            .pump(&mut master, &mut child, input, sink)
+            .and_then(|()| self.wait_for_exit(&master, &mut child, Duration::from_millis(100)));
         // Always reap our own child, including on setup, read and write errors.
         if child.try_wait()?.is_none() {
             hangup(master.as_raw_fd(), child.id() as i32);
@@ -295,6 +297,36 @@ impl InputEvent {
             return Err(io::Error::other("measurement writer failed"));
         }
         result
+    }
+
+    // An exiting shell closes its PTY shortly before it can be reaped. Wait for
+    // that here so that only a shell which keeps running is sent signals.
+    fn wait_for_exit(&self, master: &File, child: &mut Child, limit: Duration) -> io::Result<()> {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        // EOF stays readable and would wake every wait below.
+        self.register(event(
+            master.as_raw_fd() as usize,
+            libc::EVFILT_READ,
+            libc::EV_DELETE,
+            0,
+        ))?;
+        self.register(libc::kevent {
+            data: limit.as_millis() as isize,
+            ..event(0, libc::EVFILT_TIMER, libc::EV_ADD | libc::EV_ONESHOT, 0)
+        })?;
+        while !self.0.closed.load(Ordering::Acquire) {
+            match self.next()? {
+                libc::EVFILT_PROC => {
+                    child.wait()?;
+                    break;
+                }
+                libc::EVFILT_TIMER => break,
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn pump(
@@ -427,6 +459,9 @@ impl InputEvent {
                             0,
                         ));
                     }
+                    // Nobody has the terminal open any more. Drop the input and let
+                    // the reads deliver the last output and EOF.
+                    Err(e) if e.raw_os_error() == Some(libc::EIO) => return Ok(()),
                     Err(e) => return Err(e),
                 }
             }
@@ -454,6 +489,10 @@ fn hangup(fd: RawFd, pid: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        os::unix::net::UnixStream,
+        process::{Command, ExitStatus},
+    };
 
     #[test]
     fn arrivals_during_a_drain_share_the_wake_until_the_next_empty_read() {
@@ -504,5 +543,109 @@ mod tests {
         assert!(sink.send(Output::End("done".into())));
         wakes.try_recv().unwrap();
         assert!(matches!(shell.try_output(), Some(Output::End(_))));
+    }
+
+    const LONG: Duration = Duration::from_secs(10);
+
+    struct Wait {
+        status: Option<ExitStatus>,
+        elapsed: Duration,
+        cpu: Duration,
+    }
+
+    fn shell(script: &str) -> Child {
+        Command::new("/bin/sh")
+            .args(["-c", script])
+            .spawn()
+            .unwrap()
+    }
+
+    // Run the loop to EOF, then wait as serve does. A socket whose peer has gone
+    // stays readable just like a closed PTY, whether or not the child still runs.
+    fn wait_after_eof(mut child: Child, limit: Duration, close: bool) -> Wait {
+        let cpu = || {
+            let mut time = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: time is writable during the call.
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+            Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+        };
+        let (master, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        let mut master = File::from(OwnedFd::from(master));
+        let (output, _events) = mpsc::sync_channel(1);
+        let sink = Sink {
+            output,
+            wake: Arc::new(|| {}),
+        };
+        let ready = InputEvent::new().unwrap();
+        ready
+            .pump(&mut master, &mut child, mpsc::channel().1, &sink)
+            .unwrap();
+        let (start, used) = (Instant::now(), cpu());
+        std::thread::scope(|scope| {
+            if close {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(50));
+                    ready.close();
+                });
+            }
+            ready.wait_for_exit(&master, &mut child, limit).unwrap();
+        });
+        let (elapsed, cpu) = (start.elapsed(), cpu() - used);
+        let status = child.try_wait().unwrap();
+        if status.is_none() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        Wait {
+            status,
+            elapsed,
+            cpu,
+        }
+    }
+
+    #[test]
+    fn a_shell_that_is_already_exiting_ends_the_wait() {
+        let wait = wait_after_eof(shell("sleep 0.1"), LONG, false);
+        assert!(wait.status.unwrap().success());
+        assert!(wait.elapsed < LONG / 2);
+    }
+
+    #[test]
+    fn a_shell_that_ended_before_the_loop_needs_no_wait() {
+        let child = shell("exit");
+        let mut info = std::mem::MaybeUninit::uninit();
+        // SAFETY: info is writable during the call. WNOWAIT leaves the zombie to the loop.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(result, 0);
+        let wait = wait_after_eof(child, LONG, false);
+        assert!(wait.status.unwrap().success());
+        assert!(wait.elapsed < LONG / 2);
+    }
+
+    #[test]
+    fn a_shell_that_keeps_running_uses_up_the_wait_without_spinning() {
+        let limit = Duration::from_millis(100);
+        let wait = wait_after_eof(shell("exec sleep 12"), limit, false);
+        assert_eq!(wait.status, None);
+        assert!(wait.elapsed > limit * 9 / 10, "{:?}", wait.elapsed);
+        assert!(wait.cpu < limit / 4, "{:?}", wait.cpu);
+    }
+
+    #[test]
+    fn closing_the_tab_interrupts_the_wait() {
+        let wait = wait_after_eof(shell("exec sleep 12"), LONG, true);
+        assert_eq!(wait.status, None);
+        assert!(wait.elapsed < LONG / 2);
     }
 }

@@ -3,6 +3,7 @@ use std::{
     fs::{OpenOptions, remove_file},
     io::Write,
     os::unix::fs::OpenOptionsExt,
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -39,7 +40,15 @@ fn new_shell_uses_hayatty_colors_even_when_the_launcher_disables_them() {
 }
 
 // Report only synthetic PIDs. Do not load the user's interactive shell configuration.
-fn start(script: &str) -> (Shell, Vec<i32>) {
+fn start(text: &str) -> (Shell, Vec<i32>) {
+    let command = script(&format!("#!/bin/sh\n{text}"));
+    let started = open(&command);
+    remove_file(command).unwrap();
+    started
+}
+
+// macOS takes about 100 ms to check a new script. Repeated runs share one file.
+fn script(text: &str) -> PathBuf {
     let command = std::env::temp_dir().join(format!("hayatty-shell-{}", getrandom::u64().unwrap()));
     let mut file = OpenOptions::new()
         .write(true)
@@ -47,10 +56,13 @@ fn start(script: &str) -> (Shell, Vec<i32>) {
         .mode(0o700)
         .open(&command)
         .unwrap();
-    writeln!(file, "#!/bin/sh\n{script}").unwrap();
-    drop(file);
+    writeln!(file, "{text}").unwrap();
+    command
+}
+
+fn open(command: &Path) -> (Shell, Vec<i32>) {
     let launch = Launch {
-        command: command.clone(),
+        command: command.into(),
         dir: std::env::temp_dir(),
         ..Launch::shell()
     };
@@ -63,13 +75,22 @@ fn start(script: &str) -> (Shell, Vec<i32>) {
             Output::Directory(_) => panic!("unexpected inherited directory"),
         }
     }
-    remove_file(command).unwrap();
     let ids = std::str::from_utf8(&line)
         .unwrap()
         .split_whitespace()
         .map(|s| s.parse().unwrap())
         .collect();
     (shell, ids)
+}
+
+fn assert_exited(shell: &Shell) {
+    loop {
+        match shell.recv_output(LIMIT).unwrap() {
+            Output::End(reason) => return assert_eq!(reason, "Exited"),
+            Output::Data(_) => {}
+            Output::Directory(_) => panic!("unexpected inherited directory"),
+        }
+    }
 }
 
 fn exists(pid: i32) -> bool {
@@ -91,6 +112,118 @@ fn shell_exit_is_reaped_without_another_keystroke_or_dropping_the_tab() {
     assert!(matches!(shell.recv_output(LIMIT), Ok(Output::End(_))));
     assert_gone(&pids);
     drop(shell);
+}
+
+#[test]
+fn exit_is_reported_without_the_hangup_delay() {
+    // Skip startup files and the history that bash would save on exit.
+    let command = script(
+        "#!/bin/sh
+echo $$; read -r shell
+exec /usr/bin/env -i HOME=/var/empty TERM=dumb PS1='ready> ' /bin/$shell",
+    );
+    let exits_quickly = |name: &str| {
+        let (shell, ids) = open(&command);
+        let enter = |line: &str| {
+            let line = PtyBytes::Owned(format!("{line}\n").into());
+            shell.send(Input::Write(line)).unwrap();
+        };
+        enter(name);
+        let mut text = Vec::new();
+        while !text.windows(7).any(|s| s == b"ready> ") {
+            let Output::Data(data) = shell.recv_output(LIMIT).unwrap() else {
+                panic!()
+            };
+            text.extend_from_slice(data.as_slice());
+        }
+        let start = Instant::now();
+        enter("exit");
+        assert_exited(&shell);
+        // A hangup sleeps for 100 ms. Anything quicker did not signal the shell.
+        let quick = start.elapsed() < Duration::from_millis(100);
+        assert_gone(&ids);
+        quick
+    };
+    let quick = ["zsh -f", "bash --noprofile --norc"]
+        .map(|name| (0..20).filter(|_| exits_quickly(name)).count());
+    remove_file(&command).unwrap();
+    // Leave room for a slow machine to miss a few.
+    assert!(
+        quick.iter().all(|&n| n > 10),
+        "zsh and bash skipped the delay {quick:?} times out of 20"
+    );
+}
+
+#[test]
+fn output_right_before_exit_is_complete() {
+    let command =
+        script("#!/bin/sh\nstty -echo; echo $$; read -r go; printf '%065532ddone' 0; exit");
+    for _ in 0..20 {
+        let (shell, ids) = open(&command);
+        shell.send(Input::Write(PtyBytes::copy(b"\n"))).unwrap();
+        let mut bytes = Vec::new();
+        while let Output::Data(data) = shell.recv_output(LIMIT).unwrap() {
+            bytes.extend_from_slice(data.as_slice());
+        }
+        assert_eq!(bytes.len(), 64 * 1024);
+        assert!(bytes.ends_with(b"done"));
+        assert_gone(&ids);
+    }
+    remove_file(command).unwrap();
+}
+
+#[test]
+fn a_shell_that_outlives_its_terminal_is_killed() {
+    // Unlike bash and zsh, dash does not open /dev/tty and so can close the PTY.
+    let command = script(
+        "#!/bin/dash
+trap '' HUP; sleep 12 </dev/null >/dev/null 2>&1 &
+echo $$ $!; exec </dev/null >/dev/null 2>&1; wait",
+    );
+    for close in [false, true] {
+        let (shell, ids) = open(&command);
+        if close {
+            // Close the tab while its thread waits for the shell to exit.
+            std::thread::sleep(Duration::from_millis(30));
+            drop(shell);
+        } else {
+            assert_exited(&shell);
+        }
+        assert_gone(&ids);
+    }
+    remove_file(command).unwrap();
+}
+
+#[test]
+fn input_left_over_at_exit_does_not_delay_or_fail_it() {
+    let command = script("#!/bin/sh\nstty raw -echo; echo $$; head -c 1 >/dev/null; exit");
+    let quick = (0..20)
+        .filter(|_| {
+            let (shell, ids) = open(&command);
+            let start = Instant::now();
+            // Nothing reads all of this, so the shell exits with some still to write.
+            let bytes = PtyBytes::Owned(vec![b'a'; 256 * 1024]);
+            shell.send(Input::Write(bytes)).unwrap();
+            assert_exited(&shell);
+            let quick = start.elapsed() < Duration::from_millis(100);
+            assert_gone(&ids);
+            quick
+        })
+        .count();
+    remove_file(command).unwrap();
+    assert!(quick > 10, "skipped the delay {quick} times out of 20");
+}
+
+#[test]
+fn a_job_that_ignores_hangups_survives_the_exit_of_its_shell() {
+    // Only closing the tab ends such a job, as nohup promises.
+    let (shell, ids) = start("trap '' HUP; sleep 3 </dev/null >/dev/null 2>&1 & echo $$ $!; exit");
+    assert_exited(&shell);
+    assert_gone(&ids[..1]);
+    assert!(exists(ids[1]));
+    // SAFETY: the job was started above and still runs under this PID.
+    unsafe { libc::kill(ids[1], libc::SIGKILL) };
+    assert_gone(&ids[1..]);
 }
 
 #[test]
