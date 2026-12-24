@@ -10,13 +10,7 @@ namespace store {
 using File = std::unique_ptr<void, decltype(&CloseHandle)>;
 using Bytes = std::vector<BYTE>;
 constexpr size_t maxLink = 128 * 1024;
-
-inline void prependIdentity(Bytes& data, const BY_HANDLE_FILE_INFORMATION& info) {
-    const DWORD id[] = {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
-                        info.ftCreationTime.dwHighDateTime, info.ftCreationTime.dwLowDateTime};
-    const auto start = reinterpret_cast<const BYTE*>(id);
-    data.insert(data.begin(), start, start + sizeof(id));
-}
+constexpr wchar_t appsFolder[] = L"shell:AppsFolder\\";
 
 inline HRESULT package(std::wstring& app, std::wstring& state) {
     wchar_t family[PACKAGE_FAMILY_NAME_MAX_LENGTH];
@@ -33,10 +27,13 @@ inline HRESULT package(std::wstring& app, std::wstring& state) {
     return S_OK;
 }
 
-// Read/delete through one exclusive handle. Never follow a replacement symlink.
-inline HRESULT read(const std::wstring& path, bool remove, File& file, Bytes& data, bool identity) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | (remove ? DELETE : 0), 0,
-        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+// Read and delete through one handle. Removal keeps writers and renames out until it is done.
+// Never follow a symlink or junction. Cloud files are reparse points too, but this handle reads
+// them and fetches missing data. S_FALSE with an open file or folder means the name is taken.
+inline HRESULT read(const std::wstring& path, bool remove, File& file, Bytes& data) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | (remove ? DELETE : 0),
+        FILE_SHARE_READ | (remove ? 0 : FILE_SHARE_WRITE | FILE_SHARE_DELETE), nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         DWORD error = GetLastError();
         if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return S_FALSE;
@@ -45,19 +42,26 @@ inline HRESULT read(const std::wstring& path, bool remove, File& file, Bytes& da
     file.reset(h);
     BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(h, &info)) return HRESULT_FROM_WIN32(GetLastError());
-    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || info.nFileSizeHigh ||
-        info.nFileSizeLow > maxLink + 32) return S_FALSE;
-    if (!info.nFileSizeLow) return S_FALSE;
-    if (identity) prependIdentity(data, info);
-    const auto offset = data.size();
-    data.resize(offset + info.nFileSizeLow);
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        FILE_ATTRIBUTE_TAG_INFO tag{};
+        if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)))
+            return HRESULT_FROM_WIN32(GetLastError());
+        if (IsReparseTagNameSurrogate(tag.ReparseTag)) return S_FALSE;
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || info.nFileSizeHigh ||
+        !info.nFileSizeLow || info.nFileSizeLow > maxLink) return S_FALSE;
+    data.resize(info.nFileSizeLow);
     DWORD count;
-    if (!ReadFile(h, data.data() + offset, info.nFileSizeLow, &count, nullptr))
+    if (!ReadFile(h, data.data(), info.nFileSizeLow, &count, nullptr))
         return HRESULT_FROM_WIN32(GetLastError());
     return count == info.nFileSizeLow ? S_OK : E_FAIL;
 }
 
+// POSIX semantics free the name at once, even while another program still reads the file.
+// Fall back on file systems that do not support them.
 inline HRESULT erase(HANDLE h) {
+    FILE_DISPOSITION_INFO_EX posix{FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS};
+    if (SetFileInformationByHandle(h, FileDispositionInfoEx, &posix, sizeof(posix))) return S_OK;
     FILE_DISPOSITION_INFO disposition{TRUE};
     return SetFileInformationByHandle(h, FileDispositionInfo, &disposition, sizeof(disposition))
         ? S_OK : HRESULT_FROM_WIN32(GetLastError());
@@ -75,7 +79,7 @@ inline HRESULT write(HANDLE h, const Bytes& data) {
 inline DWORD displayLanguage(const std::wstring& state) {
     File file(nullptr, CloseHandle);
     Bytes data;
-    return read(state + L"display-language", false, file, data, false) == S_OK &&
+    return read(state + L"display-language", false, file, data) == S_OK &&
         data.size() == 1 && data.front() <= 2 ? data.front() : 0;
 }
 
@@ -104,7 +108,7 @@ inline HRESULT menu(const std::wstring& state, DWORD action) {
     const Bytes marker{'H','a','y','a','t','t','y'};
     File file(nullptr, CloseHandle);
     Bytes data;
-    HRESULT hr = read(path, action == 2, file, data, false);
+    HRESULT hr = read(path, action == 2, file, data);
     if (FAILED(hr)) return hr;
     if (hr == S_OK && data == marker) return action == 2 ? erase(file.get()) : S_OK;
     if (action != 1) return S_FALSE;
@@ -147,45 +151,63 @@ inline HRESULT shortcutBytes(const std::wstring& target, Bytes& data) {
     return hr == S_OK && count == data.size() ? S_OK : E_FAIL;
 }
 
-// Save both file identity and bytes. Even a byte-for-byte copy made by the user
-// or a shortcut edited in place must survive switching the option off.
-inline HRESULT desktop(const std::wstring& state, const std::wstring& path,
-                       const std::wstring& target, DWORD action) {
-    const auto record = state + L"desktop-link.bin";
-    File link(nullptr, CloseHandle), receipt(nullptr, CloseHandle);
-    Bytes actual, expected;
-    HRESULT hr = read(path, action == 2, link, actual, true);
+// Frees item. Match targets by this name. ILIsEqual also compares display names, which may change.
+inline HRESULT takeName(PIDLIST_ABSOLUTE item, std::wstring& name) {
+    PWSTR text = nullptr;
+    const HRESULT hr = SHGetNameFromIDList(item, SIGDN_DESKTOPABSOLUTEPARSING, &text);
+    CoTaskMemFree(item);
+    std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> owned(text, CoTaskMemFree);
+    if (SUCCEEDED(hr)) name = text;
+    return hr;
+}
+
+inline bool same(const std::wstring& a, const std::wstring& b) {
+    return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+// S_FALSE for damaged shortcuts, other files and other targets. Loading never resolves the target.
+inline HRESULT pointsTo(const Bytes& data, const std::wstring& target) {
+    ComPtr<IShellLinkW> link;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link));
     if (FAILED(hr)) return hr;
-    if (hr == S_OK) {
-        hr = read(record, false, receipt, expected, false);
-        if (FAILED(hr)) return hr;
-        if (hr == S_OK && actual == expected) return action == 2 ? erase(link.get()) : S_OK;
-        return action == 1 ? HRESULT_FROM_WIN32(ERROR_FILE_EXISTS) : S_FALSE;
-    }
-    if (action != 1) return S_FALSE;
+    ComPtr<IPersistStream> persist;
+    hr = link.As(&persist);
+    if (FAILED(hr)) return hr;
+    ComPtr<IStream> stream;
+    stream.Attach(SHCreateMemStream(data.data(), static_cast<UINT>(data.size())));
+    if (!stream) return E_OUTOFMEMORY;
+    PIDLIST_ABSOLUTE item = nullptr;
+    std::wstring actual, wanted;
+    if (persist->Load(stream.Get()) != S_OK || link->GetIDList(&item) != S_OK ||
+        FAILED(takeName(item, actual))) return S_FALSE;
+    // The name of a packaged app is its application ID. Match it before asking the shell, which
+    // loads the list of installed apps to find the target.
+    if (same(appsFolder + actual, target)) return S_OK;
+    hr = SHParseDisplayName(target.c_str(), nullptr, &item, 0, nullptr);
+    if (SUCCEEDED(hr)) hr = takeName(item, wanted);
+    if (FAILED(hr)) return hr;
+    return same(actual, wanted) ? S_OK : S_FALSE;
+}
+
+// The target alone decides whether the shortcut is ours. A record of the file would go stale when
+// the app is reinstalled or when the shortcut is edited, restored or synchronized.
+inline HRESULT desktop(const std::wstring& path, const std::wstring& target, DWORD action) {
+    File link(nullptr, CloseHandle);
     Bytes data;
+    HRESULT hr = read(path, action == 2, link, data);
+    if (hr == S_OK) hr = pointsTo(data, target);
+    if (FAILED(hr)) return hr;
+    if (hr == S_OK) return action == 2 ? erase(link.get()) : S_OK;
+    if (action != 1) return S_FALSE;
+    if (link) return HRESULT_FROM_WIN32(ERROR_FILE_EXISTS);
     hr = shortcutBytes(target, data);
     if (FAILED(hr)) return hr;
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW, 0, nullptr);
+    // Fail instead of creating the target of a symlink that appeared in the meantime.
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (h == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
     link.reset(h);
     hr = write(h, data);
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (SUCCEEDED(hr) && !GetFileInformationByHandle(h, &info)) hr = HRESULT_FROM_WIN32(GetLastError());
-    if (SUCCEEDED(hr)) {
-        prependIdentity(data, info);
-        const auto temp = record + L"." + std::to_wstring(GetCurrentProcessId());
-        HANDLE r = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
-        if (r == INVALID_HANDLE_VALUE) hr = HRESULT_FROM_WIN32(GetLastError());
-        else {
-            receipt.reset(r);
-            hr = write(r, data);
-            receipt.reset();
-            if (SUCCEEDED(hr) && !MoveFileExW(temp.c_str(), record.c_str(), MOVEFILE_REPLACE_EXISTING))
-                hr = HRESULT_FROM_WIN32(GetLastError());
-            if (FAILED(hr)) DeleteFileW(temp.c_str());
-        }
-    }
     if (FAILED(hr)) erase(h);
     return hr;
 }

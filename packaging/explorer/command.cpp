@@ -46,7 +46,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI HayattyIntegration(DWORD kind, D
     std::wstring app, state;
     HRESULT hr = store::package(app, state);
     if (FAILED(hr)) return hr;
-    if ((action == 1 || kind == 2) && !CreateDirectoryW(state.c_str(), nullptr)) {
+    if ((kind == 2 || (kind == 1 && action == 1)) && !CreateDirectoryW(state.c_str(), nullptr)) {
         const DWORD error = GetLastError();
         if (error != ERROR_ALREADY_EXISTS) return HRESULT_FROM_WIN32(error);
     }
@@ -69,8 +69,8 @@ extern "C" __declspec(dllexport) HRESULT WINAPI HayattyIntegration(DWORD kind, D
     hr = SHGetKnownFolderPath(FOLDERID_Desktop, KF_FLAG_NO_PACKAGE_REDIRECTION, nullptr, &desktop);
     if (FAILED(hr)) return hr;
     std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> owned(desktop, CoTaskMemFree);
-    return store::desktop(state, std::wstring(desktop) + L"\\Hayatty (Microsoft Store).lnk",
-                          L"shell:AppsFolder\\" + app, action);
+    return store::desktop(std::wstring(desktop) + L"\\Hayatty (Microsoft Store).lnk",
+                          store::appsFolder + app, action);
 } catch (...) { return E_OUTOFMEMORY; }
 
 #define COMMAND_ID "BA38361A-5C5C-40BA-B8DA-9850502A9979"
