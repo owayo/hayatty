@@ -791,7 +791,15 @@ pub fn offscreen(app: &mut App) {
         samples().report.as_mut().unwrap()["offscreen"] = Value::Array(cases);
         return;
     }
-    for (w, h) in [grid, (1120, 710), (1920, 1080), (3840, 2160)] {
+    let sizes = [grid, (1120, 710), (1920, 1080), (3840, 2160)];
+    let mut updates = Vec::new();
+    for (i, (w, h)) in sizes.into_iter().chain(sizes).enumerate() {
+        // Once `rain` has been drawn, later scenes that mix half-width and wide text take
+        // longer. Keep it after everything else, so that their samples stay comparable.
+        let rain = i >= sizes.len();
+        if i == sizes.len() {
+            updates = updates::run(app);
+        }
         app.resize(w, h);
         let cols = app.tab().term.cols();
         let rows = app.tab().term.rows();
@@ -828,12 +836,18 @@ pub fn offscreen(app: &mut App) {
             "italic-japanese",
         ];
         let styles = env::var_os("HAYATTY_MEASURE_STYLES").is_some();
-        for scene in [
-            "prompt", "ascii", "color", "gauge", "japanese", "grouped", "mixed", "markers",
-            "rainbow", "rain", "emoji",
-        ]
-        .into_iter()
-        .chain(extra.into_iter().filter(|_| styles))
+        let scenes: &[_] = if rain {
+            &["rain"]
+        } else {
+            &[
+                "prompt", "ascii", "color", "gauge", "japanese", "grouped", "mixed", "markers",
+                "rainbow", "emoji",
+            ]
+        };
+        for scene in scenes
+            .iter()
+            .copied()
+            .chain(extra.into_iter().filter(|_| styles && !rain))
         {
             if scene == "emoji" && env::var_os("HAYATTY_MEASURE_EMOJI").is_none() {
                 continue;
@@ -950,7 +964,6 @@ pub fn offscreen(app: &mut App) {
         }
     }
     // Receiving output takes the same lock, so finish every case first.
-    let updates = updates::run(app);
     if let Some(report) = samples().report.as_mut() {
         report["offscreen"] = Value::Array(cases);
         report["updates"] = Value::Array(updates);
