@@ -36,7 +36,7 @@ By default, Hayatty asks for confirmation before closing a group of tabs, the la
 
 On Windows, the text beside the Hayatty icon tells you what will close and which running processes will stop. The confirmation dialog shows **Cancel** on the left and **Close** on the right. Close has focus by default. Press Enter to close or Esc to cancel.
 
-Double-click a workspace or tab name to rename it. In the workspace dialog, **Select emoji** opens an emoji-only grid. Click a category icon or press Tab to switch categories. Search by Japanese reading (`うれしなき`), synonym (`いいね`), English keyword (`deploy`) or shortcode (`:+1:`). Separate terms with spaces to narrow the results, as in `ねこ 顔`. Use the arrow keys to move and Enter to choose an emoji. You can also paste one directly. Choose **None** to return to the default icon. Click **Save**.
+Double-click a workspace or tab name to rename it. In the workspace dialog, **Select emoji** opens an emoji-only grid. Click a category icon or press Tab to switch categories. Search by Japanese reading (`うれしなき`), synonym (`いいね`), English keyword (`deploy`) or shortcode (`:+1:`). Separate terms with spaces to narrow the results, as in `ねこ 顔`. Use the arrow keys to move and Enter to choose an emoji. On Windows, the grid and the search results leave out emoji that the emoji font on the PC does not have. You can also paste one directly. Choose **None** to return to the default icon. Click **Save**.
 
 Drag an edge or corner to resize the window, or click the dimensions in the status bar (for example, **73 × 14**). Choose a preset or enter the number of columns and rows. Press Tab to switch fields, Enter or **Apply** to apply, or Esc to close without resizing. Hayatty remembers the window size on exit.
 

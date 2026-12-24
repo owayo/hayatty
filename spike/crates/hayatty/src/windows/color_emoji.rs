@@ -4,6 +4,7 @@ use super::{BitBlt, HDC, RECT, SRCCOPY, repaint::Buffer};
 use std::{ffi::c_void, ptr::NonNull};
 
 unsafe extern "C" {
+    fn hayatty_emoji_glyphs(codes: *const u32, count: u32, glyphs: *mut u16) -> i32;
     fn hayatty_emoji_create() -> *mut c_void;
     fn hayatty_emoji_destroy(renderer: *mut c_void);
     fn hayatty_draw_emoji(
@@ -15,6 +16,24 @@ unsafe extern "C" {
         ink: u32,
         background: u32,
     ) -> i32;
+}
+
+/// Keep the characters that the emoji font has no glyph for. The result is empty
+/// if the font is not available.
+pub(crate) fn missing_emoji(mut chars: Vec<char>) -> Vec<char> {
+    let mut glyphs = vec![0; chars.len()];
+    // SAFETY: a `char` has the layout of a `u32`, and both arrays hold `count` elements.
+    let known = unsafe {
+        hayatty_emoji_glyphs(
+            chars.as_ptr().cast(),
+            chars.len() as u32,
+            glyphs.as_mut_ptr(),
+        ) != 0
+    };
+    let mut glyphs = glyphs.into_iter();
+    chars.retain(|_| known && glyphs.next() == Some(0));
+    chars.shrink_to_fit();
+    chars
 }
 
 #[derive(PartialEq)]

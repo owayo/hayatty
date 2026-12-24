@@ -188,6 +188,7 @@ impl Drop for GdiPlus {
 #[path = "windows/color_emoji.rs"]
 mod color_emoji;
 use color_emoji::EmojiRenderer;
+pub(crate) use color_emoji::missing_emoji;
 
 #[derive(Default)]
 struct RenderResources {
