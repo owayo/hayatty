@@ -312,17 +312,20 @@ impl InputEvent {
             libc::EV_DELETE,
             0,
         ))?;
+        // A shell that began to exit before pump could watch it sends no event.
+        // Look again every millisecond.
         self.register(libc::kevent {
-            data: limit.as_millis() as isize,
-            ..event(0, libc::EVFILT_TIMER, libc::EV_ADD | libc::EV_ONESHOT, 0)
+            data: 1,
+            ..event(0, libc::EVFILT_TIMER, libc::EV_ADD, 0)
         })?;
-        while !self.0.closed.load(Ordering::Acquire) {
+        let start = Instant::now();
+        while !self.0.closed.load(Ordering::Acquire) && start.elapsed() < limit {
             match self.next()? {
                 libc::EVFILT_PROC => {
                     child.wait()?;
                     break;
                 }
-                libc::EVFILT_TIMER => break,
+                libc::EVFILT_TIMER if child.try_wait()?.is_some() => break,
                 _ => {}
             }
         }
@@ -351,11 +354,11 @@ impl InputEvent {
         );
         let mut tail = None;
         if let Err(e) = self.register(process) {
-            // A short-lived shell can exit between spawn and registration.
+            // A short-lived shell can begin to exit between spawn and registration.
+            // Do not wait for it here. It may not finish until its output is read.
             if e.raw_os_error() != Some(libc::ESRCH) {
                 return Err(e);
             }
-            child.wait()?;
             tail = Some(64 * 1024);
         }
         let mut reader = Reader::new();
@@ -490,7 +493,7 @@ fn hangup(fd: RawFd, pid: i32) {
 mod tests {
     use super::*;
     use std::{
-        os::unix::net::UnixStream,
+        os::unix::{net::UnixStream, process::CommandExt},
         process::{Command, ExitStatus},
     };
 
@@ -631,6 +634,96 @@ mod tests {
         let wait = wait_after_eof(child, LONG, false);
         assert!(wait.status.unwrap().success());
         assert!(wait.elapsed < LONG / 2);
+    }
+
+    // A shell that has begun to exit but whose output is still in the PTY.
+    fn exiting(name: &str, args: &[&str]) -> (File, Child) {
+        let (mut master, mut slave) = (-1, -1);
+        let null = ptr::null_mut();
+        // SAFETY: openpty initializes two distinct descriptors on success.
+        let (master, slave) = unsafe {
+            assert_eq!(
+                libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast()),
+                0
+            );
+            (File::from_raw_fd(master), File::from_raw_fd(slave))
+        };
+        for fd in [&master, &slave] {
+            // SAFETY: both descriptors are open. Other tests spawn shells too.
+            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        let mut command = Command::new(name);
+        command
+            .args(args)
+            .args(["-c", "echo last"])
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave);
+        // SAFETY: both calls are async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY.into(), 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        // Only the shell may keep the slave open, as in run.
+        drop(command);
+        let start = Instant::now();
+        let watch = || {
+            InputEvent::new().unwrap().register(event(
+                child.id() as usize,
+                libc::EVFILT_PROC,
+                libc::EV_ADD | libc::EV_ONESHOT,
+                libc::NOTE_EXIT,
+            ))
+        };
+        while watch().is_ok() {
+            assert!(start.elapsed() < LONG);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (master, child)
+    }
+
+    #[test]
+    fn output_of_a_shell_that_ended_before_the_loop_is_delivered_without_delay() {
+        let deliver = |name: &str, args: &[&str]| {
+            let (master, child) = exiting(name, args);
+            let (output, events) = mpsc::sync_channel(OUTPUT_SLOTS);
+            let sink = Sink {
+                output,
+                wake: Arc::new(|| {}),
+            };
+            let start = Instant::now();
+            // Dropping the sink closes the channel once serve has reaped the shell.
+            std::thread::spawn(move || {
+                InputEvent::new()
+                    .unwrap()
+                    .serve(master, child, mpsc::channel().1, &sink)
+                    .unwrap();
+            });
+            let mut bytes = Vec::new();
+            loop {
+                match events.recv_timeout(LONG / 2) {
+                    Ok(Output::Data(data)) => bytes.extend_from_slice(data.as_slice()),
+                    Ok(_) => panic!("unexpected output"),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(e) => panic!("{name}: {e}"),
+                }
+            }
+            assert_eq!(bytes, b"last\r\n", "{name}");
+            start.elapsed()
+        };
+        for (name, args) in [
+            ("/bin/bash", &["--noprofile", "--norc"][..]),
+            ("/bin/zsh", &["-f"]),
+        ] {
+            // A hangup sleeps for 100 ms. Leave room for a slow machine.
+            let quickest = (0..5).map(|_| deliver(name, args)).min().unwrap();
+            assert!(quickest < Duration::from_millis(50), "{name}: {quickest:?}");
+        }
     }
 
     #[test]
