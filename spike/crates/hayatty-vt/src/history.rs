@@ -1,7 +1,7 @@
 //! 履歴。
 //!
 //! 画面から流れ出た行を、ソフトラップでつながったぶんごとに 1 つの論理行にまとめ、
-//! 64 KiB 前後のブロックに詰める。書き終えたブロックは LZ4 で圧縮する。
+//! 64 KiB 前後のブロックに詰める。書き終えたブロックは LZ4 で圧縮し、同じ大きさの小片に分けて持つ。
 //!
 //! - 論理行は、UTF-8 の文字列と、連長で持つスタイルの区間と、印（出力されたときの幅など）を持つ。
 //! - 論理行には通し番号を振る。古い行を捨てても、番号は詰め直さない。
@@ -22,6 +22,10 @@ use crate::convert::{self, StyleRun};
 use crate::row::{RowExtra, RowMeta, row_flag, row_take_len};
 use crate::style::{Style, StyleMap, StyleTable};
 use crate::wrap::{self, RowSeg, Wrap};
+
+mod packed;
+
+use packed::PackedBytes;
 
 /// 端末ごとの上限の既定値（設計文書の案）。
 pub const DEFAULT_BUDGET_BYTES: usize = 16 * 1024 * 1024;
@@ -521,12 +525,13 @@ fn decode_into(decoder: &mut BlockDecoder, first_id: u64, data: &[u8]) -> Result
 }
 
 thread_local! {
-    /// 直列化と圧縮に使う作業バッファ。スレッドごとに 1 組で、端末の数には比例しない。
+    /// 直列化した中身と、圧縮後のひと続きのバイト列を置く作業バッファ。圧縮と展開の両方で使う。
+    /// スレッドごとに 1 組で、端末の数には比例しない。
     static SCRATCH: RefCell<(Vec<u8>, Vec<u8>)> = const { RefCell::new((Vec::new(), Vec::new())) };
 }
 
 /// ブロックを直列化して LZ4 で圧縮する。返り値は、圧縮後のバイト列と、圧縮前の長さ。
-pub fn pack_block(block: &BlockData) -> (Box<[u8]>, u32) {
+pub fn pack_block(block: &BlockData) -> (PackedBytes, u32) {
     SCRATCH.with(|cell| {
         let mut guard = cell.borrow_mut();
         let (plain, packed) = &mut *guard;
@@ -539,12 +544,16 @@ pub fn pack_block(block: &BlockData) -> (Box<[u8]>, u32) {
         // 出力先は最大の長さで確保してあるので、失敗しない。
         let n = lz4_flex::block::compress_into(plain, packed)
             .expect("LZ4 の出力先は最大の長さで確保している");
-        (Box::<[u8]>::from(&packed[..n]), plain.len() as u32)
+        (PackedBytes::new(&packed[..n]), plain.len() as u32)
     })
 }
 
 /// `pack_block` の逆。
-pub fn unpack_block(first_id: u64, packed: &[u8], plain_len: u32) -> Result<BlockData, CodecError> {
+pub fn unpack_block(
+    first_id: u64,
+    packed: &PackedBytes,
+    plain_len: u32,
+) -> Result<BlockData, CodecError> {
     let mut decoder = BlockDecoder::default();
     unpack_into(&mut decoder, first_id, packed, plain_len)?;
     Ok(decoder.block)
@@ -553,18 +562,19 @@ pub fn unpack_block(first_id: u64, packed: &[u8], plain_len: u32) -> Result<Bloc
 fn unpack_into(
     decoder: &mut BlockDecoder,
     first_id: u64,
-    packed: &[u8],
+    packed: &PackedBytes,
     plain_len: u32,
 ) -> Result<(), CodecError> {
     SCRATCH.with(|cell| {
         let mut guard = cell.borrow_mut();
-        let (plain, _) = &mut *guard;
+        let (plain, joined) = &mut *guard;
         let len = plain_len as usize;
         if plain.len() < len {
             plain.resize(len, 0);
         }
         let plain = &mut plain[..len];
-        let n = lz4_flex::block::decompress_into(packed, plain).map_err(|_| CodecError::Lz4)?;
+        let n = lz4_flex::block::decompress_into(packed.join(joined), plain)
+            .map_err(|_| CodecError::Lz4)?;
         if n != len {
             return Err(CodecError::Lz4);
         }
@@ -609,7 +619,7 @@ impl CompressJob {
 /// 圧縮の結果。`History::install_compressed` に戻す。
 pub struct Compressed {
     seq: u64,
-    data: Box<[u8]>,
+    data: PackedBytes,
     plain_len: u32,
 }
 
@@ -774,7 +784,7 @@ enum Body {
     /// 圧縮していない。
     Raw(Arc<BlockData>),
     /// LZ4 で圧縮済み。
-    Packed { data: Box<[u8]>, plain_len: u32 },
+    Packed { data: PackedBytes, plain_len: u32 },
 }
 
 /// 書き終えたブロック 1 つ。
@@ -1625,7 +1635,7 @@ impl History {
         if slot.in_flight {
             self.inflight_bytes -= slot.bytes;
         }
-        let bytes = done.data.len();
+        let bytes = done.data.allocated_bytes();
         self.bytes_slots = self.bytes_slots - slot.bytes + bytes;
         slot.bytes = bytes;
         let old = std::mem::replace(
@@ -1804,6 +1814,10 @@ impl History {
         let Some(slot) = self.slots.pop_front() else {
             return;
         };
+        // よく縮む出力で伸びた一覧に、その後の行の置き場所を取らせ続けない。
+        if self.slots.capacity() / 4 > self.slots.len().max(16) {
+            self.slots.shrink_to(self.slots.len() * 2);
+        }
         self.front_seq += 1;
         self.bytes_slots -= slot.bytes;
         if let Body::Raw(data) = slot.body {
@@ -1861,7 +1875,9 @@ impl History {
                 Body::Raw(block) => mix_block(&mut hash, block),
                 Body::Packed { data, plain_len } => {
                     mix(&mut hash, &plain_len.to_le_bytes());
-                    mix(&mut hash, data);
+                    for piece in data.pieces() {
+                        mix(&mut hash, piece);
+                    }
                 }
             }
         }
@@ -2315,6 +2331,44 @@ mod tests {
         assert_eq!(decoder.block, small);
         unpack_into(&mut decoder, large.first_id, &packed, len).unwrap();
         assert_eq!(decoder.block, large);
+    }
+
+    #[test]
+    fn unpack_rejects_damage_in_any_piece() {
+        // 圧縮後も小片がいくつも要る中身にする。
+        let mut b = BlockData::with_capacity(100, 0, 0, 0);
+        for i in 0..400u32 {
+            let line = format!("{:08x} request {i} done", i.wrapping_mul(0x9E37_79B9));
+            b.text.extend_from_slice(line.as_bytes());
+            b.lines.push(LineEntry {
+                text_end: b.text.len() as u32,
+                span_end: 0,
+                out_width: 80,
+                flags: line_flag::ASCII,
+            });
+        }
+        let (packed, len) = pack_block(&b);
+        assert!(packed.pieces().count() > 3);
+        assert_eq!(unpack_block(100, &packed, len).as_ref(), Ok(&b));
+        for wrong in [0, len - 1, len + 1] {
+            assert_eq!(
+                unpack_block(100, &packed, wrong),
+                Err(CodecError::Lz4),
+                "{wrong}"
+            );
+        }
+
+        let bytes = packed.pieces().collect::<Vec<_>>().concat();
+        let unpack = |bytes: &[u8]| unpack_block(100, &PackedBytes::new(bytes), len);
+        assert_eq!(unpack(&bytes).as_ref(), Ok(&b));
+        for i in 0..bytes.len() {
+            // 途中で切れていれば、どこで切れていても誤りとして返す。
+            assert_eq!(unpack(&bytes[..i]), Err(CodecError::Lz4), "{i}");
+            // どこを 1 バイト壊しても、異常終了しない。
+            let mut bad = bytes.clone();
+            bad[i] ^= 0xFF;
+            let _ = unpack(&bad);
+        }
     }
 
     #[test]
