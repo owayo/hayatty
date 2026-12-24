@@ -1,6 +1,7 @@
-//! Play a synthetic video that gives every cell its own pair of 24-bit colors.
-//! Tools that show images as text draw this way, and reusing a few colors cannot hide the cost.
-use super::{END, distribution, samples, wait};
+//! Play a synthetic clip at a fixed rate. `video` gives every cell its own pair of 24-bit
+//! colors, as tools that show images as text do, so reusing a few colors cannot hide the cost.
+//! `rain` changes some of the cells in every frame and draws letters that are not ASCII.
+use super::{END, distribution, rain, samples, wait};
 use crate::{platform, shell::Output};
 use serde_json::{Value, json};
 use std::{
@@ -11,10 +12,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Names the clip that this app plays.
 pub(super) const TRIAL: &str = "HAYATTY_MEASURE_VIDEO";
+pub(super) const CLIPS: [&str; 2] = ["video", "rain"];
 const FPS: u32 = 30;
 const FRAMES: u32 = FPS * 3;
-static LOOP: OnceLock<Vec<String>> = OnceLock::new();
+static CLIP: OnceLock<Vec<String>> = OnceLock::new();
 
 pub(super) fn enabled() -> bool {
     env::var_os(TRIAL).is_some()
@@ -42,12 +45,12 @@ pub(super) fn frame(cols: usize, rows: usize, shift: usize) -> String {
 }
 
 /// A short loop. Every cell changes from one frame to the next.
-fn clip(cols: usize, rows: usize) -> Vec<String> {
+fn rainbow(cols: usize, rows: usize) -> Vec<String> {
     (0..12).map(|i| frame(cols, rows, i * 3)).collect()
 }
 
 pub(super) fn play(send: impl Fn(Output) -> bool) {
-    let frames = LOOP.get().expect("built by the session");
+    let frames = CLIP.get().expect("built by the session");
     let start = Instant::now();
     for i in 0..FRAMES {
         let data = frames[i as usize % frames.len()].as_bytes();
@@ -63,7 +66,10 @@ pub(super) fn play(send: impl Fn(Output) -> bool) {
 pub(super) fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     let grid = samples().grid;
     // Build the frames before the clock starts.
-    LOOP.get_or_init(|| clip(grid.0, grid.1));
+    CLIP.get_or_init(|| match env::var(TRIAL).as_deref() {
+        Ok("rain") => rain::clip(grid.0, grid.1, FRAMES as usize),
+        _ => rainbow(grid.0, grid.1),
+    });
     let before = {
         let mut s = samples();
         s.burst_paints = Some(Vec::new());
@@ -98,7 +104,7 @@ mod tests {
     #[test]
     fn every_cell_has_its_own_colors_and_changes_in_every_frame() {
         let (cols, rows) = (120, 40);
-        let clip = clip(cols, rows);
+        let clip = rainbow(cols, rows);
         let mut term = Terminal::new(cols, rows, Default::default());
         for (frame, next) in clip.iter().zip(clip.iter().cycle().skip(1)) {
             let cells = colors(frame);

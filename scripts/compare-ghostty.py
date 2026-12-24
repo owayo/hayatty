@@ -123,6 +123,13 @@ def diff_line(number):
     return f"\x1b[48;5;22m{number:08d}{words * 4}\x1b[0m\r\n".encode()
 
 
+def rain(data):
+    """Read the falling letters that measure-ui draws, too. Each frame ends on the last row."""
+    end = b"\x1b[40H"
+    frames = (data / "rain.ansi").read_bytes().split(end)[:-1]
+    return [frame + end for frame in frames]
+
+
 def show(frame):
     """Write one frame and wait until the terminal has processed it."""
     sys.stdout.buffer.write(frame)
@@ -174,7 +181,7 @@ def resource_interval(probe, pid, paths=(), frames=(), rate=0):
 def measure_resources(data, pid, block):
     """Record idle use, memory after 100k lines and load from 12 mixed logs.
 
-    Finish with a video and a scrolling diff, which would disturb the memory samples.
+    Finish with the paced screens, which would disturb the memory samples.
     """
 
     def probe():
@@ -218,12 +225,14 @@ def measure_resources(data, pid, block):
     video = resource_interval(probe, pid, frames=frames, rate=VIDEO_FPS)
     lines = [diff_line(i) for i in range(DIFF_LINES)]
     diff = resource_interval(probe, pid, frames=lines, rate=DIFF_LINES)
+    letters = resource_interval(probe, pid, frames=rain(data), rate=VIDEO_FPS)
     return {
         "idle": idle,
         "ascii_100k": warm,
         "load": load,
         "video": video,
         "diff": diff,
+        "rain": letters,
     }
 
 
@@ -368,8 +377,13 @@ def spread(rates, digits=1):
 
 def report_resources(blocks):
     """Use the same eligible pairs for all resource metrics in each session."""
-    # Reports saved before the paced stages were added end with the mixed logs.
-    paced = [name for name in ("video", "diff") if name in blocks[0]["Hayatty"]]
+    # Reports saved before a paced stage was added do not have it.
+    paced = {
+        "video": ("Rainbow video", "frames/s"),
+        "diff": ("Scrolling diff", "lines/s"),
+        "rain": ("Falling letters", "frames/s"),
+    }
+    paced = {k: v for k, v in paced.items() if k in blocks[0]["Hayatty"]}
     pairs = []
     for block in blocks:
         pair = block["Hayatty"], block["Ghostty"]
@@ -416,11 +430,9 @@ def report_resources(blocks):
     row("Mixed logs CPU %", "load", cpu)
     row("Mixed logs CPU seconds", "load", lambda r: r["cpu_ns"] / 1e9, 2)
     row("Mixed logs elapsed seconds", "load", lambda r: r["wall_ns"] / 1e9, 2)
-    if paced:
-        row("Rainbow video CPU %", "video", cpu)
-        row("Rainbow video frames/s", "video", rate)
-        row("Scrolling diff CPU %", "diff", cpu)
-        row("Scrolling diff lines/s", "diff", rate)
+    for stage, (name, unit) in paced.items():
+        row(f"{name} CPU %", stage, cpu)
+        row(f"{name} {unit}", stage, rate)
 
 
 def print_report(data):

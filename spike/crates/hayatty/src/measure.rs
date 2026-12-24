@@ -26,6 +26,9 @@ pub mod pipeline;
 #[cfg(windows)]
 pub mod terminals;
 mod updates;
+// `make compare-ghostty-resources` plays the same clip.
+#[path = "../../hayatty-bench/src/rain.rs"]
+mod rain;
 mod video;
 #[cfg(windows)]
 pub mod wheel;
@@ -69,7 +72,7 @@ pub fn run(target: &Path) -> ExitCode {
     }
 }
 
-fn collect(root: &Path, requested: Option<[i32; 2]>, video: bool) -> io::Result<Value> {
+fn collect(root: &Path, requested: Option<[i32; 2]>, clip: Option<&str>) -> io::Result<Value> {
     let config = root.join("hayatty");
     fs::create_dir(&config)?;
     let mut settings = format!(
@@ -81,7 +84,7 @@ fn collect(root: &Path, requested: Option<[i32; 2]>, video: bool) -> io::Result<
     } else if row_trial() {
         fs::write(config.join("window-size.json"), "[2510,1370]")?;
     }
-    if video || requested.is_none() && fixed_log() {
+    if clip.is_some() || requested.is_none() && fixed_log() {
         // 120 列 × 40 行で開く。固定ログでは、ほかの大きさの結果を painted が捨てる。
         fs::write(
             config.join("window-size.json"),
@@ -114,8 +117,8 @@ fn collect(root: &Path, requested: Option<[i32; 2]>, video: bool) -> io::Result<
     {
         return Err(io::Error::other("git init failed"));
     }
-    if video {
-        child.env(video::TRIAL, "1");
+    if let Some(clip) = clip {
+        child.env(video::TRIAL, clip);
     }
     run_trial(&mut child, root)
 }
@@ -146,13 +149,15 @@ fn launch(root: &Path, report: &Path) -> io::Result<()> {
     } else if headers::enabled() {
         headers::suite(root)?
     } else {
-        collect(root, None, false)?
+        collect(root, None, None)?
     };
     if data.get("idle").is_some() {
-        // Runs only after the app above has closed, so the video cannot affect its samples.
-        let dir = root.join("hayatty-ui-video");
-        fs::create_dir(&dir)?;
-        data["video"] = collect(&dir, None, true)?;
+        // Each clip plays in an app of its own, so it cannot affect the other samples.
+        for clip in video::CLIPS {
+            let dir = root.join(format!("hayatty-ui-{clip}"));
+            fs::create_dir(&dir)?;
+            data[clip] = collect(&dir, None, Some(clip))?;
+        }
     }
     if let Ok(head) = Command::new("git")
         .args(["rev-parse", "--short=12", "HEAD"])
@@ -825,7 +830,7 @@ pub fn offscreen(app: &mut App) {
         let styles = env::var_os("HAYATTY_MEASURE_STYLES").is_some();
         for scene in [
             "prompt", "ascii", "color", "gauge", "japanese", "grouped", "mixed", "markers",
-            "rainbow", "emoji",
+            "rainbow", "rain", "emoji",
         ]
         .into_iter()
         .chain(extra.into_iter().filter(|_| styles))
@@ -909,6 +914,8 @@ pub fn offscreen(app: &mut App) {
                 }
             } else if scene == "rainbow" {
                 term.feed(video::frame(width, rows, 0).as_bytes());
+            } else if scene == "rain" {
+                term.feed(rain::clip(width, rows, 1)[0].as_bytes());
             } else {
                 term.feed(
                     vec![line; if scene == "prompt" { 1 } else { rows }]

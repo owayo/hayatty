@@ -1,9 +1,11 @@
 //! `make compare-ghostty` 用。両端末に同じログと、暖機用の先頭 10 万行を渡す。
+//! `make compare-ghostty-resources` で流す、落ちる文字の画面（`rain.ansi`）も作る。
 
 use std::path::Path;
 use std::{env, fs, io};
 
 use hayatty_bench::inputs::{Kind, generate};
+use hayatty_bench::rain;
 
 const BYTES: usize = 150_000_000;
 
@@ -74,5 +76,8 @@ fn main() -> io::Result<()> {
     for kind in [Kind::Ascii, Kind::Japanese, Kind::Sgr] {
         write_input(dir, kind.name(), &generate(kind, BYTES), bytes)?;
     }
-    write_input(dir, "gauge", &gauges(), bytes)
+    write_input(dir, "gauge", &gauges(), bytes)?;
+    // 比較の道具は、コマごとにカーソルの位置を尋ねて待つ。どのコマも、最後の行の先頭で終える。
+    let frames = rain::clip(120, 40, 90);
+    fs::write(dir.join("rain.ansi"), frames.join("\x1b[40H") + "\x1b[40H")
 }
