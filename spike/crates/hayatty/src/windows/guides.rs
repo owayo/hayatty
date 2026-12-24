@@ -1,35 +1,6 @@
 //! スクロールで移す画素と、移動後の行に必要なコマンドの印を比べる。
-use super::{App, Slide, Target};
-
-// paint::terminal_rows と同じ条件。失敗色の線でも選択背景は独立して変わる。
-const LINE: u8 = 1;
-const FAILED: u8 = 2;
-const SELECTED: u8 = 4;
-const DOTS: u8 = 8;
-
-fn marks(app: &App) -> impl Iterator<Item = u8> {
-    let selected = app.tab().selected;
-    let mut previous = None;
-    app.visible_blocks().enumerate().map(move |(row, block)| {
-        let Some(block) = block else {
-            previous = None;
-            return 0;
-        };
-        let mut mark = LINE;
-        if block.status.is_some_and(|s| s != 0) {
-            mark |= FAILED;
-        }
-        if selected == Some(block.prompt) {
-            mark |= SELECTED;
-        }
-        if previous.replace(block.prompt) != Some(block.prompt)
-            || matches!(app.hover, Target::More(r) if r == row)
-        {
-            mark |= DOTS;
-        }
-        mark
-    })
-}
+use super::{App, Slide};
+use crate::app::marks;
 
 #[derive(Default)]
 pub(super) struct Guides {

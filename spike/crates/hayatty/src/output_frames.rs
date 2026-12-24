@@ -41,6 +41,11 @@ impl OutputFrames {
         self.requested = false;
     }
 
+    // Nothing visible changed, so no frame starts and the deadline stays.
+    pub fn skipped(&mut self) {
+        self.requested = false;
+    }
+
     // A one-shot callback can outlive the frame it was scheduled for, e.g.
     // when scrolling. Reuse it for new output but check the new deadline.
     pub fn request(
@@ -148,6 +153,23 @@ mod tests {
                 [true, true, true, false, false]
             );
         }
+    }
+
+    #[test]
+    fn a_skipped_frame_leaves_the_deadline_alone() {
+        let mut f = OutputFrames::default();
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let never = |_| panic!("unexpected timer");
+        assert!(f.request(now, false, false, never));
+        f.skipped();
+        assert!(f.request(now + ms(1), false, false, never));
+        f.painting(now + ms(1), ms(16), true);
+        // 続けて何も描かなくても、期限は最後に描いた時刻から数える。
+        assert!(f.request(now + ms(2), false, true, never));
+        f.skipped();
+        assert!(!f.request(now + ms(3), false, false, |d| d == ms(14)));
+        assert!(f.request(now + ms(17), true, false, never));
     }
 
     #[test]

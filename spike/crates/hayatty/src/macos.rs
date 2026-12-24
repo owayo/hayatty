@@ -34,6 +34,7 @@ use objc2_foundation::{
 };
 use std::{
     cell::{OnceCell, RefCell},
+    ops::Range,
     process::ExitCode,
     ptr::NonNull,
     rc::Rc,
@@ -1685,9 +1686,29 @@ impl Canvas for InkCheck<'_> {
     }
 }
 
+// 履歴を読んでいる間の、画面の先頭の位置と、履歴の行の数。最新の画面を表示していれば None。
+// 端末の行が履歴へ移ると、文字が同じでも選択の強調の右端が変わる。
+fn reading(app: &App) -> Option<(hayatty_vt::TextPos, usize)> {
+    let rows = &app.tab().history.rows;
+    let first = rows.first()?;
+    let top = hayatty_vt::TextPos {
+        line: first.line,
+        cell: first.cell_start,
+    };
+    Some((top, rows.len()))
+}
+
 #[derive(Default)]
 struct MacDamage {
     output: OutputDamage,
+    highlight: Option<Highlight>,
+    reading: Option<(hayatty_vt::TextPos, usize)>,
+    // 前回の描画の後に履歴を動かした。元の位置へ戻っていても残す。
+    moved: bool,
+    // 表示している行ごとの、コマンドの印。
+    marks: Vec<u8>,
+    // タイトルバーに固定した出力の名前。
+    pinned: Option<String>,
     // 表示している行ごとの、字形のはみ出し。末尾の、はみ出さない行は省く。
     reach: Vec<Reach>,
 }
@@ -1698,15 +1719,18 @@ impl MacDamage {
     }
 
     // 描き直す行の記録だけを空にして、描画面に渡す。ほかの行の記録は残る。
-    fn lend(&mut self, band: Option<&OutputBand>) -> Vec<Reach> {
+    fn lend(&mut self, bands: Option<&OutputBands>) -> Vec<Reach> {
         let mut reach = std::mem::take(&mut self.reach);
-        match band {
-            Some(band) => reach
+        let Some(bands) = bands else {
+            reach.clear();
+            return reach;
+        };
+        for OutputBand { rows, .. } in &bands.bands {
+            reach
                 .iter_mut()
-                .take(band.rows.end)
-                .skip(band.rows.start)
-                .for_each(|row| *row = Reach::default()),
-            None => reach.clear(),
+                .take(rows.end)
+                .skip(rows.start)
+                .for_each(|row| *row = Reach::default());
         }
         reach
     }
@@ -1716,45 +1740,84 @@ impl MacDamage {
     #[must_use]
     fn presented(&mut self, app: &mut App, scale: f32, reach: Vec<Reach>) -> bool {
         let near = !reach.contains(&Reach::FAR);
-        if near && OutputBand::eligible(app) {
+        if near && OutputBands::eligible(app) {
             self.reach = reach;
+            self.highlight = Highlight::new(app);
+            self.reading = reading(app);
+            self.moved = false;
+            self.marks.clear();
+            self.marks.extend(marks(app));
+            if self.pinned.as_deref() != app.pinned_name() {
+                self.pinned = app.pinned_name().map(String::from);
+            }
+            app.reading_dirty = false;
             self.output.presented(app, scale);
         } else {
             *self = Self::default();
         }
         near
     }
+
+    // 描画を求められるたびに呼ぶ。描く前に履歴を動かして元の位置へ戻すと、位置を比べても
+    // 違いが無く、その間に届いた出力は行の印に残らないことがある。
+    fn requested(&mut self, app: &App) {
+        self.moved |= self.reading != reading(app);
+    }
+
+    // 前回の描画から変わった行を、続いたまとまりごとに上から渡す。
+    // ウィンドウ全体を描き直すときは、何も渡さずに None を返す。
+    fn changes(
+        &self,
+        app: &App,
+        scale: f32,
+        visit: impl FnMut(Range<usize>),
+    ) -> Option<PointerDamage> {
+        let mut damage = self.output.pointer(app, scale)?;
+        // 描画を待つ間に、別の名前で固定し直されることもある。
+        damage.title |= self.pinned.as_deref() != app.pinned_name();
+        let reading = reading(app);
+        let live = reading.is_none();
+        let highlight = Highlight::new(app);
+        // スクロールすると、どの行の中身も入れ替わる。履歴を読んでいる間に届いた出力は、
+        // 端末の行の印ではなく reading_dirty で分かる。
+        let moved = self.moved
+            || self.reading != reading
+            || app.reading_dirty
+            || (live && self.output.scroll != Some(app.display_scroll()));
+        let cursor = live && self.output.cursor_moved(app);
+        // 折り返しが増減すると、文字の変わらない行でも印の付くコマンドが変わる。
+        let mut marks = marks(app);
+        runs(
+            0..app.tab().term.rows(),
+            |row| {
+                moved
+                    || marks.next() != self.marks.get(row).copied()
+                    || (live && app.display_dirty(row))
+                    || (cursor && (row == self.output.cursor || row == app.display_cursor().0.0))
+                    || damage.row_changed(row, row)
+                    || Highlight::changed(self.highlight, highlight, row, None)
+            },
+            visit,
+        );
+        Some(damage)
+    }
 }
 
-// A band is valid only between invalidation and displayIfNeeded. Never
-// carry a row range across an output deadline or another run-loop turn.
+// 続いた行と、その上下のはみ出し。rows には、area に字形が届く隣の行も入る。
 struct OutputBand {
     area: NSRect,
-    rows: std::ops::Range<usize>,
-    title: bool,
-    status: bool,
+    rows: Range<usize>,
 }
 
 impl OutputBand {
-    fn eligible(app: &App) -> bool {
-        app.tab().selected.is_none() && !app.font.symbols.maps_ascii()
-    }
-
-    fn new(app: &App, damage: &MacDamage, scale: f32, fonts: &FontSet) -> Option<Self> {
-        let rows = damage.output.rows(app, scale)?;
-        let count = app.tab().term.rows();
-        if rows.len() >= count || !Self::eligible(app) {
-            return None;
-        }
-        let PointerDamage { title, status, .. } = app.pointer_damage();
-        if rows.is_empty() {
-            return Some(Self {
-                area: rect(0, 0, 0, 0),
-                rows,
-                title,
-                status,
-            });
-        }
+    // 変わった行がウィンドウの一部だけの描画で済まなければ None。
+    fn new(
+        app: &App,
+        damage: &MacDamage,
+        scale: f32,
+        fonts: &FontSet,
+        Range { start, end }: Range<usize>,
+    ) -> Option<Self> {
         // 消す範囲と描く範囲には、前の字形と新しい字形の両方のはみ出しを含める。
         // 隣の行に関わるのは両端の行だけ。間の行の字形は、描くときに記録して確かめる。
         let height = app.font.line_height();
@@ -1768,27 +1831,90 @@ impl OutputBand {
             paint::terminal_rows(app, &mut check, row..row + 1);
             (check.reach != Reach::FAR).then(|| damage.reach_of(row).join(check.reach))
         };
-        let first = edge(rows.start)?;
-        let last = if rows.len() > 1 {
-            edge(rows.end - 1)?
+        let first = edge(start)?;
+        let last = if end - start > 1 {
+            edge(end - 1)?
         } else {
             first
         };
         let [above, below] = [first.above, last.below].map(i32::from);
-        let y = TOP + rows.start as i32 * height - above;
-        let bottom = (TOP + rows.end as i32 * height + below).min(app.height - BOTTOM);
+        let y = TOP + start as i32 * height - above;
+        let bottom = (TOP + end as i32 * height + below).min(app.height - BOTTOM);
         if y < BAR + 42 || bottom <= y {
             return None;
         }
         // AppKit clips to area. Replay a neighbour only if ink crosses the edge between them.
-        let before = rows.start > 0 && (above > 0 || damage.reach_of(rows.start - 1).below > 0);
-        let after = rows.end < count && (below > 0 || damage.reach_of(rows.end).above > 0);
+        let before = start > 0 && (above > 0 || damage.reach_of(start - 1).below > 0);
+        let after = end < app.tab().term.rows() && (below > 0 || damage.reach_of(end).above > 0);
         Some(Self {
             area: rect(app.left(), y, app.width - app.left(), bottom - y),
-            rows: rows.start - usize::from(before)..rows.end + usize::from(after),
+            rows: start - usize::from(before)..end + usize::from(after),
+        })
+    }
+
+    fn draw(&self, app: &App, canvas: &mut impl Canvas) {
+        let (left, width) = (app.left(), self.area.size.width as i32);
+        let y = self.area.origin.y as i32;
+        let bottom = y + self.area.size.height as i32;
+        // 端末が変えた背景色は本文だけに付く。先頭行の上の余白は画面の地の色に戻す。
+        let top = y.max(TOP);
+        if y < top {
+            canvas.rect(left, y, width, top - y, 0, app.colors().base);
+        }
+        let background = app.terminal_background();
+        canvas.rect(left, top, width, bottom - top, 0, background);
+        paint::terminal_rows(app, canvas, self.rows.clone());
+    }
+}
+
+// Bands are valid only between invalidation and displayIfNeeded. Never
+// carry a row range across an output deadline or another run-loop turn.
+struct OutputBands {
+    bands: Vec<OutputBand>,
+    title: bool,
+    status: bool,
+}
+
+impl OutputBands {
+    // 飛び飛びの変更がこれより多ければ、残りは最後の帯にまとめる。
+    const LIMIT: usize = 8;
+
+    fn eligible(app: &App) -> bool {
+        !app.font.symbols.maps_ascii()
+    }
+
+    fn new(app: &App, damage: &MacDamage, scale: f32, fonts: &FontSet) -> Option<Self> {
+        if !Self::eligible(app) {
+            return None;
+        }
+        let mut bands = Some(Vec::new());
+        let PointerDamage { title, status, .. } = damage.changes(app, scale, |rows| {
+            let band = OutputBand::new(app, damage, scale, fonts, rows);
+            bands = bands
+                .take()
+                .zip(band)
+                .map(|(bands, band)| Self::join(bands, band));
+        })?;
+        Some(Self {
+            bands: bands?,
             title,
             status,
         })
+    }
+
+    // 描く行が重なるか隣り合う帯は、1 つにまとめる。残る帯の間は 1 行以上空く。
+    // 字形は行の半分までしか出ないので、ある帯の字形が別の帯の範囲に入ることはない。
+    fn join(mut bands: Vec<OutputBand>, band: OutputBand) -> Vec<OutputBand> {
+        let full = bands.len() == Self::LIMIT;
+        match bands.last_mut() {
+            Some(last) if full || band.rows.start <= last.rows.end => {
+                last.rows.end = band.rows.end;
+                last.area.size.height =
+                    band.area.origin.y + band.area.size.height - last.area.origin.y;
+            }
+            _ => bands.push(band),
+        }
+        bands
     }
 
     fn regions(&self, app: &App) -> impl Iterator<Item = NSRect> {
@@ -1797,7 +1923,7 @@ impl OutputBand {
                 let (x, right) = app.header_edges(&slots);
                 rect(x, BAR, right - x, 41)
             })
-            .chain((!self.rows.is_empty()).then_some(self.area))
+            .chain(self.bands.iter().map(|band| band.area))
             .chain(self.title.then(|| rect(0, 0, app.width, BAR)))
             .chain(self.status.then(|| {
                 let left = app.left();
@@ -1825,26 +1951,20 @@ impl OutputBand {
         if self.status {
             paint::status_bar(app, canvas);
         }
-        if self.rows.is_empty() {
-            return;
+        for band in &self.bands {
+            band.draw(app, canvas);
         }
-        let (left, width) = (app.left(), self.area.size.width as i32);
-        let y = self.area.origin.y as i32;
-        let bottom = y + self.area.size.height as i32;
-        // 端末が変えた背景色は本文だけに付く。先頭行の上の余白は画面の地の色に戻す。
-        let top = y.max(TOP);
-        if y < top {
-            canvas.rect(left, y, width, top - y, 0, app.colors().base);
-        }
-        let background = app.terminal_background();
-        canvas.rect(left, top, width, bottom - top, 0, background);
-        paint::terminal_rows(app, canvas, self.rows.clone());
+    }
+
+    #[cfg(any(test, feature = "measure-ui"))]
+    fn rows(&self) -> Vec<Range<usize>> {
+        self.bands.iter().map(|band| band.rows.clone()).collect()
     }
 }
 
 thread_local! {
     static DAMAGE: RefCell<MacDamage> = RefCell::default();
-    static OUTPUT_BAND: std::cell::Cell<Option<OutputBand>> = const { std::cell::Cell::new(None) };
+    static OUTPUT_BANDS: std::cell::Cell<Option<OutputBands>> = const { std::cell::Cell::new(None) };
     static DISPLAY_INTERVAL: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     static FRAMES: RefCell<crate::output_frames::OutputFrames> = RefCell::default();
 }
@@ -1867,6 +1987,9 @@ fn request_output_frame(view: &View, request: FrameRequest) {
         _ => false,
     };
     let immediate = echo || request == FrameRequest::SyncTimeout;
+    if let Ok(app) = view.ivars().try_borrow() {
+        DAMAGE.with_borrow_mut(|damage| damage.requested(&app));
+    }
     let invalidate = FRAMES.with_borrow_mut(|frames| {
         frames.request(Instant::now(), timer, immediate, |delay| {
             DispatchTime::try_from(delay).is_ok_and(|when| {
@@ -1891,35 +2014,32 @@ fn request_output_frame(view: &View, request: FrameRequest) {
     });
     if invalidate {
         // Output may have changed more rows or scrolled since the first wake.
-        // Compute the band only after the frame is due, and release the app
+        // Compute the bands only after the frame is due, and release the app
         // borrow before displayIfNeeded reenters drawRect.
-        let band = visible.as_ref().and_then(|w| {
-            let app = view.ivars().try_borrow().ok()?;
-            DAMAGE.with_borrow(|damage| {
-                // A stream that scrolls every frame never needs font lookup.
-                if damage.output.scroll != Some(app.display_scroll()) {
-                    return None;
-                }
-                OutputBand::new(
-                    &app,
-                    damage,
-                    w.backingScaleFactor() as f32,
-                    &FontSet::current(&app.font),
-                )
-            })
-        });
-        if let Some(band) = band
-            && !view.needsDisplay()
-        {
-            {
-                let app = view.ivars().borrow();
-                for area in band.regions(&app) {
-                    view.setNeedsDisplayInRect(area);
-                }
+        let bands = visible
+            .as_ref()
+            .filter(|_| !view.needsDisplay())
+            .and_then(|w| {
+                let app = view.ivars().try_borrow().ok()?;
+                let scale = w.backingScaleFactor() as f32;
+                let fonts = FontSet::current(&app.font);
+                DAMAGE.with_borrow(|damage| OutputBands::new(&app, damage, scale, &fonts))
+            });
+        if let Some(bands) = bands {
+            let mut changed = false;
+            for area in bands.regions(&view.ivars().borrow()) {
+                view.setNeedsDisplayInRect(area);
+                changed = true;
             }
-            OUTPUT_BAND.set(Some(band));
+            if !changed {
+                // 見た目は変わらなかった。カーソルの点滅だけを今の時刻に合わせる。
+                FRAMES.with_borrow_mut(|frames| frames.skipped());
+                cursor::refresh(view, false);
+                return;
+            }
+            OUTPUT_BANDS.set(Some(bands));
             view.displayIfNeeded();
-            if OUTPUT_BAND.take().is_some() {
+            if OUTPUT_BANDS.take().is_some() {
                 view.setNeedsDisplay(true);
             }
             return;
@@ -2173,18 +2293,20 @@ define_class!(
             let (w,h)=(size.width as i32,size.height as i32);
             let resized = (w,h)!=(app.width,app.height);
             if resized {app.resize(w,h);}
-            let band = OUTPUT_BAND.take().filter(|b| !resized && Some(dirty) == b.bounds(&app));
-            let complete = full || band.is_some();
+            let bands = OUTPUT_BANDS.take().filter(|b| !resized && Some(dirty) == b.bounds(&app));
+            let complete = full || bands.is_some();
             FRAMES.with_borrow_mut(|frames|frames.painting(begin,interval,complete));
             app.omit_cursor = cursor::prepare(self,&mut app,begin,full);
             let scale = self.window().map(|window|window.backingScaleFactor() as f32);
             let measured = {
                 let mut canvas = AppKitSurface::new(&app.font,scale.unwrap_or(1.));
-                canvas.reach = DAMAGE.with_borrow_mut(|damage| damage.lend(band.as_ref()));
-                if let Some(band) = &band {
-                    band.draw(&app,&mut canvas);
+                canvas.reach = DAMAGE.with_borrow_mut(|damage| damage.lend(bands.as_ref()));
+                if let Some(bands) = &bands {
+                    bands.draw(&app,&mut canvas);
                     #[cfg(feature = "measure-ui")]
-                    crate::measure::headers::rows_painted(&app, &band.rows);
+                    for rows in bands.rows() {
+                        crate::measure::headers::rows_painted(&app, &rows);
+                    }
                 } else {
                     paint::draw(&app,&mut canvas);
                     #[cfg(feature = "measure-ui")]
@@ -2197,7 +2319,7 @@ define_class!(
                 if complete && let Some(scale) = scale {
                     if !damage.presented(&mut app,scale,measured) {
                         // 帯を戻すと、描画を求めた側が全体を描き直す。
-                        OUTPUT_BAND.set(band);
+                        OUTPUT_BANDS.set(bands);
                     }
                 } else {
                     *damage = MacDamage::default();
@@ -2279,7 +2401,9 @@ define_class!(
             app.drag_timer = false;
             if app.drag_scroll_tick() {
                 self.update_drag_timer(&mut app);
-                self.setNeedsDisplay(true);
+                let rows = app.selecting;
+                drop(app);
+                self.redraw(rows);
             }
         }
         #[unsafe(method(mouseUp:))]
@@ -2338,7 +2462,9 @@ define_class!(
             let mut app=self.ivars().borrow_mut();
             if app.pointer_wheel(x,y,event.scrollingDeltaY(),event.hasPreciseScrollingDeltas(),mouse_modifiers(event)) {
                 self.update_drag_timer(&mut app);
-                self.setNeedsDisplay(true);
+                let rows = x >= app.left();
+                drop(app);
+                self.redraw(rows);
             }
         }
         #[unsafe(method(keyDown:))]
@@ -2448,9 +2574,21 @@ impl View {
         } else if left {
             let changed = app.drag(x, y);
             self.update_drag_timer(&mut app);
+            let rows = app.selecting;
+            drop(app);
             if changed {
-                self.setNeedsDisplay(true);
+                self.redraw(rows);
             }
+        }
+    }
+
+    // rows は、端末の行だけが変わる操作だったか。そうなら変わった行を探し、行の外も
+    // 変わっていれば全体を描く。app を借りたまま呼ばない。
+    fn redraw(&self, rows: bool) {
+        if rows {
+            request_output_frame(self, FrameRequest::Output);
+        } else {
+            self.setNeedsDisplay(true);
         }
     }
 
@@ -3179,11 +3317,11 @@ pub fn draw_updates<R>(
     with_bitmap((app.width, app.height), |cg| {
         run(app, &mut |app| {
             autoreleasepool(|_| {
-                let band = OutputBand::new(app, &damage, 1., &fonts);
+                let bands = OutputBands::new(app, &damage, 1., &fonts);
                 let mut canvas = AppKitSurface::new(&app.font, 1.);
-                canvas.reach = damage.lend(band.as_ref());
-                match &band {
-                    Some(band) => band.draw(app, &mut canvas),
+                canvas.reach = damage.lend(bands.as_ref());
+                match &bands {
+                    Some(bands) => bands.draw(app, &mut canvas),
                     None => paint::draw(app, &mut canvas),
                 }
                 let reach = std::mem::take(&mut canvas.reach);
@@ -3191,7 +3329,9 @@ pub fn draw_updates<R>(
                 CGContext::flush(Some(cg));
                 // Ink beyond the next row makes drawRect paint the window again.
                 let near = damage.presented(app, 1., reach);
-                band.filter(|_| near).map(|band| band.rows.len())
+                bands
+                    .filter(|_| near)
+                    .map(|bands| bands.rows().iter().map(|rows| rows.len()).sum())
             })
         })
     })
@@ -3625,6 +3765,9 @@ mod tests {
             a.tab_mut().term.feed("log\r\n".repeat(39).as_bytes());
             let mut frames = OutputFrames::default();
             let mut damage = MacDamage::default();
+            let rows = |a: &App, damage: &MacDamage| {
+                OutputBands::new(a, damage, scale, &fonts).unwrap().rows()
+            };
             let start = Instant::now();
             let interval = Duration::from_millis(16);
             for i in 0..100 {
@@ -3632,8 +3775,7 @@ mod tests {
                 let now = start + Duration::from_millis(i * 100);
                 a.tab_mut().term.feed(format!("\r{i:02}").as_bytes());
                 assert!(frames.request(now, false, false, |_| panic!()));
-                let band = OutputBand::new(&a, &damage, scale, &fonts).unwrap();
-                assert!(band.rows.start >= 38 && band.rows.end == 40);
+                assert_eq!(rows(&a, &damage), one(39..40));
                 frames.painting(now, interval, true);
             }
             assert!(damage.presented(&mut a, scale, vec![]));
@@ -3643,10 +3785,9 @@ mod tests {
             a.tab_mut().term.feed(b"\x1b[30;1Hmore");
             assert!(!frames.request(now, false, false, |_| panic!()));
             assert!(frames.request(now + interval, true, false, |_| panic!()));
-            let band = OutputBand::new(&a, &damage, scale, &fonts).unwrap();
-            assert!(band.rows.contains(&29) && band.rows.contains(&39));
+            assert_eq!(rows(&a, &damage), [29..30, 39..40]);
             a.tab_mut().term.feed(b"\x1b[40;1H\r\n");
-            assert!(OutputBand::new(&a, &damage, scale, &fonts).is_none());
+            assert_eq!(rows(&a, &damage), one(0..40));
         }
     }
 
@@ -3663,46 +3804,22 @@ mod tests {
                 let fg = connect_output(a.tab_mut());
                 let bg = connect_output(&mut a.spaces[0].tabs[0]);
                 a.hover = Target::Close(0);
-                let mut damage = MacDamage::default();
-                let (w, h) = (a.width as usize * scale, a.height as usize * scale);
-                let pixels = |a: &App, band: Option<&OutputBand>| {
-                    bitmap(w, h, scale, || {
-                        let mut c = surface(&a.font, &fonts);
-                        if let Some(band) = band {
-                            band.draw(a, &mut c);
-                        } else {
-                            paint::draw(a, &mut c);
-                        }
-                    })
-                };
-                let mut screen = pixels(&a, None);
+                let mut screen = Screen::new(&mut a, &fonts, scale);
                 for (text, input) in [
                     ("\x1b]9;4;1;100\x07", false),
                     ("\x1b]9;4;1;5\x07", true),
                     ("\x1b]9;4;0\x07", false),
                     ("\x1b]2;東京\x07", true),
                 ] {
-                    assert!(damage.presented(&mut a, scale as f32, vec![]));
                     bg.send(Output::from_bytes(text.as_bytes())).unwrap();
                     assert!(a.handle_wake());
                     if input {
                         fg.send(Output::from_bytes(b"x")).unwrap();
                         assert!(a.handle_wake());
                     }
-                    let band = OutputBand::new(&a, &damage, scale as f32, &fonts).unwrap();
-                    assert_eq!(band.rows.is_empty(), !input);
-                    assert_eq!(band.regions(&a).count(), 1 + usize::from(input));
-                    let strip = pixels(&a, Some(&band));
-                    for r in band.regions(&a) {
-                        let x = r.origin.x as usize * scale;
-                        let y = r.origin.y as usize * scale;
-                        for row in y..y + r.size.height as usize * scale {
-                            let start = row * w + x;
-                            let range = start..start + r.size.width as usize * scale;
-                            screen[range.clone()].copy_from_slice(&strip[range]);
-                        }
-                    }
-                    assert!(screen == pixels(&a, None), "scale {scale}, {text:?}");
+                    assert_eq!(a.headers.ranges().count(), 1);
+                    let painted = screen.update(&mut a, &format!("scale {scale}, {text:?}"));
+                    assert_eq!(painted.unwrap().is_empty(), !input);
                 }
             }
         });
@@ -3722,18 +3839,7 @@ mod tests {
                 let text = "see https://example.invalid/one\r\nplain\r\n".repeat(4);
                 tx.send(Output::from_bytes(text.as_bytes())).unwrap();
                 assert!(a.handle_wake());
-                let mut damage = MacDamage::default();
-                let (w, h) = (a.width as usize * scale, a.height as usize * scale);
-                let pixels = |a: &App, band: Option<&OutputBand>| {
-                    bitmap(w, h, scale, || {
-                        let mut c = surface(&a.font, &fonts);
-                        match band {
-                            Some(band) => band.draw(a, &mut c),
-                            None => paint::draw(a, &mut c),
-                        }
-                    })
-                };
-                let mut screen = pixels(&a, None);
+                let mut screen = Screen::new(&mut a, &fonts, scale);
                 let x = a.left() + PAD + 6 * a.font.cell_width();
                 let y = |row: i32| TOP + row * a.font.line_height() + 1;
                 let rows = [y(0), y(2), y(3)];
@@ -3749,28 +3855,103 @@ mod tests {
                 .into_iter()
                 .enumerate()
                 {
-                    assert!(damage.presented(&mut a, scale as f32, vec![]));
                     assert!(a.update_hover(target, x, y));
-                    let band = OutputBand::new(&a, &damage, scale as f32, &fonts).unwrap();
-                    let strip = pixels(&a, Some(&band));
-                    for r in band.regions(&a) {
-                        let x = r.origin.x as usize * scale;
-                        let y = r.origin.y as usize * scale;
-                        for row in y..y + r.size.height as usize * scale {
-                            let start = row * w + x;
-                            let range = start..start + r.size.width as usize * scale;
-                            screen[range.clone()].copy_from_slice(&strip[range]);
-                        }
-                    }
-                    assert!(screen == pixels(&a, None), "scale {scale}, step {step}");
+                    let painted = screen.update(&mut a, &format!("scale {scale}, step {step}"));
+                    assert!(painted.is_some(), "scale {scale}, step {step}");
                 }
             }
         });
     }
+
     // 末尾の、はみ出さない行は省かれることがある。
     fn same_reach(a: &[Reach], b: &[Reach]) -> bool {
         let at = |rows: &[Reach], i| rows.get(i).copied().unwrap_or_default();
         (0..a.len().max(b.len())).all(|i| at(a, i) == at(b, i))
+    }
+
+    // 続いた行のまとまりが 1 つだけ。
+    fn one(rows: Range<usize>) -> Vec<Range<usize>> {
+        [rows].into()
+    }
+
+    // 画面外の画像を窓に見立て、無効にした範囲だけを前の絵に描き重ねる。
+    struct Screen {
+        fonts: Rc<FontSet>,
+        scale: usize,
+        damage: MacDamage,
+        pixels: Vec<[u8; 3]>,
+    }
+
+    impl Screen {
+        fn new(a: &mut App, fonts: &Rc<FontSet>, scale: usize) -> Self {
+            let mut screen = Self {
+                fonts: fonts.clone(),
+                scale,
+                damage: MacDamage::default(),
+                pixels: vec![],
+            };
+            assert_eq!(screen.update(a, "first"), None);
+            screen
+        }
+
+        fn paint(
+            &self,
+            a: &App,
+            reach: Vec<Reach>,
+            bands: Option<&OutputBands>,
+        ) -> (Vec<[u8; 3]>, Vec<Reach>) {
+            let mut drawn = vec![];
+            let (w, h) = (
+                a.width as usize * self.scale,
+                a.height as usize * self.scale,
+            );
+            let image = bitmap(w, h, self.scale, || {
+                let mut c = surface(&a.font, &self.fonts);
+                c.reach = reach;
+                match bands {
+                    Some(bands) => bands.draw(a, &mut c),
+                    None => paint::draw(a, &mut c),
+                }
+                drawn = std::mem::take(&mut c.reach);
+            });
+            (image, drawn)
+        }
+
+        // 前回から変わった行。全体を描くなら None。
+        fn changed(&self, a: &App) -> Option<Vec<Range<usize>>> {
+            let mut rows = vec![];
+            self.damage
+                .changes(a, self.scale as f32, |run| rows.push(run))?;
+            Some(rows)
+        }
+
+        // 描いた行を返す。全体を描いたら None。画素も記録も全面描画と同じになることを確かめる。
+        fn update(&mut self, a: &mut App, label: &str) -> Option<Vec<Range<usize>>> {
+            let scale = self.scale;
+            let bands = OutputBands::new(a, &self.damage, scale as f32, &self.fonts);
+            let lent = self.damage.lend(bands.as_ref());
+            let (image, reach) = self.paint(a, lent, bands.as_ref());
+            if let Some(bands) = &bands {
+                let width = a.width as usize * scale;
+                for area in bands.regions(a) {
+                    let x = area.origin.x as usize * scale;
+                    let y = area.origin.y as usize * scale;
+                    for row in y..y + area.size.height as usize * scale {
+                        let start = row * width + x;
+                        let line = start..start + area.size.width as usize * scale;
+                        self.pixels[line.clone()].copy_from_slice(&image[line]);
+                    }
+                }
+                let (whole, fresh) = self.paint(a, vec![], None);
+                assert!(self.pixels == whole, "{label}");
+                // 描かなかった行の記録も、全体を描き直したときと同じになる。
+                assert!(same_reach(&reach, &fresh), "{label}");
+            } else {
+                self.pixels = image;
+            }
+            assert!(self.damage.presented(a, scale as f32, reach), "{label}");
+            bands.map(|bands| bands.rows())
+        }
     }
 
     #[test]
@@ -3779,30 +3960,13 @@ mod tests {
             let mut a = crate::app::tests::app();
             let _tx = crate::app::tests::connect_output(a.tab_mut());
             let fonts = test_fonts();
-            let mut damage = MacDamage::default();
             // While the cursor blinks, the text is painted without it.
             for (scale, omit) in [(1, false), (2, false), (1, true), (2, true)] {
                 a.omit_cursor = omit;
-                let (w, h) = (a.width as usize * scale, a.height as usize * scale);
-                let pixels = |a: &App, reach, band: Option<&OutputBand>| {
-                    let mut measured = vec![];
-                    let image = bitmap(w, h, scale, || {
-                        let mut c = surface(&a.font, &fonts);
-                        c.reach = reach;
-                        if let Some(band) = band {
-                            band.draw(a, &mut c);
-                        } else {
-                            c.rect(0, 0, a.width, a.height, 0, a.colors().base);
-                            paint::terminal_rows(a, &mut c, 0..a.tab().term.rows());
-                        }
-                        measured = std::mem::take(&mut c.reach);
-                    });
-                    (image, measured)
-                };
                 a.tab_mut().term.feed(
                     "\x1b[2J\x1b[H日\x1b[3;1Hgjy_│\x1b[4;1HOLD\x1b[5;1HABC語\x1b[7;1H".as_bytes(),
                 );
-                let (mut screen, mut measured) = pixels(&a, damage.lend(None), None);
+                let mut screen = Screen::new(&mut a, &fonts, scale);
                 let long_run = format!("\x1b[4;1H\x1b[1m{}", "日本語".repeat(11));
                 for bytes in [
                     "\x1b[4;1H\x1b[1;4;9;44mQgj\x1b[0m\x1b[6;1H",
@@ -3827,25 +3991,9 @@ mod tests {
                     "\x1b[6;1H\x1b[K",
                     "\x1b[7;1H\x1b[K",
                 ] {
-                    assert!(damage.presented(&mut a, scale as f32, measured));
                     a.tab_mut().term.feed(bytes.as_bytes());
-                    let band = OutputBand::new(&a, &damage, scale as f32, &fonts).unwrap();
-                    if bytes == "\x1b[20;1H\x1b[K" {
-                        assert!(band.rows.start >= 18);
-                    }
-                    let (strip, reach) = pixels(&a, damage.lend(Some(&band)), Some(&band));
-                    let r = band.area;
-                    let x = r.origin.x as usize * scale;
-                    let y = r.origin.y as usize * scale;
-                    for row in y..y + r.size.height as usize * scale {
-                        let range = row * w + x..(row + 1) * w;
-                        screen[range.clone()].copy_from_slice(&strip[range]);
-                    }
-                    let (whole, fresh) = pixels(&a, vec![], None);
-                    assert!(screen == whole, "scale {scale}, {bytes:?}");
-                    // 描かなかった行の記録も、全体を描き直したときと同じになる。
-                    assert!(same_reach(&reach, &fresh), "scale {scale}, {bytes:?}");
-                    measured = reach;
+                    let painted = screen.update(&mut a, &format!("scale {scale}, {bytes:?}"));
+                    assert!(painted.is_some(), "{bytes:?}");
                 }
             }
         });
@@ -3867,24 +4015,9 @@ mod tests {
                 a.resize(w, h);
                 assert_eq!(a.tab().term.rows(), 8);
                 let fonts = sized_fonts(size, size);
-                let (w, h) = (a.width as usize * scale, a.height as usize * scale);
-                let paint = |a: &App, reach, band: Option<&OutputBand>| {
-                    let mut measured = vec![];
-                    let image = bitmap(w, h, scale, || {
-                        let mut c = surface(&a.font, &fonts);
-                        c.reach = reach;
-                        match band {
-                            Some(band) => band.draw(a, &mut c),
-                            None => paint::draw(a, &mut c),
-                        }
-                        measured = std::mem::take(&mut c.reach);
-                    });
-                    (image, measured)
-                };
                 // 端末の背景色は本文だけに付く。先頭行の上の余白は地の色のままにする。
                 a.tab_mut().term.feed(b"\x1b]11;#204060\x07");
-                let (mut screen, mut measured) = paint(&a, vec![], None);
-                let mut damage = MacDamage::default();
+                let mut screen = Screen::new(&mut a, &fonts, scale);
                 for bytes in [
                     "x",
                     &tall,
@@ -3900,25 +4033,9 @@ mod tests {
                     &tall,
                     "\r\x1b[K",
                 ] {
-                    assert!(damage.presented(&mut a, scale as f32, measured));
                     a.tab_mut().term.feed(bytes.as_bytes());
-                    let band = OutputBand::new(&a, &damage, scale as f32, &fonts).unwrap();
-                    let (strip, reach) = paint(&a, damage.lend(Some(&band)), Some(&band));
-                    measured = reach;
-                    let [x, y, height] = [
-                        band.area.origin.x,
-                        band.area.origin.y,
-                        band.area.size.height,
-                    ]
-                    .map(|n| n as usize * scale);
-                    for row in y..y + height {
-                        let range = row * w + x..(row + 1) * w;
-                        screen[range.clone()].copy_from_slice(&strip[range]);
-                    }
-                    assert!(
-                        screen == paint(&a, vec![], None).0,
-                        "size {size}, scale {scale}, {bytes:?}"
-                    );
+                    let label = format!("size {size}, scale {scale}, {bytes:?}");
+                    assert!(screen.update(&mut a, &label).is_some(), "{label}");
                 }
             }
         });
@@ -3973,25 +4090,9 @@ mod tests {
                 a.resize(w, h);
                 assert_eq!(a.tab().term.rows(), ROWS as usize);
                 let fonts = sized_fonts(cell, size);
-                let (w, h) = (a.width as usize * scale, a.height as usize * scale);
-                let paint = |a: &App, reach, band: Option<&OutputBand>| {
-                    let mut drawn = vec![];
-                    let image = bitmap(w, h, scale, || {
-                        let mut c = surface(&a.font, &fonts);
-                        c.reach = reach;
-                        match band {
-                            Some(band) => band.draw(a, &mut c),
-                            None => paint::draw(a, &mut c),
-                        }
-                        drawn = std::mem::take(&mut c.reach);
-                    });
-                    (image, drawn)
-                };
-                let mut damage = MacDamage::default();
-                let (mut screen, mut reach) = paint(&a, vec![], None);
+                let mut screen = Screen::new(&mut a, &fonts, scale);
                 let mut sides = [[0; 2]; 2];
                 for step in 0..150 {
-                    assert!(damage.presented(&mut a, scale as f32, reach));
                     let mut bytes = String::new();
                     for _ in 0..1 + random(2) {
                         let (row, column) = (1 + random(ROWS), 1 + random(12));
@@ -4000,30 +4101,22 @@ mod tests {
                         bytes += &format!("\x1b[{row};{column}H{clear}{text}");
                     }
                     a.tab_mut().term.feed(bytes.as_bytes());
+                    let changed = screen.changed(&a).unwrap();
                     let label = format!("size {size}, scale {scale}, step {step}, {bytes:?}");
-                    let Some(band) = OutputBand::new(&a, &damage, scale as f32, &fonts) else {
-                        // 先頭と末尾の行が一度に変わると、全体を描き直す。
-                        (screen, reach) = paint(&a, damage.lend(None), None);
-                        continue;
-                    };
-                    let changed = damage.output.rows(&a, scale as f32).unwrap();
-                    if changed.start > 0 {
-                        sides[0][changed.start - band.rows.start] += 1;
+                    let painted = screen.update(&mut a, &label).unwrap();
+                    for painted in painted {
+                        let mut inside =
+                            changed.iter().filter(|rows| painted.contains(&rows.start));
+                        let (Some(changed), None) = (inside.next(), inside.next()) else {
+                            continue;
+                        };
+                        if changed.start > 0 {
+                            sides[0][changed.start - painted.start] += 1;
+                        }
+                        if changed.end < ROWS as usize {
+                            sides[1][painted.end - changed.end] += 1;
+                        }
                     }
-                    if changed.end < ROWS as usize {
-                        sides[1][band.rows.end - changed.end] += 1;
-                    }
-                    let (strip, drawn) = paint(&a, damage.lend(Some(&band)), Some(&band));
-                    let y = band.area.origin.y as usize * scale;
-                    for row in y..y + band.area.size.height as usize * scale {
-                        let range = row * w + band.area.origin.x as usize * scale..(row + 1) * w;
-                        screen[range.clone()].copy_from_slice(&strip[range]);
-                    }
-                    let (whole, fresh) = paint(&a, vec![], None);
-                    assert!(screen == whole, "{label}");
-                    // 描かなかった行の記録も、全体を描き直したときと同じになる。
-                    assert!(same_reach(&drawn, &fresh), "{label}");
-                    reach = drawn;
                 }
                 // 上と下のどちらも、隣の行を描き直した手と、描き直さなかった手がある。
                 assert!(
@@ -4031,6 +4124,560 @@ mod tests {
                     "size {size}, scale {scale}: {sides:?}"
                 );
             }
+        });
+    }
+
+    // 選択、履歴、出力の試験で使う端末。指定した桁と行で開き、合成ログを流しておく。
+    fn logged(
+        cols: i32,
+        rows: i32,
+        size: i32,
+    ) -> (App, std::sync::mpsc::Sender<crate::shell::Output>) {
+        let mut a = crate::app::tests::app();
+        let tx = crate::app::tests::connect_output(a.tab_mut());
+        a.font.terminal_size = size;
+        let window = a.grid_window_size(cols, rows, (0, 0), (i32::MAX, i32::MAX));
+        let (w, h) = window.unwrap();
+        a.resize(w, h);
+        let log = (0..60).map(|n| format!("{n:02} の行 abc 日本語 xyz\r\n"));
+        a.tab_mut().term.feed(log.collect::<String>().as_bytes());
+        a.focused = true;
+        (a, tx)
+    }
+
+    // 桁と行の中央の座標。
+    fn cell_at(a: &App, (row, col): (i32, i32)) -> (i32, i32) {
+        let (cw, lh) = (a.font.cell_width(), a.font.line_height());
+        (a.left() + PAD + col * cw + cw / 2, TOP + row * lh + lh / 2)
+    }
+
+    #[test]
+    fn separate_changes_leave_the_rows_between_alone() {
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            for scale in [1, 2] {
+                let (mut a, _tx) = logged(30, 50, 13);
+                let mut screen = Screen::new(&mut a, &fonts, scale);
+                for lines in [
+                    // 編集中の行と、最下行の位置表示。
+                    vec![3, 49],
+                    vec![0, 1, 4, 48],
+                    // 間の 1 行に、上下から字形が届く。
+                    vec![10, 12, 30],
+                    // 範囲の数の上限を超える。
+                    (0..12).map(|n| n * 4).collect(),
+                ] {
+                    // カーソルを最初の行に置いてから、下の行から順に書き換える。
+                    a.tab_mut()
+                        .term
+                        .feed(format!("\x1b[{};1H", lines[0] + 1).as_bytes());
+                    screen.update(&mut a, "cursor");
+                    let edits = lines.iter().rev();
+                    let bytes = edits.map(|line| format!("\x1b[{};5H{line}", line + 1));
+                    a.tab_mut().term.feed(bytes.collect::<String>().as_bytes());
+                    let label = format!("scale {scale}, {lines:?}");
+                    let changed = screen.changed(&a).unwrap();
+                    let rows: Vec<_> = changed.iter().cloned().flatten().collect();
+                    assert_eq!(rows, lines, "{label}");
+                    let painted = screen.update(&mut a, &label).unwrap();
+                    // 上限までは、変わった行と、字形の届く隣の行だけを描く。
+                    if changed.len() > OutputBands::LIMIT {
+                        assert_eq!(painted.len(), OutputBands::LIMIT, "{label}");
+                    } else {
+                        assert!(
+                            painted.iter().cloned().flatten().all(|row| {
+                                rows.iter().any(|changed| changed.abs_diff(row) <= 1)
+                            }),
+                            "{label}: {painted:?}"
+                        );
+                    }
+                    // 何も変わらなければ、何も描かない。
+                    assert_eq!(screen.update(&mut a, &label), Some(vec![]), "{label}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_drag_only_repaints_rows_whose_highlight_changes() {
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            for (scale, reading) in [(1, false), (2, false), (1, true), (2, true)] {
+                let (mut a, tx) = logged(30, 12, 13);
+                if reading {
+                    // 上の 5 行が履歴、下の 7 行が端末の画面になる。
+                    a.scroll(false, 5);
+                    assert_eq!(a.tab().history.rows.len(), 5);
+                    // 見えている端末の行が変わると、どの行も描き直す。その後は元に戻る。
+                    let mut screen = Screen::new(&mut a, &fonts, scale);
+                    tx.send(crate::shell::Output::from_bytes(b"\x1b[2;1Hnow"))
+                        .unwrap();
+                    assert!(a.handle_wake());
+                    assert_eq!(screen.update(&mut a, "output"), Some(one(0..12)));
+                    assert_eq!(screen.update(&mut a, "output"), Some(vec![]));
+                }
+                for alt in [false, true] {
+                    let (x, y) = cell_at(&a, (4, 4));
+                    let mods = MouseModifiers {
+                        alt,
+                        ..Default::default()
+                    };
+                    a.local_click(x, y, 1, mods);
+                    let mut screen = Screen::new(&mut a, &fonts, scale);
+                    // 動かした先と、文字単位、矩形のそれぞれで変わる行。
+                    for (to, text, rectangle) in [
+                        ((4, 8), 4..5, 4..5),
+                        // 全角文字の左半分と右半分。
+                        ((4, 13), 4..5, 4..5),
+                        ((4, 14), 4..5, 4..5),
+                        ((7, 6), 4..8, 4..8),
+                        ((7, 9), 7..8, 4..8),
+                        ((5, 9), 5..8, 6..8),
+                        // 始点を越えて、逆向きに選ぶ。
+                        ((1, 2), 1..6, 1..6),
+                        ((1, 5), 1..2, 1..5),
+                        ((2, 5), 1..3, 1..2),
+                        // 始点に戻ると、選択は無くなる。
+                        ((4, 4), 2..5, 2..5),
+                    ] {
+                        let (x, y) = cell_at(&a, to);
+                        assert!(a.drag(x, y), "{to:?}");
+                        let label = format!("scale {scale}, reading {reading}, alt {alt}, {to:?}");
+                        let expected: Range<usize> = if alt { rectangle } else { text };
+                        let near = expected.start.saturating_sub(1)..expected.end + 1;
+                        assert_eq!(screen.changed(&a), Some(vec![expected]), "{label}");
+                        let painted = screen.update(&mut a, &label).unwrap();
+                        assert!(
+                            painted
+                                .iter()
+                                .cloned()
+                                .flatten()
+                                .all(|row| near.contains(&row)),
+                            "{label}: {painted:?}"
+                        );
+                        // 同じセルの中で動いても、描くものは無い。
+                        assert!(!a.drag(x + 1, y), "{label}");
+                    }
+                    a.finish_selection();
+                    assert!(a.selection.is_none());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn scrolling_the_log_repaints_the_terminal_and_nothing_around_it() {
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            for scale in [1, 2] {
+                let (mut a, tx) = logged(30, 12, 13);
+                let mut screen = Screen::new(&mut a, &fonts, scale);
+                let (x, y) = cell_at(&a, (5, 5));
+                let mut wheel = |a: &mut App, dy: f64| {
+                    assert!(a.pointer_wheel(x, y, dy, false, Default::default()));
+                    let bands = OutputBands::new(a, &screen.damage, scale as f32, &fonts);
+                    let outside = bands.is_some_and(|bands| {
+                        let areas = bands.regions(a);
+                        areas.into_iter().any(|area| {
+                            area.origin.x != f64::from(a.left())
+                                || area.origin.y < f64::from(BAR + 42)
+                                || area.origin.y + area.size.height > f64::from(a.height - BOTTOM)
+                        })
+                    });
+                    assert!(!outside);
+                    screen.update(a, &format!("scale {scale}, wheel {dy}"))
+                };
+                // 履歴に入るときと最新行に戻るときは、下の案内も変わるので全体を描く。
+                assert_eq!(wheel(&mut a, 1.), None);
+                for dy in [1., 2., -1., 3.] {
+                    assert_eq!(wheel(&mut a, dy), Some(one(0..12)));
+                }
+                // 選択を広げたまま動かすと、選んだ範囲も一緒に動く。
+                a.local_click(x, y, 1, Default::default());
+                assert_eq!(wheel(&mut a, 1.), Some(one(0..12)));
+                assert!(a.range().is_some());
+                a.finish_selection();
+                assert_eq!(wheel(&mut a, -2.), Some(one(0..12)));
+                assert_eq!(wheel(&mut a, -30.), None);
+                assert!(a.tab().history.rows.is_empty());
+                // 行を流す出力でも、周りは描き直さない。
+                tx.send(crate::shell::Output::from_bytes(b"next\r\n"))
+                    .unwrap();
+                assert!(a.handle_wake());
+                assert_eq!(screen.update(&mut a, "output"), Some(one(0..12)));
+            }
+        });
+    }
+
+    // リンクを指したまま動かすと、下線と一緒に下の案内も消える。
+    #[test]
+    fn scrolling_away_from_a_link_also_repaints_its_preview() {
+        autoreleasepool(|_| {
+            let (mut a, _tx) = logged(30, 12, 13);
+            let log = b"https://example.com/a\r\n1\r\n2\r\n3\r\n4\r\n5\r\n";
+            a.tab_mut().term.feed(log);
+            let (x, y) = cell_at(&a, (5, 5));
+            let wheel = |a: &mut App| {
+                assert!(a.pointer_wheel(x, y, 1., false, Default::default()));
+            };
+            wheel(&mut a);
+            let link = 5 + a.tab().history.rows.len() as i32;
+            let (x, y) = cell_at(&a, (link, 5));
+            assert!(a.update_hover(Target::Screen, x, y));
+            assert!(a.hovered_link().is_some());
+            let mut screen = Screen::new(&mut a, &test_fonts(), 1);
+            for (preview, label) in [(true, "the link is gone"), (false, "no link")] {
+                wheel(&mut a);
+                assert!(a.hovered_link().is_none());
+                let bands = OutputBands::new(&a, &screen.damage, 1., &screen.fonts).unwrap();
+                assert_eq!(bands.status, preview, "{label}");
+                assert_eq!(screen.update(&mut a, label), Some(one(0..12)));
+            }
+        });
+    }
+
+    // 描く前に履歴と最新行を行き来して元の位置に戻っても、その間に変わった行を描く。
+    #[test]
+    fn scrolling_back_before_the_frame_keeps_changes_made_in_between() {
+        use crate::shell::Output;
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            for scale in [1, 2] {
+                let (mut a, tx) = logged(30, 12, 13);
+                let bg = crate::app::tests::connect_output(&mut a.spaces[0].tabs[0]);
+                // 背面のタブに、未読の印を先に付けておく。
+                bg.send(Output::from_bytes(b"start\r\n")).unwrap();
+                a.handle_wake();
+                let mut screen = Screen::new(&mut a, &fonts, scale);
+                let (x, y) = cell_at(&a, (5, 5));
+                let wheel = |a: &mut App, screen: &mut Screen, dy: f64| {
+                    assert!(a.pointer_wheel(x, y, dy, false, Default::default()));
+                    screen.damage.requested(a);
+                };
+                let send = |a: &mut App, screen: &mut Screen, bytes: &[u8]| {
+                    tx.send(Output::from_bytes(bytes)).unwrap();
+                    assert!(a.handle_wake());
+                    screen.damage.requested(a);
+                };
+                // 最新行から履歴へ移り、背面のタブの出力を受けてから戻る。
+                send(&mut a, &mut screen, b"\x1b7\x1b[5;1Hfirst\x1b8");
+                wheel(&mut a, &mut screen, 1.);
+                assert!(!a.tab().history.rows.is_empty());
+                bg.send(Output::from_bytes(b"done\r\n")).unwrap();
+                a.handle_wake();
+                wheel(&mut a, &mut screen, -1.);
+                assert!(a.tab().history.rows.is_empty());
+                let label = format!("scale {scale}, latest");
+                assert_eq!(screen.update(&mut a, &label), Some(one(0..12)), "{label}");
+                // 履歴から最新行へ戻り、出力を受けてから同じ位置へ移る。
+                wheel(&mut a, &mut screen, 1.);
+                assert_eq!(screen.update(&mut a, "reading"), None);
+                let top = reading(&a);
+                wheel(&mut a, &mut screen, -1.);
+                send(&mut a, &mut screen, b"\x1b7\x1b[2;1Hsecond\x1b8");
+                wheel(&mut a, &mut screen, 1.);
+                assert!(top.is_some() && reading(&a) == top);
+                let label = format!("scale {scale}, reading");
+                assert_eq!(screen.update(&mut a, &label), Some(one(0..12)), "{label}");
+                // 描いた後は、変わった行だけに戻る。
+                wheel(&mut a, &mut screen, -1.);
+                assert_eq!(screen.update(&mut a, "back"), None);
+                send(&mut a, &mut screen, b"\x1b7\x1b[7;1Hthird\x1b8");
+                assert_eq!(screen.changed(&a), Some(one(6..7)));
+            }
+        });
+    }
+
+    // 端末の行は行末の空白まで、履歴の行は文字のある所だけを強調する。
+    #[test]
+    fn selected_rows_that_move_into_history_update_their_highlight() {
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            for scale in [1, 2] {
+                let (mut a, tx) = logged(30, 12, 13);
+                let (x, y) = cell_at(&a, (4, 5));
+                assert!(a.pointer_wheel(x, y, 1., false, Default::default()));
+                let history = a.tab().history.rows.len();
+                assert!((1..4).contains(&history));
+                a.local_click(x, y, 1, Default::default());
+                let (x, y) = cell_at(&a, (8, 5));
+                assert!(a.drag(x, y));
+                let mut screen = Screen::new(&mut a, &fonts, scale);
+                // 表示している文字は変わらないので、出力だけでは描き直さない。
+                tx.send(crate::shell::Output::from_bytes(b"a\r\nb\r\n"))
+                    .unwrap();
+                assert!(!a.handle_wake());
+                assert_eq!(a.tab().history.rows.len(), history + 2);
+                let (x, y) = cell_at(&a, (9, 5));
+                assert!(a.drag(x, y));
+                let label = format!("scale {scale}");
+                assert_eq!(screen.update(&mut a, &label), Some(one(0..12)), "{label}");
+            }
+        });
+    }
+
+    // 折り返しが増えると、文字の変わらない下の行でもコマンドの印が動く。
+    #[test]
+    fn a_new_wrap_repaints_the_command_marks_below_it() {
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            for scale in [1, 2] {
+                let (mut a, _tx) = logged(30, 12, 13);
+                let feed = |a: &mut App, bytes: &str| a.tab_mut().term.feed(bytes.as_bytes());
+                feed(
+                    &mut a,
+                    "\x1b[2J\x1b[Hone\r\ntwo\r\nthree\r\n\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07out\r\n",
+                );
+                let mut screen = Screen::new(&mut a, &fonts, scale);
+                let label = format!("scale {scale}");
+                feed(&mut a, "\x1b7\x1b[HONE\x1b8");
+                assert_eq!(screen.changed(&a), Some(one(0..1)), "{label}");
+                assert!(screen.update(&mut a, &label).is_some(), "{label}");
+                feed(&mut a, &format!("\x1b7\x1b[H{}\x1b8", "x".repeat(35)));
+                assert_eq!(screen.changed(&a), Some(vec![0..2, 3..5]), "{label}");
+                assert!(screen.update(&mut a, &label).is_some(), "{label}");
+                // 実行中のコマンドの出力が折り返しても、印の付く行は変わらない。
+                feed(&mut a, &"y".repeat(35));
+                assert_eq!(screen.changed(&a), Some(one(5..7)), "{label}");
+                assert!(screen.update(&mut a, &label).is_some(), "{label}");
+            }
+        });
+    }
+
+    // 履歴を消すと、同じ出力を固定していても名前を読み直す。
+    #[test]
+    fn a_new_name_for_the_pinned_output_repaints_the_title() {
+        autoreleasepool(|_| {
+            let (mut a, tx) = logged(30, 12, 13);
+            let send = |a: &mut App, bytes: &[u8]| {
+                tx.send(crate::shell::Output::from_bytes(bytes)).unwrap();
+                assert!(a.handle_wake());
+            };
+            let start = b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07";
+            send(&mut a, &[start, &*b"line\r\n".repeat(12)].concat());
+            assert_eq!(a.pinned_name(), Some("run"));
+            let mut screen = Screen::new(&mut a, &test_fonts(), 1);
+            // コマンドの先頭が見えるまで戻ると、固定した表示は消える。
+            let (x, y) = cell_at(&a, (5, 5));
+            assert!(a.pointer_wheel(x, y, 1., false, Default::default()));
+            screen.damage.requested(&a);
+            assert_eq!(a.pinned_name(), None);
+            send(&mut a, b"\x1b[3J");
+            screen.damage.requested(&a);
+            assert!(a.pinned_name().is_some_and(|name| name != "run"));
+            let title = |a: &App, screen: &Screen| {
+                OutputBands::new(a, &screen.damage, 1., &screen.fonts).map(|bands| bands.title)
+            };
+            assert_eq!(title(&a, &screen), Some(true));
+            assert_eq!(screen.update(&mut a, "renamed"), Some(one(0..12)));
+            // 名前が同じなら、タイトルバーは描き直さない。
+            send(&mut a, b"x");
+            assert_eq!(title(&a, &screen), Some(false));
+        });
+    }
+
+    #[test]
+    fn output_after_a_click_keeps_the_command_highlight() {
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            for scale in [1, 2] {
+                let (mut a, tx) = logged(30, 12, 13);
+                let send = |a: &mut App, bytes: &[u8]| {
+                    tx.send(crate::shell::Output::from_bytes(bytes)).unwrap();
+                    assert!(a.handle_wake());
+                };
+                send(
+                    &mut a,
+                    b"\x1b[2J\x1b[H\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07one\r\ntwo\r\n",
+                );
+                let mut screen = Screen::new(&mut a, &fonts, scale);
+                let (x, y) = cell_at(&a, (1, 5));
+                a.local_click(x, y, 1, Default::default());
+                a.finish_selection();
+                assert!(a.block().is_some() && a.tab().selected.is_some());
+                // 選んだコマンドの色が変わるので、クリックでは全体を描く。
+                assert_eq!(screen.update(&mut a, "click"), None);
+                for n in 0..5 {
+                    send(&mut a, format!("\r{n:3}%").as_bytes());
+                    let label = format!("scale {scale}, progress {n}");
+                    assert_eq!(screen.changed(&a), Some(one(3..4)), "{label}");
+                    assert!(screen.update(&mut a, &label).is_some(), "{label}");
+                }
+                assert!(a.tab().selected.is_some());
+                // 終わったコマンドは範囲も色も変わる。
+                send(&mut a, b"\r\n\x1b]133;D;1\x07$ ");
+                assert_eq!(screen.update(&mut a, "finished"), None);
+            }
+        });
+    }
+
+    #[test]
+    fn dropping_the_selected_command_from_history_updates_its_buttons() {
+        use hayatty_vt::{HistoryConfig, Terminal};
+        autoreleasepool(|_| {
+            let (mut a, _tx) = logged(30, 12, 13);
+            let history = HistoryConfig {
+                budget_bytes: 64 << 10,
+                block_bytes: 2048,
+                keep_raw: 0,
+                ..Default::default()
+            };
+            a.tab_mut().term = Terminal::new(30, 12, history);
+            // 圧縮されにくい行で、古い履歴を早く捨てさせる。
+            let mut n = 1u64;
+            let mut lines = |count: usize| {
+                let mut line = || {
+                    n = n.wrapping_mul(6_364_136_223_846_793_005).rotate_left(17);
+                    format!("{n:020x}\r\n")
+                };
+                (0..count).map(|_| line()).collect::<String>()
+            };
+            let start = "\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07";
+            for _ in 0..2 {
+                let command = [start, &*lines(400), "\x1b]133;D;0\x07"].concat();
+                a.tab_mut().term.feed(command.as_bytes());
+            }
+            a.tab_mut().selected = Some(a.tab().term.commands()[0].prompt);
+            let mut screen = Screen::new(&mut a, &test_fonts(), 1);
+            for step in 0..200 {
+                // 入力を待つ間に出力が届き、シェルがプロンプトを描き直す。
+                let bytes = lines(100) + "\x1b]133;A\x07";
+                a.tab_mut().term.feed(bytes.as_bytes());
+                let painted = screen.update(&mut a, "output");
+                // 操作の対象が消えると、下のボタンも消える。それまでは端末だけを描く。
+                assert_eq!(painted.is_some(), a.block().is_some(), "step {step}");
+                if painted.is_none() {
+                    assert!(step > 0 && a.tab().term.commands().len() == 1);
+                    return;
+                }
+            }
+            panic!("the command stayed in history");
+        });
+    }
+
+    // 出力、選択、スクロール、リンク、見出しの変化を無作為に混ぜても、全面描画と同じ画面になる。
+    #[test]
+    fn mixed_operations_match_a_full_repaint() {
+        use crate::shell::Output;
+        const ROWS: i32 = 9;
+        const COLS: i32 = 24;
+        let outputs = [
+            "\r\n",
+            "x",
+            "\r\x1b[Kgjy 日本語",
+            "\x1b[2;3Hedit\x1b[9;20Hpos",
+            "\x1b[5;1H\x1b[2K\x1b[3mfgj日\x1b[m✅",
+            "https://example.com/a ",
+            "\x1b[9;1H\r\n一\r\n二",
+            "\x1b[3;7r\x1b[7;1H\n\x1b[r",
+            "\x1b[?25l",
+            "\x1b[?25h\x1b[2 q",
+            "\x1b[?2026hheld",
+            "\x1b[?2026l",
+            "\x1b]133;D;1\x07\r\n\x1b]133;A\x07$ \x1b]133;B\x07next\r\n\x1b]133;C\x07",
+            "\x1b[H長い行が折り返して次の行の先頭まで届く",
+            "\x1b[3;1H\x1b[2L",
+            "\x1b[4;1H折り返す行 abcdefghijklmnopqrstuvwxyz",
+            "\x1b[3;1H\x1b[2M",
+            "\x1b[2S",
+            "\x1b[2T",
+            "\x1b[2;4r\x1b[2;1H\x1bM\x1b[r",
+            "\x1b[2J",
+            "\x1b[3J",
+            "\x1b[?1049h",
+            "\x1b[?1049l",
+            "\x1b]11;#203040\x07",
+            "\x1b]111\x07",
+            "\x1b]133;D;0\x07",
+            "\r\n\x1b]133;A\x07$ \x1b]133;B\x07",
+            "ls\r\n\x1b]133;C\x07",
+            "e\u{301}👨\u{200d}💻",
+            "\x1b[44m bg\x1b[K\x1b[m",
+            "\x1b[7mrev\x1b[m \x1b[4:3mcurl\x1b[m",
+            "\x1b[6 q\x1b[1A",
+        ];
+        autoreleasepool(|_| {
+            let mut seed = 7u32;
+            let mut random = |n: usize| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 16) as usize % n
+            };
+            // 部分描画、何も描かない、全体を描く、の回数。
+            let mut counts = [0; 3];
+            for (size, scale) in [(13, 1), (13, 2), (17, 1)] {
+                let (mut a, tx) = logged(COLS, ROWS, 13);
+                let bg = crate::app::tests::connect_output(&mut a.spaces[0].tabs[0]);
+                let fonts = sized_fonts(13, size);
+                let mut screen = Screen::new(&mut a, &fonts, scale);
+                for step in 0..400 {
+                    let at = cell_at(
+                        &a,
+                        (random(ROWS as usize) as i32, random(COLS as usize) as i32),
+                    );
+                    let mods = MouseModifiers {
+                        alt: random(4) == 0,
+                        ..Default::default()
+                    };
+                    let action = random(17);
+                    // 行だけの変化として扱うのは、出力、ホイール、選択のドラッグ、ポインターの移動。
+                    let (changed, rows) = match action {
+                        0..6 => {
+                            let bytes = outputs[random(outputs.len())];
+                            tx.send(Output::from_bytes(bytes.as_bytes())).unwrap();
+                            (a.handle_wake(), true)
+                        }
+                        6..9 => {
+                            let lines = random(7) as f64 / 3. - 1.;
+                            (a.pointer_wheel(at.0, at.1, lines, false, mods), true)
+                        }
+                        9 => {
+                            a.local_click(at.0, at.1, 1 + random(2), mods);
+                            (true, false)
+                        }
+                        10..13 => (a.drag(at.0, at.1), a.selecting),
+                        13 => {
+                            a.finish_selection();
+                            (false, false)
+                        }
+                        14 => {
+                            // 行の右端の印、見出し、状態欄にも乗せる。
+                            let x = random(a.width as usize) as i32;
+                            let y = random(a.height as usize) as i32;
+                            let (x, y) = if random(2) == 0 { at } else { (x, y) };
+                            (a.update_hover(a.hit(x, y), x, y), true)
+                        }
+                        15 => {
+                            a.toggle_history_search();
+                            if a.searching() {
+                                a.write(["e", "日", "https"][random(3)]);
+                            }
+                            (true, false)
+                        }
+                        _ => {
+                            let title = format!("\x1b]2;tab {}\x07", random(3));
+                            bg.send(Output::from_bytes(title.as_bytes())).unwrap();
+                            (a.handle_wake(), true)
+                        }
+                    };
+                    if !changed {
+                        continue;
+                    }
+                    if !rows {
+                        screen.damage = MacDamage::default();
+                    }
+                    screen.damage.requested(&a);
+                    // 描画の間隔が空くまでは、次の操作と一緒に描く。
+                    if random(4) == 0 {
+                        continue;
+                    }
+                    let label = format!("size {size}, scale {scale}, step {step}, action {action}");
+                    counts[match screen.update(&mut a, &label) {
+                        Some(rows) => usize::from(rows.is_empty()),
+                        None => 2,
+                    }] += 1;
+                }
+            }
+            assert!(counts[0] > 100 && counts[2] > 50, "{counts:?}");
         });
     }
 
@@ -4128,8 +4775,8 @@ mod tests {
             for (bytes, partial, near) in [
                 ("\x1b[3;1H.", false, true),
                 (".", true, true),
-                // 変わった範囲の途中にある字形は、描いた後に見つけて全体を描き直す。
-                ("\x1b[6;1H日\x1b[9;1H", true, false),
+                // 続けて変わった行の途中にある字形は、描いた後に見つけて全体を描き直す。
+                ("\x1b[5;1H.\x1b[6;1H日\x1b[7;1H.\x1b[9;1H", true, false),
                 ("", false, false),
                 // 離れた行だけが変わっても、見えている間は全体を描く。
                 (".", false, false),
@@ -4139,14 +4786,14 @@ mod tests {
                 ("\x1b[6;1H日", false, false),
             ] {
                 a.tab_mut().term.feed(bytes.as_bytes());
-                let band = OutputBand::new(&a, &damage, 1., &fonts);
-                assert_eq!(band.is_some(), partial, "{bytes:?}");
-                let mut reach = damage.lend(band.as_ref());
+                let bands = OutputBands::new(&a, &damage, 1., &fonts);
+                assert_eq!(bands.is_some(), partial, "{bytes:?}");
+                let mut reach = damage.lend(bands.as_ref());
                 bitmap(w, h, 1, || {
                     let mut c = surface(&a.font, &fonts);
                     c.reach = std::mem::take(&mut reach);
-                    match &band {
-                        Some(band) => band.draw(&a, &mut c),
+                    match &bands {
+                        Some(bands) => bands.draw(&a, &mut c),
                         None => paint::draw(&a, &mut c),
                     }
                     reach = std::mem::take(&mut c.reach);
@@ -4338,12 +4985,12 @@ mod tests {
         let mut damage = MacDamage::default();
         a.tab_mut().term.feed(b"\x1b[6;1H");
         a.selection = Some(crate::app::Selection::Drag((1, 2), (3, 4)));
-        damage.output.presented(&mut a, 1.);
+        assert!(damage.presented(&mut a, 1., vec![]));
         a.tab_mut().term.feed(b"x");
-        let band = OutputBand::new(&a, &damage, 1., &fonts).unwrap();
-        assert_eq!(band.rows, 5..6);
+        let rows = |a: &App| OutputBands::new(a, &damage, 1., &fonts).unwrap().rows();
+        assert_eq!(rows(&a), one(5..6));
         a.selection = Some(crate::app::Selection::Drag((1, 2), (3, 5)));
-        assert!(OutputBand::new(&a, &damage, 1., &fonts).is_none());
+        assert_eq!(rows(&a), [3..4, 5..6]);
     }
 
     #[test]
@@ -4353,10 +5000,10 @@ mod tests {
         let tx = crate::app::tests::connect_output(a.tab_mut());
         let fonts = test_fonts();
         let mut damage = MacDamage::default();
-        damage.output.presented(&mut a, 1.);
-        let band = |a: &App| OutputBand::new(a, &damage, 1., &fonts);
+        assert!(damage.presented(&mut a, 1., vec![]));
+        let band = |a: &App| OutputBands::new(a, &damage, 1., &fonts);
         assert!(band(&a).is_some());
-        assert!(OutputBand::new(&a, &damage, 2., &fonts).is_none());
+        assert!(OutputBands::new(&a, &damage, 2., &fonts).is_none());
         a.width += 1;
         assert!(band(&a).is_none());
         a.width -= 1;
@@ -4366,34 +5013,30 @@ mod tests {
         a.marked.push('あ');
         assert!(band(&a).is_none());
         a.marked.clear();
-        a.selection = Some(crate::app::Selection::Drag((0, 0), (0, 1)));
+        a.tab_mut().selected = Some(hayatty_vt::TextPos { line: 0, cell: 0 });
         assert!(band(&a).is_none());
-        a.selection = None;
+        a.tab_mut().selected = None;
         a.chrome_dirty = true;
         assert!(band(&a).is_none());
         a.chrome_dirty = false;
         assert!(band(&a).is_some());
-        // Text inside a hold stays out of the band until the hold ends.
+        // Text inside a hold stays out of the bands until the hold ends.
         tx.send(Output::from_bytes(b"\x1b[?2026h\x1b[8;1Hhidden"))
             .unwrap();
         a.handle_wake();
         assert!(a.holding_frame());
-        assert_eq!(band(&a).unwrap().rows, 0..1);
-        damage.output.presented(&mut a, 1.);
+        assert_eq!(band(&a).unwrap().rows(), []);
         tx.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
         a.handle_wake();
-        let released = OutputBand::new(&a, &damage, 1., &fonts).unwrap();
-        assert_eq!(released.rows, 0..8);
-        damage.output.presented(&mut a, 1.);
-        a.tab_mut().term.feed(b"\x1b[20;1H\r\n\x1b[H");
-        assert!(OutputBand::new(&a, &damage, 1., &fonts).is_none());
+        assert_eq!(band(&a).unwrap().rows(), [0..1, 7..8]);
         a.tab_mut().term.feed(b"\x1b[4;1H");
-        damage.output.presented(&mut a, 1.);
+        assert!(damage.presented(&mut a, 1., vec![]));
         a.tab_mut().term.feed("e\u{301}語".as_bytes());
-        let band = OutputBand::new(&a, &damage, 1., &fonts).unwrap();
+        let bands = OutputBands::new(&a, &damage, 1., &fonts).unwrap();
         // 行に収まる結合文字は、隣の行を描き直させない。
         let height = f64::from(a.font.line_height());
-        assert_eq!((band.rows, band.area.size.height), (3..4, height));
+        assert_eq!(bands.rows(), one(3..4));
+        assert_eq!(bands.bands[0].area.size.height, height);
     }
 
     #[test]
