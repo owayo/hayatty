@@ -112,7 +112,7 @@ make compare-ghostty
 全試行のデータは既定で `spike/target/throughput-*.json` に残ります。README の表は次のコマンドで再集計できます。
 
 ```bash
-/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/throughput-2026-12-21.json
+/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/throughput-2026-12-24.json
 ```
 
 ### メモリ使用量と CPU 負荷の比較
@@ -128,7 +128,7 @@ make compare-ghostty
 どちらかのアプリが区間の開始時や終了時、メモリの測定時のいずれかに背面にあれば、その組を全指標から除きます。全試行は既定で `spike/target/resources-*.json` に保存されます。README の表は次のコマンドで再集計できます。
 
 ```bash
-/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/resources-2026-12-21.json
+/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/resources-2026-12-24.json
 ```
 
 ### インストールしたコアを確かめる
@@ -167,7 +167,7 @@ Windows 11 x64 で `make compare-cmd` を実行します。計測中はウィン
 
 ```powershell
 make compare-cmd ARGS="-Both -Rounds 5 -Megabytes 20 -MixedRepeats 1"
-powershell.exe -NoProfile -File scripts/compare-cmd.ps1 -Report docs/benchmarks/cmd-conpty-2026-12-21.json
+powershell.exe -NoProfile -File scripts/compare-cmd.ps1 -Report docs/benchmarks/cmd-conpty-2026-12-24.json
 ```
 
 [スクリプト](../scripts/compare-cmd.ps1)は通常のリリースビルドの Hayatty と Windows の conhost.exe に、それぞれ cmd.exe を接続します。同じ[書き込みプログラム](../scripts/console-usage.cs)を使い、120 列 × 40 行、UTF-8、VT 出力で測ります。Hayatty の履歴は一時設定で 16 MiB に固定します。既定は OS 標準の ConPTY、`-Bundled` は同梱版、`-Both` はその両方をコマンドプロンプトと比較します。同梱版は配布時と同じ検証を通して一時ディレクトリに配置し、Hayatty が OpenConsole.exe を起動したことを確認します。

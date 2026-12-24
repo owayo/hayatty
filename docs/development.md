@@ -112,7 +112,7 @@ The [benchmark script](../scripts/compare-ghostty.py) creates a release build of
 The default output path for all runs is `spike/target/throughput-*.json`. To recalculate the README table from the saved measurements, run the following command.
 
 ```bash
-/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/throughput-2026-12-21.json
+/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/throughput-2026-12-24.json
 ```
 
 ### Compare memory and CPU use with Ghostty
@@ -128,7 +128,7 @@ The [sampling helper](../scripts/terminal-usage.c) reads the terminal process co
 If either app is in the background at the start or end of any interval or during a memory sample, the whole pair is excluded from all metrics. All runs are saved to `spike/target/resources-*.json` by default. To recalculate the README table, run the following command.
 
 ```bash
-/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/resources-2026-12-21.json
+/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/resources-2026-12-24.json
 ```
 
 ### Check the installed core
@@ -167,7 +167,7 @@ Run `make compare-cmd` on an idle Windows 11 x64 desktop. Keep each window in fr
 
 ```powershell
 make compare-cmd ARGS="-Both -Rounds 5 -Megabytes 20 -MixedRepeats 1"
-powershell.exe -NoProfile -File scripts/compare-cmd.ps1 -Report docs/benchmarks/cmd-conpty-2026-12-21.json
+powershell.exe -NoProfile -File scripts/compare-cmd.ps1 -Report docs/benchmarks/cmd-conpty-2026-12-24.json
 ```
 
 The [driver](../scripts/compare-cmd.ps1) runs cmd.exe and the same [writer](../scripts/console-usage.cs) in release Hayatty and in a standalone conhost.exe at 120 × 40 with UTF-8 and VT processing. Hayatty uses temporary settings with a 16 MiB scrollback limit. The default compares inbox ConPTY with Command Prompt. Use `-Bundled` for bundled ConPTY or `-Both` to include both versions in each round. The driver verifies the bundled binaries using the distribution checks, stages them in a temporary directory and checks that Hayatty starts OpenConsole.exe.
