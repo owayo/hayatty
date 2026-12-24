@@ -1224,6 +1224,17 @@ impl Terminal {
         self.meta[p].cut_wrap(&mut self.cells[p * cols + cols - 1]);
     }
 
+    /// 画面の行 `row` から、新しい論理行を始める。すぐ上の行が、`row` へ続かないようにする。
+    ///
+    /// 画面の先頭の行なら、履歴に、続きが画面に残っている行があるかもしれない。
+    pub(crate) fn begin_line_at(&mut self, row: usize) {
+        if row > 0 {
+            self.cut_wrap_below(row - 1);
+        } else if self.hist_on {
+            self.hist.end_open_line();
+        }
+    }
+
     // ----- カーソルと制御文字 -----
 
     /// 1 行下へ。スクロール領域の下端なら、領域を 1 行スクロールする。
@@ -1668,12 +1679,7 @@ impl Terminal {
         if n == 0 {
             return;
         }
-        if top > 0 {
-            self.cut_wrap_below(top - 1);
-        } else if self.hist_on {
-            // 履歴に、続きが画面に残っている行があれば、そこで終わらせる。
-            self.hist.end_open_line();
-        }
+        self.begin_line_at(top);
         if n <= bot - top {
             self.cut_wrap_below(bot - n);
         }
@@ -1856,7 +1862,7 @@ impl Terminal {
     /// ED。0: カーソルから画面の終わり、1: 画面の先頭からカーソル、2: 画面の全体、3: 履歴。
     ///
     /// 画面を消すもの（0〜2）は、折り返しの保留を解除する。履歴だけを消すもの（3）は、画面にも
-    /// カーソルにも触らない。
+    /// カーソルにも触らない。画面の全体を消したら、履歴の行の続きも無くなる。
     pub(crate) fn erase_display(&mut self, mode: u16) {
         match mode {
             0 => {
@@ -1865,6 +1871,9 @@ impl Terminal {
                     self.erase_range(self.phys(r), 0, self.cols);
                 }
                 if self.col == 0 {
+                    if self.row == 0 {
+                        self.begin_line_at(0);
+                    }
                     self.rows_erased(self.row, false);
                 }
             }
@@ -1878,6 +1887,7 @@ impl Terminal {
                 for r in 0..self.rows {
                     self.erase_range(self.phys(r), 0, self.cols);
                 }
+                self.begin_line_at(0);
                 self.rows_erased(0, true);
             }
             3 => {

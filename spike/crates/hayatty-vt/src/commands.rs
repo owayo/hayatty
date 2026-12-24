@@ -111,8 +111,14 @@ impl Terminal {
     /// zsh は、プロンプトを描く前に、その始まりから下を消す。描き直すときは `133;A` を送らず、
     /// `PROMPT` を差し替えていれば `133;B` も送らないので、消した位置を覚えておく。
     pub(crate) fn rows_erased(&mut self, row: usize, all: bool) {
-        if self.commands.prompt.is_none() || self.alternate_screen() {
+        let Some(marked) = self.commands.prompt.filter(|_| !self.alternate_screen()) else {
             return;
+        };
+        // 改行で終わらない出力の後ろに `133;A` が届いてから、行頭へ戻ってプロンプトを描く。その行は、
+        // 上の行の続きではなくなる。
+        if self.commands.input.is_none() && self.text_pos_of(row, 0) < marked {
+            self.begin_line_at(row);
+            self.commands.prompt = Some(self.text_pos_of(row, 0));
         }
         self.commands.cleared |= all;
         // 描き直したプロンプトの下に続きの行を描くときにも、そこから下を消す。
@@ -280,6 +286,11 @@ impl Terminal {
         }
         if matches!(mark, "A" | "D") {
             self.pext.progress = None;
+        }
+        // プロンプトと出力は、行頭から始まるなら、上の行の続きではない。zsh は、改行で終わらない出力の
+        // 後ろを空白で埋めて、折り返して次の行へ移る。
+        if matches!(mark, "A" | "C") && self.next_col() == 0 {
+            self.begin_line_at(self.row);
         }
         let at = self.cursor_position();
         let first = self.history().first_id();
@@ -608,12 +619,14 @@ mod tests {
                 {
                     for mark in ["\x1b]133;B\x07", ""] {
                         let mut t = Terminal::new(COLS, 6, Default::default());
-                        // 画面の先頭の行は、履歴へ流れた長い行の続きになる。右端に入り切らない文字の
-                        // ぶん、セルの番号は画面の幅の倍数からずれる。
-                        t.feed(format!("{mode}{}\r\n", "日".repeat(65)).as_bytes());
-                        t.feed(b"\x1b]133;A\x07\x1b[Jproject $ \x1b]133;B\x07typed");
-                        t.feed(format!("\x1b[H\x1b[2J\x1b[J{prompt}{mark}").as_bytes());
-                        let (row, input) = (t.text_pos_of(0, 0), t.cursor_position());
+                        // zsh で PROMPT_CR を無効にすると、改行で終わらない出力のすぐ後ろに
+                        // プロンプトが続く。描き直すときは行頭へ戻るので、長い行の途中から始まる。
+                        // 右端に入り切らない文字のぶん、セルの番号は画面の幅の倍数からずれる。
+                        t.feed(format!("{mode}{}", "日".repeat(65)).as_bytes());
+                        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls");
+                        t.feed(format!("\r\x1b[J{prompt}{mark}").as_bytes());
+                        let row = t.text_pos_of(t.cursor().0, 0);
+                        let input = t.cursor_position();
                         assert_ne!(row.cell as usize % COLS, 0);
                         t.feed(wrapped(t.cursor().1, command).as_bytes());
                         let b = run(&mut t, command, "");

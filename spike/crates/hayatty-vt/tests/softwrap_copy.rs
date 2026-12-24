@@ -449,6 +449,103 @@ fn resizing_does_not_touch_closed_history() {
     assert!(t.history().stats().compressed_blocks > 0);
 }
 
+/// 画面と履歴のすべてを取り出す。最後の改行と空の行は含めない。
+fn everything(t: &mut Terminal) -> String {
+    let first = t.history().first_id();
+    let start = TextPos {
+        line: first,
+        cell: 0,
+    };
+    let end = t.text_pos_of(t.rows() - 1, t.cols());
+    t.extract_text(start, end).trim_end().to_owned()
+}
+
+#[test]
+fn a_prompt_after_output_without_a_newline_is_a_line_of_its_own() {
+    // zsh は、`%` の後ろを空白で埋めて次の行へ移る。
+    let prompt = |t: &mut Terminal| {
+        let blanks = " ".repeat(t.cols() - 1);
+        t.feed(format!("\x1b[7m%\x1b[m{blanks}\r \r").as_bytes());
+        t.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07\r\x1b[J$ \x1b]133;B\x07\x1b[K");
+    };
+    for output in [
+        "hello",
+        "abcdefghijklmnopqrstuvwxyz",
+        "日本語の出力は折り返して続く",
+    ] {
+        // 出力が履歴へ流れた後も、画面に残っているときと同じになる。
+        for rows in [8, 2] {
+            let mut t = Terminal::new(20, rows, HistoryConfig::default());
+            prompt(&mut t);
+            t.feed(format!("run\r\r\n\x1b]133;C\x07{output}").as_bytes());
+            prompt(&mut t);
+            t.feed(b"ls");
+            let text = everything(&mut t);
+            let lines: Vec<_> = text.split('\n').map(str::trim_end).collect();
+            assert_eq!(lines, ["$ run", &format!("{output}%"), "$ ls"]);
+            for cols in [50, 12, 33] {
+                t.resize(cols, rows);
+                assert_eq!(everything(&mut t), text);
+                // zsh は、幅が変わると、プロンプトの行頭から下を消して描き直す。
+                t.feed(b"\r\x1b[J$ \x1b]133;B\x07\x1b[Kls\x1b[K");
+                assert_eq!(everything(&mut t), text);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_prompt_drawn_over_unfinished_output_is_a_line_of_its_own() {
+    // zsh で PROMPT_SP を無効にすると、出力の最後の行を消して、そこにプロンプトを描く。
+    for rows in [8, 2] {
+        let mut t = Terminal::new(20, rows, HistoryConfig::default());
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07abcdefghijklmnopqrstuvwxyz");
+        t.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07\r\x1b[J$ \x1b]133;B\x07\x1b[Kls");
+        assert_eq!(everything(&mut t), "$ run\nabcdefghijklmnopqrst\n$ ls");
+        t.resize(50, rows);
+        assert_eq!(t.row_text(t.cursor().0), "$ ls");
+        // コマンドの記録も、描いた行から始まる。
+        t.feed(b"\r\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
+        let b = t.commands().back().unwrap().clone();
+        assert_eq!(t.extract_text(b.prompt, b.output), "$ ls\n");
+        let b = t.commands().front().unwrap().clone();
+        let output = t.extract_text(b.output, b.end.unwrap());
+        assert_eq!(output.trim_end(), "abcdefghijklmnopqrst");
+    }
+}
+
+#[test]
+fn clearing_the_screen_ends_the_line_that_continues_from_the_history() {
+    let long = "abcdefghijklmnopqrstuvwxyz0123456789";
+    for clear in ["\x1b[H\x1b[2J", "\x1b[2J\x1b[H", "\x1b[H\x1b[J"] {
+        let mut t = Terminal::new(20, 3, HistoryConfig::default());
+        t.feed(format!("{long}\r\n1\r\n2").as_bytes());
+        assert_eq!(t.text_pos_of(0, 0), TextPos { line: 0, cell: 20 });
+        t.feed(format!("{clear}$ ls").as_bytes());
+        assert_eq!(
+            everything(&mut t),
+            "abcdefghijklmnopqrst\n$ ls",
+            "{clear:?}"
+        );
+        t.resize(50, 3);
+        assert_eq!(t.row_text(t.cursor().0), "$ ls", "{clear:?}");
+    }
+    // 画面の一部だけを消したときと、代替画面を消したときは、つながったままにする。
+    for keep in [
+        "\x1b[2;1H\x1b[J",
+        "\x1b[1;2H\x1b[J",
+        "\x1b[?1049h\x1b[H\x1b[2J\x1b[?1049l",
+    ] {
+        let mut t = Terminal::new(20, 3, HistoryConfig::default());
+        t.feed(format!("{long}\r\n1\r\n2{keep}").as_bytes());
+        assert_eq!(
+            t.text_pos_of(0, 0),
+            TextPos { line: 0, cell: 20 },
+            "{keep:?}"
+        );
+    }
+}
+
 #[test]
 fn the_alternate_screen_is_not_joined_to_the_open_line_of_the_history() {
     // 主画面で、折り返した行の前半が履歴へ移り、後半が画面の先頭に残っている。
