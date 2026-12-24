@@ -11,6 +11,7 @@ pub(crate) struct RowGrid {
     scale: f32,
     line: i32,
     pixels: i32,
+    top: i32,
 }
 
 impl RowGrid {
@@ -20,6 +21,7 @@ impl RowGrid {
             line,
             // A scale is a multiple of 1/96, so 0.01 only absorbs rounding errors.
             pixels: (line as f32 * scale - 0.01).ceil() as i32,
+            top: (TOP as f32 * scale).round() as i32,
         }
     }
 
@@ -35,20 +37,20 @@ impl RowGrid {
     /// The device pixel of a logical position in the rows.
     pub(crate) fn device(self, y: i32) -> i32 {
         let y = y - TOP;
-        self.px(TOP) + y.div_euclid(self.line) * self.pixels + self.px(y.rem_euclid(self.line))
+        self.top + y.div_euclid(self.line) * self.pixels + self.px(y.rem_euclid(self.line))
     }
 
     /// The logical position of a device pixel in the rows.
     #[cfg(any(windows, test))]
     fn logical(self, y: i32) -> i32 {
-        let y = y - self.px(TOP);
+        let y = y - self.top;
         let rest = (y.rem_euclid(self.pixels) as f32 / self.scale) as i32;
         TOP + y.div_euclid(self.pixels) * self.line + rest.min(self.line - 1)
     }
 
     /// The number of whole rows above a logical position in the window.
     pub(super) fn rows_above(self, bottom: i32) -> i32 {
-        (self.px(bottom) - self.px(TOP)) / self.pixels
+        (self.px(bottom) - self.top) / self.pixels
     }
 
     /// The first logical position in the window that leaves room for the rows.
@@ -58,6 +60,44 @@ impl RowGrid {
             bottom += 1;
         }
         bottom
+    }
+}
+
+/// The rows while they are painted. Rules, blocks and dots convert several positions
+/// in every cell, so those inside a row come from a table.
+#[cfg(windows)]
+pub(crate) struct RowTable {
+    grid: RowGrid,
+    inside: [i32; Self::LINE + 1],
+}
+
+#[cfg(windows)]
+impl RowTable {
+    /// More than the tallest row in logical pixels, which is twice as high as wide.
+    const LINE: usize = 64;
+
+    pub(crate) fn new(line: i32, scale: f32) -> Self {
+        debug_assert!(line as usize <= Self::LINE);
+        let grid = RowGrid::new(line, scale);
+        Self {
+            grid,
+            inside: std::array::from_fn(|n| match n as i32 {
+                n if n < line => grid.px(n),
+                _ => grid.pixels,
+            }),
+        }
+    }
+
+    /// The device pixels from the top of a row to a logical offset in it.
+    pub(crate) fn offset(&self, n: i32) -> i32 {
+        self.inside[n as usize]
+    }
+
+    /// The same as `RowGrid::device`.
+    pub(crate) fn device(&self, y: i32) -> i32 {
+        let y = y - TOP;
+        let row = y.div_euclid(self.grid.line);
+        self.grid.top + row * self.grid.pixels + self.offset(y - row * self.grid.line)
     }
 }
 
@@ -191,6 +231,8 @@ mod tests {
             let line = (size * 3 + 2) / 5 * 2;
             for scale in SCALES {
                 let grid = RowGrid::new(line, scale);
+                #[cfg(windows)]
+                let table = RowTable::new(line, scale);
                 let mut next = grid.device(TOP);
                 for row in 0..120 {
                     let top = grid.device(TOP + row * line);
@@ -203,7 +245,11 @@ mod tests {
                     // Every logical position converts to a pixel of its own row.
                     for y in TOP + row * line..TOP + (row + 1) * line {
                         assert!((top..next).contains(&grid.device(y)));
+                        #[cfg(windows)]
+                        assert_eq!(table.device(y), grid.device(y));
                     }
+                    #[cfg(windows)]
+                    assert_eq!(top + table.offset(line), next);
                 }
                 for rows in 2..200 {
                     let bottom = grid.bottom_of(rows);

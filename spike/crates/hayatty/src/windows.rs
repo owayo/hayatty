@@ -259,7 +259,7 @@ struct Surface<'a> {
     tiles: &'a mut Vec<rounded::Tile>,
     origin: (i32, i32),
     // Set while painting terminal rows.
-    rows: Option<RowGrid>,
+    rows: Option<RowTable>,
     ascii_widths: [std::cell::OnceCell<Option<[ABC; 95]>>; 2],
     cyrillic: std::cell::OnceCell<[u16; 96]>,
     emoji_renderer: &'a mut Option<Box<EmojiRenderer>>,
@@ -440,7 +440,9 @@ impl<'a> Surface<'a> {
         (self.dpi * n as f32).round() as i32
     }
     fn device_y(&self, n: i32) -> i32 {
-        self.rows.map_or_else(|| self.px(n), |rows| rows.device(n))
+        self.rows
+            .as_ref()
+            .map_or_else(|| self.px(n), |rows| rows.device(n))
     }
     // 呼び出し元で対象の書体を選択しておく。
     fn text_origin(&mut self, index: usize, y: i32) -> (i32, i32) {
@@ -1477,7 +1479,7 @@ impl Canvas for Surface<'_> {
         }
     }
     fn rows(&mut self, height: Option<i32>) {
-        self.rows = height.map(|height| RowGrid::new(height, self.dpi));
+        self.rows = height.map(|height| RowTable::new(height, self.dpi));
     }
     // Place the strokes in device pixels, so that both lines of a double rule have
     // the same weight at fractional scales.

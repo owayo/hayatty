@@ -39,6 +39,8 @@ pub(crate) use repaint::PointerDamage;
 pub(crate) use repaint::{OutputDamage, marks, runs};
 #[cfg(any(windows, test))]
 pub(crate) use row_grid::RowGrid;
+#[cfg(windows)]
+pub(crate) use row_grid::RowTable;
 use search::{HistorySearch, SearchAction};
 pub(crate) use selection::{Selection, damage::Highlight};
 use std::borrow::Cow;
