@@ -581,3 +581,81 @@ fn palette_storage_is_bounded_and_does_not_affect_default_style() {
     assert_eq!(t.row_cells(0)[0].style(), 0);
     assert_eq!(t.row_cells(0)[1], hayatty_vt::Cell::EMPTY);
 }
+
+// Text drawn with a different pair of colors in every cell, as image viewers do.
+fn picture(cols: usize, rows: usize) -> String {
+    let mut out = String::from("\x1b[H");
+    for i in 0..cols * rows {
+        let (r, g, b) = (i % 251, i / 251 % 251, i * 7 % 251);
+        out += &format!("\x1b[38;2;{r};{g};{b};48;2;{b};{r};{g}m▀");
+    }
+    out + "\x1b[0m"
+}
+
+#[test]
+fn trimming_returns_the_styles_of_a_picture_that_left_the_screen() {
+    for (cols, rows) in [(120, 40), (280, 76)] {
+        let mut t = Terminal::new(cols, rows, HistoryConfig::default());
+        let fresh = t.screen_allocated_bytes();
+        t.feed(picture(cols, rows).as_bytes());
+        assert!(t.style_count() > 4000 && t.holds_spare_memory());
+        // The picture is still visible, so its colors have to stay.
+        let before: Vec<_> = (0..rows)
+            .map(|r| {
+                t.row_cells(r)
+                    .iter()
+                    .map(|c| t.styles().get(c.style()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        t.trim();
+        let compactions = t.counters().style_compactions;
+        t.trim();
+        assert_eq!(t.counters().style_compactions, compactions);
+        for (row, styles) in before.iter().enumerate() {
+            let now = t.row_cells(row).iter().map(|c| t.styles().get(c.style()));
+            assert!(now.eq(styles.iter().copied()), "row {row}");
+        }
+        t.feed(b"\x1b[0m\x1b[2J\x1b[H\x1b[32mgreen\x1b[0m and \x1b[1;44mbold");
+        t.trim();
+        assert!(t.style_count() < 16, "{}", t.style_count());
+        assert!(t.screen_allocated_bytes() - fresh < 2048);
+        assert!(!t.holds_spare_memory());
+        // Output continues with the style that was current.
+        t.feed(b" blue\x1b[K\r\nnext");
+        assert_eq!(t.row_text(0).trim_end(), "green and bold blue");
+        let style = |row, col: usize| t.styles().get(t.row_cells(row)[col].style());
+        assert_eq!(style(0, 0).fg, style(0, 4).fg);
+        assert_ne!(style(0, 0).fg, style(0, 6).fg);
+        assert_eq!(style(0, 11), style(0, 17));
+        assert_eq!(style(0, 11).bg, style(1, 2).bg);
+        assert_eq!(style(0, 30).bg, style(0, 11).bg);
+    }
+}
+
+#[test]
+fn trimming_returns_the_alternate_screen_only_while_it_is_hidden() {
+    let mut t = Terminal::new(120, 40, HistoryConfig::default());
+    t.feed(b"primary");
+    let fresh = t.screen_allocated_bytes();
+    for (enter, leave) in [
+        ("\x1b[?1049h", "\x1b[?1049l"),
+        ("\x1b[?1047h", "\x1b[?1047l"),
+    ] {
+        t.feed(format!("{enter}\x1b[Hpager").as_bytes());
+        t.trim();
+        assert_eq!(t.row_text(0).trim_end(), "pager");
+        t.feed(leave.as_bytes());
+        assert_eq!(t.row_text(0).trim_end(), "primary");
+        assert!(t.holds_spare_memory());
+        t.trim();
+        assert_eq!(t.screen_allocated_bytes(), fresh);
+        assert!(!t.holds_spare_memory());
+        // Entering again starts from an empty screen.
+        t.feed(b"\x1b[?47h");
+        assert_eq!(t.row_text(0), "");
+        t.feed(b"\x1b[?47l");
+        assert_eq!(t.row_text(0).trim_end(), "primary");
+        t.trim();
+    }
+}

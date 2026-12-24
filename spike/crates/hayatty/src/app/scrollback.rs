@@ -135,6 +135,29 @@ mod tests {
     }
 
     #[test]
+    fn the_screen_returns_its_spare_memory_at_a_prompt_or_when_output_stops() {
+        for (last, prompt) in [("\x1b]133;A\x07$ ", true), ("done", false)] {
+            let mut a = app();
+            let tx = connect_output(a.tab_mut());
+            let fresh = a.tab().term.screen_allocated_bytes();
+            tx.send(Output::from_bytes(b"\x1b[?1049h\x1b[Hpager"))
+                .unwrap();
+            a.output_event(false, |_| true);
+            assert!(a.tab().trim_after.is_none());
+            tx.send(Output::from_bytes(format!("\x1b[?1049l{last}").as_bytes()))
+                .unwrap();
+            a.output_event(false, |_| true);
+            assert_eq!(a.tab().trim_after.is_none(), prompt);
+            if !prompt {
+                assert!(a.tab().term.screen_allocated_bytes() > fresh);
+                a.tab_mut().trim_after = Some(std::time::Instant::now());
+                a.output_event(true, |_| panic!("idle timer repeated"));
+            }
+            assert_eq!(a.tab().term.screen_allocated_bytes(), fresh);
+        }
+    }
+
+    #[test]
     fn a_background_filter_prunes_shared_evictions_when_selected() {
         let mut a = app();
         let t = &mut a.tab_mut().term;

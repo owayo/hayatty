@@ -29,6 +29,8 @@ pub const MAX_ROWS: usize = 4096;
 
 /// スタイルの表がこの件数を超えたら、画面で使っているものだけを残して詰め直す。
 const STYLE_COMPACT_MIN: usize = 1024;
+/// 出力が止まったときに詰め直す、スタイルの表の大きさ。これより小さければ何もしない。
+const SPARE_STYLE_BYTES: usize = 8 * 1024;
 
 /// 直近に使ったスタイルを覚えておく数。色を頻繁に切り替える出力で、表を引く回数を減らす。
 const STYLE_CACHE: usize = 32;
@@ -806,6 +808,12 @@ impl Terminal {
     /// 履歴はブロックごとに自分の表を持つので、画面の表は画面のセルだけを見ればよい。
     /// 処理量は画面の大きさに比例する。
     fn compact_styles(&mut self) {
+        let live = self.live_styles();
+        self.renumber_styles(&live);
+    }
+
+    /// 画面のセルが使っているスタイルの番号に印を付ける。
+    fn live_styles(&self) -> Vec<bool> {
         let cols = self.cols;
         let mut live = vec![false; self.styles.len()];
         // 表示していないほうの画面も、同じ表を指している。
@@ -821,7 +829,12 @@ impl Terminal {
         if let Some(off) = &self.off {
             mark(&off.cells, &off.meta, &mut live);
         }
-        let remap = self.styles.compact(&live);
+        live
+    }
+
+    fn renumber_styles(&mut self, live: &[bool]) {
+        let cols = self.cols;
+        let remap = self.styles.compact(live);
         let apply = |cells: &mut [Cell], meta: &[RowMeta]| {
             for (p, m) in meta.iter().enumerate() {
                 let hw = usize::from(m.hw);
@@ -842,6 +855,35 @@ impl Terminal {
         self.style_cache = [StyleCacheEntry::EMPTY; STYLE_CACHE];
         self.style_limit = (self.styles.len() * 2).max(STYLE_COMPACT_MIN);
         self.counters.style_compactions += 1;
+    }
+
+    // ----- 余分な確保 -----
+
+    /// 画面のために、使っていないかもしれない確保を持っているか。すぐに分かることだけで判断する。
+    pub fn holds_spare_memory(&self) -> bool {
+        self.styles.allocated_bytes() > SPARE_STYLE_BYTES
+            || (self.off.is_some() && !self.alternate_screen())
+    }
+
+    /// 履歴と画面が使わなくなった確保を返す。出力が止まって落ち着いたときに呼ぶ。
+    /// 処理量は画面の大きさに比例する。
+    pub fn trim(&mut self) {
+        self.hist.trim();
+        self.spare_extra = None;
+        if !self.alternate_screen() {
+            // 主画面の大きさを変えたときと同じく、代替画面の内容は残さない。
+            self.off = None;
+        }
+        if self.styles.allocated_bytes() > SPARE_STYLE_BYTES {
+            let live = self.live_styles();
+            // 多くが画面に残っている間は、詰め直しても減らない。
+            if live.iter().filter(|&&used| used).count() * 2 < live.len() {
+                self.renumber_styles(&live);
+                // 番号が変わったので、書き込みと消去に使う雛形も作り直す。
+                self.sync_style();
+            }
+            self.styles.shrink();
+        }
     }
 
     // ----- 文字の書き込み -----

@@ -393,7 +393,7 @@ impl App {
             let now = Instant::now();
             for tab in self.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
                 if tab.trim_after.is_some_and(|due| now >= due) {
-                    tab.term.history_mut().trim();
+                    tab.term.trim();
                     tab.trim_after = None;
                 }
             }

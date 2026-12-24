@@ -469,11 +469,11 @@ impl Tab {
         }
         update.history_changed = installed || pushed != self.term.history().stats().pushed_rows;
         if update.received && (update.prompt || self.shell.is_none()) {
-            self.term.history_mut().trim();
+            self.term.trim();
             self.trim_after = None;
         } else if update.received
-            && update.history_changed
-            && self.term.history().stats().sealed_blocks > 0
+            && (self.term.holds_spare_memory()
+                || (update.history_changed && self.term.history().stats().sealed_blocks > 0))
         {
             self.trim_after = Some(Instant::now() + sync_output::HOLD);
         }

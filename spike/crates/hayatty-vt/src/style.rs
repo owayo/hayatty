@@ -260,6 +260,12 @@ impl StyleTable {
         self.styles = kept;
         remap
     }
+
+    /// 件数に比べて大きすぎる確保を返す。次に増える分は残す。
+    pub(crate) fn shrink(&mut self) {
+        self.styles.shrink_to(self.styles.len() * 2);
+        self.map.shrink_to(self.map.len() * 2);
+    }
 }
 
 #[cfg(test)]
