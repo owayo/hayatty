@@ -5,7 +5,18 @@ _hayatty_precmd() {
   printf '\033]133;D;%s\a\033]133;A;cwd=%s\a' "$code" "$PWD"
   local mark=$'%{\033]133;B\a%}'
   [[ "$PROMPT" == *"$mark" ]] || PROMPT+="$mark"
+  # Leave a value alone that is read-only or would not be kept as it is.
+  case ${(t)PROMPT_EOL_MARK-} in
+    (''|scalar|scalar-export)
+      [[ ${PROMPT_EOL_MARK-} == "$_hayatty_end"* ]] ||
+        typeset -g PROMPT_EOL_MARK="$_hayatty_end${PROMPT_EOL_MARK-%B%S%#%s%b}" ;;
+  esac
 }
+# Before precmd runs, zsh writes PROMPT_EOL_MARK ('%') and fills the line with spaces. After
+# output without a final newline, both stay on the screen. End the output in front of them.
+# The value may be exported. A shell started from this one has a higher SHLVL, and must not
+# end the command that started it.
+typeset -g _hayatty_end="%($((SHLVL + 1))L.."$'%{\033]133;D;%?\a%})'
 _hayatty_preexec() {
   _hayatty_mark_command "$1"
   [[ $3 != *claude* ]] || _hayatty_offer_images "$3"
