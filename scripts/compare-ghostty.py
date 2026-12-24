@@ -17,6 +17,7 @@ from statistics import median
 INPUTS = ("ascii", "japanese", "sgr", "gauge")
 REPEATS = 3
 GHOSTTY = Path("/Applications/Ghostty.app")
+WINDOW = Path(__file__).with_name("measurement-window.json")
 CONFIG = """\
 single-window = false
 confirm-workspace-close = false
@@ -203,7 +204,8 @@ def launch(root, app, block, mode="throughput"):
         config.mkdir()
         (config / "config.toml").write_text(CONFIG)
         # Content size in points for 120 x 40 at Menlo 13 with the sidebar hidden.
-        (config / "window-size.json").write_text("[996,765]")
+        size = json.loads(WINDOW.read_text())["macos_content"]
+        (config / "window-size.json").write_text(json.dumps(size))
         env = dict(os.environ, SHELL=str(driver), XDG_CONFIG_HOME=str(case))
         proc = subprocess.Popen(
             [executable], cwd=case, env=env, stdin=subprocess.DEVNULL

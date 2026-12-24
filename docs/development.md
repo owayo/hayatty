@@ -196,6 +196,10 @@ foreach ($n in 1, 20) {
 
 Run `make measure-pty` on either desktop. Each of the four synthetic logs defaults to ~150 MB and five rounds. Adjust `HAYATTY_PTY_MB` (1–150) and `HAYATTY_PTY_ROUNDS` (1–100). Leave the windows untouched. Reports go to `spike/target/hayatty-pty-<time>-<pid>.json`. Windows runs hayatty-emit under cmd.exe with inbox ConPTY. macOS runs /bin/cat. Compare one read per event (`single`), up to 64 individual reads (`drain`), grouped delivery (`batch`), up to 32 consecutive empty reads during a burst (`retry`) and the same with user-initiated QoS (`native`). All modes use the same queue limits.
 
+Every stage runs at 120 columns × 40 rows. The command checks the terminal size after each trial. If it differs, the command prints the actual size and stops without saving a report. On Windows this can happen when the window does not fit on the screen or the display scale is not a multiple of 25%.
+
+The window size comes from [measurement-window.json](../scripts/measurement-window.json), which the comparisons with Ghostty and Command Prompt also use. `make test` fails if a layout change means that this size no longer holds 120 × 40.
+
 Set `HAYATTY_PTY_LOG=1` before running `make measure-pty` to send the same synthetic logs through the `--log` pipe on either OS. The `core` stage still parses the input file directly. The `window` stage measures from the start signal through the paint that reflects completion. Unset the variable to compare the regular PTY with the same input, window size and history limit.
 
 On macOS, `hidden` and `window` default to `HAYATTY_PTY_START=ready`. After launch, the trial waits for a visible key window, a waiting writer and two main-queue probes one display interval apart with no intervening paints. Set `HAYATTY_PTY_START=first` to start immediately after the first paint. Windows supports only `first`. Compare trials with the same start mode.

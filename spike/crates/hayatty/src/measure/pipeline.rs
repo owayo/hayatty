@@ -1,7 +1,7 @@
 //! One fresh process per sample. All hooks live behind the measure-ui feature.
 use super::{CHANGED, Counts, START, Samples, now_ns, samples};
 use crate::{
-    platform,
+    measure_window, platform,
     shell::{Launch, Output, Shell},
 };
 use hayatty_vt::{HistoryConfig, Terminal};
@@ -126,11 +126,7 @@ fn suite(root: &Path, report: &Path) -> io::Result<()> {
                     )?;
                     fs::write(
                         dir.join("hayatty/window-size.json"),
-                        if cfg!(windows) {
-                            "[1015,777]"
-                        } else {
-                            "[996,765]"
-                        },
+                        measure_window::saved_size(),
                     )?;
                     #[cfg(windows)]
                     fs::write(
@@ -161,6 +157,8 @@ fn suite(root: &Path, report: &Path) -> io::Result<()> {
                     }
                     let metrics: Value =
                         serde_json::from_slice(&fs::read(dir.join("metrics.json"))?)?;
+                    measure_window::check(&metrics["terminal"])
+                        .map_err(|size| io::Error::other(format!("{stage}: {size}")))?;
                     #[cfg(windows)]
                     if stage != "core" {
                         let report = fs::read_to_string(dir.join("writer.txt"))?;
@@ -510,9 +508,10 @@ pub fn wait_for_window() -> bool {
 
 fn headless(launch: Launch) -> Option<Value> {
     let stage = TRIAL.get()?.stage.as_str();
+    let (cols, rows) = measure_window::GRID;
     let mut term = Terminal::new(
-        120,
-        40,
+        cols,
+        rows,
         if stage == "parse" {
             HistoryConfig::disabled()
         } else {
@@ -541,7 +540,7 @@ fn headless(launch: Launch) -> Option<Value> {
         STATS.lock().unwrap().feed = start.elapsed();
         ended("core", &term);
     } else {
-        let shell = Shell::open(launch, 120, 40, Arc::new(|| {}));
+        let shell = Shell::open(launch, cols as u16, rows as u16, Arc::new(|| {}));
         loop {
             match shell.recv_output(LIMIT).ok()? {
                 Output::Data(bytes) => {

@@ -196,6 +196,10 @@ foreach ($n in 1, 20) {
 
 Windows と macOS の両方で `make measure-pty` を使います。4 種類の合成ログを各約 150 MB、5 巡測り、結果を `spike/target/hayatty-pty-<時刻>-<PID>.json` に保存します。`HAYATTY_PTY_MB`（1〜150）と `HAYATTY_PTY_ROUNDS`（1〜100）で短縮できます。端末の操作は控えてください。Windows では OS 標準の ConPTY に接続した cmd.exe から hayatty-emit を実行します。macOS は /bin/cat の出力を、通知ごとに 1 回読む `single`、最大 64 回読み都度渡す `drain`、まとめて渡す `batch`、連続出力中に最大 32 回読み直す `retry`、さらに QoS を指定する `native` で比べます。キューの上限は共通です。
 
+どの段階も 120 列 × 40 行で測ります。試行が終わるたびに端末の大きさを確かめ、違っていれば、その大きさを表示して止まります。結果は保存しません。Windows では、ウィンドウが画面に収まらない場合や、拡大率が標準の値（25% 刻み）でない場合に起こることがあります。
+
+ウィンドウの大きさは [measurement-window.json](../scripts/measurement-window.json) にまとめてあり、Ghostty やコマンドプロンプトとの比較にも使います。余白などの配置を変えて、この大きさで 120 列 × 40 行にならなくなると、`make test` が失敗します。
+
 `HAYATTY_PTY_LOG=1` を設定して `make measure-pty` を実行すると、両 OS で同じ合成ログを `--log` のパイプ経由で測れます。`core` は引き続き入力ファイルを直接解析します。`window` は開始合図から出力終了を反映した描画までを測ります。通常の PTY と比べるときはこの変数を解除し、同じ入力、画面サイズ、履歴上限で測ってください。
 
 `hidden` と `window` は macOS では `HAYATTY_PTY_START=ready` が既定です。起動完了後、ウィンドウが前面に見えていて、書き手が待機し、画面の更新間隔を空けてメインキューを 2 回確認しても描画回数が増えないときに開始します。`HAYATTY_PTY_START=first` では初回描画の直後に開始します。Windows は `first` のみです。同じ開始条件の試行同士を比較してください。
