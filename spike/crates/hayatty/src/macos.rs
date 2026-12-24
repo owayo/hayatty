@@ -179,6 +179,8 @@ fn rgb(col: u32) -> Retained<NSColor> {
 pub(crate) mod bundled_fonts;
 #[path = "macos/cursor.rs"]
 mod cursor;
+#[path = "macos/window_color.rs"]
+mod window_color;
 
 pub fn installed(name: &str) -> bool {
     NSFont::fontWithName_size(&NSString::from_str(name), 13.0).is_some()
@@ -3171,6 +3173,7 @@ pub fn run(launch: Launch) -> ExitCode {
         unsafe {
             window.setReleasedWhenClosed(false);
         }
+        window.setColorSpace(Some(&window_color::space()));
         window.setTitle(ns_string!("Hayatty"));
         window.setTitlebarAppearsTransparent(true);
         window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);
