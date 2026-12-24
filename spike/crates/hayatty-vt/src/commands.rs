@@ -1,6 +1,7 @@
 //! OSC 133 の印を画面の座標から論理行に変換する。本文は端末の既存の履歴だけに残す。打ったコマンドは、
 //! そこからそのまま取り出せないときだけ別に持つ。
-use crate::{OSC_MAX_BYTES, Terminal, TextPos};
+use crate::style::{Color, attr};
+use crate::{Cell, OSC_MAX_BYTES, RowMeta, Terminal, TextPos, row_flag};
 use std::{collections::VecDeque, ops::Range, sync::Arc};
 
 mod typed;
@@ -199,11 +200,62 @@ impl Terminal {
         column: usize,
         right: Range<usize>,
     ) -> Option<Typed> {
+        let cols = self.cols;
         let screen = self.extract_text_bounded(input, at, SCREEN_MAX_BYTES, usize::MAX)?;
         let screen = screen.strip_suffix('\n').unwrap_or(&screen);
-        let typed = typed::read(command, screen, column, self.cols, right)?;
+        let typed = typed::read(command, screen, column, cols, right.clone()).or_else(|| {
+            command.contains('\n').then_some(())?;
+            let rows = self.text_split_at_blanks(input, at)?;
+            typed::read(command, &rows, column, cols, right)
+        })?;
         let differs = typed != screen && typed.len() <= OSC_MAX_BYTES;
         Some((input, differs.then(|| typed.into())))
+    }
+
+    /// `start` から `end` までの文字を取り出す。画面で折り返した行も、右端が空白ならそこで分ける。
+    ///
+    /// PSReadLine は、表示した文字を消すときに同じ数の空白を書く。空白が右端を越えると、別々の行が
+    /// つながる。
+    fn text_split_at_blanks(&mut self, start: TextPos, end: TextPos) -> Option<String> {
+        let rows: Vec<_> = self
+            .row_starts()
+            .filter(|&r| start < r && r < end)
+            .collect();
+        let (mut text, mut from) = (String::new(), start);
+        for to in rows.into_iter().chain([end]) {
+            text += &self.extract_text_bounded(from, to, SCREEN_MAX_BYTES, usize::MAX)?;
+            if to.cell > 0 && text.ends_with(' ') {
+                text.push('\n');
+            }
+            from = to;
+        }
+        Some(text)
+    }
+
+    /// 画面の `row` 行目から下にある、空白だけの行を、何も書かれていない状態に戻す。見た目は変わらない。
+    ///
+    /// 出力が始まる前にあるのは、シェルの行編集が文字を消した跡である。残すと、その上に書いた出力の
+    /// 後ろに、空白が付く。
+    fn forget_blank_rows(&mut self, row: usize) {
+        const SHOWN: u16 = attr::UNDERLINE | attr::REVERSE | attr::STRIKE | attr::OVERLINE;
+        for row in row..self.rows {
+            let phys = self.phys(row);
+            let start = phys * self.cols;
+            let cells = start..start + usize::from(self.meta[phys].hw);
+            let blank = |&cell: &Cell| {
+                let style = self.style_of(cell);
+                (cell.is_unwritten() || cell.codepoint() == 0x20 && !cell.is_cluster())
+                    && (style.bg, style.link, style.attrs & SHOWN) == (Color::DEFAULT, 0, 0)
+            };
+            if !cells.is_empty() && self.cells[cells.clone()].iter().all(blank) {
+                self.cells[cells].fill(Cell::EMPTY);
+                let flags = self.meta[phys].flags & row_flag::DIRTY;
+                self.meta[phys] = RowMeta {
+                    flags,
+                    ..RowMeta::default()
+                };
+            }
+        }
     }
 
     /// `prompt` から描き直したプロンプトの後ろで、`command` を探す。
@@ -291,6 +343,9 @@ impl Terminal {
         // 後ろを空白で埋めて、折り返して次の行へ移る。
         if matches!(mark, "A" | "C") && self.next_col() == 0 {
             self.begin_line_at(self.row);
+        }
+        if mark == "C" {
+            self.forget_blank_rows(self.row + usize::from(self.next_col() > 0));
         }
         let at = self.cursor_position();
         let first = self.history().first_id();
@@ -594,6 +649,65 @@ mod tests {
         t.feed("\x1b]133;A\x07\r\x1b[J→ \x1b]133;B\x07\x1b[Jsudo !!\r\nsudo ls".as_bytes());
         let b = run(&mut t, "sudo ls", "");
         assert_eq!(copied(&mut t, &b)[1], "sudo !!\nsudo ls");
+    }
+
+    #[test]
+    fn blanks_left_by_the_line_editor_are_not_part_of_the_output() {
+        // PSReadLine は、3 行にわたって打った文字を、同じ数の空白を書いて消す。
+        let (typed, blanks) = ("x".repeat(40), " ".repeat(40));
+        let edited = format!("PS> \x1b]133;B\x07{typed}\x1b[1;5H{blanks}\x1b[1;5Hls");
+        for (output, expected) in [
+            ("a\r\n1\r\n2\r\n", "a\n1\n2\n"),
+            ("a\r\n", "a\n"),
+            ("", ""),
+            // コマンドが書いた空白は残す。
+            ("a  \r\n   \r\n", "a  \n   \n"),
+        ] {
+            let mut t = Terminal::new(20, 8, Default::default());
+            t.feed(format!("\x1b]133;A\x07{edited}").as_bytes());
+            let b = run(&mut t, "ls", output);
+            assert_eq!(copied(&mut t, &b), ["PS> ", "ls", expected]);
+            // 幅を広げても、コマンドの行と出力の行はつながらない。
+            t.resize(80, 8);
+            assert_eq!(t.row_text(0).trim_end(), "PS> ls");
+        }
+        // 色や下線の付いた空白は、画面に見えているので残す。
+        for (sgr, shown) in [
+            ("\x1b[44m", true),
+            ("\x1b[4m", true),
+            ("\x1b[7m", true),
+            ("\x1b[9m", true),
+            ("\x1b[53m", true),
+            ("\x1b]8;;https://example.com\x07", true),
+            ("\x1b[31;1m", false),
+        ] {
+            let mut t = Terminal::new(20, 8, Default::default());
+            t.feed(b"\x1b]133;A\x07PS> \x1b]133;B\x07ls");
+            t.feed(format!("\x1b[2;1H{sgr}     \x1b[m\x1b]8;;\x07\x1b[1;7H").as_bytes());
+            let b = run(&mut t, "ls", "a\r\n");
+            let expected = if shown { "a    \n" } else { "a\n" };
+            assert_eq!(copied(&mut t, &b)[2], expected, "{sgr:?}");
+        }
+    }
+
+    #[test]
+    fn rows_joined_by_the_blanks_of_the_line_editor_are_separate_lines() {
+        // PSReadLine の `InvokePrompt()` は、プロンプトの行を空白で埋めてから描き直す。
+        let command = "if (1) {\n7\n}";
+        for rows in [1, 2, 4] {
+            let mut t = Terminal::new(20, 8, Default::default());
+            let blanks = " ".repeat(20 * rows);
+            t.feed(format!("\x1b]133;A\x07~\r\n> \x1b]133;B\x07\x1b[1;1H{blanks}").as_bytes());
+            t.feed(b"\x1b[1;1H\x1b]133;A\x07> \x1b]133;B\x07if (1) {\r\n>> 7\r\n>> }");
+            let b = run(&mut t, command, "7\r\n");
+            assert_eq!(copied(&mut t, &b), ["> ", command, "7\n"], "{rows}");
+        }
+        // 画面と違うコマンドは、行を分けて比べても使わない。
+        let mut t = Terminal::new(20, 8, Default::default());
+        let blanks = " ".repeat(40);
+        t.feed(format!("\x1b]133;A\x07> \x1b]133;B\x07{blanks}\x1b[1;3Ha\r\n>> b").as_bytes());
+        let b = run(&mut t, "a\nc", "");
+        assert_eq!(b.command, None);
     }
 
     #[test]
