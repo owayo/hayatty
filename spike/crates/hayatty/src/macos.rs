@@ -25,7 +25,7 @@ use objc2_app_kit::{
     NSWindowStyleMask as Mask, NSWorkspace,
 };
 use objc2_core_foundation::{CFRange, CFRetained, CFString, Type};
-use objc2_core_graphics::CGContext;
+use objc2_core_graphics::{CGColor, CGContext};
 use objc2_core_text::{CTFont, CTFontSymbolicTraits};
 use objc2_foundation::{
     MainThreadMarker, NSAppleEventDescriptor as Descriptor, NSArray, NSAttributedString,
@@ -241,6 +241,7 @@ struct AsciiGlyphs {
     ids: [u16; 95],
     // Minimum cell width for a glyph to stay inside its own column.
     min_width: [i32; 95],
+    columns: [[i8; 2]; 95],
     // 行の外へはみ出す量。ほとんどの字形は 0 なので、横にも収まるものは inside で見分ける。
     reach: [Reach; 95],
     inside: [bool; 95],
@@ -277,6 +278,7 @@ impl AsciiGlyphs {
         Self {
             ids: glyphs,
             min_width,
+            columns: bounds.map(ink_columns),
             // 行の高さはセルの幅の 2 倍。
             inside: std::array::from_fn(|i| {
                 min_width[i] <= height / 2 && reach[i] == Reach::default()
@@ -297,7 +299,7 @@ impl AsciiGlyphs {
         pass: &mut GlyphPass,
         origin: NSPoint,
         cw: i32,
-        color: &NSColor,
+        color: &CGColor,
         bytes: &[u8],
     ) -> bool {
         let mut glyphs = [0; paint::MAX_RUN];
@@ -311,6 +313,19 @@ impl AsciiGlyphs {
         draw_glyphs(font, pass, origin, cw, color, &mut glyphs[..bytes.len()]);
         true
     }
+}
+
+// 文字のにじみは、輪郭から 0.3 画素ほど外まで届く。セルに収まる字形でも、隣のセルの端の
+// 画素に触れることがある。1 倍の画素で数えるので、2 倍では実際より広く見積もる。
+const BLEED: f64 = 1. / 3.;
+
+/// にじみを含めて字形が触れ得る、原点からの列の範囲。
+fn ink_columns(bounds: NSRect) -> [i8; 2] {
+    if bounds.size.width == 0. {
+        return [0; 2];
+    }
+    let (left, right) = (bounds.origin.x, bounds.origin.x + bounds.size.width);
+    [(left - BLEED).floor() as i8, (right + BLEED).ceil() as i8]
 }
 
 fn map_glyphs(font: &CTFont, chars: &mut [u16], glyphs: &mut [u16]) -> bool {
@@ -386,7 +401,7 @@ fn draw_glyphs(
     pass: &mut GlyphPass,
     origin: NSPoint,
     step: i32,
-    color: &NSColor,
+    color: &CGColor,
     glyphs: &mut [u16],
 ) {
     let mut positions = [NSPoint::default(); paint::MAX_RUN];
@@ -399,13 +414,13 @@ fn draw_glyphs(
 fn draw_positioned(
     font: &CTFont,
     pass: &mut GlyphPass,
-    color: &NSColor,
+    color: &CGColor,
     glyphs: &mut [u16],
     positions: &mut [NSPoint],
 ) {
     assert_eq!(glyphs.len(), positions.len());
-    let context = pass.begin();
-    color.setFill();
+    pass.begin();
+    let context = pass.fill_with(color);
     // SAFETY: the position array has an entry for every glyph in this font.
     // The context is current for the duration of this drawing pass.
     unsafe {
@@ -447,6 +462,12 @@ impl GlyphPass {
         &self.context
     }
 
+    // finish は塗りの色も元に戻すので、塗るたびに設定する。
+    fn fill_with(&self, color: &CGColor) -> &CGContext {
+        CGContext::set_fill_color_with_color(Some(&self.context), Some(color));
+        &self.context
+    }
+
     fn fill_rect(&self, x: i32, y: i32, w: i32, h: i32) {
         let top = if self.matrix.is_some() { -y - h } else { y };
         CGContext::fill_rect(Some(&self.context), rect(x, top, w, h));
@@ -467,17 +488,34 @@ impl Drop for GlyphPass {
     }
 }
 
+// NSColor の setFill は、呼ぶたびに CGColor を作る。変換した色を描画中だけ使い回す。
+struct FrameColor {
+    // AppKit の文字の属性に渡す。
+    ns: Retained<NSColor>,
+    cg: Retained<CGColor>,
+}
+
 #[derive(Default)]
-struct FrameColors([Option<(u32, Retained<NSColor>)>; 32]);
+struct FrameColors([Option<(u32, FrameColor)>; 32]);
 
 impl FrameColors {
-    fn get(&mut self, color: u32) -> &NSColor {
+    fn entry(&mut self, color: u32) -> &FrameColor {
         let index = color.wrapping_mul(0x9e3779b9) >> 27;
         let slot = &mut self.0[index as usize];
         if slot.as_ref().is_none_or(|(key, _)| *key != color) {
-            *slot = Some((color, rgb(color)));
+            let ns = rgb(color);
+            let cg = ns.CGColor();
+            *slot = Some((color, FrameColor { ns, cg }));
         }
         &slot.as_ref().unwrap().1
+    }
+
+    fn get(&mut self, color: u32) -> &CGColor {
+        &self.entry(color).cg
+    }
+
+    fn appkit(&mut self, color: u32) -> &NSColor {
+        &self.entry(color).ns
     }
 }
 
@@ -987,10 +1025,21 @@ struct AppKitSurface<'a> {
     inks: [InkGlyphs; INKS],
     #[cfg(test)]
     immediate: bool,
+    // 矩形を塗る前に、控えを必ず描き切る。
+    #[cfg(test)]
+    split_at_rects: bool,
     #[cfg(test)]
     ink_draws: usize,
     row: Option<(usize, i32)>,
     next_x: i32,
+    // 控えた文字のインクが、にじみを含めて届く右端。
+    ink_right: i32,
+    // 控えた文字より先に矩形を塗った。old は、その時点で各色に控えてあった字数。
+    overtaken: bool,
+    old: [usize; INKS],
+    // 矩形をはさまずに、色の違う文字が触れたまま控えてある。
+    tangled: bool,
+    last_ink: u32,
     // 描画中にだけ保持し、出力の色数に比例して増やさない。
     last_attributes: Option<(usize, u32, Attributes)>,
     ascii: [OnceCell<Retained<NSString>>; 95],
@@ -1017,9 +1066,16 @@ impl<'a> AppKitSurface<'a> {
             #[cfg(test)]
             immediate: false,
             #[cfg(test)]
+            split_at_rects: false,
+            #[cfg(test)]
             ink_draws: 0,
             row: None,
             next_x: 0,
+            ink_right: 0,
+            overtaken: false,
+            old: [0; INKS],
+            tangled: false,
+            last_ink: 0,
             last_attributes: None,
             ascii: std::array::from_fn(|_| OnceCell::new()),
             wide: Default::default(),
@@ -1040,7 +1096,69 @@ impl<'a> AppKitSurface<'a> {
             self.reach[row] = self.reach[row].join(reach);
         }
     }
+    // 描く順序は、ここで決める。
+    //
+    // ascii_run は、1 行ぶんの文字を色ごとに控える。控えた文字は、その後に描くものより
+    // 遅れて画面に載るが、インクが触れなければ画素は変わらない。矩形のたびに控えを
+    // 描き切る順序と、いつも同じ画素にする。
+    //
+    // - 矩形は、塗る前にこの関数を呼ぶ。同じ行で、控えた文字のインクより右にあれば、
+    //   文字を控えたまま先に塗る。色の違う文字が触れたまま控えてあれば、先に描き切る。
+    // - 右に続く文字は、セルが重ならなければ控え続ける。先に塗った矩形があるときは、
+    //   インクが触れる場合と、色の領域が足りない場合に、矩形より前の控えを描き切る。
+    // - ほかのものは、flush_ascii で控えをすべて描き切ってから描く。
+    fn make_way(&mut self, [x, y, _, h]: [i32; 4]) {
+        #[cfg(test)]
+        if self.split_at_rects {
+            return self.flush_ascii();
+        }
+        let line = self.settings.line_height();
+        match self.row {
+            Some((_, top))
+                if !self.tangled && x >= self.ink_right && y >= top && y + h <= top + line =>
+            {
+                self.overtaken = true;
+                self.old = std::array::from_fn(|i| self.inks[i].len);
+            }
+            _ => self.flush_ascii(),
+        }
+    }
+
+    // 控える場所が足りず、どれかを先に描くことになるか。
+    fn crowded(&self, color: u32, n: usize) -> bool {
+        match self.inks.iter().find(|b| b.len == 0 || b.ink == color) {
+            Some(b) => b.len + n > INK_CAPACITY,
+            None => true,
+        }
+    }
+
+    // 矩形の後に、もう文字を控えたか。
+    fn stretch(&self) -> bool {
+        (0..INKS).any(|i| self.inks[i].len > self.old[i])
+    }
+
+    // 最後の矩形より前に控えた分だけを描く。残りは、色が現れた順に並べ直す。
+    fn flush_older(&mut self) {
+        let Some((index, y)) = self.row else { return };
+        for slot in 0..INKS {
+            let old = std::mem::take(&mut self.old[slot]);
+            if old > 0 {
+                let len = self.inks[slot].len;
+                self.inks[slot].len = old;
+                self.flush_ink(slot, index, y);
+                let batch = &mut self.inks[slot];
+                batch.glyphs.copy_within(old..len, 0);
+                batch.x.copy_within(old..len, 0);
+                batch.len = len - old;
+            }
+        }
+        self.inks
+            .sort_by_key(|b| if b.len == 0 { i32::MAX } else { b.x[0] });
+        self.overtaken = false;
+    }
+
     fn flush_ink(&mut self, slot: usize, index: usize, y: i32) {
+        self.old[slot] = 0;
         let batch = &mut self.inks[slot];
         #[cfg(test)]
         {
@@ -1064,6 +1182,8 @@ impl<'a> AppKitSurface<'a> {
     }
 
     fn flush_ascii(&mut self) {
+        self.overtaken = false;
+        self.tangled = false;
         if let Some((index, y)) = self.row.take() {
             for slot in 0..INKS {
                 if self.inks[slot].len > 0 {
@@ -1129,7 +1249,7 @@ impl Canvas for AppKitSurface<'_> {
         let Some(pass) = &mut self.pass else {
             return false;
         };
-        self.colors.get(ink).setFill();
+        pass.fill_with(self.colors.get(ink));
         if !self.corners.draw(pass, corner) {
             return false;
         }
@@ -1195,9 +1315,25 @@ impl Canvas for AppKitSurface<'_> {
                 bytes,
             );
         }
+        let columns = |b: u8| glyphs.columns[usize::from(b - b' ')].map(i32::from);
+        let left = x + bytes.first().map_or(0, |&b| columns(b)[0]);
+        let touches = left < self.ink_right;
         if self.row != Some((index, y)) || x < self.next_x {
             self.flush_ascii();
+        } else if self.overtaken {
+            if !self.stretch() {
+                if touches {
+                    self.flush_ascii();
+                }
+            } else if touches || self.crowded(color, bytes.len()) {
+                self.flush_older();
+            }
         }
+        // 文字だけが続く間は、触れても描き切らない。色の多い行の区切りが増えて遅くなる。
+        if self.row.is_some() && touches && self.last_ink != color {
+            self.tangled = true;
+        }
+        self.last_ink = color;
         // Only non-overlapping glyphs reach this point. Keep the first
         // inks even when more colours cycle through the last slot.
         let slot = self
@@ -1217,6 +1353,7 @@ impl Canvas for AppKitSurface<'_> {
             batch.glyphs[batch.len] = glyphs.ids[usize::from(b - b' ')];
             batch.x[batch.len] = px;
             batch.len += 1;
+            self.ink_right = px + columns(b)[1];
             px += cw;
         }
         self.next_x = px;
@@ -1235,9 +1372,11 @@ impl Canvas for AppKitSurface<'_> {
         let step = 2 * self.settings.cell_width();
         // Buffered ASCII fits inside its cells. Keep it only if the resolved
         // glyphs cannot cover those cells, even on a cache hit.
+        // 全角の字形は、左の列へにじむものとして扱う。
         if self
             .row
             .is_some_and(|row| row != (index, y) || x < self.next_x)
+            || self.overtaken && !self.stretch() && x - 1 < self.ink_right
         {
             self.flush_ascii();
         }
@@ -1353,9 +1492,9 @@ impl Canvas for AppKitSurface<'_> {
             rects.push(rect(x, top, d, d));
         });
         if !rects.is_empty() {
-            self.colors.get(ink).setFill();
+            let cg = Some(pass.fill_with(self.colors.get(ink)));
             // SAFETY: 描画が終わるまでこの区間の矩形を保持する。
-            unsafe { CGContext::fill_rects(Some(&pass.context), rects.as_ptr(), rects.len()) };
+            unsafe { CGContext::fill_rects(cg, rects.as_ptr(), rects.len()) };
         }
         true
     }
@@ -1373,7 +1512,7 @@ impl Canvas for AppKitSurface<'_> {
             });
             return;
         };
-        self.colors.get(ink).setFill();
+        pass.fill_with(self.colors.get(ink));
         let unit = (bounds[3] / 16).max(1);
         if bounds[2] >= 64 * unit && bounds[3] >= 5 && kind != hayatty_vt::style::Underline::Double
         {
@@ -1404,16 +1543,22 @@ impl Canvas for AppKitSurface<'_> {
         );
     }
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, col: u32) {
-        self.flush_ascii();
-        if let Some(pass) = &mut self.pass {
-            if r == 0 {
-                self.colors.get(col).setFill();
-                pass.fill_rect(x, y, w, h);
-                return;
-            }
-            pass.finish();
+        if r == 0 {
+            self.make_way([x, y, w, h]);
+        } else {
+            self.flush_ascii();
         }
-        self.colors.get(col).setFill();
+        let Some(pass) = &mut self.pass else {
+            return;
+        };
+        if r == 0 {
+            pass.fill_with(self.colors.get(col));
+            pass.fill_rect(x, y, w, h);
+            return;
+        }
+        pass.finish();
+        // AppKit も、塗りの色は描画先の CGContext から取る。
+        pass.fill_with(self.colors.get(col));
         NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
             rect(x, y, w, h),
             r as f64,
@@ -1447,7 +1592,7 @@ impl Canvas for AppKitSurface<'_> {
                 return crate::symbol_fonts::draw(
                     text,
                     symbol,
-                    self.colors.get(col),
+                    self.colors.appkit(col),
                     face.pointSize(),
                     rect(x, y, width, self.settings.line_height()),
                 );
@@ -1463,8 +1608,10 @@ impl Canvas for AppKitSurface<'_> {
                 path.lineToPoint(NSPoint::new(tip, y + height / 2.0));
                 path.lineToPoint(NSPoint::new(base, y + height));
                 path.closePath();
-                self.colors.get(col).setFill();
-                path.fill();
+                if let Some(pass) = &self.pass {
+                    pass.fill_with(self.colors.get(col));
+                    path.fill();
+                }
                 return;
             }
             let cluster = set.cluster((index, face, offset), self.settings, self.scale, text);
@@ -1489,7 +1636,7 @@ impl Canvas for AppKitSurface<'_> {
                 let attrs = unsafe {
                     NSDictionary::<NSString, AnyObject>::from_slices(
                         &[NSFontAttributeName, NSForegroundColorAttributeName],
-                        &[face, self.colors.get(col)],
+                        &[face, self.colors.appkit(col)],
                     )
                 };
                 &self.last_attributes.insert((index, col, attrs)).2
@@ -3481,7 +3628,7 @@ mod tests {
                         &mut pass,
                         NSPoint::new(0., 21.),
                         20,
-                        &rgb(0xffffff),
+                        &rgb(0xffffff).CGColor(),
                         glyphs,
                     );
                 })
@@ -3566,11 +3713,44 @@ mod tests {
     }
 
     fn scaled_bitmap(w: usize, h: usize, scale: f64, draw: impl FnOnce()) -> Vec<[u8; 3]> {
-        let space = CGColorSpace::new_device_rgb().unwrap();
-        // SAFETY: Core Graphics allocates the 32-bit surface with this row stride.
-        let cg =
-            unsafe { CGBitmapContextCreate(std::ptr::null_mut(), w, h, 8, w * 4, Some(&space), 5) }
-                .unwrap();
+        bitmap_bytes(w, h, scale, false, draw)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[r, g, b, _]| [r, g, b])
+            .collect()
+    }
+
+    // deep なら、広色域の画面で使われる 16 ビット浮動小数の Display P3 に描く。
+    fn bitmap_bytes(w: usize, h: usize, scale: f64, deep: bool, draw: impl FnOnce()) -> Vec<u8> {
+        use objc2_core_graphics::{
+            CGImageAlphaInfo, CGImageByteOrderInfo, CGImageComponentInfo, kCGColorSpaceDisplayP3,
+        };
+        let (space, bits, info) = if deep {
+            // SAFETY: Core Graphics が公開する定数。
+            let name = unsafe { kCGColorSpaceDisplayP3 };
+            let info = CGImageAlphaInfo::PremultipliedLast.0
+                | CGImageComponentInfo::Float.0
+                | CGImageByteOrderInfo::Order16Little.0;
+            (CGColorSpace::with_name(Some(name)), 16, info)
+        } else {
+            let info = CGImageAlphaInfo::NoneSkipLast.0;
+            (CGColorSpace::new_device_rgb(), 8, info)
+        };
+        let stride = w * bits / 2;
+        // SAFETY: Core Graphics allocates the surface with this row stride.
+        let cg = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                w,
+                h,
+                bits,
+                stride,
+                space.as_deref(),
+                info,
+            )
+        }
+        .unwrap();
         CGContext::translate_ctm(Some(&cg), 0., h as f64);
         CGContext::scale_ctm(Some(&cg), scale, -scale);
         let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(&cg, true);
@@ -3580,16 +3760,15 @@ mod tests {
         CGContext::flush(Some(&cg));
         let data = CGBitmapContextGetData(Some(&cg));
         assert!(!data.is_null());
-        // SAFETY: the owned bitmap stays live while we copy its RGB pixels.
-        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), w * h * 4) };
-        let result: Vec<_> = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&[r, g, b, _]| [r, g, b])
-            .collect();
+        // SAFETY: the owned bitmap stays live while we copy its pixels.
+        let mut bytes =
+            unsafe { std::slice::from_raw_parts(data.cast::<u8>(), stride * h) }.to_vec();
+        if !deep {
+            // 4 バイト目は画素に使われず、何が入るかは決まっていない。
+            bytes.iter_mut().skip(3).step_by(4).for_each(|b| *b = 0);
+        }
         NSGraphicsContext::restoreGraphicsState_class();
-        result
+        bytes
     }
 
     #[test]
@@ -4928,7 +5107,7 @@ mod tests {
                                 &mut pass,
                                 NSPoint::new(4., f64::from(TOP) + fonts.baseline),
                                 settings.cell_width() * 2,
-                                &rgb(0xffffff),
+                                &rgb(0xffffff).CGColor(),
                                 glyphs,
                             );
                         };
@@ -5288,6 +5467,272 @@ mod tests {
         });
     }
 
+    // 使い回す色は、NSColor の setFill で毎回設定する色と同じ画素になる。
+    #[test]
+    fn reused_fill_colors_match_appkit_fills() {
+        autoreleasepool(|_| {
+            let mut colors = FrameColors::default();
+            let first: *const CGColor = colors.get(0xcc241d);
+            assert!(std::ptr::eq(first, colors.get(0xcc241d)));
+
+            let a = crate::app::tests::app();
+            let fonts = test_fonts();
+            let (cw, line) = (a.font.cell_width(), a.font.line_height());
+            // 最初の 2 色は、控えの同じ場所を取り合う。
+            let colors = [0xcc241d, 0x1d2022, 0xcc241d, 0xd8dee9, 0x2e8b57, 0x0000ff];
+            let (w, h) = (10 * cw, colors.len() as i32 * line);
+            for deep in [false, true] {
+                let bytes = bitmap_bytes(w as usize, h as usize, 1., deep, || {
+                    let mut c = surface(&a.font, &fonts);
+                    for (y, color) in (0..).step_by(line as usize).zip(colors) {
+                        // どの塗りの前にも、別の色を設定しておく。
+                        let other = 0xff00ff;
+                        assert!(c.ascii_run(0, y, Font::Mono, other, b"ab"));
+                        c.rect(2 * cw, y, cw, line, 0, color);
+                        c.rect(3 * cw, y, cw, line, 0, other);
+                        c.rect(4 * cw, y, cw, line, 2, color);
+                        c.rect(5 * cw, y, cw, line, 0, other);
+                        c.text(6 * cw, y, Font::Mono, color, "\u{e0b0}");
+                        rgb(color).setFill();
+                        NSBezierPath::fillRect(rect(8 * cw, y, cw, line));
+                    }
+                });
+                let size = if deep { 8 } else { 4 };
+                let pixel = |cell: i32, row: usize| {
+                    let (x, y) = (cell * cw + cw / 3, row as i32 * line + line / 2);
+                    &bytes[(y * w + x) as usize * size..][..size]
+                };
+                for (row, color) in colors.into_iter().enumerate() {
+                    for (cell, shape) in [(2, "rect"), (4, "rounded"), (6, "triangle")] {
+                        assert_eq!(
+                            pixel(cell, row),
+                            pixel(8, row),
+                            "{shape} {color:06x}, deep {deep}"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    // 背景の矩形は、左に控えた文字を区切らない。
+    #[test]
+    fn colored_backgrounds_keep_one_draw_per_ink_in_a_row() {
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            // 選択していないときと、選択したときの回数。
+            let rows = [
+                ("\x1b[41mabcd\x1b[42mefgh\x1b[43mijkl\x1b[0mmnop", [1, 1]),
+                (
+                    "\x1b[48;5;22;31mabc \x1b[32mdef \x1b[33mghi \x1b[34mjkl \x1b[35mmno \x1b[31mpqr",
+                    [5, 5],
+                ),
+                ("\x1b[1;41mabcd\x1b[42mefgh\x1b[43mijkl", [1, 1]),
+                ("\x1b[7mabcd\x1b[31mefgh\x1b[32mijkl", [1, 1]),
+                ("\x1b[41mabcd日本\x1b[42mef()\x1b[43m語ij", [1, 1]),
+                // 装飾は自分の文字に重なるので、そこまでの文字を先に描く。
+                ("\x1b[41mabcd\x1b[4;42mefgh\x1b[24;43mijkl", [2, 2]),
+                (
+                    "\x1b[41mabcd\x1b[9;42mefgh\x1b[29;53;43mijkl\x1b[55;44mmnop",
+                    [3, 3],
+                ),
+                // 隣のセルとの境目に触れる文字は、矩形をはさむときだけ区切る。
+                ("\x1b[31mwwww\x1b[32mwwww\x1b[31mwwww", [2, 3]),
+                (
+                    "\x1b[41mw\x1b[42mw\x1b[0;31mw\x1b[32mw\x1b[31mw\x1b[32mw",
+                    [4, 6],
+                ),
+                // 背景の左の色が、右の文字だけの所で領域をふさいだままにならない。
+                (
+                    "\x1b[31ma\x1b[32mb\x1b[33mc\x1b[34md\x1b[35me\x1b[41;37mf\x1b[0;36mg\x1b[90mh\x1b[36mg\x1b[90mh\x1b[36mg\x1b[90mh",
+                    [8, 9],
+                ),
+            ];
+            for selected in [false, true] {
+                let mut a = crate::app::tests::app();
+                a.font.terminal_size = 13;
+                a.tab_mut().term = hayatty_vt::Terminal::new(80, rows.len(), Default::default());
+                let text = rows.map(|(text, _)| text).join("\x1b[0m\r\n");
+                a.tab_mut().term.feed(text.as_bytes());
+                if selected {
+                    a.selection = Some(crate::app::Selection::Drag((0, 2), (rows.len() - 1, 8)));
+                }
+                bitmap(a.width as usize, a.height as usize, 1, || {
+                    let mut c = surface(&a.font, &fonts);
+                    for (row, (text, expected)) in rows.into_iter().enumerate() {
+                        c.ink_draws = 0;
+                        paint::terminal_rows(&a, &mut c, row..row + 1);
+                        c.flush_ascii();
+                        let expected = expected[usize::from(selected)];
+                        assert_eq!(c.ink_draws, expected, "selected {selected}, {text:?}");
+                    }
+                });
+            }
+        });
+    }
+
+    // 背景と文字の順序を入れ替えても、1 区間ずつ順に描いた画素から変わらない。
+    #[test]
+    fn colored_rows_match_immediate_drawing_in_both_color_depths() {
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            // 隣のセルとの境目に触れる字形を含めて、すべての ASCII を色と背景を変えて並べる。
+            let every = |step: usize, bold: &str| {
+                (0..94)
+                    .map(|i| {
+                        let ch = char::from(b'!' + (i * step % 94) as u8);
+                        let (ink, back) = (31 + i % 3, 44 + i % 4);
+                        format!("\x1b[{bold}{ink};{back}m{ch}")
+                    })
+                    .collect::<String>()
+            };
+            let rows = [
+                "\x1b[41mabcd\x1b[42mefgh\x1b[43mijkl\x1b[0mmnop".into(),
+                "\x1b[48;5;22m\x1b[31mabc \x1b[32mdef \x1b[33mghi \x1b[34mjkl \x1b[35mmno \x1b[36mpqr "
+                    .repeat(3),
+                "\x1b[1;41mBold\x1b[22;44mthin\x1b[1;32;43mWQ@#\x1b[0;42m_w".repeat(4),
+                (1..=5)
+                    .map(|n| format!("\x1b[4:{n};4{n}mgjyW_\x1b[58;5;{};4{}m日q", 9 + n, 6 - n))
+                    .collect::<String>()
+                    .repeat(2),
+                "\x1b[9;41mstrike\x1b[53;42mboth\x1b[29;43mover\x1b[0m".repeat(4),
+                "\x1b[3;41mfjW\x1b[23;42mplain\x1b[3;43m日本\x1b[1;44mfj\x1b[0mWj ".repeat(4),
+                "\x1b[7mreverse\x1b[31mred\x1b[0;2;45mdim\x1b[0m".repeat(4),
+                "\x1b[44;33m╭──╮\x1b[41mabcd\x1b[42m╰──╯\x1b[0mab".repeat(4),
+                "\x1b[43m日本\x1b[44m語W\x1b[41mM件\x1b[42mj、\x1b[0mW".repeat(5),
+                "\x1b[41mab⣿⣷\x1b[42m⣯⣟W\x1b[0m⠁".repeat(6),
+                "\x1b[41ma▁▂▃\x1b[42;33m▄▅▆▇█b\x1b[0m▌░▒▓▀".repeat(5),
+                "\x1b[44m main \x1b[34;42m\u{e0b0}\x1b[30m src \x1b[0m\u{e0b2}é→".repeat(4),
+                every(1, ""),
+                every(5, ""),
+                every(1, "1;"),
+                every(93, "1;"),
+                "\x1b[31mW\x1b[32mW\x1b[33mW\x1b[34mW\x1b[35mW \x1b[41;36mab".into(),
+                "\x1b[41m_\x1b[42m＿\x1b[43m_".into(),
+            ]
+            .join("\x1b[0m\r\n");
+            let count = 18;
+            for state in ["plain", "selected", "searched", "composing", "cursor"] {
+                let mut a = crate::app::tests::app();
+                // 書体と同じ大きさのセルにする。広いセルでは、隣までにじまない。
+                a.font.terminal_size = 13;
+                a.tab_mut().term = hayatty_vt::Terminal::new(100, count, Default::default());
+                a.tab_mut().term.feed(rows.as_bytes());
+                let _output = crate::app::tests::connect_output(a.tab_mut());
+                a.focused = true;
+                match state {
+                    "selected" => {
+                        a.selection = Some(crate::app::Selection::Drag((0, 5), (count - 2, 31)));
+                    }
+                    "searched" => {
+                        a.toggle_history_search();
+                        a.write("gh");
+                        a.handle_wake();
+                        assert!(a.search_range().is_some());
+                    }
+                    "composing" => {
+                        a.tab_mut().term.feed(b"\x1b[2;7H");
+                        a.marked.push_str("へんかん ab");
+                    }
+                    "cursor" => a.tab_mut().term.feed(b"\x1b[2 q\x1b[3;12H"),
+                    _ => a.tab_mut().term.feed(b"\x1b[6 q\x1b[1;14H"),
+                }
+                for (scale, deep) in [(1, false), (1, true), (2, false), (2, true)] {
+                    let (w, h) = (a.width as usize * scale, a.height as usize * scale);
+                    let pixels = |immediate: bool| {
+                        bitmap_bytes(w, h, scale as f64, deep, || {
+                            let mut c = surface(&a.font, &fonts);
+                            c.immediate = immediate;
+                            c.rect(0, 0, a.width, a.height, 0, a.colors().base);
+                            paint::terminal_rows(&a, &mut c, 0..count);
+                        })
+                    };
+                    let (grouped, single) = (pixels(false), pixels(true));
+                    let size = if deep { 8 } else { 4 };
+                    let differ = grouped
+                        .chunks(size)
+                        .zip(single.chunks(size))
+                        .position(|(p, q)| p != q)
+                        .map(|i| (i % w / scale, i / w / scale));
+                    assert_eq!(differ, None, "{state}, {scale}x, deep {deep}");
+                }
+            }
+        });
+    }
+
+    // 色の違う文字が触れ合う行では、まとめて描くと、1 文字ずつ描いた画素とはもともと違う。
+    // それでも、矩形のたびに控えを描き切る順序からは変わらない。
+    #[test]
+    fn rows_match_flushing_before_every_rectangle() {
+        autoreleasepool(|_| {
+            let mut rows = vec![
+                "a \x1b[41mc.\x1b[0;31mW\x1b[32mW\x1b[31mW\x1b[32mW\x1b[31mW".to_owned(),
+                "a \x1b[41mc.\x1b[0;31m_\x1b[32m＿\x1b[31m_\x1b[32m＿".to_owned(),
+                "\x1b[31mW\x1b[32mW\x1b[33mW\x1b[34mW\x1b[35mW \x1b[41;36mab".to_owned(),
+                "\x1b[31ma\x1b[32ma\x1b[41m \x1b[0;32m.\x1b[31mW\x1b[32mW".to_owned(),
+            ];
+            // 隣に触れる字形を多めに、色と背景を決まった乱数で並べる。
+            let mut seed = 0x2545_f491_u32;
+            let mut pick = |n: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed >> 8) as usize % n
+            };
+            let parts = ["W", "_", "w", "ab", "＿", "M@", " ", "日", "jy", "mgW_"];
+            let mut random = |length| -> String {
+                let (inks, back) = (2 + pick(6), 1 + pick(8));
+                let row = (0..length).map(|_| {
+                    let back = match pick(back) {
+                        0 => 41 + pick(4),
+                        _ => 49,
+                    };
+                    let part = parts[pick(parts.len())];
+                    format!("\x1b[{};{back}m{part}", 30 + pick(inks))
+                });
+                row.collect()
+            };
+            for _ in 0..61 {
+                rows.push(random(18));
+            }
+            // 1 色の控えが、途中であふれる長さの行。
+            let long = (0..8).map(|_| random(250)).collect();
+            // 12 ポイントの `{` のインクはセルの右端で終わり、続く `＿` が左からそこへにじむ。
+            let edge = vec!["\x1b[31m{\x1b[32;41m＿".to_owned()];
+            for (points, columns, rows) in [(13, 60, rows), (13, 700, long), (12, 60, edge)] {
+                let fonts = sized_fonts(points, points);
+                let count = rows.len();
+                let mut a = crate::app::tests::app();
+                a.font.terminal_size = points;
+                a.width = a.left() + (columns as i32 + 2) * a.font.cell_width();
+                a.tab_mut().term = hayatty_vt::Terminal::new(columns, count, Default::default());
+                a.tab_mut().term.feed(rows.join("\x1b[0m\r\n").as_bytes());
+                assert_eq!(a.tab().term.history().line_count(), 0, "a row wrapped");
+                let line = a.font.line_height() as usize;
+                let height = TOP as usize + count * line;
+                for (scale, deep) in [(1, false), (1, true), (2, false), (2, true)] {
+                    let (w, h) = (a.width as usize * scale, height * scale);
+                    let pixels = |split: bool| {
+                        bitmap_bytes(w, h, scale as f64, deep, || {
+                            let mut c = surface(&a.font, &fonts);
+                            c.split_at_rects = split;
+                            c.rect(0, 0, a.width, height as i32, 0, a.colors().base);
+                            paint::terminal_rows(&a, &mut c, 0..count);
+                        })
+                    };
+                    let size = if deep { 8 } else { 4 };
+                    let (kept, split) = (pixels(false), pixels(true));
+                    let differ = kept
+                        .chunks(w * size)
+                        .zip(split.chunks(w * size))
+                        .position(|(p, q)| p != q)
+                        .map(|y| &rows[(y / scale - TOP as usize) / line]);
+                    assert_eq!(differ, None, "{points} pt, {scale}x, deep {deep}");
+                }
+            }
+        });
+    }
+
     #[test]
     fn grouped_ascii_preserves_ink_order_across_overlays_and_overlapping_positions() {
         autoreleasepool(|_| {
@@ -5396,12 +5841,26 @@ mod tests {
                     for (i, part) in text.as_bytes().chunks(3).enumerate() {
                         let pos =
                             NSPoint::new(origin.x + f64::from(step) * 3.0 * i as f64, origin.y);
-                        assert!(glyphs.draw(font, &mut pass, pos, step, &rgb(0xffffff), part));
+                        assert!(glyphs.draw(
+                            font,
+                            &mut pass,
+                            pos,
+                            step,
+                            &rgb(0xffffff).CGColor(),
+                            part
+                        ));
                     }
                 } else {
                     assert!(
                         with_glyphs(&face, &symbols, text, |font, glyphs| {
-                            draw_glyphs(font, &mut pass, origin, step, &rgb(0xffffff), glyphs);
+                            draw_glyphs(
+                                font,
+                                &mut pass,
+                                origin,
+                                step,
+                                &rgb(0xffffff).CGColor(),
+                                glyphs,
+                            );
                         }),
                         "{name} {text}"
                     );

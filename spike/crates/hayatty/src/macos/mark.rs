@@ -59,7 +59,7 @@ impl AppKitSurface<'_> {
         unsafe {
             let attrs = NSDictionary::<NSString, AnyObject>::from_slices(
                 &[NSFontAttributeName, NSForegroundColorAttributeName],
-                &[font, self.colors.get(color)],
+                &[font, self.colors.appkit(color)],
             );
             // Labels in the UI fonts start one point below y, as in text().
             let origin = NSPoint::new(f64::from(x), f64::from(y + 1) + face.top);
