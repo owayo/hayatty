@@ -145,7 +145,9 @@
 - 公称は平文で最大 16 倍。https://devblogs.microsoft.com/commandline/windows-terminal-preview-1-22-release/
 - 再配布用のパッケージ（MIT）。安定版は 1.25.261109001（2026-11-11）。https://www.nuget.org/packages/Microsoft.Windows.Console.ConPTY
 - 新しい ConPTY は、端末への問い合わせに自分で答えない。https://github.com/microsoft/terminal/pull/17741
-- カーソル位置の問い合わせはリサイズの後にも届く。https://github.com/microsoft/terminal/pull/19535
+- 1.25 は、始まりに DA1 を送るが、応答を待たない。応答を 500 ms 遅らせても、返さなくても、子の出力が届く時刻は変わらなかった。返さないと、アプリが次に尋ねた DA1 の応答を ConPTY が受け取る（2026-12-24 に実測）。https://github.com/microsoft/terminal/blob/release-1.25/src/host/VtIo.cpp
+- 1.25 の OpenConsole は、流した出力の量に応じてメモリが増え、やがてほぼ横ばいになる。1 個の端末に行・色・タイトル・代替画面などを混ぜて流すと、4 GB までに 3.2 MiB から 5.9 MiB に増え、14 GB で 6.3 MiB だった。行の出力、タイトル、代替画面、カーソル位置の問い合わせ、大きさの変更、プロセスの出入りを 1 種類ずつ 1,500〜250 万回繰り返しても、始めの 1 割を過ぎた後の増加は 0.2 MiB 以内だった（2026-12-24 に実測）。
+- カーソル位置の問い合わせはリサイズの後にも届く。https://github.com/microsoft/terminal/pull/19535 。1.25 では、大きさを変えた後、アプリがコンソールの API でカーソル位置を初めて読むときに送る。答えないと、その呼び出しは 500 ms ほど待つ（2026-12-24 に実測）。
 - パイプは同期 I/O だけ。https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session
 - ConPTY に渡すハンドルは、いまのところ同期 I/O に限られる。作るときの指定として文書にあるのは、0 と、カーソル位置の引き継ぎだけである。https://learn.microsoft.com/en-us/windows/console/createpseudoconsole
 - ConPTY を手放す呼び出し（`ReleasePseudoConsole`）は、Windows 11 24H2（ビルド 26100）以降にある。呼んだ後は、つながっているプロセスが全部いなくなると ConPTY が自分で終わる。閉じる呼び出しは、別に要る。https://learn.microsoft.com/en-us/windows/console/releasepseudoconsole
@@ -387,7 +389,7 @@ codex（読み取り専用の設定）に 6 回相談した。1 回目は設計�
 5 回目の相談では、Codex の記録の内訳と、alacritty_terminal との突き合わせの結果を渡した。要点は次のとおり。
 
 - 行が続く印は、右端のセルが書き換わったら消す（ADR-23）。印は行に持つ。改行で消す案は、カーソルを動かしただけで行が分かれるので採らない。消す決まりでも、右端だけを書き換える編集で行が分かれることがある。シェルの行編集で確かめる。
-- OS 標準の ConPTY が、別々の行をつなげて送る問題は、端末の側では見分けられない。届くバイト列が同じだからである。同梱版を既定の候補にする理由として十分である（ADR-10）。
+- OS 標準の ConPTY が、別々の行をつなげて送る問題は、端末の側では見分けられない。届くバイト列が同じだからである。同梱版を既定にした理由の 1 つである（ADR-10）。
 - 同期出力は、画面へすぐ反映して、描画の側で保留する（ADR-24）。打ち切りの時間は、まず 150 ms にする。規格に決まった値は無い。https://contour-terminal.org/vt-extensions/synchronized-output/ 、alacritty が使う `vte` の上限（150 ms、2 MiB）は https://github.com/alacritty/vte/blob/3b3da71c34cc1256c7e20981cf03f8eb95e08ffc/src/ansi.rs
 - 全角 1 文字ごとにカーソルの移動が付く出力は、Codex の描画の作りから来る。幅が 1 より大きいセルを書いた後は、次の描画でカーソルを置き直す。https://github.com/openai/codex/blob/main/codex-rs/tui/src/custom_terminal.rs
 - この形を速くする案を、順に挙げた。カーソルの移動の専用の経路、同じ行への移動を軽くする、短い形を直接読む、直後の全角 1 文字を直接書く、の順である。どれも、測っていない見立てである。この形の記録を流すと、試作のコアは、案を入れる前でも、libghostty-vt の 2.0〜2.2 倍の速さだった。案は、急がない。
@@ -440,11 +442,11 @@ codex（読み取り専用の設定）に 6 回相談した。1 回目は設計�
 - 新しい ConPTY が、リテール版の Windows のどの版から入っているか。
 - ConPTY をコードページ 65001 で始める方法。
 - ConPTY の曖昧幅の指定を、動いている途中で変えられるか。範囲ごとの幅の上書きを ConPTY と合わせられるか。同梱版の指定では、罫線は広くならなかった。広い設定のときの罫線の幅を、どちらに合わせるか。
-- 同梱版の ConPTY を、端末 20 個で、長い時間、動かし続けられるか。速さと、大量の出力で止まらないことは、1 つの端末で確かめた。
+- 同梱版の ConPTY を、60 分より長く動かし続けられるか。スリープをまたいでも動くか。端末 20 個の 60 分は確かめた（[12-decisions.md](12-decisions.md) の ADR-10）。
 - Zed の報告（同梱版が遅い、止まる）の条件。この機械では、再現しなかった。
 - 比較相手（Windows Terminal、Alacritty）が、どの版の ConPTY を使っているか。スループットの比較は、ConPTY の版で決まる。
 - macOS の PTY の速さ。端末コアより速いか。
-- Windows 11 24H2 より前の版での、ConPTY の終了の手順。手元には、その版の機械が無い。
+- Windows 11 21H2〜23H2 の実機での、ConPTY の動き。手元には、その版の機械が無い。それより古い Windows Server 2022（ビルド 20348）は、CI で確かめる。
 - OS 標準の ConPTY の下で、OSC 7501 の問い合わせと DA1 の応答の順が保たれるか。
 - 折り返した長い入力の右端を、シェルの行編集（readline、zle、PSReadLine）がどう書き換えるか。行が続く印を消す決まり（ADR-23）で、コピーが分かれる操作があるか。
 - 同期出力の枠が、開いてから閉じるまでの時間。記録では、枠の大きさだけを数えた。

@@ -785,33 +785,34 @@ fn write_conpty_input(session: &hayatty_pty::Session, bytes: &PtyBytes) -> io::R
 
 #[cfg(windows)]
 fn conpty_backend(bundled: bool) -> hayatty_pty::Backend {
-    use hayatty_pty::{Backend, pinned_bundle};
-    if bundled
+    use hayatty_pty::{Backend, BundledFiles, pinned_bundle};
+    // Hashing both files takes several milliseconds. Keep the verified files open,
+    // which also stops them from changing, and skip the hash for later shells.
+    static VERIFIED: Mutex<Option<BundledFiles>> = Mutex::new(None);
+    if !bundled {
+        return Backend::Inbox;
+    }
+    let mut verified = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
+    if verified.is_none()
         && let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
-        && let Ok(files) = pinned_bundle(&dir.join("ConPTY"))
     {
-        return Backend::Bundled(files);
+        *verified = pinned_bundle(&dir.join("ConPTY")).ok();
     }
-    Backend::Inbox
+    verified.clone().map_or(Backend::Inbox, Backend::Bundled)
 }
 
 #[cfg(windows)]
-fn run_conpty(
-    launch: Launch,
+fn start_conpty(
+    backend: &hayatty_pty::Backend,
+    launch: &Launch,
     cols: u16,
     rows: u16,
-    commands: Receiver<Input>,
-    sink: Sink,
-    ready: Arc<InputEvent>,
-) -> io::Result<()> {
+    sink: &Sink,
+) -> io::Result<(hayatty_pty::Session, Option<Arc<output_wake::Timer>>)> {
     use hayatty_pty::{EnvPlan, Session, SessionOptions, command_line};
-    use std::time::Duration;
     let mut env = EnvPlan::product();
     let exe = launch.command.to_string_lossy();
-    let backend = conpty_backend(crate::preferences::read(
-        crate::preferences::Setting::BundledConpty,
-    ));
     // EnvPlan removes inherited Claude sessions. Preserve explicit preview preferences.
     if matches!(backend, hayatty_pty::Backend::Bundled(_)) && launch.batch.is_none() {
         for name in [
@@ -848,13 +849,38 @@ fn run_conpty(
             },
         ])
     };
-    let mut options = SessionOptions::new(&backend, &command, &env);
+    let mut options = SessionOptions::new(backend, &command, &env);
     options.cwd = Some(&launch.dir);
     options.cols = cols;
     options.rows = rows;
     let timer = output_wake::Timer::new(sink.wake.clone());
     let reader = output_wake::Reader::new(sink.clone(), timer.clone());
     let session = Session::start_with_sink(&options, Some(Box::new(reader)))?;
+    Ok((session, timer))
+}
+
+#[cfg(windows)]
+fn run_conpty(
+    launch: Launch,
+    cols: u16,
+    rows: u16,
+    commands: Receiver<Input>,
+    sink: Sink,
+    ready: Arc<InputEvent>,
+) -> io::Result<()> {
+    use hayatty_pty::{Backend, console_failed};
+    use std::time::Duration;
+    let backend = conpty_backend(crate::preferences::read(
+        crate::preferences::Setting::BundledConpty,
+    ));
+    let (session, timer) = match start_conpty(&backend, &launch, cols, rows, &sink) {
+        // App control or antivirus software can block the verified files. The shell
+        // has not started yet, so nothing runs twice.
+        Err(err) if matches!(backend, Backend::Bundled(_)) && console_failed(&err) => {
+            start_conpty(&Backend::Inbox, &launch, cols, rows, &sink)?
+        }
+        started => started?,
+    };
     while ready.wait_for_input(session.child().handle(), timer.as_deref())? {
         if let Some(t) = &timer {
             t.begin_input();
@@ -1056,6 +1082,17 @@ mod tests {
     }
 
     #[test]
+    fn missing_bundled_files_fall_back_to_the_system_conpty() {
+        // The test executable has no ConPTY folder next to it.
+        for bundled in [true, false, true] {
+            assert!(matches!(
+                conpty_backend(bundled),
+                hayatty_pty::Backend::Inbox
+            ));
+        }
+    }
+
+    #[test]
     fn only_direct_powershell_launches_using_bundled_conpty_offer_image_support() {
         let script = concat!(
             r#"
@@ -1115,7 +1152,13 @@ mod tests {
 
     #[test]
     fn powershell_accepts_predictions_by_step_or_in_full() {
-        use hayatty_pty::{Backend, EnvPlan, Session, SessionOptions, command_line};
+        for backend in conpty_tests::backends() {
+            accept_predictions(&backend);
+        }
+    }
+
+    fn accept_predictions(backend: &hayatty_pty::Backend) {
+        use hayatty_pty::{EnvPlan, Session, SessionOptions, command_line};
         let exe = Launch::shell().command;
         let script = concat!(
             r#"
@@ -1150,7 +1193,7 @@ mod tests {
             script,
         ]);
         let env = EnvPlan::product();
-        let mut options = SessionOptions::new(&Backend::Inbox, &command, &env);
+        let mut options = SessionOptions::new(backend, &command, &env);
         options.cols = 140;
         let (tx, rx) = mpsc::sync_channel(OUTPUT_SLOTS);
         let sink = Sink {

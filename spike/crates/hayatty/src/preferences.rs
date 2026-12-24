@@ -151,10 +151,7 @@ pub const SETTINGS: &[(Setting, crate::language::Label)] = &[
     #[cfg(windows)]
     (
         Setting::BundledConpty,
-        label!(
-            "同梱版の ConPTY を使う（試験中）",
-            "Use bundled ConPTY (experimental)"
-        ),
+        label!("同梱版の ConPTY を使う", "Use bundled ConPTY"),
     ),
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -252,10 +249,6 @@ fn initial(key: Setting) -> bool {
     #[cfg(all(windows, feature = "store"))]
     if crate::store::kind(key).is_some() {
         // The actual state is queried on entry to the Windows page.
-        return false;
-    }
-    #[cfg(windows)]
-    if key == Setting::BundledConpty {
         return false;
     }
     !matches!(
@@ -1003,6 +996,8 @@ theme = "blue"
         fs::write(&file, "Test Font\n15").unwrap();
         let doc = migrate(&dir);
         assert_eq!(doc["copy-on-select"].as_bool(), Some(true));
+        #[cfg(windows)]
+        assert_eq!(doc["bundled-conpty"].as_bool(), Some(true));
         fs::remove_file(file).unwrap();
         fs::remove_dir(dir).unwrap();
         assert_eq!(doc["ui-font"].as_str(), Some("Test Font"));
@@ -1021,13 +1016,14 @@ theme = "blue"
 
     #[cfg(windows)]
     #[test]
-    fn bundled_conpty_requires_an_explicit_opt_in() {
+    fn bundled_conpty_is_the_default_until_it_is_turned_off() {
+        // 設定を読めないときも、空の設定と同じ既定になる。
         let mut doc = DocumentMut::new();
-        assert!(!read_from(&doc, Setting::BundledConpty));
-        doc["bundled-conpty"] = value(true);
         assert!(read_from(&doc, Setting::BundledConpty));
         doc["bundled-conpty"] = value(false);
         assert!(!read_from(&doc, Setting::BundledConpty));
+        doc["bundled-conpty"] = value(true);
+        assert!(read_from(&doc, Setting::BundledConpty));
     }
 
     #[cfg(windows)]

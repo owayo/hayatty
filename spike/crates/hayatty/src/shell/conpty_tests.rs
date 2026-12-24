@@ -1,12 +1,17 @@
-//! テスト実行ファイル自身をコンソールの子にして、ConPTY が渡した入力を調べる。
+//! テスト実行ファイル自身をコンソールの子にして、ConPTY が渡した入力を調べる。同梱版は
+//! `HAYATTY_CONPTY_DIR` で場所を指定したときに、OS 標準と同じ内容で確かめる。
 use super::*;
 use crate::app::{App, KeyModifiers, PasteResult, TerminalKey, tests::app};
 use hayatty_pty::{
-    Backend, EnvPlan, ReaderEvent, Session, SessionOptions, command_line,
+    EnvPlan, ReaderEvent, Session, SessionOptions, command_line,
     console::{Std, std_handle},
 };
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{System::Console::*, UI::Input::KeyboardAndMouse::VK_LEFT};
+
+#[path = "../../../hayatty-pty/tests/common/mod.rs"]
+mod common;
+pub(super) use common::backends;
 
 const CHILD_MODE: &str = "HAYATTY_TEST_CONSOLE_INPUT";
 const READY: &[u8] = b"INPUT_READY";
@@ -61,11 +66,11 @@ fn receive(mode: u32) -> Vec<u8> {
     }
 }
 
-fn send(test: &str, mode: u32, input: impl FnOnce(&mut App)) {
+fn send(test: &str, mode: u32, input: impl Fn(&mut App)) {
     send_with_answers(test, mode, &[], input);
 }
 
-fn send_with_answers(test: &str, mode: u32, answers: &[bool], input: impl FnOnce(&mut App)) {
+fn send_with_answers(test: &str, mode: u32, answers: &[bool], input: impl Fn(&mut App)) {
     send_to(
         &std::env::current_exe().unwrap(),
         test,
@@ -80,12 +85,24 @@ fn send_to(
     test: &str,
     mode: u32,
     answers: &[bool],
-    input: impl FnOnce(&mut App),
+    input: impl Fn(&mut App),
 ) {
     let command = command_line(&[exe.to_str().unwrap(), "--exact", test, "--nocapture"]);
     let mut env = EnvPlan::product();
     env.set.push((CHILD_MODE.into(), mode.to_string()));
-    let session = Session::start(&SessionOptions::new(&Backend::Inbox, &command, &env)).unwrap();
+    for backend in backends() {
+        let session = Session::start(&SessionOptions::new(&backend, &command, &env)).unwrap();
+        send_through(session, backend.name(), mode, answers, &input);
+    }
+}
+
+fn send_through(
+    session: Session,
+    backend: &str,
+    mode: u32,
+    answers: &[bool],
+    input: impl Fn(&mut App),
+) {
     let mut out = Vec::new();
     let start = Instant::now();
     while !out.windows(READY.len()).any(|s| s == READY) {
@@ -146,7 +163,7 @@ fn send_to(
     assert_eq!(
         result.exit_code,
         Some(0),
-        "mode {mode:#x}: {:?}",
+        "{backend} mode {mode:#x}: {:?}",
         String::from_utf8_lossy(&out)
     );
 }
