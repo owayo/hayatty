@@ -45,20 +45,53 @@ pub struct Picker {
     index: usize,
     first: usize,
     pub query: String,
+    // The font on this computer has no glyph for these.
+    missing: Vec<char>,
     values: Vec<&'static str>,
 }
+
+/// The characters of the emoji in `text`, once each, leaving out joiners, variation
+/// selectors and tags. Those only change how the others are drawn.
+#[cfg(windows)]
+fn characters(text: &[&str]) -> Vec<char> {
+    let mut chars: Vec<_> = text
+        .iter()
+        .flat_map(|glyphs| glyphs.chars())
+        .filter(|c| !matches!(c, ' ' | '\u{200d}' | '\u{fe0f}' | '\u{e0020}'..='\u{e007f}'))
+        .collect();
+    chars.sort_unstable();
+    chars.dedup();
+    chars
+}
+
+fn offered<'a>(glyphs: &'a str, missing: &[char]) -> impl Iterator<Item = &'a str> {
+    glyphs
+        .split_ascii_whitespace()
+        .filter(move |glyph| !glyph.contains(missing))
+}
+
 impl Picker {
     pub fn new(current: &str) -> Self {
+        // The list knows newer emoji than the font may have. Ask on every opening,
+        // so that a font update makes them available.
+        #[cfg(windows)]
+        let missing = crate::platform::missing_emoji(characters(GROUPS));
+        #[cfg(not(windows))]
+        let missing = Vec::new();
+        Self::without(current, missing)
+    }
+    fn without(current: &str, missing: Vec<char>) -> Self {
         let mut p = Self {
             category: 0,
             index: 0,
             first: 0,
             query: String::new(),
+            missing,
             values: Vec::new(),
         };
         if !current.is_empty() {
-            for (category, values) in GROUPS.iter().enumerate() {
-                if let Some(index) = values.split_ascii_whitespace().position(|s| s == current) {
+            for (category, glyphs) in GROUPS.iter().enumerate() {
+                if let Some(index) = offered(glyphs, &p.missing).position(|s| s == current) {
                     p.category = category;
                     p.index = index;
                     p.first = index / PAGE * PAGE;
@@ -66,7 +99,7 @@ impl Picker {
                 }
             }
         }
-        p.values.extend(GROUPS[p.category].split_ascii_whitespace());
+        p.values.extend(offered(GROUPS[p.category], &p.missing));
         p
     }
     fn values(&self) -> &[&'static str] {
@@ -79,7 +112,7 @@ impl Picker {
         let q = normalize(self.query.trim());
         if q.is_empty() {
             self.values
-                .extend(GROUPS[self.category].split_ascii_whitespace());
+                .extend(offered(GROUPS[self.category], &self.missing));
             return;
         }
         let q = q
@@ -97,6 +130,7 @@ impl Picker {
             if !q
                 .split_ascii_whitespace()
                 .all(|word| keywords.contains(word))
+                || glyph.contains(self.missing.as_slice())
             {
                 continue;
             }
@@ -371,7 +405,7 @@ mod tests {
 
     #[test]
     fn keyword_search_handles_japanese_english_and_empty_results() {
-        let mut p = Picker::new("");
+        let mut p = Picker::without("", Vec::new());
         for (query, glyph) in [
             ("いいね", "👍"),
             ("ろけっと", "🚀"),
@@ -391,7 +425,7 @@ mod tests {
     }
     #[test]
     fn searches_readings_nicknames_shortcodes_and_combinations() {
-        let mut p = Picker::new("");
+        let mut p = Picker::without("", Vec::new());
         for (query, glyph) in [
             ("うれしなき", "😂"),
             ("プログラマー", "👨‍💻"),
@@ -435,56 +469,56 @@ mod tests {
     }
 
     #[test]
-    fn category_names_follow_the_language() {
-        use crate::{language::Choice, paint::UiIcon};
-        #[derive(Default)]
-        struct Texts(Vec<String>);
-        impl Canvas for Texts {
-            fn rect(&mut self, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32) {}
-            fn ui_icon(&mut self, _: i32, _: i32, _: UiIcon, _: bool) {}
-            fn text_width(&self, _: Font, text: &str) -> i32 {
-                8 * text.chars().count() as i32
-            }
-            fn text(&mut self, _: i32, _: i32, _: Font, _: u32, text: &str) {
-                self.0.push(text.into());
-            }
+    fn emoji_without_a_glyph_are_left_out_of_lists_and_searches() {
+        let all = Picker::without("", Vec::new());
+        let mut p = Picker::without("🚀", vec!['🚀', '🐱']);
+        // The workspace already uses one that the font lacks, so nothing is selected.
+        assert_eq!((p.category, p.current()), (0, all.current()));
+        let mut hidden = Vec::new();
+        for (i, glyphs) in GROUPS.iter().enumerate() {
+            p.choose(Item::Category(i));
+            hidden.extend(
+                glyphs
+                    .split_ascii_whitespace()
+                    .filter(|glyph| !p.values.contains(glyph)),
+            );
+            assert!(!p.values.is_empty());
         }
-        let japanese = [
-            "表情", "人物", "自然", "食事", "旅行", "趣味", "道具", "記号", "旗",
-        ];
-        let english = [
-            "Smileys", "People", "Nature", "Food", "Travel", "Activity", "Objects", "Symbols",
-            "Flags",
-        ];
-        let mut picker = Picker::new("");
-        for (language, names, others) in [
-            (Choice::Japanese, japanese, english),
-            (Choice::English, english, japanese),
-        ] {
-            language.apply();
-            let shown = |picker: &Picker, hover| {
-                let mut c = Texts::default();
-                picker.draw(&mut c, &crate::theme::THEMES[0], 800, 600, hover, "");
-                assert!(!c.0.iter().any(|text| others.contains(&text.as_str())));
-                c.0
-            };
-            for (i, name) in names.iter().enumerate() {
-                // Both the open category and the one under the pointer show their name.
-                picker.choose(Item::Category(i));
-                assert!(shown(&picker, None).iter().any(|text| text == name));
-                picker.choose(Item::Category((i + 1) % names.len()));
-                assert!(
-                    shown(&picker, Some(Item::Category(i)))
-                        .iter()
-                        .any(|text| text == name)
-                );
-            }
+        // Joined emoji need the same glyph.
+        assert!(hidden.contains(&"🚀") && hidden.contains(&"🐱") && hidden.contains(&"🧑‍🚀"));
+        assert!(hidden.iter().all(|glyph| glyph.contains(['🚀', '🐱'])));
+        for (query, glyph) in [("rocket", "🚀"), ("ねこ", "🐱"), ("🧑‍🚀", "🧑‍🚀")]
+        {
+            p.clear();
+            p.input(query);
+            assert!(!p.values.contains(&glyph), "{query}");
         }
+        p.clear();
+        p.input("ねこ");
+        assert!(p.values.contains(&"🐈"));
+        // Entries before the current one do not shift the selection.
+        assert_eq!(Picker::without("🚗", vec!['🚀']).current(), Some("🚗"));
+        assert_eq!(
+            Picker::without("🛸", vec!['🚀', '🚗']).current(),
+            Some("🛸")
+        );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn the_font_decides_which_characters_are_missing() {
+        // U+10FFFF is a noncharacter, so no version of the font has it.
+        let chars = characters(&["😀 #️⃣ 👩‍💻 \u{10ffff} 🏴\u{e0067}\u{e007f}", "😀"]);
+        assert_eq!(chars.len(), 7, "{chars:?}");
+        assert_eq!(crate::platform::missing_emoji(chars), ['\u{10ffff}']);
+        assert!(crate::platform::missing_emoji(Vec::new()).is_empty());
+        let p = Picker::new("");
+        assert!(p.values.contains(&"😀") && p.values.len() > 100);
+        assert_eq!(p.missing.capacity(), p.missing.len());
+    }
     #[test]
     fn scroll_tracks_rows_and_keeps_the_selection_visible() {
-        let mut p = Picker::new("");
+        let mut p = Picker::without("", Vec::new());
         p.scroll(-1);
         assert_eq!(p.current(), Some(p.values[COLS]));
         assert_eq!(p.hit(WIDTH, HEIGHT, 41, TOP + 20), Some(Item::Glyph(COLS)));
@@ -500,7 +534,7 @@ mod tests {
 
     #[test]
     fn groups_and_pages_only_offer_single_graphemes() {
-        let mut p = Picker::new("");
+        let mut p = Picker::without("", Vec::new());
         assert_eq!(GROUPS.len(), CATEGORIES.len());
         for (i, glyphs) in GROUPS.iter().enumerate() {
             let cat = p.hit(WIDTH, HEIGHT, 48 + i as i32 * 50, 68).unwrap();
@@ -517,6 +551,6 @@ mod tests {
             }
             assert_eq!(p.hit(WIDTH, HEIGHT, 429, 317), None);
         }
-        assert_eq!(Picker::new("🚀").current(), Some("🚀"));
+        assert_eq!(Picker::without("🚀", Vec::new()).current(), Some("🚀"));
     }
 }

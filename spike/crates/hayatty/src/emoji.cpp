@@ -97,6 +97,27 @@ extern "C" void hayatty_emoji_destroy(void* handle) noexcept {
     if (handle) static_cast<EmojiRenderer*>(handle)->Release();
 }
 
+// Look up the glyph of each code point in the emoji font. Zero means that it has none.
+// Nothing is kept, so an updated font counts the next time.
+extern "C" int hayatty_emoji_glyphs(const UINT32* codes, UINT32 count, UINT16* glyphs) noexcept {
+    ComPtr<IDWriteFactory> writer;
+    ComPtr<IDWriteFontCollection> fonts;
+    ComPtr<IDWriteFontFamily> family;
+    ComPtr<IDWriteFont> font;
+    ComPtr<IDWriteFontFace> face;
+    UINT32 index = 0;
+    BOOL found = FALSE;
+    return SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+               reinterpret_cast<IUnknown**>(writer.GetAddressOf())))
+        && SUCCEEDED(writer->GetSystemFontCollection(&fonts))
+        && SUCCEEDED(fonts->FindFamilyName(L"Segoe UI Emoji", &index, &found)) && found
+        && SUCCEEDED(fonts->GetFontFamily(index, &family))
+        && SUCCEEDED(family->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL,
+               DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, &font))
+        && SUCCEEDED(font->CreateFontFace(&face))
+        && SUCCEEDED(face->GetGlyphIndices(codes, count, glyphs));
+}
+
 extern "C" int hayatty_draw_emoji(void* handle, HDC dc, const RECT* bounds, const wchar_t* text,
                                   UINT32 count, UINT32 ink, UINT32 background) noexcept {
     if (!handle) return 0;
