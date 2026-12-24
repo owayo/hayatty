@@ -133,26 +133,35 @@ pub(crate) fn underline_batches<T: Default + Copy>(
     }
 }
 
+/// 点字の点の大きさと、セルの左上から数えた 2 列と 4 行の位置。
+pub(crate) fn braille_grid(w: i32, h: i32) -> (i32, [i32; 2], [i32; 4]) {
+    let dot = (w / 4).max(1);
+    let column = |i: i32| ((i * 2 + 1) * w - 2 * dot) / 4;
+    let row = |i: i32| ((i * 2 + 1) * h - 4 * dot) / 8;
+    (dot, [0, 1].map(column), [0, 1, 2, 3].map(row))
+}
+
+/// 行ごとの、左と右の点のビット。
+pub(crate) const BRAILLE_BITS: [[u32; 2]; 4] = [[1, 8], [2, 16], [4, 32], [64, 128]];
 // 単独描画とまとめ描画で丸めをそろえる。点字は左列が 1,2,3,7、右列が 4,5,6,8。
 pub(crate) fn braille_dots(
     [left, y, w, h]: [i32; 4],
     text: &str,
     mut emit: impl FnMut(i32, i32, i32),
 ) {
-    let dot = (w / 4).max(1);
+    let (dot, columns, rows) = braille_grid(w, h);
     for (col, ch) in text.chars().enumerate() {
         let bits = ch as u32 - 0x2800;
         let x = left + col as i32 * w;
-        for (i, bit) in [1, 8, 2, 16, 4, 32, 64, 128].into_iter().enumerate() {
-            if bits & bit != 0 {
-                let dx = ((i as i32 % 2 * 2 + 1) * w - 2 * dot) / 4;
-                let dy = ((i as i32 / 2 * 2 + 1) * h - 4 * dot) / 8;
-                emit(x + dx, y + dy, dot);
+        for (dy, pair) in rows.into_iter().zip(BRAILLE_BITS) {
+            for (dx, bit) in columns.into_iter().zip(pair) {
+                if bits & bit != 0 {
+                    emit(x + dx, y + dy, dot);
+                }
             }
         }
     }
 }
-
 /// 端末の画像のうち、ひと続きのセルに入る部分。
 pub(crate) struct ImagePart<'a> {
     pub bitmap: &'a Arc<Bitmap>,

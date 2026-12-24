@@ -351,20 +351,28 @@ fn all_equal(pixels: &[u32], color: u32) -> bool {
         .all(|block| block.iter().fold(0, |diff, &p| diff | (p ^ color)) == 0)
 }
 
+// The edges of the two columns and the four rows of dots, in pixels of `dst`.
+type DotColumns = [[usize; 2]; 2];
+type DotRows = [[usize; 2]; 4];
+
 fn fill_dots(
     dst: &mut [u32],
     stride: usize,
-    at: impl Fn(i32, i32) -> (usize, usize),
-    cell: [i32; 4],
+    (columns, rows): (DotColumns, &DotRows),
     ch: char,
     ink: u32,
 ) {
-    paint::braille_dots(cell, ch.encode_utf8(&mut [0; 4]), |x, y, dot| {
-        let ((left, top), (right, bottom)) = (at(x, y), at(x + dot, y + dot));
-        for row in top..bottom {
-            dst[row * stride..][left..right].fill(ink);
+    let bits = ch as u32 - 0x2800;
+    for (&[top, bottom], pair) in rows.iter().zip(paint::BRAILLE_BITS) {
+        for y in top..bottom {
+            let line = &mut dst[y * stride..];
+            for ([left, right], bit) in columns.into_iter().zip(pair) {
+                if bits & bit != 0 {
+                    line[left..right].fill(ink);
+                }
+            }
         }
-    });
+    }
 }
 
 impl Surface<'_> {
@@ -418,10 +426,18 @@ impl Surface<'_> {
         }
         let placements = &plan.placements[..plan.len];
         let (underline_top, underline_bottom) = (self.y(y + lh - 3), self.y(y + lh - 2));
-        let (dpi, origin, rows) = (self.dpi, self.origin, self.rows);
+        let (dpi, origin, rows) = (self.dpi, self.origin, self.rows.as_ref());
         let px = |n: i32| (n as f32 * dpi).round() as i32;
         let across = |n: i32| px(n) - origin.0;
-        let down = |n: i32| rows.map_or_else(|| px(n), |rows| rows.device(n)) - origin.1;
+        // Every position here lies in this row, so its top is not converted again.
+        let down = |n: i32| match rows {
+            Some(rows) => top + rows.offset(n - y),
+            None => px(n) - origin.1,
+        };
+        let (dot, dot_columns, dot_rows) = paint::braille_grid(cw, lh);
+        let dot_rows = std::cell::LazyCell::new(|| {
+            dot_rows.map(|dy| [dy, dy + dot].map(|edge| down(y + edge) as usize))
+        });
         let dst = self.dib.as_mut()?.pixels()?;
         // A previous row drawn directly (e.g. in italic) may have extended into
         // this one. Never erase that ink with a precomposited default background.
@@ -447,12 +463,19 @@ impl Surface<'_> {
                         fill(dst, p.left, top, p.right, bottom, p.bg);
                     }
                     if let Image::Block(ch, fg) = p.image {
+                        // Most blocks reach an edge of the cell, which is known.
+                        let across = |n: i32| match n - p.x {
+                            0 => p.left,
+                            width if width == cw => p.right,
+                            _ => across(n),
+                        };
                         paint::block_element(ch, p.x, y, cw, lh, (fg, p.bg), |x, y, w, h, ink| {
                             fill(dst, across(x), down(y), across(x + w), down(y + h), ink);
                         });
                     } else if let Image::Braille(ch, fg) = p.image {
-                        let at = |x, y| (across(x) as usize, down(y) as usize);
-                        fill_dots(dst, stride, at, [p.x, y, cw, lh], ch, fg);
+                        let columns = dot_columns
+                            .map(|dx| [dx, dx + dot].map(|edge| across(p.x + edge) as usize));
+                        fill_dots(dst, stride, (columns, &dot_rows), ch, fg);
                     }
                 }
                 Image::Pending(i) | Image::Cached(i) => {
