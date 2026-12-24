@@ -1351,6 +1351,42 @@ fn zsh_steps_keep_quoted_paths_and_escaped_spaces_together() {
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
+fn zsh_keeps_its_history_where_other_terminals_do() {
+    let home = std::env::temp_dir().join(format!("hayatty-home-{}", getrandom::u64().unwrap()));
+    std::fs::create_dir_all(home.join("custom")).unwrap();
+    for (zdotdir, zshrc, expected) in [
+        (None, "", ".zsh_history"),
+        (Some("custom"), "", "custom/.zsh_history"),
+        (None, "HISTFILE=$HOME/chosen", "chosen"),
+    ] {
+        std::fs::write(home.join(".zshrc"), zshrc).unwrap();
+        let history = home.join(expected);
+        std::fs::write(&history, "from another terminal\n").unwrap();
+        // The real /etc/zshrc names the history file.
+        let mut cmd = std::process::Command::new("/bin/zsh");
+        cmd.args(["-lic", "print -s from this tab"]);
+        let startup = ZshStartup::prepare(&mut cmd).unwrap();
+        let private = startup.0.clone();
+        let zdotdir = zdotdir.map(|name| home.join(name)).unwrap_or_default();
+        let output = cmd
+            .env("HOME", &home)
+            .env("HAYATTY_ZDOTDIR", zdotdir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            std::fs::read_to_string(history).unwrap(),
+            "from another terminal\nfrom this tab\n",
+            "{expected}"
+        );
+        drop(startup);
+        assert!(!private.exists(), "{expected}");
+    }
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
 fn zsh_offers_images_only_to_a_direct_launch_of_claude_code() {
     let check = concat!(
         include_str!("integration.zsh"),
