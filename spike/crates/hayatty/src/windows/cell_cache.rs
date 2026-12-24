@@ -11,6 +11,8 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 const SLOTS: usize = 2048;
 const MAX_COLUMNS: usize = 4 * paint::MAX_RUN;
 const MAX_MISSES: usize = 64;
+/// How many varied rows to draw without tiles after a full cache turned out to be useless.
+const SKIPPED_ROWS: usize = 128;
 
 // Keep the device bitmap for ordinary logs and echoes. Check only the
 // prefix inspected by grouped_row, and only on the rows about to be drawn.
@@ -168,6 +170,10 @@ pub(super) struct CellCache {
     slots: Box<[Option<Tile>]>,
     count: usize,
     bytes: usize,
+    /// Glyphs copied from tiles that were already here.
+    hits: usize,
+    /// Varied rows left to draw without tiles.
+    skip: usize,
 }
 
 impl CellCache {
@@ -179,7 +185,10 @@ impl CellCache {
         let index = SLOTS * size_of::<Option<Tile>>();
         if self.count + count > SLOTS / 2 || index + self.bytes + bytes + temporary > MAX_BYTES {
             // No stale indices in a plan: abandon this row before copying.
+            let useless = self.hits < self.count;
             self.release();
+            // Colors that never come back would fill the cache again and again.
+            self.skip = if useless { SKIPPED_ROWS } else { 0 };
             return false;
         }
         if self.slots.is_empty() {
@@ -243,12 +252,42 @@ struct Plan {
     missing: [Miss; MAX_MISSES],
     count: usize,
     glyphs: usize,
+    /// Twice the number of draws that the usual renderer would need for these glyphs.
+    draws: usize,
+    last: Key,
+    hits: usize,
 }
 
 impl Plan {
+    /// Glyph runs draw neighbours of one style together. Narrow glyphs outside ASCII
+    /// often come from another font, so that renderer places each of them on its own.
+    fn count_draws(&mut self, key: Key) {
+        let alone = !key.wide && !key.ch.is_ascii();
+        let style = |k: Key| (k.fg, k.bg, k.bold, k.wide, k.ch.is_ascii());
+        if alone || self.glyphs == 0 || style(key) != style(self.last) {
+            // A run of ASCII costs about half as much as the others.
+            self.draws += if key.ch.is_ascii() { 1 } else { 2 };
+        }
+        self.last = key;
+    }
+
+    /// Draw the glyphs collected so far, to make room for more.
+    fn flush(&mut self, s: &mut Surface<'_>, y: i32) -> Option<()> {
+        s.render_misses(y, &mut self.missing[..self.count])?;
+        for placement in &mut self.placements[..self.len] {
+            if let Image::Pending(i) = placement.image {
+                placement.image = Image::Cached(self.missing[i].slot);
+            }
+        }
+        self.count = 0;
+        Some(())
+    }
+
     fn image(&mut self, cache: &CellCache, key: Key, x: i32) -> Option<Image> {
+        self.count_draws(key);
         self.glyphs += 1;
         if let Some(slot) = cache.lookup(key) {
+            self.hits += 1;
             return (!cache.slots[slot].as_ref()?.pixels.is_empty()).then_some(Image::Cached(slot));
         }
         if let Some(index) = self.missing[..self.count].iter().position(|m| m.key == key) {
@@ -257,9 +296,13 @@ impl Plan {
         let index = self.count;
         *self.missing.get_mut(index)? = Miss { key, x, slot: 0 };
         self.count += 1;
-        // A long sequence of different characters or colours is cheaper as
-        // an existing glyph run. Stop before allocating or issuing any GDI.
-        if self.count >= 32 && self.count * 8 >= self.glyphs * 7 {
+        // A long sequence of different characters is cheaper as a few glyph runs.
+        // Stop before allocating or issuing any GDI. If the usual renderer needs
+        // about as many draws, collecting the tiles costs little and pays off later.
+        if self.count >= 32
+            && self.count * 8 >= self.glyphs * 7
+            && (self.draws <= self.count || cache.skip > 0)
+        {
             return None;
         }
         Some(Image::Pending(index))
@@ -267,8 +310,8 @@ impl Plan {
 
     fn collect(
         &mut self,
-        s: &Surface<'_>,
-        x: i32,
+        s: &mut Surface<'_>,
+        (x, y): (i32, i32),
         height: u16,
         cells: &[Cell],
         styles: &[Style],
@@ -313,9 +356,11 @@ impl Plan {
                 // paths. A partial row is never copied.
                 '\u{2500}'..='\u{259f}' | '\u{10000}'.. => return None,
                 '\u{2300}'..='\u{27ff}' if wide => return None,
-                _ => self.image(
-                    s.cells,
-                    Key {
+                _ => {
+                    if self.count == MAX_MISSES {
+                        self.flush(s, y)?;
+                    }
+                    let key = Key {
                         ch,
                         fg,
                         bg,
@@ -323,9 +368,9 @@ impl Plan {
                         height,
                         bold: style.attrs & attr::BOLD != 0,
                         wide,
-                    },
-                    at,
-                )?,
+                    };
+                    self.image(s.cells, key, at)?
+                }
             };
             self.placements[self.len] = Placement {
                 x: at,
@@ -412,15 +457,19 @@ impl Surface<'_> {
             missing: [Miss::default(); MAX_MISSES],
             count: 0,
             glyphs: 0,
+            draws: 0,
+            last: Key::default(),
+            hits: 0,
         };
-        plan.collect(
-            self,
-            x,
-            (bottom - top).try_into().ok()?,
-            cells,
-            styles,
-            colors,
-        )?;
+        let height = (bottom - top).try_into().ok()?;
+        if plan
+            .collect(self, (x, y), height, cells, styles, colors)
+            .is_none()
+        {
+            self.cells.skip = self.cells.skip.saturating_sub(1);
+            return None;
+        }
+        self.cells.hits += plan.hits;
         if plan.count > 0 {
             self.render_misses(y, &mut plan.missing[..plan.count])?;
         }
@@ -728,6 +777,79 @@ mod tests {
             assert!(cached == direct);
             assert!(resources.cells.slots.is_empty());
         }
+    }
+
+    #[test]
+    fn halfwidth_kana_reuse_tiles_however_varied_the_row_is() {
+        let mut a = app();
+        let (w, h) = a
+            .grid_window_size(120, 5, (0, 0), (i32::MAX, i32::MAX))
+            .unwrap();
+        a.resize(w, h);
+        let kana: Vec<char> = ('\u{ff71}'..='\u{ff9d}').collect();
+        // One color, and a color per cell with more kinds of tiles than one batch holds.
+        for colors in [1, 7] {
+            let tiles: Vec<_> = (0..120).map(|i| (i % colors, kana[i % 45])).collect();
+            let line: String = tiles
+                .iter()
+                .map(|(color, ch)| format!("\x1b[3{}m{ch}", color + 1))
+                .collect();
+            let kinds = tiles.iter().collect::<std::collections::HashSet<_>>().len();
+            assert_eq!(kinds > MAX_MISSES, colors == 7);
+            a.tab_mut().term.feed(b"\x1b[0m\x1b[2J\x1b[H");
+            a.tab_mut().term.feed(line.as_bytes());
+            for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+                let mut resources = RenderResources::default();
+                let direct = render(&a, dpi, 0..1, &mut RenderResources::default(), false);
+                for _ in 0..2 {
+                    let cached = render(&a, dpi, 0..1, &mut resources, true);
+                    assert!(cached == direct, "{colors} colors at {dpi}");
+                }
+                // A glyph that leaves its cell stops the row after the batch with that glyph.
+                let count = resources.cells.count;
+                let rejected = |tile: &Tile| tile.pixels.is_empty();
+                if !resources.cells.slots.iter().flatten().any(rejected) {
+                    assert_eq!(count, kinds, "{colors} colors at {dpi}");
+                }
+                assert!(count >= kinds.min(MAX_MISSES));
+            }
+        }
+    }
+
+    #[test]
+    fn colors_that_never_repeat_stop_filling_the_cache() {
+        let mut a = app();
+        let (w, h) = a
+            .grid_window_size(120, 40, (0, 0), (i32::MAX, i32::MAX))
+            .unwrap();
+        a.resize(w, h);
+        let page = |color: &dyn Fn(u32) -> String| {
+            let mut out = String::new();
+            for i in 0..120 * 40u32 {
+                if i % 120 == 0 && i != 0 {
+                    out += "\r\n";
+                }
+                out += &color(i);
+                out.push(char::from_u32(0xff71 + i % 45).unwrap());
+            }
+            out
+        };
+        let mut resources = RenderResources::default();
+        a.tab_mut()
+            .term
+            .feed(page(&|i| format!("\x1b[38;2;{};{};9m", i / 256, i % 256)).as_bytes());
+        let cached = render(&a, 1., 0..40, &mut resources, true);
+        assert!(cached == render(&a, 1., 0..40, &mut RenderResources::default(), false));
+        assert_eq!(resources.cells.count, 0);
+        assert!(resources.cells.skip > 0);
+        // Letters that do come back are collected again a few screens later.
+        a.tab_mut().term.feed(b"\x1b[0m\x1b[2J\x1b[H");
+        a.tab_mut().term.feed(page(&|_| String::new()).as_bytes());
+        for _ in 0..=SKIPPED_ROWS / 40 {
+            let cached = render(&a, 1., 0..40, &mut resources, true);
+            assert!(cached == render(&a, 1., 0..40, &mut RenderResources::default(), false));
+        }
+        assert_eq!((resources.cells.count, resources.cells.skip), (45, 0));
     }
 
     #[test]
