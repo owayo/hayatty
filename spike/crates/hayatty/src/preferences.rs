@@ -251,6 +251,10 @@ fn initial(key: Setting) -> bool {
         // The actual state is queried on entry to the Windows page.
         return false;
     }
+    #[cfg(windows)]
+    if key == Setting::BundledConpty {
+        return false;
+    }
     !matches!(
         key,
         Setting::Case | Setting::MatchFolder | Setting::Restore | Setting::MouseMotion
@@ -997,7 +1001,7 @@ theme = "blue"
         let doc = migrate(&dir);
         assert_eq!(doc["copy-on-select"].as_bool(), Some(true));
         #[cfg(windows)]
-        assert_eq!(doc["bundled-conpty"].as_bool(), Some(true));
+        assert_eq!(doc["bundled-conpty"].as_bool(), Some(false));
         fs::remove_file(file).unwrap();
         fs::remove_dir(dir).unwrap();
         assert_eq!(doc["ui-font"].as_str(), Some("Test Font"));
@@ -1016,14 +1020,14 @@ theme = "blue"
 
     #[cfg(windows)]
     #[test]
-    fn bundled_conpty_is_the_default_until_it_is_turned_off() {
+    fn bundled_conpty_is_used_only_after_it_is_turned_on() {
         // 設定を読めないときも、空の設定と同じ既定になる。
         let mut doc = DocumentMut::new();
-        assert!(read_from(&doc, Setting::BundledConpty));
-        doc["bundled-conpty"] = value(false);
         assert!(!read_from(&doc, Setting::BundledConpty));
         doc["bundled-conpty"] = value(true);
         assert!(read_from(&doc, Setting::BundledConpty));
+        doc["bundled-conpty"] = value(false);
+        assert!(!read_from(&doc, Setting::BundledConpty));
     }
 
     #[cfg(windows)]

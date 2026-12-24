@@ -33,7 +33,7 @@ Hayatty は、Windows と macOS で動く、軽くて速い端末である。日
 | 入れない機能 | 組み込みのブラウザ、待ち受けポートの表示、プルリクエストの状態の表示 |
 | プロセスの存続 | 本体が落ちてもプロセスを生かす常駐プロセスは、v1 の後に足す |
 | cmux との互換 | CLI のコマンド名と、macOS のキー操作を、cmux classic に寄せる |
-| Windows の PTY | ConPTY を同梱し、既定で使う。OS 標準の ConPTY は設定で選べる |
+| Windows の PTY | 既定は OS 標準の ConPTY。同梱した ConPTY を設定で選べる |
 
 ## 決まっていないこと
 

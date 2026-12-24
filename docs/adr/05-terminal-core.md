@@ -458,7 +458,7 @@ v1 で対応する範囲は次のとおり。
 
 ### Windows
 
-ConPTY を使う。既定は同梱版で、OS 標準は設定で選べる（[12-decisions.md](12-decisions.md) の ADR-10）。
+ConPTY を使う。既定は OS 標準で、同梱版は設定で選べる（[12-decisions.md](12-decisions.md) の ADR-10）。
 
 - **背景**: Windows Terminal 1.22 以降の ConPTY は、アプリの出力を作り直さずに通す方式に変わり、平文で最大 16 倍速くなった。この版はリテール版の Windows に入っていると確認できず、使うには再配布用のパッケージ（`conpty.dll` と `OpenConsole.exe`、MIT ライセンス）を同梱する。WezTerm、VS Code、Rio、Zed が同梱している。
 - **懸念**: Zed では、同梱版より OS 標準のほうが約 40 倍速く、同梱版が大量出力でデッドロックしたという報告がある（zed #61819）。1 人の利用者の計測なので、自分で測った。この機械では、再現しなかった。

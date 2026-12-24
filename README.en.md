@@ -89,7 +89,7 @@ Open **System Settings** → [**Privacy & Security**](https://support.apple.com/
 | Working directory | New tabs inherit the selected tab’s working directory. Mac also supports shells that send OSC 7. |
 | Line drawing | Table borders drawn with DEC Special Graphics stay intact when you copy them. |
 | Cursor | Blinks while waiting and lights up as soon as you press a key or output arrives. Editors can select a block, underline or bar, blinking or steady, with DECSCUSR. |
-| [Image previews](docs/usage.md#see-images-you-paste-into-claude-code) | Click an image thumbnail in Claude Code to view it at native size. Windows requires bundled ConPTY, the default. |
+| [Image previews](docs/usage.md#see-images-you-paste-into-claude-code) | Click an image thumbnail in Claude Code to view it at native size. Windows requires bundled ConPTY. |
 | Tab titles | Tabs show the title set by the app with OSC 0 or 2. A name you set takes precedence. |
 | Tab progress | See the progress of tools that send OSC 9;4 next to the tab name. |
 | Window size | Click the columns × rows display in the status bar to resize the window. Save frequently used sizes as presets. |
@@ -143,7 +143,7 @@ Hayatty used about 36% less memory than Ghostty at idle and about 21% more after
 
 ## Performance compared with Command Prompt on Windows
 
-On December 24, 2026, we compared Hayatty 26.12.109 using inbox ConPTY and bundled ConPTY 1.25.261109001 with classic Command Prompt on Windows 11 x64 (build 26300, Ryzen 7 5700X). That release used inbox ConPTY by default and offered bundled ConPTY as an experiment. Bundled ConPTY is now the default. Each configuration ran at 120 columns × 40 rows for five foreground rounds with rotating launch order. The tables show medians in bold with the minimum and maximum in parentheses.
+On December 24, 2026, we compared Hayatty 26.12.109 using the default inbox ConPTY and bundled ConPTY 1.25.261109001 with classic Command Prompt on Windows 11 x64 (build 26300, Ryzen 7 5700X). Each configuration ran at 120 columns × 40 rows for five foreground rounds with rotating launch order. The tables show medians in bold with the minimum and maximum in parentheses.
 
 ### Log throughput
 
@@ -198,7 +198,7 @@ To copy just a column of a table, hold `Alt` on Windows or `Option` on Mac while
 
 When an app such as Vim captures the mouse, hold `Shift` and drag to copy text. Click **Mouse on** in the bottom right to pause mouse reporting for that tab.
 
-When a pager or another app enables mode 1007 on the alternate screen, the wheel sends up and down arrow keys while mouse tracking is off. On Windows, this works with bundled ConPTY, the default, but not with inbox ConPTY.
+When a pager or another app enables mode 1007 on the alternate screen, the wheel sends up and down arrow keys while mouse tracking is off. On Windows, select bundled ConPTY in Settings and open a new tab to use this mode.
 
 Hover over a link in the terminal to see a hand pointer and the destination in the status bar. Hold `⌘` on macOS or `Ctrl` on Windows and click to open it in the default app. Hayatty recognizes labeled links from AI agents (OSC 8), web URLs and paths such as `./README.md`. Hayatty asks for confirmation before opening a local file.
 
@@ -256,7 +256,7 @@ In the Microsoft Store edition, open **Settings → Windows** to enable the desk
 
 On Windows, turn on single-window mode to open folders from File Explorer in the existing Hayatty window that uses the same settings. After updating, close all Hayatty windows and start the app again.
 
-On Windows, Hayatty runs shells through its own copy of ConPTY. To use inbox ConPTY instead, turn off **Use bundled ConPTY** under **Settings → Windows**. The setting applies to new shells.
+Hayatty uses inbox ConPTY by default. To switch to bundled ConPTY, turn on **Use bundled ConPTY** under **Settings → Windows**. The setting applies to new shells.
 
 ## Privacy
 
