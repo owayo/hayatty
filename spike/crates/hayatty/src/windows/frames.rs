@@ -62,6 +62,11 @@ impl Frames {
         self.deadline.is_some()
     }
 
+    /// 出力の描画を要求してある。
+    pub(super) fn requested(&self) -> bool {
+        self.requested
+    }
+
     /// 出力の描画を要求したか、期限まで待たせている。
     pub(super) fn pending(&self) -> bool {
         self.requested || self.waiting()
