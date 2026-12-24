@@ -9,6 +9,8 @@
 //! |---|---|
 //! | [`PseudoConsole`] | 疑似コンソール。作る、大きさを変える、参照を手放す、閉じる |
 //! | [`spawn`] | 疑似コンソールにつないだ子プロセスを起動する |
+//! | [`hub`] | 1 本のスレッドで全部の疑似コンソールを読み書きする。製品のタブが使う |
+//! | [`Session`] | 疑似コンソールごとにスレッドを持つ。記録と計測の道具が使う |
 //! | [`EnvPlan`] | 子プロセスへ渡す環境変数の足し引き |
 //! | [`OwnedHandle`] | 閉じ忘れないハンドル |
 //!
@@ -30,7 +32,11 @@ mod fileinfo;
 #[cfg(windows)]
 mod handle;
 #[cfg(windows)]
+pub mod hub;
+#[cfg(windows)]
 mod launch;
+#[cfg(windows)]
+mod overlapped;
 #[cfg(windows)]
 mod process;
 #[cfg(windows)]

@@ -7,6 +7,9 @@ use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_PIPE_LOCAL_INFORMATION, FilePipeLocalInformation, NtQueryInformationFile,
+};
 use windows_sys::Win32::Foundation::{
     FreeLibrary, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, HMODULE, WAIT_OBJECT_0,
     WAIT_TIMEOUT,
@@ -15,6 +18,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
 };
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
 };
@@ -154,7 +158,7 @@ impl Drop for Library {
 }
 
 /// ConPTY の関数の組。
-struct Api {
+pub(crate) struct Api {
     /// 同梱版だけが使う。OS 標準は `CreatePseudoConsole` で作る。
     pack: Option<PackFn>,
     resize: ResizeFn,
@@ -164,7 +168,7 @@ struct Api {
     /// 同梱版の DLL が、実体のプロセスのハンドルを複製する関数を持つか。
     has_duplicate_host_handle: bool,
     /// 関数の実体がある DLL。同梱版のとき、関数を使う間は読み込んだままにする。
-    _library: Option<Library>,
+    library: Option<Library>,
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -206,7 +210,7 @@ impl Api {
                     close: ClosePseudoConsole,
                     release,
                     has_duplicate_host_handle: false,
-                    _library: None,
+                    library: None,
                 })
             }
             Backend::Bundled(files) => {
@@ -260,7 +264,7 @@ impl Api {
                     release,
                     has_duplicate_host_handle: find(module, b"ConptyDuplicateHostProcessHandle\0")
                         .is_some(),
-                    _library: Some(library),
+                    library: Some(library),
                 })
             }
         }
@@ -450,7 +454,7 @@ impl PseudoConsole {
     /// 渡されたパイプの端（入力を読む側、出力を書く側）につなぐ。どちらも同期の端であること。
     ///
     /// 失敗は、すべて [`ConsoleError`] に包んで返す。
-    pub fn create_on(
+    pub(crate) fn create_on(
         backend: &Backend,
         cols: u16,
         rows: u16,
@@ -509,6 +513,11 @@ impl PseudoConsole {
         }
     }
 
+    /// 読み込んだ `conpty.dll`。返り値がある間は、解放されない。OS 標準では `None`。
+    pub(crate) fn library(&self) -> Option<Arc<Api>> {
+        self.api.library.is_some().then(|| self.api.clone())
+    }
+
     /// 子プロセスの起動に渡す値。
     pub(crate) fn raw(&self) -> HPCON {
         self.hpc
@@ -533,6 +542,41 @@ impl PseudoConsole {
         // SAFETY: `hpc` は、まだ閉じていない自分の疑似コンソールである。
         let hr = unsafe { (self.api.resize)(self.hpc, coord(cols, rows)) };
         check(hr, "疑似コンソールの大きさの変更")
+    }
+
+    /// 待たずに大きさを変える。前の変更が読まれずにたまり、書けば待つことになるなら、何もせずに
+    /// 偽を返す。
+    ///
+    /// 実体は、出力を書き終えるまで変更を読まないことがある。出力を読むスレッドがここで待つと、
+    /// 互いに待ち合う。
+    pub(crate) fn try_resize(&self, cols: u16, rows: u16) -> io::Result<bool> {
+        // 番号、列、行を 2 バイトずつ書く。
+        if self.signal_room() < 6 {
+            return Ok(false);
+        }
+        self.resize(cols, rows).map(|()| true)
+    }
+
+    /// 大きさの変更を伝えるパイプの空き（バイト）。調べられなければ、空いているとみなす。
+    fn signal_room(&self) -> u32 {
+        let mut info = FILE_PIPE_LOCAL_INFORMATION::default();
+        let mut status = IO_STATUS_BLOCK::default();
+        // SAFETY: `hpc` は、3 つのハンドルを並べた構造体を指す。OS と共有する形として決まっていて、
+        // 先頭が合図のパイプである（winconpty.h の `PseudoConsole`）。出力先は有効な変数である。
+        let result = unsafe {
+            NtQueryInformationFile(
+                *(self.hpc as *const HANDLE),
+                &mut status,
+                (&raw mut info).cast(),
+                size_of_val(&info) as u32,
+                FilePipeLocalInformation,
+            )
+        };
+        if result < 0 {
+            u32::MAX
+        } else {
+            info.WriteQuotaAvailable
+        }
     }
 
     /// 疑似コンソールの側の端（入力, 出力）が、子プロセスへ継承される状態になっているか。
@@ -619,11 +663,52 @@ mod tests {
     use std::time::Duration;
     use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
 
+    /// 準備の途中で止めた OpenConsole。同梱版が無ければ `None`。
+    fn stopped_host() -> Option<(PseudoConsole, PtyEnds)> {
+        let backends = common::backends();
+        let backend = backends.iter().find(|b| matches!(b, Backend::Bundled(_)))?;
+        // 止める前に準備が終わることがあるので、止められるまで作り直す。
+        for _ in 0..20 {
+            let (console, ends) = PseudoConsole::create(backend, 80, 24, 0, 0).unwrap();
+            let starting = console.starting.as_ref().unwrap();
+            // SAFETY: 開いている自分のハンドルである。
+            unsafe { SuspendThread(starting.as_raw()) };
+            thread::sleep(Duration::from_millis(100));
+            if console.starting() {
+                return Some((console, ends));
+            }
+        }
+        panic!("準備の途中で止められない");
+    }
+
+    fn go_on(console: &PseudoConsole) {
+        // SAFETY: `stopped_host` で止めた、自分のハンドルである。
+        unsafe { ResumeThread(console.starting.as_ref().unwrap().as_raw()) };
+    }
+
+    #[test]
+    fn a_resize_that_would_wait_is_refused() {
+        let Some((console, _ends)) = stopped_host() else {
+            return;
+        };
+        // 合図を読むスレッドが、まだいない。パイプがいっぱいになっても戻る。
+        let accepted = (0..5000)
+            .take_while(|n| console.try_resize(80 + n % 40, 24).unwrap())
+            .count();
+        assert!((1..5000).contains(&accepted), "{accepted}");
+        assert!(!console.try_resize(100, 30).unwrap());
+        go_on(&console);
+        let start = std::time::Instant::now();
+        while !console.try_resize(100, 30).unwrap() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// 準備より先につながった端末は、入力を読むスレッドを持たない。
     #[test]
     fn the_child_waits_until_the_bundled_host_is_ready() {
-        let backends = common::backends();
-        let Some(backend) = backends.iter().find(|b| matches!(b, Backend::Bundled(_))) else {
+        let Some((console, _ends)) = stopped_host() else {
             return;
         };
         let env = EnvPlan::product();
@@ -633,28 +718,16 @@ mod tests {
             env: &env,
             priority_class: 0,
         };
-        // 止める前に準備が終わることがあるので、止められるまで作り直す。
-        for _ in 0..20 {
-            let (console, _ends) = PseudoConsole::create(backend, 80, 24, 0, 0).unwrap();
-            let starting = console.starting.as_ref().unwrap();
-            // SAFETY: 開いている自分のハンドルである。
-            unsafe { SuspendThread(starting.as_raw()) };
-            let (stopped, early, child) = thread::scope(|scope| {
-                let worker = scope.spawn(|| spawn(&console, &options));
-                thread::sleep(Duration::from_millis(300));
-                let (stopped, early) = (console.starting(), worker.is_finished());
-                // SAFETY: 同上。
-                unsafe { ResumeThread(starting.as_raw()) };
-                (stopped, early, worker.join().unwrap().unwrap())
-            });
-            assert_eq!(child.wait(10_000).unwrap(), Some(0));
-            if stopped {
-                assert!(!early, "準備の前に子が動いた");
-                assert!(!console.starting());
-                return;
-            }
-        }
-        panic!("準備の途中で止められない");
+        let (early, child) = thread::scope(|scope| {
+            let worker = scope.spawn(|| spawn(&console, &options));
+            thread::sleep(Duration::from_millis(300));
+            let early = worker.is_finished();
+            go_on(&console);
+            (early, worker.join().unwrap().unwrap())
+        });
+        assert!(!early, "準備の前に子が動いた");
+        assert!(!console.starting());
+        assert_eq!(child.wait(10_000).unwrap(), Some(0));
     }
 
     #[test]
