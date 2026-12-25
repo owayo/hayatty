@@ -1673,6 +1673,43 @@ exec /bin/zsh "$@"
     }
 
     #[test]
+    fn a_line_that_zsh_changes_is_copied_as_the_command_it_became() {
+        let lines = [
+            "echo a b",
+            "!!",
+            "^b^c",
+            "echo  !$",
+            "echo d \\",
+            "  e",
+            "echo  '*' !$",
+        ];
+        let commands = [
+            ("echo a b", "a b"),
+            ("echo a b", "a b"),
+            ("echo a c", "a c"),
+            ("echo  c", "c"),
+            ("echo d \\\n  e", "d e"),
+            ("echo  '*' e", "* e"),
+        ];
+        for zshrc in [
+            "RPROMPT='1 I'",
+            "RPROMPT='1 I'; setopt hist_reduce_blanks hist_ignore_space",
+            // The hook of another plugin keeps every line out of the history.
+            "HISTFILE=$HOME/history SAVEHIST=9; autoload -Uz add-zsh-hook
+            add-zsh-hook zshaddhistory keep; keep() { return 2 }
+            RPROMPT='1 I'; setopt hist_reduce_blanks glob_assign glob_subst",
+        ] {
+            let mut term = type_in_zsh(zshrc, &lines);
+            let blocks = term.commands().clone();
+            assert_eq!(blocks.len(), commands.len());
+            for (block, (command, output)) in blocks.iter().zip(commands) {
+                assert_eq!(extract(&mut term, block, Part::Command), command, "{zshrc}");
+                assert_eq!(extract(&mut term, block, Part::Output), output);
+            }
+        }
+    }
+
+    #[test]
     fn the_mark_zsh_writes_after_an_unfinished_line_is_not_output() {
         let full = "x".repeat(60);
         let fill = format!("printf {full}");

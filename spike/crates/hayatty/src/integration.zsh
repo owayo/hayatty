@@ -21,8 +21,19 @@ _hayatty_precmd() {
 # The value may be exported. A shell started from this one has a higher SHLVL, and must not
 # end the command that started it.
 typeset -g _hayatty_end="%($((SHLVL + 1))L.."$'%{\033]133;D;%?\a%})'
+# preexec gets the line as the history will keep it: HIST_REDUCE_BLANKS has removed blanks,
+# and line breaks after a backslash. This hook sees it before that, but after expansions
+# such as '!!'.
+typeset -g _hayatty_line=
+_hayatty_addhistory() {
+  emulate -L zsh
+  _hayatty_line=${1%$'\n'}
+  # Any other status keeps the line out of the history.
+  return 0
+}
 _hayatty_preexec() {
-  _hayatty_mark_command "$1"
+  _hayatty_mark_command "${_hayatty_line:-$1}"
+  _hayatty_line=
   [[ $3 != *claude* ]] || _hayatty_offer_images "$3"
 }
 # On screen, the right prompt and the continuation prompts are mixed in with the command.
@@ -87,6 +98,7 @@ _hayatty_starts_claude() {
   (( found ))
 }
 add-zsh-hook precmd _hayatty_precmd
+add-zsh-hook zshaddhistory _hayatty_addhistory
 add-zsh-hook preexec _hayatty_preexec
 
 # zsh-turbo owns the prediction, list and key bindings when installed.
