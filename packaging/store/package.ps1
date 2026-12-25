@@ -1,6 +1,7 @@
 param([Parameter(Mandatory)][string] $Binary, [switch] $TestOnly)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\..\conpty.ps1"
+. "$PSScriptRoot\..\imports.ps1"
 
 function Save-StoreLogo([Drawing.Image] $Source, [string] $Path, [int] $Size) {
     $bitmap = New-Object Drawing.Bitmap $Size, $Size
@@ -40,6 +41,7 @@ function Assert-StoreLogo([string] $Path, [int] $Size) {
 }
 
 $binaryPath = (Get-Item -LiteralPath $Binary).FullName
+Assert-HayattyImport $binaryPath
 $appVersion = (& $binaryPath --version | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $appVersion -cnotmatch '^hayatty ([1-9][0-9]*\.[0-9]+\.[0-9]+)$') {
     throw 'Expected a three-component Hayatty release version.'
@@ -154,6 +156,9 @@ try {
         }
     }
 
+    # The manifest declares no framework packages, so nothing else can provide a missing DLL.
+    $programs = @(Get-ChildItem -LiteralPath "$work\unpacked" -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll' })
+    Assert-HayattyImport $programs.FullName
     Assert-HayattyConPty "$work\unpacked\ConPTY"
     & "$work\explorer\check.exe" "$work\unpacked\Hayatty.Store.Explorer.dll"
     if ($LASTEXITCODE) { throw 'Packaged Store Explorer command failed its activation test.' }

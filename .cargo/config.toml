@@ -1,0 +1,4 @@
+# Visual C++ ランタイムは Windows に含まれない。入っていない PC でも起動するように組み込む（ADR-127）。
+# 環境変数 RUSTFLAGS があると、Cargo はこの指定を使わない。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

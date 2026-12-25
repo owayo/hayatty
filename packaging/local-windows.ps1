@@ -9,9 +9,11 @@ $root = [IO.Path]::GetFullPath($env:INSTALL_DIR).TrimEnd('\', '/')
 $binary = Join-Path $root 'hayatty.exe'
 $receipt = Join-Path $root '.hayatty.exe.sha256'
 . "$PSScriptRoot\conpty.ps1"
+. "$PSScriptRoot\imports.ps1"
 $bundle = Join-Path $root 'ConPTY'
 
 function Invoke-CoreCheck([string] $Path) {
+    Assert-HayattyImport $Path
     & $Path --check | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Core checks failed: $Path" }
 }
@@ -193,6 +195,8 @@ switch ($Action) {
 
 $sourcePath = (Get-Item -LiteralPath $Source).FullName
 if ($sourcePath -eq $binary) { throw 'Select an INSTALL_DIR outside the build directory.' }
+# Refuse a bad build before changing anything in the destination.
+Assert-HayattyImport $sourcePath
 [void][IO.Directory]::CreateDirectory($root)
 $stage = Join-Path $root ('.hayatty-' + [guid]::NewGuid().ToString('N'))
 $candidate = "$stage.exe"
