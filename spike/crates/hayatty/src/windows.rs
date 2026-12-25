@@ -15,7 +15,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows_sys::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, ReleaseMutex, SetProcessShutdownParameters, WaitForSingleObject,
+};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -1872,6 +1875,22 @@ fn approve_close(hwnd: HWND, message: &str) -> bool {
     app_dialog(hwnd, question, detail, &buttons)
 }
 
+/// サインアウト、再起動、シャットダウンを進めてよいか。断るときは、Windows がシャットダウンの画面に
+/// 出す理由を登録する。続けるか取り消すかは、その画面で利用者が選ぶ。
+fn approve_session_end(hwnd: HWND, flags: u32) -> bool {
+    // 断れない終了と、アプリの更新のための終了は止めない。
+    if flags & (ENDSESSION_CRITICAL | ENDSESSION_CLOSEAPP) != 0 || !confirm_close() {
+        return true;
+    }
+    let reason = tr_wide!(
+        "続けると、すべてのワークスペースを閉じ、実行中のプロセスを終了します。",
+        "Continuing closes all workspaces and ends running processes."
+    );
+    // SAFETY: ウィンドウを作ったスレッドで呼ぶ。文字列は静的である。登録に失敗しても断れる。
+    unsafe { ShutdownBlockReasonCreate(hwnd, reason) };
+    false
+}
+
 fn app_dialog(hwnd: HWND, heading: &str, detail: &str, buttons: &[TASKDIALOG_BUTTON]) -> bool {
     use windows_sys::Win32::UI::Controls::{
         TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TDF_ALLOW_DIALOG_CANCELLATION,
@@ -2716,6 +2735,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
                 return 0;
             }
+            // すぐ答えることになっているので、ここでは画面を出さない。
+            WM_QUERYENDSESSION => return isize::from(approve_session_end(hwnd, l as u32)),
             // サインアウト、再起動、アプリの更新では、戻った後にいつ終わらされるか分からない。
             // WM_DESTROY もメッセージループの後の保存も届かないので、ここで保存する。
             WM_ENDSESSION => {
@@ -2723,6 +2744,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     save_window_size(hwnd);
                     // 終わる途中なので、失敗しても知らせない。
                     with_app(|app| crate::session::save(app));
+                } else {
+                    ShutdownBlockReasonDestroy(hwnd);
                 }
                 return 0;
             }
@@ -3367,6 +3390,9 @@ pub fn run(launch: Launch) -> ExitCode {
             error(&std::io::Error::last_os_error().to_string());
             return ExitCode::FAILURE;
         }
+        // サインアウトやシャットダウンで、タブの中のシェルより先に尋ねてもらう。先に「終わってよい」と
+        // 答えたプロセスは、後で Hayatty が断っても終わらされる。子プロセスには引き継がれない。
+        SetProcessShutdownParameters(0x3ff, 0);
         let _mcp_window = crate::mcp::WindowGuard::register().ok();
         let dark = 1i32;
         DwmSetWindowAttribute(
@@ -4116,9 +4142,10 @@ mod tests {
         }
     }
 
-    // 保存先は環境変数で決まるので、設定フォルダを変えた子プロセスで試す。
+    // 設定と保存先は環境変数で決まるので、設定フォルダを変えた子プロセスで試す。
     #[test]
-    fn layout_is_saved_when_windows_ends_the_session() {
+    fn windows_asks_before_it_ends_the_session_and_the_layout_is_saved() {
+        use windows_sys::Win32::System::Shutdown::ShutdownBlockReasonQuery;
         const CHILD: &str = "HAYATTY_TEST_END_SESSION";
         const FILES: [&str; 2] = ["window-size.json", "workspaces.json"];
         if std::env::var_os(CHILD).is_some() {
@@ -4126,12 +4153,37 @@ mod tests {
                 let dir = crate::preferences::settings_dir().unwrap();
                 let saved = || FILES.map(|name| dir.join(name).exists());
                 // SAFETY: どちらもポインタを含まない。
-                let send = |msg, ending| unsafe { procedure(p.hwnd, msg, ending, 0) };
-                assert_eq!(send(WM_QUERYENDSESSION, 0), 1);
-                // ほかのアプリが断ると、終わらないことが 0 で届く。
-                send(WM_ENDSESSION, 0);
-                assert_eq!(saved(), [false; 2]);
-                send(WM_ENDSESSION, 1);
+                let send = |msg, ending, flags: u32| unsafe {
+                    procedure(p.hwnd, msg, ending, flags as isize)
+                };
+                let ask = |flags| send(WM_QUERYENDSESSION, 0, flags) != 0;
+                let reason = || {
+                    let mut text = [0; MAX_STR_BLOCKREASON as usize];
+                    let mut len = text.len() as u32;
+                    // SAFETY: 配列の容量を渡し、このスレッドのウィンドウを調べる。
+                    let found =
+                        unsafe { ShutdownBlockReasonQuery(p.hwnd, text.as_mut_ptr(), &mut len) };
+                    (found != 0).then(|| {
+                        let end = text.iter().position(|&ch| ch == 0).unwrap();
+                        String::from_utf16(&text[..end]).unwrap()
+                    })
+                };
+                // 2 回続けて尋ねられても、同じように止める。
+                for flags in [0, ENDSESSION_LOGOFF, 0] {
+                    assert!(!ask(flags));
+                    assert!(reason().unwrap().contains("実行中のプロセス"));
+                }
+                // 取り消されると、終わらないことが 0 で届く。
+                send(WM_ENDSESSION, 0, 0);
+                assert_eq!((reason(), saved()), (None, [false; 2]));
+                // 断れない終了とアプリの更新、確認がオフのときは止めない。
+                assert!(ask(ENDSESSION_CRITICAL) && ask(ENDSESSION_CLOSEAPP));
+                let config = dir.join("config.toml");
+                std::fs::write(&config, "confirm-workspace-close = false\n").unwrap();
+                assert!(ask(0) && ask(ENDSESSION_LOGOFF));
+                assert_eq!(reason(), None);
+                std::fs::write(config, "restore-workspaces = true\n").unwrap();
+                send(WM_ENDSESSION, 1, 0);
                 assert_eq!(saved(), [true; 2]);
             });
             return;
