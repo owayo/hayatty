@@ -64,7 +64,7 @@ struct OutputBudget {
 
 impl OutputBudget {
     const EVENTS: usize = 32;
-    // At most four full macOS batches before yielding to input.
+    // One full macOS batch uses this up.
     const BYTES: usize = if cfg!(target_os = "macos") {
         64 * 1024
     } else {

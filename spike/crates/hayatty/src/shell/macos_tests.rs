@@ -60,6 +60,12 @@ fn script(text: &str) -> PathBuf {
     command
 }
 
+// The process IDs, if the line is complete and has nothing else.
+fn process_ids(line: &[u8]) -> Option<Vec<i32>> {
+    let line = std::str::from_utf8(line).ok()?.strip_suffix('\n')?;
+    line.split_whitespace().map(|s| s.parse().ok()).collect()
+}
+
 fn open(command: &Path) -> (Shell, Vec<i32>) {
     let launch = Launch {
         command: command.into(),
@@ -67,19 +73,19 @@ fn open(command: &Path) -> (Shell, Vec<i32>) {
         ..Launch::shell()
     };
     let shell = Shell::open(launch, 80, 24, Arc::new(|| {}));
-    let mut line = Vec::new();
-    while !line.contains(&b'\n') {
+    let mut text = Vec::new();
+    let ids = loop {
         match shell.recv_output(LIMIT).unwrap() {
-            Output::Data(data) => line.extend_from_slice(data.as_slice()),
+            Output::Data(data) => text.extend_from_slice(data.as_slice()),
             Output::End(reason) => panic!("No process IDs: {reason}"),
             Output::Directory(_) => panic!("unexpected inherited directory"),
         }
-    }
-    let ids = std::str::from_utf8(&line)
-        .unwrap()
-        .split_whitespace()
-        .map(|s| s.parse().unwrap())
-        .collect();
+        // Rarely, sh first warns that a new job is already in its own process group.
+        let mut lines = text.split_inclusive(|b| *b == b'\n');
+        if let Some(ids) = lines.find_map(process_ids) {
+            break ids;
+        }
+    };
     (shell, ids)
 }
 
@@ -103,6 +109,14 @@ fn assert_gone(ids: &[i32]) {
     while let Some(pid) = ids.iter().find(|&&pid| exists(pid)) {
         assert!(start.elapsed() < LIMIT, "process {pid} still exists");
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_full(shell: &Shell) {
+    let start = Instant::now();
+    while !shell.ready.as_ref().unwrap().full() {
+        assert!(start.elapsed() < LIMIT);
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -346,47 +360,53 @@ fn a_partial_write_resumes_and_final_output_precedes_exit() {
 
 #[test]
 fn full_output_still_accepts_resize_input_and_close() {
-    let (shell, ids) = start(
-        "stty -echo; echo $$; read -r go; head -c 32768 /dev/zero; read -r line; stty size; echo \"$line\"; head -c 131072 /dev/zero",
-    );
+    let full = pty::LIMIT;
+    let (shell, ids) = start(&format!(
+        "stty -echo; echo $$; read -r go; head -c {full} /dev/zero; read -r line; stty size; echo \"$line\"; head -c {} /dev/zero",
+        4 * full
+    ));
     let write = |s: &[u8]| shell.send(Input::Write(PtyBytes::copy(s))).unwrap();
     write(b"go\n");
-    let wait_full = || {
-        let start = Instant::now();
-        while !shell.ready.as_ref().unwrap().full() {
-            assert!(start.elapsed() < LIMIT);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    };
-    wait_full();
+    wait_full(&shell);
     shell.send(Input::Resize(100, 30)).unwrap();
     write(b"ok\n");
     let mut bytes = Vec::new();
-    while bytes.len() < 32768 + b"30 100\r\nok\r\n".len() {
+    while bytes.len() < full + b"30 100\r\nok\r\n".len() {
         let Output::Data(data) = shell.recv_output(LIMIT).unwrap() else {
             panic!()
         };
         bytes.extend_from_slice(data.as_slice());
     }
-    assert!(bytes[..32768].iter().all(|b| *b == 0));
-    assert!(bytes[32768..].starts_with(b"30 100\r\nok\r\n"));
-    wait_full();
+    assert!(bytes[..full].iter().all(|b| *b == 0));
+    assert!(bytes[full..].starts_with(b"30 100\r\nok\r\n"));
+    wait_full(&shell);
     drop(shell);
     assert_gone(&ids);
 }
 
 #[test]
 fn all_data_precedes_exit_across_multiple_pauses() {
-    let (shell, ids) = start(
-        "stty raw -echo; echo $$; head -c 1 >/dev/null; head -c 131072 /dev/zero; printf done",
-    );
+    let size = 4 * pty::LIMIT;
+    let (shell, ids) = start(&format!(
+        "stty raw -echo; echo $$; head -c 1 >/dev/null; head -c {size} /dev/zero; printf done"
+    ));
     shell.send(Input::Write(PtyBytes::copy(b"x"))).unwrap();
     let mut bytes = Vec::new();
+    // Nothing but the room in the queue restarts the reads.
+    for pause in 1..=3 {
+        wait_full(&shell);
+        while bytes.len() < pause * pty::LIMIT {
+            let Output::Data(data) = shell.recv_output(LIMIT).unwrap() else {
+                panic!()
+            };
+            bytes.extend_from_slice(data.as_slice());
+        }
+    }
     while let Output::Data(data) = shell.recv_output(LIMIT).unwrap() {
         bytes.extend_from_slice(data.as_slice());
     }
-    assert_eq!(bytes.len(), 131072 + 4);
-    assert!(bytes[..131072].iter().all(|b| *b == 0));
-    assert_eq!(&bytes[131072..], b"done");
+    assert_eq!(bytes.len(), size + 4);
+    assert!(bytes[..size].iter().all(|b| *b == 0));
+    assert_eq!(&bytes[size..], b"done");
     assert_gone(&ids);
 }
