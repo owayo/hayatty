@@ -397,6 +397,7 @@ impl App {
                     tab.trim_after = None;
                 }
             }
+            self.images.get_mut().drop_dead();
             let title = self.flush_titles(now, false);
             self.expire_frame(now) || title
         } else {

@@ -334,7 +334,8 @@ impl Cache {
         }
     }
 
-    fn drop_dead(&mut self) {
+    /// 端末が捨てた画像の画素を手放す。
+    pub fn drop_dead(&mut self) {
         self.slots.retain(|s| s.image.strong_count() > 0);
     }
 

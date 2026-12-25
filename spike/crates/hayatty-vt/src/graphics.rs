@@ -6,7 +6,7 @@
 //!
 //! プレースホルダーを使わない配置、ファイルや共有メモリでの受け渡し、アニメーションには
 //! 対応しない。仕様は <https://sw.kovidgoyal.net/kitty/graphics-protocol/> にある。
-use crate::{Color, Outcome, Style, Terminal, payload::Decoder};
+use crate::{Cell, Color, Outcome, Style, Terminal, payload::Decoder, row::RowExtra};
 use std::{
     borrow::Cow,
     fmt::Write as _,
@@ -24,6 +24,8 @@ const MAX_PIXELS: u64 = 40_000_000;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 /// 1 つの端末が受け終えた画像の合計。主画面と代替画面を合わせて数える。
 const MAX_TERMINAL_BYTES: usize = 64 * 1024 * 1024;
+/// 画面と履歴を消した後も残しておく、どこにも見えていない画像の量。
+const SPARE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMAGES: usize = 1024;
 const MAX_PLACEMENTS: usize = 64;
 
@@ -170,6 +172,33 @@ impl Placeholder {
             row,
             column,
         })
+    }
+
+    /// 画面の 1 行にある画像のセルを、左から順に渡す。
+    pub fn in_cells(
+        cells: &[Cell],
+        extra: Option<&RowExtra>,
+        styles: &[Style],
+        mut visit: impl FnMut(usize, Self),
+    ) {
+        let mut left: Option<(usize, Self)> = None;
+        for (col, cell) in cells.iter().enumerate() {
+            let mut buf = [0; 4];
+            let text = if cell.is_cluster() {
+                extra.map_or("", |e| e.cluster(cell.codepoint()))
+            } else if cell.codepoint() == u32::from(Self::CHAR) {
+                Self::CHAR.encode_utf8(&mut buf)
+            } else {
+                continue;
+            };
+            let style = styles.get(cell.style() as usize).copied();
+            // 番号を省いたセルは、すぐ左のセルから補う。
+            let before = left.filter(|(at, _)| at + 1 == col).map(|(_, place)| place);
+            left = Self::read(text, &style.unwrap_or_default(), before).map(|place| (col, place));
+            if let Some((col, place)) = left {
+                visit(col, place);
+            }
+        }
     }
 
     /// コピーする文字列では、画像のセルを空白にする。
@@ -483,6 +512,8 @@ pub(crate) struct Graphics {
     control: Vec<u8>,
     reading: Reading,
     transfer: Option<Transfer>,
+    /// 主画面の履歴が消された時点の番号。これより前に届いた画像は、もう見えないかもしれない。
+    erased: Option<u64>,
 }
 
 impl Graphics {
@@ -492,6 +523,7 @@ impl Graphics {
             control: Vec::new(),
             reading: Reading::Control,
             transfer: None,
+            erased: None,
         }
     }
 
@@ -689,6 +721,67 @@ impl Terminal {
     /// 最も古い画像を捨てる。画像がなければ、受け取っている途中のものを捨てる。
     pub fn discard_oldest_image(&mut self) -> bool {
         self.graphics.as_mut().is_some_and(|g| g.discard_oldest())
+    }
+
+    /// 主画面の履歴が消された。
+    pub(crate) fn history_erased(&mut self) {
+        if let Some(g) = &mut self.graphics {
+            g.erased = Some(next_number());
+        }
+    }
+
+    /// 履歴が消されてから、見えなくなった画像をまだ減らしていないか。
+    pub(crate) fn holds_erased_images(&self) -> bool {
+        // 主画面の内容は、代替画面から戻った後で調べる。
+        !self.alternate_screen() && self.graphics.as_ref().is_some_and(|g| g.erased.is_some())
+    }
+
+    /// 履歴と一緒に見えなくなった画像を、新しい順に少しだけ残して捨てる。
+    ///
+    /// アプリは、画面を消した後も、画像を送り直さずに同じ番号を置き直せる。端末が捨ててよいのは
+    /// 上限を超えた分だけなので、もう見えない分には小さな上限を使う。
+    pub(crate) fn discard_erased_images(&mut self) {
+        if !self.holds_erased_images() {
+            return;
+        }
+        let Some(g) = &mut self.graphics else { return };
+        // 消した後に流れた行が指しているかは、履歴を全部読まないと分からない。
+        let Some(erased) = g.erased.take().filter(|_| self.hist.line_count() == 0) else {
+            return;
+        };
+        if g.screens[0].bytes() <= SPARE_BYTES {
+            return;
+        }
+        let mut shown = Vec::new();
+        for row in 0..self.rows() {
+            let (cells, extra) = (self.row_cells(row), self.row_extra(row));
+            Placeholder::in_cells(cells, extra, self.styles().entries(), |_, place| {
+                if !shown.contains(&place.image) {
+                    shown.push(place.image);
+                }
+            });
+        }
+        let Some(g) = &mut self.graphics else { return };
+        let mut spare = 0;
+        let mut hidden = |e: &Entry| {
+            // 枠のない画像は、後で置くために先に届いたもの。
+            if e.stamp > erased || e.placements.is_empty() || shown.contains(&e.id) {
+                return false;
+            }
+            spare += e.image.data.len();
+            spare > SPARE_BYTES
+        };
+        let entries = &g.screens[0].entries;
+        let discarded: Vec<u32> = entries
+            .iter()
+            .rev()
+            .filter_map(|e| hidden(e).then_some(e.id))
+            .collect();
+        if !discarded.is_empty() {
+            let images = Arc::make_mut(&mut g.screens[0]);
+            images.entries.retain(|e| !discarded.contains(&e.id));
+            images.version = next_number();
+        }
     }
 
     /// 続きの届かない画像を捨てる。
