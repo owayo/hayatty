@@ -210,6 +210,8 @@ pub struct HistoryCensus {
     /// 圧縮したブロックの、圧縮前と圧縮後の大きさ。
     pub packed_plain_bytes: u64,
     pub packed_bytes: u64,
+    /// 圧縮したブロックを書いた塊の確保量。書いていない余りも含む。
+    pub packed_chunk_bytes: u64,
     pub blocks: u64,
 }
 
@@ -232,6 +234,7 @@ impl HistoryCensus {
         self.default_total += o.default_total;
         self.packed_plain_bytes += o.packed_plain_bytes;
         self.packed_bytes += o.packed_bytes;
+        self.packed_chunk_bytes += o.packed_chunk_bytes;
         self.blocks += o.blocks;
     }
 
@@ -254,6 +257,7 @@ impl HistoryCensus {
             ("default_total", int(self.default_total)),
             ("packed_plain_bytes", int(self.packed_plain_bytes)),
             ("packed_bytes", int(self.packed_bytes)),
+            ("packed_chunk_bytes", int(self.packed_chunk_bytes)),
             ("blocks", int(self.blocks)),
         ])
     }
@@ -694,7 +698,8 @@ fn history_census(term: &mut Terminal) -> HistoryCensus {
     let m = term.history().memory();
     h.packed_total = m.total as u64;
     h.packed_plain_bytes = m.packed_plain_bytes as u64;
-    h.packed_bytes = m.packed as u64;
+    h.packed_bytes = m.packed_data_bytes as u64;
+    h.packed_chunk_bytes = m.packed as u64;
     h.blocks = (m.packed_blocks + m.raw_blocks) as u64 + 1;
     h
 }

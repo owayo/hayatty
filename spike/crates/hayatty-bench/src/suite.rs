@@ -515,9 +515,11 @@ pub struct BCase {
     pub text_bytes: u64,
     /// 圧縮しない場合の確保量。
     pub raw_total: usize,
-    /// 書き終えたブロックを全部圧縮した場合の確保量と、その内訳。
+    /// 書き終えたブロックを全部圧縮した場合の確保量と、そのうち圧縮したブロックを書いた塊の分。
     pub packed_total: usize,
     pub packed_blocks_bytes: usize,
+    /// 圧縮したブロックの、圧縮後と圧縮前の長さ。塊の余りは含まない。
+    pub packed_data_bytes: usize,
     pub packed_plain_bytes: usize,
     pub raw_blocks_bytes_before: usize,
     pub active_bytes: usize,
@@ -589,6 +591,7 @@ pub fn bench_b(label: &str, data: &[u8], target: u64) -> BCase {
         raw_total: raw.total,
         packed_total: packed.total,
         packed_blocks_bytes: packed.packed,
+        packed_data_bytes: packed.packed_data_bytes,
         packed_plain_bytes: packed.packed_plain_bytes,
         raw_blocks_bytes_before: raw.raw,
         active_bytes: packed.active,

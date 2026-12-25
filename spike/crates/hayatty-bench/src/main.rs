@@ -1452,15 +1452,15 @@ fn print_b(cases: &[BCase]) -> Json {
 
     let mut rows = Vec::new();
     for c in cases {
-        let lz4 = c.packed_blocks_bytes as f64 / c.packed_plain_bytes.max(1) as f64;
-        let vs_raw = c.packed_blocks_bytes as f64 / c.raw_blocks_bytes_before.max(1) as f64;
+        let lz4 = c.packed_data_bytes as f64 / c.packed_plain_bytes.max(1) as f64;
+        let vs_raw = c.packed_data_bytes as f64 / c.raw_blocks_bytes_before.max(1) as f64;
         rows.push(vec![
             c.input.clone(),
             fmt_int(c.logical_lines),
             c.blocks.to_string(),
             fmt_bytes(c.raw_blocks_bytes_before as f64),
             fmt_bytes(c.packed_plain_bytes as f64),
-            fmt_bytes(c.packed_blocks_bytes as f64),
+            fmt_bytes(c.packed_data_bytes as f64),
             format!("{:.3}", lz4),
             format!("{:.3}", vs_raw),
             fmt_bytes(c.active_bytes as f64),
@@ -1546,6 +1546,7 @@ fn print_b(cases: &[BCase]) -> Json {
                     .set("default_total", c.default_total)
                     .set("packed_total", c.packed_total)
                     .set("packed_blocks_bytes", c.packed_blocks_bytes)
+                    .set("packed_data_bytes", c.packed_data_bytes)
                     .set("packed_plain_bytes", c.packed_plain_bytes)
                     .set("raw_blocks_bytes", c.raw_blocks_bytes_before)
                     .set("active_bytes", c.active_bytes)

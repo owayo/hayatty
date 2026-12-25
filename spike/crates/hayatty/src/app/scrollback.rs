@@ -29,7 +29,7 @@ impl App {
             }
             let Some((i, j)) = largest else { break };
             let history = self.spaces[i].tabs[j].term.history_mut();
-            history.discard_oldest_block();
+            history.discard_until_freed();
             discarded = true;
         }
         discarded && self.follow_discarded_rows()
@@ -353,11 +353,11 @@ mod filter_tests {
                     after.unpacked - before.unpacked,
                 )
             };
-            let (blocks, reads) = once(&mut a, 1);
-            assert_eq!(blocks, 1);
-            assert!(reads > 0);
+            // 圧縮したブロックは塊を分け合うので、確保量が減るまでに何個か消えることがある。
+            let (few, reads) = once(&mut a, 1);
+            assert!((1..4).contains(&few) && reads > 0, "{few} {reads}");
             let (blocks, several) = once(&mut a, 10_000);
-            assert!(blocks >= 5, "{blocks}");
+            assert!(blocks >= 5 && blocks > few, "{blocks} {few}");
             assert!(several <= reads + 1, "{several} {reads}");
         }
     }
@@ -559,7 +559,7 @@ mod deferred_tests {
                     ..Default::default()
                 },
             );
-            for n in 0..1500 {
+            for n in 0..4500 {
                 t.feed(format!("\x1b[1;31mrow {n:04} 日本語\x1b[0m\r\n").as_bytes());
             }
             a.scroll(false, i32::MAX);
