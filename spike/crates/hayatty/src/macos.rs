@@ -1853,7 +1853,7 @@ impl Canvas for InkCheck<'_> {
 }
 
 // 履歴を読んでいる間の、画面の先頭の位置と、履歴の行の数。最新の画面を表示していれば None。
-// 端末の行が履歴へ移ると、文字が同じでも選択の強調の右端が変わる。
+// 端末の行が履歴へ移っても見え方は変わらないが、数が変われば全部の行を描き直す。
 fn reading(app: &App) -> Option<(hayatty_vt::TextPos, usize)> {
     let rows = &app.tab().history.rows;
     let first = rows.first()?;
@@ -4726,7 +4726,7 @@ mod tests {
         });
     }
 
-    // 端末の行は行末の空白まで、履歴の行は文字のある所だけを強調する。
+    // 端末の行が履歴へ移っても、見え方は変わらない。その後のドラッグでは強調を描き直す。
     #[test]
     fn selected_rows_that_move_into_history_update_their_highlight() {
         autoreleasepool(|_| {

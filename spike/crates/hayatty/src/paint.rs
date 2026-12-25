@@ -1522,6 +1522,13 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                         col += cells;
                     }
                 }
+                // 画面の行と同じように、選んだ範囲の空いた所も塗る。行が履歴へ移っても、見え方が
+                // 変わらない。
+                if selection.is_some() && !rectangle {
+                    for col in (col..tab.term.cols()).filter(|&col| selected(col, 1)) {
+                        paint_cell(col, 1, Style::default(), " ");
+                    }
+                }
                 run.flush(&mut draw);
                 return deferred;
             };
@@ -4802,6 +4809,47 @@ mod tests {
         };
         terminal(&a, &mut c);
         assert_eq!(c.glyphs.last().unwrap().0, x + 8 * cw);
+    }
+
+    #[test]
+    fn a_selection_reaches_the_right_edge_on_the_screen_and_in_the_history() {
+        let mut a = crate::app::tests::app();
+        a.tab_mut().term = hayatty_vt::Terminal::new(12, 5, Default::default());
+        let text = "abc\r\n\r\n日本語\r\n\x1b[3Cgap\r\nlast";
+        a.tab_mut().term.feed(text.as_bytes());
+        // 選択の色で塗ったセル。
+        let painted = |a: &mut App| {
+            a.selection = Some(crate::app::Selection::Drag((0, 5), (4, 2)));
+            let (cw, lh) = (a.font.cell_width(), a.font.line_height());
+            let mut grid = Grid {
+                cw,
+                ..Default::default()
+            };
+            terminal(a, &mut grid);
+            let color = a.colors().selection;
+            let rects: Vec<_> = grid.rects.iter().filter(|r| r.4 == color).collect();
+            let (left, mut cells) = (a.left() + PAD, Vec::new());
+            for row in 0..5 {
+                for col in 0..12 {
+                    let (x, y) = (left + col * cw, TOP + row * lh);
+                    let covers = |r: &&&_| matches!(***r, (l, t, w, _, _) if t == y && (l..l + w).contains(&x));
+                    if rects.iter().any(|r| covers(&r)) {
+                        cells.push((row, col));
+                    }
+                }
+            }
+            cells
+        };
+        let edge = [(0, 5..12), (1, 0..12), (2, 0..12), (3, 0..12), (4, 0..2)];
+        let edge: Vec<_> = edge
+            .into_iter()
+            .flat_map(|(row, cols)| cols.map(move |col| (row, col)))
+            .collect();
+        assert_eq!(painted(&mut a), edge);
+        a.tab_mut().term.feed(&b"\r\n".repeat(5));
+        a.scroll(false, 5);
+        assert_eq!(a.tab().history.rows.len(), 5);
+        assert_eq!(painted(&mut a), edge);
     }
 
     #[test]
