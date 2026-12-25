@@ -2719,8 +2719,8 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                     "Also ask for multiple tabs and at shutdown."
                 )),
                 Setting::Confirm => Some(tr!(
-                    "タブをまとめて閉じるときも確認します。",
-                    "Also ask before closing multiple tabs."
+                    "複数のタブを閉じる前と、システム終了の前にも確認します。",
+                    "Also ask for multiple tabs and at shutdown."
                 )),
                 Setting::ClipboardWrite => Some(tr!(
                     "SSH 接続先も OSC 52 で書き込めます。読み出しは拒否します。",

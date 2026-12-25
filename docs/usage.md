@@ -36,7 +36,11 @@ By default, Hayatty asks for confirmation before closing a group of tabs, the la
 
 On Windows, the text beside the Hayatty icon tells you what will close and which running processes will stop. The confirmation dialog shows **Cancel** on the left and **Close** on the right. Close has focus by default. Press Enter to close or Esc to cancel.
 
-On Windows, if you sign out, restart, or shut down while Hayatty is open, the Windows shutdown screen lists Hayatty and waits. Cancel there to keep your tabs and running commands. If you continue, Hayatty saves the window size before it ends. It also saves your workspaces if **Restore workspaces on startup** is on. To let Windows end Hayatty without asking, turn off **Confirm before closing a workspace**. Hayatty cannot stop a forced shutdown such as `shutdown /f`.
+If you sign out, restart, or shut down while Hayatty is open, your computer waits for you to choose whether to continue. On Windows, the Windows shutdown screen lists Hayatty. On Mac, Hayatty shows its own confirmation dialog. Cancel to keep your tabs and running commands. If you continue, Hayatty saves the window size before it ends. It also saves your workspaces if **Restore workspaces on startup** is on.
+
+On Mac, the dialog can appear while you are typing, so Enter does nothing in it. Click **Continue** to go on, or press Esc to cancel. If you do not answer, macOS cancels the shutdown after a while.
+
+To end Hayatty without asking, turn off **Confirm before closing a workspace**. Hayatty cannot stop a forced shutdown such as `shutdown /f`. On Mac, **Quit** in the Dock menu ends Hayatty without asking.
 
 When a shell ends, for example after `exit`, its tab stays open. A line below the last output says that the shell has exited and which keys close the tab. If the exit code is not 0, the line shows it too. The left side of the status bar also shows how the shell ended, such as **Exit 1**. Copying or filtering a command’s output leaves this line out. Selecting the tab again does not restart the shell, so open a new tab to keep working. On Mac, the exit code of a shell ended by a signal is 128 plus the signal number.
 

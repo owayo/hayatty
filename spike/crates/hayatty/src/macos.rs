@@ -15,14 +15,15 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAlert, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSBackingStoreType, NSBezierPath, NSColor, NSCompositingOperation, NSCursor, NSDragOperation,
-    NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventModifierFlags as Mods, NSFont,
-    NSFontAttributeName, NSFontCharacterSetAttribute, NSFontDescriptor, NSFontManager,
-    NSFontTraitMask, NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSLayoutManager,
-    NSMenu, NSMenuItem, NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL,
-    NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSStringDrawing,
-    NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask as Mask, NSWorkspace,
+    NSApplicationTerminateReply, NSBackingStoreType, NSBezierPath, NSColor, NSCompositingOperation,
+    NSCursor, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent,
+    NSEventModifierFlags as Mods, NSFont, NSFontAttributeName, NSFontCharacterSetAttribute,
+    NSFontDescriptor, NSFontManager, NSFontTraitMask, NSForegroundColorAttributeName,
+    NSGraphicsContext, NSImage, NSLayoutManager, NSMenu, NSMenuItem, NSPasteboard,
+    NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
+    NSPasteboardTypeTIFF, NSStringDrawing, NSTextInputClient, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask as Mask,
+    NSWorkspace,
 };
 use objc2_core_foundation::{CFRange, CFRetained, CFString, Type};
 use objc2_core_graphics::{CGColor, CGContext};
@@ -32,6 +33,7 @@ use objc2_foundation::{
     NSCharacterSet, NSData, NSDictionary, NSNotification, NSNumber, NSObject, NSObjectProtocol,
     NSPoint, NSRange, NSRect, NSScriptCommand, NSSet, NSSize, NSString, NSURL, ns_string,
 };
+use session_end::SessionEnd;
 use std::{
     cell::{OnceCell, RefCell},
     ops::Range,
@@ -179,6 +181,8 @@ fn rgb(col: u32) -> Retained<NSColor> {
 pub(crate) mod bundled_fonts;
 #[path = "macos/cursor.rs"]
 mod cursor;
+#[path = "macos/session_end.rs"]
+mod session_end;
 #[path = "macos/window_color.rs"]
 mod window_color;
 
@@ -2404,6 +2408,16 @@ define_class!(
         fn reopen(&self, sender: &NSApplication, _visible: bool) -> bool {
             self.show_window(sender);
             false
+        }
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, sender: &NSApplication) -> NSApplicationTerminateReply {
+            if let Some(end) = SessionEnd::requested().filter(|_| confirm_close()) {
+                self.show_window(sender);
+                if !end.confirm(self.mtm()) {
+                    return NSApplicationTerminateReply::TerminateCancel;
+                }
+            }
+            NSApplicationTerminateReply::TerminateNow
         }
         // Dock の「終了」、ログアウト、ほかのアプリからの終了では、この後すぐに exit が呼ばれ、
         // run から戻らない。
