@@ -367,6 +367,14 @@ tell application id "dev.owayo.hayatty"
 end tell
 ```
 
+## `netstat` and `arp` print nothing on macOS 27
+
+On macOS 27, `netstat -an` lists no TCP or UDP connections when you run it in Hayatty, and `arp -an` prints nothing. Neither command reports an error, and both exit with status 0.
+
+macOS 27 withholds this information from commands started by an app that is not signed with a certificate issued by Apple. Hayatty is ad hoc signed, so the restriction applies, and no setting changes it.
+
+Use `lsof -nP -iTCP` to list the TCP connections of your own processes.
+
 ## Open Hayatty from Windows File Explorer
 
 Hayatty runs shells through its own copy of ConPTY. It handles heavy output faster than the system version and passes color queries and images from apps straight to Hayatty. Turn off **Use bundled ConPTY** under **Windows** to use the system version for new shells.

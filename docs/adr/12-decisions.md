@@ -449,7 +449,7 @@ macOS の `make install` は配布用 PKG と同じ `/Applications/Hayatty.app` 
 | 決めること | 内容 |
 |---|---|
 | 配布 | Homebrew と winget に掲載するかどうか |
-| 署名 | macOS の公証と、Windows のコード署名。OS の通知を出すには、macOS では署名したアプリが要る |
+| 署名 | macOS の公証と、Windows のコード署名。OS の通知を出すには、macOS では署名したアプリが要る。macOS 27 では、Apple が発行した証明書で署名しない限り、中で動かす `netstat` と `arp` に接続や機器の一覧が渡らない（#401） |
 | 対象の OS の版 | macOS の最低の版。Windows 10 を対象にするか |
 
 cmux のライセンスは GPL-3.0-or-later である（サーバー側の一部は別のライセンス）。この端末は cmux のコードを参照せず、公開された仕様と、使って分かる挙動だけを手掛かりにする。Ghostty、Alacritty、WezTerm、Windows Terminal は MIT か Apache-2.0 で、実装を参考にできる。
