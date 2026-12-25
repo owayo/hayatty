@@ -66,7 +66,8 @@ mod tests {
         let mut bytes = Vec::new();
         let mut changed = false;
         loop {
-            match shell.recv_output(Duration::from_secs(5)).unwrap() {
+            // On a busy machine, a new script can take many seconds to start.
+            match shell.recv_output(Duration::from_secs(30)).unwrap() {
                 Output::Directory(path) => {
                     assert_eq!(path, expected);
                     changed = true;
