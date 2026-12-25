@@ -1,4 +1,5 @@
 use super::{App, GridMetrics, Input, Tab};
+use crate::shell::Shell;
 
 // 大きさはウィンドウから、未反映かどうかは端末の列数と行数から分かる。
 // 背面タブごとに途中のサイズやタイマーを持たない。
@@ -19,6 +20,8 @@ impl Layout {
         let width_changed = cols != tab.term.cols();
         let changed = width_changed || rows != tab.term.rows();
         if changed {
+            let reflows = tab.shell.as_ref().is_some_and(Shell::reflows);
+            tab.term.set_host_reflows(reflows);
             tab.term.resize(cols, rows);
             tab.send(Input::Resize(cols as u16, rows as u16));
             tab.refresh_history(visible);
@@ -110,24 +113,58 @@ impl App {
 mod tests {
     use super::*;
     use crate::{
-        app::{GRID_VERTICAL_INSETS, PAD, tests::app},
+        app::tests::{app, grid},
         blocks::Filter,
-        shell::{Output, PtyBytes, Shell},
+        shell::{Output, PtyBytes},
     };
     use std::sync::mpsc::{self, Receiver, Sender};
-
-    fn grid(a: &mut App, cols: i32, rows: i32) {
-        a.resize(
-            a.left() + 2 * PAD + cols * a.font.cell_width(),
-            GRID_VERTICAL_INSETS + rows * a.font.line_height(),
-        );
-    }
 
     fn connect(tab: &mut Tab) -> (Receiver<Input>, Sender<Output>) {
         let (input, keys) = mpsc::channel();
         let (tx, output) = mpsc::channel();
         tab.shell = Some(Shell::mock(input, output));
         (keys, tx)
+    }
+
+    #[test]
+    fn rows_that_stay_in_the_history_still_join_the_screen() {
+        let words: String = (0..600).map(|n| format!("{n:04}語 ")).collect();
+        for (cols, rows) in [(128, 24), (61, 24), (80, 30), (80, 9)] {
+            let mut a = app();
+            grid(&mut a, 80, 24);
+            let term = &mut a.tab_mut().term;
+            term.set_host_reflows(true);
+            term.feed(format!("{words}\r\nlast").as_bytes());
+            let kept = term.history().open_cells();
+            term.resize(cols as usize, rows as usize);
+            // 広げたときに戻していれば、減る。
+            assert!(term.history().open_cells() >= kept);
+            grid(&mut a, cols, rows);
+            a.scroll(false, 5);
+            let tab = a.tab();
+            let history = tab.history.rows.len();
+            assert_eq!(history, 5);
+            // 境目の行が途中で折り返して見えても、続けて読める。
+            let shown: String = (0..rows as usize)
+                .map(|row| match row.checked_sub(history) {
+                    None => tab.history.row_text(row).to_owned(),
+                    Some(row) => tab.term.row_text(row),
+                })
+                .collect();
+            let shown = shown.replace(' ', "");
+            let expected = words.replace(' ', "") + "last";
+            assert!(
+                expected.contains(shown.trim_end_matches("last")),
+                "{cols}x{rows}"
+            );
+            // 境目をまたいで選んでも、1 行のまま写せる。
+            a.selection = Some(crate::app::Selection::Drag((3, 0), (7, 6)));
+            let copied = a.copy();
+            assert!(
+                words.contains(&copied) && copied.len() > cols as usize,
+                "{copied:?}"
+            );
+        }
     }
 
     #[test]

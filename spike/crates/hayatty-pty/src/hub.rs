@@ -192,6 +192,12 @@ impl Connection {
             output,
         })
     }
+
+    /// 大きさを変えると、見えている行だけを折り返し直して、画面の全部を送り直してくるか。同梱版は
+    /// 送り直さず、必要になったときにカーソルの位置だけを尋ねる。
+    pub fn reflows(&self) -> bool {
+        self.console.library().is_none()
+    }
 }
 
 type Opening = Box<dyn FnOnce() -> io::Result<Connection> + Send>;

@@ -3454,6 +3454,13 @@ pub(crate) mod tests {
     pub(crate) fn app() -> App {
         app_with_wake(Arc::new(|| {}))
     }
+    /// 端末がこの大きさになるように、ウィンドウの大きさを変える。
+    pub(crate) fn grid(a: &mut App, cols: i32, rows: i32) {
+        a.resize(
+            a.left() + 2 * PAD + cols * a.font.cell_width(),
+            GRID_VERTICAL_INSETS + rows * a.font.line_height(),
+        );
+    }
     pub(crate) fn app_with_wake(wake: Wake) -> App {
         let mut app = App::empty(1000, 600, wake);
         app.show_git = false;

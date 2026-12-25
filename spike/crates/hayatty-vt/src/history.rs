@@ -994,7 +994,7 @@ pub struct History {
     /// 画面で区切らなかった行を、履歴で区切るセル数。ふつうは届かない。
     ///
     /// カーソルを動かして長い行どうしをつなげたときや、幅を変えた後に書き足したときは、
-    /// [`MAX_LINE_CELLS`] を画面 1 枚分まで超えることがある。
+    /// [`MAX_LINE_CELLS`] を超えることがある。超える量は、画面 1 枚分と、幅を変えるたびに 1 行分まで。
     hard_cells: u32,
     /// 展開したブロック。先頭が最も新しく使ったもの。
     cache: Vec<Arc<BlockData>>,
@@ -1224,8 +1224,10 @@ impl History {
 
     /// 画面のセルの数を伝える。画面の行が全部つながっても、履歴の側では区切らないようにする。
     pub(crate) fn fit_screen(&mut self, cells: usize) {
-        // 画面を小さくした後も、大きかったときにつながった行が届く。
-        self.hard_cells = self.hard_cells.max(MAX_LINE_CELLS + cells as u32);
+        // 画面を小さくした後も、大きかったときにつながった行が届く。小さい画面でも、幅を変えながら
+        // 書き足した分が収まるように、もう 1 本分の長さは残す。
+        let spare = MAX_LINE_CELLS.max(cells as u32);
+        self.hard_cells = self.hard_cells.max(MAX_LINE_CELLS + spare);
     }
 
     /// 続きが画面に残っている行（開いた行か、区切った行）があれば、そこで終わらせる。

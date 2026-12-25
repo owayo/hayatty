@@ -432,6 +432,8 @@ pub struct Terminal {
     /// 1 行が続く間、折り返すたびに数え直さないように覚えておく。区切る前には、正確に数え直す。
     /// 番号は行と一緒に動くので、スクロールしても指す行は変わらない。
     wrapped_to: (usize, u32),
+    /// [`Self::set_host_reflows`] の値。
+    host_reflows: bool,
 }
 
 impl Terminal {
@@ -493,6 +495,7 @@ impl Terminal {
             graphics: None,
             styles_seen: StylesSeen::default(),
             wrapped_to: (usize::MAX, 0),
+            host_reflows: false,
             spare_extra: None,
         }
     }
@@ -1290,7 +1293,7 @@ impl Terminal {
         if cells + cols > MAX_LINE_CELLS {
             // 覚えた数は、上の行とのつながりを切った後などに、大きすぎることがある。
             cells = self.cells_before(self.row + 1);
-            if cells + cols > MAX_LINE_CELLS {
+            if cells + cols > MAX_LINE_CELLS && !self.meta[phys].stays_joined() {
                 self.meta[phys].flags |= row_flag::SPLIT;
                 cells = 0;
             }
@@ -2180,7 +2183,8 @@ impl Terminal {
     /// 画面の大きさを変える。
     ///
     /// 折り返し直すのは画面のセルだけで、履歴には触らない（続きが画面に残っている「開いた行」
-    /// だけは、いったん画面側へ戻してつなげる）。処理量は、画面の大きさと、開いた行の長さで決まる。
+    /// だけは、いったん画面側へ戻してつなげる。[`Self::set_host_reflows`] で止められる）。
+    /// 処理量は、画面の大きさと、開いた行の長さで決まる。
     /// 行数を増やしても、履歴から行を引き戻すことはしない。
     ///
     /// 代替画面を表示しているときは、代替画面を折り返さずに作り直す（はみ出たぶんは捨てる）。
@@ -2273,6 +2277,15 @@ impl Terminal {
         (out, (row, col, pending))
     }
 
+    /// つないだ相手が、大きさが変わると自分で折り返し直して、画面の全部を送り直してくるか。
+    ///
+    /// OS 標準の ConPTY がこれに当たる。相手は履歴を知らず、見えている行だけを折り返し直す。同じ配置に
+    /// するために、履歴へ移った部分を画面へ戻さない。戻すと行の位置がずれ、送り直された文字が別の
+    /// 文字に重なって、元の文字が失われる。
+    pub fn set_host_reflows(&mut self, reflows: bool) {
+        self.host_reflows = reflows;
+    }
+
     /// 主画面の大きさを変える。画面のセルを、新しい幅で折り返し直す。
     fn resize_primary(&mut self, new_cols: usize, new_rows: usize) {
         let old_cols = self.cols;
@@ -2287,7 +2300,12 @@ impl Terminal {
             }
         }
 
-        let open = self.hist.take_open_line();
+        // 履歴に残す場合は、画面の先頭の行を行頭から折り返し直す。続きであることは変わらない。
+        let open = if self.host_reflows {
+            None
+        } else {
+            self.hist.take_open_line()
+        };
         let mut continued = open.is_some();
         let mut out = Reflow::for_screen(
             new_cols,
@@ -2341,6 +2359,10 @@ impl Terminal {
         self.top = out.screen.top;
         for m in &mut self.meta {
             m.flags |= row_flag::DIRTY;
+            // 相手は、いまと同じ文字を書き直す。行の番号が変わらないように、新しい区切りを付けさせない。
+            if self.host_reflows && m.joins_next() {
+                m.flags |= row_flag::STAYS_JOINED;
+            }
         }
         self.region_top = 0;
         self.region_bot = new_rows - 1;

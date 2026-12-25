@@ -1,10 +1,13 @@
 //! テスト実行ファイル自身をコンソールの子にして、ConPTY が渡した入力を調べる。同梱版は
 //! `HAYATTY_CONPTY_DIR` で場所を指定したときに、OS 標準と同じ内容で確かめる。
 use super::*;
-use crate::app::{App, KeyModifiers, Part, PasteResult, TerminalKey, tests::app};
+use crate::app::{
+    App, KeyModifiers, Part, PasteResult, TerminalKey,
+    tests::{app, grid},
+};
 use hayatty_pty::{
     command_line,
-    console::{Std, std_handle},
+    console::{Std, set_code_pages, std_handle},
 };
 use std::time::Duration;
 use windows_sys::Win32::{System::Console::*, UI::Input::KeyboardAndMouse::VK_LEFT};
@@ -15,17 +18,13 @@ pub(super) use common::backends;
 
 const CHILD_MODE: &str = "HAYATTY_TEST_CONSOLE_INPUT";
 const READY: &[u8] = b"INPUT_READY";
+const OUTPUT_MODE: u32 =
+    ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
 
 fn receive(mode: u32) -> Vec<u8> {
     std_handle(Std::In).unwrap().set_console_mode(mode).unwrap();
     let output = std_handle(Std::Out).unwrap();
-    output
-        .set_console_mode(
-            ENABLE_PROCESSED_OUTPUT
-                | ENABLE_WRAP_AT_EOL_OUTPUT
-                | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-        )
-        .unwrap();
+    output.set_console_mode(OUTPUT_MODE).unwrap();
     output.write_all(READY).unwrap();
     let mut bytes = Vec::new();
     let mut records = [INPUT_RECORD::default(); 64];
@@ -327,6 +326,97 @@ fn the_exit_is_shown_below_the_output_of_a_console() {
         }
     }
     crate::language::Choice::Japanese.apply();
+}
+
+#[test]
+fn a_line_longer_than_the_screen_is_kept_when_the_size_changes() {
+    const TEST: &str =
+        "shell::conpty_tests::a_line_longer_than_the_screen_is_kept_when_the_size_changes";
+    const CHILD_LINE_END: &str = "HAYATTY_TEST_LINE_END";
+    // Every other number is followed by a wide character, which cannot start in the last column.
+    let words: Vec<_> = (0..1200)
+        .map(|n| format!("{n:04}{}", ["", "\u{8a9e}"][n % 2])) // 語
+        .collect();
+    let line = words.join(" ");
+    if let Ok(mode) = std::env::var(CHILD_MODE) {
+        assert_eq!(set_code_pages(65001, 65001), (true, true));
+        let out = std_handle(Std::Out).unwrap();
+        out.set_console_mode(OUTPUT_MODE).unwrap();
+        let mut text: String = line
+            .split_inclusive(' ')
+            .enumerate()
+            .map(|(n, word)| format!("\x1b[{}m{word}", 31 + n % 6))
+            .collect();
+        if std::env::var(CHILD_LINE_END).unwrap() == "newline" {
+            text += "\r\n";
+        }
+        // The system ConPTY can send a line break if it draws between two writes at the right edge.
+        out.write_all(text.as_bytes()).unwrap();
+        receive(mode.parse().unwrap());
+        return;
+    }
+    // The system ConPTY fills the last column with a blank if a wide character did not fit.
+    let line = line.replace(' ', "");
+    fn text(a: &mut App) -> String {
+        let term = &mut a.tab_mut().term;
+        let (line, end) = (term.history().first_id(), term.cursor_position());
+        let text = term.extract_text(hayatty_vt::TextPos { line, cell: 0 }, end);
+        text.replace(' ', "")
+    }
+    let exe = std::env::current_exe().unwrap();
+    let command = command_line(&[exe.to_str().unwrap(), "--exact", TEST, "--nocapture"]);
+    let backends = backends();
+    // The cursor is below the line, or on the last of its rows.
+    for (backend, end) in backends
+        .iter()
+        .flat_map(|backend| [(backend, "newline"), (backend, "open")])
+    {
+        let (wake, wakes) = mpsc::channel();
+        let mut a = app();
+        grid(&mut a, 80, 40);
+        let mode = ENABLE_VIRTUAL_TERMINAL_INPUT.to_string();
+        a.tab_mut().shell = Some(Shell::command(
+            backend,
+            command.clone(),
+            &[(CHILD_MODE, mode), (CHILD_LINE_END, end.into())],
+            80,
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        ));
+        while !text(&mut a).contains("INPUT_READY") {
+            wakes
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the child is ready");
+            a.sync_output();
+        }
+        // The last pair of sizes arrives together.
+        for sizes in [
+            &[(128, 40)][..],
+            &[(80, 50)],
+            &[(60, 40)],
+            &[(80, 30)],
+            &[(80, 10), (128, 40)],
+        ] {
+            for &(cols, rows) in sizes {
+                grid(&mut a, cols, rows);
+            }
+            // The system ConPTY sends the whole screen again.
+            while wakes.recv_timeout(Duration::from_millis(400)).is_ok() {
+                a.sync_output();
+            }
+            let text = text(&mut a);
+            let complete = text.contains(&line) && text.matches('\u{8a9e}').count() == 600;
+            assert!(complete, "{} {end} {sizes:?}: {text}", backend.name());
+        }
+        a.write("x");
+        while a.tab().status.is_none() {
+            wakes
+                .recv_timeout(Duration::from_secs(15))
+                .expect("the child ends");
+            a.sync_output();
+        }
+    }
 }
 
 #[test]
