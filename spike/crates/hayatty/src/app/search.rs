@@ -39,6 +39,9 @@ struct Scan {
 // Why a scan does not go on to the next line.
 enum Stop {
     Match(Hit),
+    // The line goes on under the next number, so a match can end there. Also what has been found
+    // in the line itself.
+    Split(Option<Hit>),
     End,
     Deadline,
 }
@@ -61,19 +64,100 @@ impl Clock {
     }
 }
 
+// The blocks of the history read last. A line that was split can go on in the next block, so keep
+// both once there is one. Leave the blocks kept for scrolling alone.
+#[derive(Default)]
+struct Blocks {
+    readers: [BlockReader; 2],
+    both: bool,
+}
+
+impl Blocks {
+    fn reader(&mut self, line: u64) -> &mut BlockReader {
+        if self.both && !self.readers[0].holds(line) {
+            self.readers.swap(0, 1);
+        }
+        &mut self.readers[0]
+    }
+
+    // Read one line next to a split. The scan itself borrows whole blocks.
+    fn line<R>(
+        &mut self,
+        term: &mut Terminal,
+        line: u64,
+        read: impl FnOnce(&str, Clusters<'_>) -> R,
+    ) -> Option<R> {
+        if line >= term.first_screen_line_id() {
+            return term.with_logical_line(line, |text, _, clusters| read(text, clusters));
+        }
+        self.both = true;
+        let history = term.history_mut();
+        history.with_block(line, self.reader(line), |block| {
+            let line = block.line((line - block.first_id) as usize);
+            read(line.text, line.clusters)
+        })
+    }
+
+    fn continues(&mut self, term: &mut Terminal, line: u64) -> bool {
+        if line >= term.first_screen_line_id() {
+            return term.line_continues_previous(line);
+        }
+        self.both = true;
+        let history = term.history_mut();
+        let read = history.with_block(line, self.reader(line), |block| {
+            let line = block.line((line - block.first_id) as usize);
+            line.continues_previous()
+        });
+        read == Some(true)
+    }
+
+    // Output cannot change which of the lines before this one match. A line that was split goes on
+    // under the next number. Leave it out if its match could end on the screen, `reach` characters
+    // further.
+    fn settled(&mut self, term: &mut Terminal, reach: usize) -> u64 {
+        let first = term.history().first_id();
+        let (mut line, mut left) = (term.first_screen_line_id(), reach);
+        while left > 0 && line > first && self.continues(term, line) {
+            line -= 1;
+            // No character takes up more than 64 bytes. A split line is far longer than any query,
+            // unless something has cut it.
+            let read = self.line(term, line, |text, _| text.len() / 64);
+            left = left.saturating_sub(read.unwrap_or(0));
+        }
+        line
+    }
+}
+
+// Both ends of a cell and its text.
+type Cell<'t> = (&'t str, TextPos, TextPos);
+
+fn cells<'t>(line: u64, text: &'t str, clusters: Clusters<'t>) -> impl Iterator<Item = Cell<'t>> {
+    clusters.cells(text).scan(0, move |cell, (unit, width)| {
+        let start = TextPos { line, cell: *cell };
+        *cell += u32::from(width);
+        Some((unit, start, TextPos { line, cell: *cell }))
+    })
+}
+
 fn longer(a: Range<u64>, b: Range<u64>) -> Range<u64> {
     let len = |r: &Range<u64>| r.end.saturating_sub(r.start);
     if len(&b) > len(&a) { b } else { a }
 }
 
 impl Scan {
-    fn new(term: &Terminal, previous: bool, origin: Option<TextPos>, missed: &Range<u64>) -> Self {
+    fn new(
+        term: &Terminal,
+        closed: u64,
+        previous: bool,
+        origin: Option<TextPos>,
+        missed: &Range<u64>,
+    ) -> Self {
         let first = term.history().first_id();
         let last = term.end_line_id() - 1;
         let mut scan = Self {
             first,
             last,
-            closed: term.first_screen_line_id(),
+            closed,
             line: first,
             previous,
             origin: origin.filter(|p| (first..=last).contains(&p.line)),
@@ -160,6 +244,7 @@ impl Scan {
     fn visit(
         &mut self,
         (text, ascii, clusters): (&str, bool, Clusters<'_>),
+        split: bool,
         matcher: &mut Matcher,
         missed: &Range<u64>,
         clock: &mut Clock,
@@ -178,12 +263,17 @@ impl Scan {
             return ControlFlow::Break(Stop::Deadline);
         };
         matcher.reset_line();
-        if let Some((start, end)) = found {
-            let pos = |cell| TextPos {
-                line: self.line,
-                cell,
-            };
-            return ControlFlow::Break(Stop::Match((pos(start), pos(end))));
+        let pos = |cell| TextPos {
+            line: self.line,
+            cell,
+        };
+        let found = found.map(|(start, end)| (pos(start), pos(end)));
+        // A match that ends in the next line comes after all the others.
+        if split && (self.previous || found.is_none()) {
+            return ControlFlow::Break(Stop::Split(found));
+        }
+        if let Some(hit) = found {
+            return ControlFlow::Break(Stop::Match(hit));
         }
         if !self.advance(missed) {
             return ControlFlow::Break(Stop::End);
@@ -192,6 +282,71 @@ impl Scan {
             return ControlFlow::Break(Stop::Deadline);
         }
         ControlFlow::Continue(())
+    }
+
+    // Look for a match that starts in the current line and ends in one that continues it. Only the
+    // text around the split matters. Join it first, because a voiced mark can be on the other side.
+    fn across(&self, term: &mut Terminal, blocks: &mut Blocks, matcher: &Matcher) -> Option<Hit> {
+        let pattern = matcher.pattern();
+        if pattern.is_empty() {
+            return None;
+        }
+        // Where each line starts in the text, and how much of it was left out before that.
+        let (mut text, mut parts) = (String::new(), Vec::new());
+        blocks.line(term, self.line, |line, _| {
+            // Every grapheme has at least one character.
+            let from = line.grapheme_indices(true).nth_back(pattern.len());
+            let from = from.map_or(0, |(index, _)| index);
+            parts.push((self.line, 0, from));
+            text.push_str(&line[from..]);
+        })?;
+        let split = text.len();
+        // A mark that joins the letter before a split does not count, so read more than enough.
+        let (mut line, mut left) = (self.line, 2 * pattern.len());
+        while left > 0 && blocks.continues(term, line + 1) {
+            line += 1;
+            parts.push((line, text.len(), 0));
+            blocks.line(term, line, |line, _| {
+                for grapheme in line.graphemes(true).take(left) {
+                    text.push_str(grapheme);
+                    left -= 1;
+                }
+            })?;
+        }
+        // Give each folded character the bytes of its grapheme.
+        let mut chars = Vec::new();
+        for (index, grapheme) in text.grapheme_indices(true) {
+            let bytes = index..index + grapheme.len();
+            chars.extend(matcher.folded(grapheme).map(|ch| (ch, bytes.clone())));
+        }
+        // Counting the cells takes far longer. Few lines get this far.
+        let mut cell = |byte: usize| {
+            let part = parts.partition_point(|&(_, start, _)| start <= byte) - 1;
+            let (line, start, before) = parts[part];
+            let mut left = before + byte - start;
+            blocks.line(term, line, |text, clusters| {
+                cells(line, text, clusters).find_map(|(unit, start, end)| {
+                    let found = left < unit.len();
+                    left = left.saturating_sub(unit.len());
+                    found.then_some((start, end))
+                })
+            })?
+        };
+        let starts = self.starts();
+        let mut hits = chars.windows(pattern.len()).filter_map(|chars| {
+            let bytes = chars[0].1.start..chars[chars.len() - 1].1.end;
+            let same = || chars.iter().map(|c| c.0).eq(pattern.iter().copied());
+            if bytes.start >= split || bytes.end <= split || !same() {
+                return None;
+            }
+            let hit = (cell(bytes.start)?.0, cell(bytes.end - 1)?.1);
+            starts.contains(&hit.0.cell).then_some(hit)
+        });
+        if self.previous {
+            hits.next_back()
+        } else {
+            hits.next()
+        }
     }
 }
 
@@ -207,13 +362,14 @@ pub(super) struct HistorySearch {
     // output leaves the page where the user is reading.
     reveal: bool,
     screen: u64,
+    settled: u64,
     // Each history line in this range failed to match. Output never changes a
     // complete line. The live screen (including a partially scrolled line) is
     // always mutable, so leave it out.
     missed: Range<u64>,
     // Output arrived during the scan.
     dirty: bool,
-    reader: BlockReader,
+    blocks: Blocks,
 }
 
 impl HistorySearch {
@@ -236,16 +392,17 @@ impl HistorySearch {
         self.missed = 0..0;
     }
 
-    fn restart(&mut self, term: &Terminal, previous: bool, origin: Option<TextPos>) {
+    fn restart(&mut self, term: &mut Terminal, previous: bool, origin: Option<TextPos>) {
         self.stop();
         self.screen = term.first_screen_line_id();
+        self.settled = self.blocks.settled(term, self.matcher.pattern().len());
         self.hit = None;
-        self.scan =
-            (!self.query.is_empty()).then(|| Scan::new(term, previous, origin, &self.missed));
+        self.scan = (!self.query.is_empty())
+            .then(|| Scan::new(term, self.settled, previous, origin, &self.missed));
     }
 
     // Every line has been checked without a match.
-    fn finish(&mut self, term: &Terminal) {
+    fn finish(&mut self, term: &mut Terminal) {
         if let Some(scan) = self.scan.take() {
             self.missed = scan.first..scan.closed;
         }
@@ -254,7 +411,7 @@ impl HistorySearch {
         }
     }
 
-    fn update(&mut self, term: &Terminal, received: bool) {
+    fn update(&mut self, term: &mut Terminal, received: bool) {
         let screen = term.first_screen_line_id();
         let first = term.history().first_id();
         // Lines dropped from the history no longer count for its length.
@@ -268,11 +425,14 @@ impl HistorySearch {
         // Lines from here on may differ from what has been checked.
         let changed = self.screen.min(screen);
         self.screen = screen;
-        self.missed.end = self.missed.end.min(changed);
-        if let Some((start, _)) = self.hit {
+        let settled = self.blocks.settled(term, self.matcher.pattern().len());
+        let closed = self.settled.min(settled);
+        self.settled = settled;
+        self.missed.end = self.missed.end.min(closed);
+        if let Some((start, end)) = self.hit {
             if start.line < first {
                 self.restart(term, true, None);
-            } else if start.line >= changed {
+            } else if end.line >= changed {
                 // The screen is mutable. Check the same position first, then
                 // look for an earlier match if the terminal overwrote it.
                 self.restart(
@@ -289,7 +449,7 @@ impl HistorySearch {
             // former screen and appended lines need a second pass on a miss.
             self.dirty = true;
             scan.first = scan.first.max(first);
-            scan.closed = scan.closed.min(changed);
+            scan.closed = scan.closed.min(closed);
             if scan.last < first {
                 self.restart(term, true, None);
             } else if scan.line < first {
@@ -318,22 +478,30 @@ impl HistorySearch {
             let (matcher, missed) = (&mut self.matcher, &self.missed);
             let read = if scan.line < screen {
                 let history = term.history_mut();
-                history.with_block(scan.line, &mut self.reader, |block| {
+                history.with_block(scan.line, self.blocks.reader(scan.line), |block| {
                     let first = block.first_id;
                     let lines = first..screen.min(first + block.lines.len() as u64);
                     while lines.contains(&scan.line) {
                         let line = block.line((scan.line - first) as usize);
+                        let split = line.is_split();
                         let line = (line.text, line.is_ascii(), line.clusters);
-                        scan.visit(line, matcher, missed, &mut clock)?;
+                        scan.visit(line, split, matcher, missed, &mut clock)?;
                     }
                     ControlFlow::Continue(())
                 })
             } else {
+                let split = term.line_continues_previous(scan.line + 1);
                 term.with_logical_line(scan.line, |text, ascii, clusters| {
-                    scan.visit((text, ascii, clusters), matcher, missed, &mut clock)
+                    scan.visit((text, ascii, clusters), split, matcher, missed, &mut clock)
                 })
             };
             let stop = match read {
+                Some(ControlFlow::Break(Stop::Split(found))) => {
+                    match scan.across(term, &mut self.blocks, matcher).or(found) {
+                        Some(hit) => Some(Stop::Match(hit)),
+                        None => (!scan.advance(missed)).then_some(Stop::End),
+                    }
+                }
                 Some(flow) => flow.break_value(),
                 // The screen has lost this line since the scan started.
                 None => {
@@ -348,7 +516,7 @@ impl HistorySearch {
                 }
                 Some(Stop::End) => self.finish(term),
                 Some(Stop::Deadline) => return,
-                None => {}
+                Some(Stop::Split(_)) | None => {}
             }
             // Unpacking a block takes longer than reading the clock.
             if Instant::now() >= deadline {
@@ -443,7 +611,7 @@ impl App {
         let mut search = self.search.take().unwrap();
         let before = (search.pending(), search.hit);
         let tab = self.tab_mut();
-        search.update(&tab.term, changed);
+        search.update(&mut tab.term, changed);
         if search.pending() {
             search.step(&mut tab.term, deadline);
             if search.pending() {
@@ -482,11 +650,12 @@ impl App {
                 search.kana = !search.kana;
                 search.forget();
                 search.matcher = Matcher::new(&search.query, search.kana);
-                search.restart(&self.tab().term, true, None);
+                search.restart(&mut self.tab_mut().term, true, None);
             }
             SearchAction::Next | SearchAction::Previous => {
                 let origin = search.hit.map(|(a, _)| a);
-                search.restart(&self.tab().term, action == SearchAction::Previous, origin);
+                let previous = action == SearchAction::Previous;
+                search.restart(&mut self.tab_mut().term, previous, origin);
             }
             _ => {}
         }
@@ -522,7 +691,7 @@ impl App {
                 search.forget();
             }
             search.matcher = matcher;
-            search.restart(&self.tab().term, true, None);
+            search.restart(&mut self.tab_mut().term, true, None);
             if search.pending() {
                 search.reveal = true;
                 (self.wake)();
