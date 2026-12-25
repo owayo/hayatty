@@ -53,11 +53,14 @@ pub mod row_flag {
     /// 区切るので、付いた後に行の番号は変わらない。幅を変えて、区切りが行の途中に来たときは、
     /// `WRAPPED` を伴わない。その行の中身は `hw` までである。
     pub const SPLIT: u16 = 1 << 6;
+    /// 書き直されても、この行の後では区切らない。画面を送り直してくる相手につないでいるときに、
+    /// 次の行へ続いている行に付ける。行が使い回されるまで残る。
+    pub(crate) const STAYS_JOINED: u16 = 1 << 7;
 
     /// 次の行とのつながりを表す印。
     pub(crate) const LINK: u16 = WRAPPED | WIDE_PAD | SPLIT;
     /// 行を消去しても残す印は無い。消去のときは全部を落とす。
-    pub const CONTENT: u16 = LINK | HAS_WIDE | NON_ASCII | HAS_EXTRA;
+    pub const CONTENT: u16 = LINK | HAS_WIDE | NON_ASCII | HAS_EXTRA | STAYS_JOINED;
 }
 
 /// 行ごとの情報（6 バイト）。
@@ -93,6 +96,11 @@ impl RowMeta {
     #[inline]
     pub fn continues(&self) -> bool {
         self.flags & (row_flag::WRAPPED | row_flag::SPLIT) != 0
+    }
+
+    #[inline]
+    pub(crate) fn stays_joined(&self) -> bool {
+        self.flags & row_flag::STAYS_JOINED != 0
     }
 
     #[inline]

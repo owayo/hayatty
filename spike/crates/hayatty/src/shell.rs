@@ -516,6 +516,14 @@ impl Shell {
         true
     }
 
+    /// Whether the other side wraps the visible rows again after a new size and sends them all.
+    pub fn reflows(&self) -> bool {
+        #[cfg(windows)]
+        return self.ready.as_ref().is_some_and(Console::reflows);
+        #[cfg(not(windows))]
+        false
+    }
+
     /// Output of the selected tab is shown at once. Other tabs share fewer wakes.
     pub fn set_foreground(&self, foreground: bool) {
         if let Some(ready) = &self.ready {

@@ -13,7 +13,11 @@ use hayatty_pty::{
 use std::{
     cell::Cell,
     io,
-    sync::{Arc, OnceLock, mpsc::Receiver},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::Receiver,
+    },
     time::{Duration, Instant},
 };
 
@@ -42,6 +46,8 @@ pub(super) struct Console {
     output: Arc<Mailbox>,
     more: Cell<bool>,
     answer: Cell<bool>,
+    /// Set when the console has been connected.
+    reflows: Arc<AtomicBool>,
     /// `None` if the I/O thread could not start.
     handle: Option<Handle>,
 }
@@ -71,6 +77,11 @@ impl Console {
         self.answer.get()
     }
 
+    /// Whether ConPTY wraps the visible rows again after a new size and sends them all.
+    pub(super) fn reflows(&self) -> bool {
+        self.reflows.load(Relaxed)
+    }
+
     /// The user sends input.
     pub(super) fn sent(&self) {
         self.output.sent();
@@ -91,6 +102,7 @@ impl Console {
             output,
             more: Cell::new(false),
             answer: Cell::new(false),
+            reflows: Arc::default(),
             handle: None,
         };
         let add = move |event| match event {
@@ -153,6 +165,7 @@ pub(super) fn start(
     connect: impl FnOnce() -> io::Result<Connection> + Send + 'static,
 ) -> Console {
     let output = Arc::new(Mailbox::new(true));
+    let reflows = Arc::new(AtomicBool::new(false));
     let mut outbox = Outbox {
         mailbox: output.clone(),
         wake,
@@ -166,10 +179,12 @@ pub(super) fn start(
                 output,
                 more: Cell::new(false),
                 answer: Cell::new(false),
+                reflows,
                 handle: None,
             };
         }
     };
+    let (connected, told) = (reflows.clone(), reflows.clone());
     let handle = hub.open(
         |handle| {
             Box::new(Terminal {
@@ -177,6 +192,7 @@ pub(super) fn start(
                 deferred: None,
                 output: outbox,
                 handle,
+                reflows: told,
                 pid: 0,
                 held: None,
                 waiting: false,
@@ -185,12 +201,17 @@ pub(super) fn start(
                 paused: None,
             })
         },
-        connect,
+        move || {
+            let connection = connect()?;
+            connected.store(connection.reflows(), Relaxed);
+            Ok(connection)
+        },
     );
     Console {
         output,
         more: Cell::new(false),
         answer: Cell::new(false),
+        reflows,
         handle: Some(handle),
     }
 }
@@ -300,6 +321,7 @@ struct Terminal {
     deferred: Option<Input>,
     output: Outbox,
     handle: Handle,
+    reflows: Arc<AtomicBool>,
     pid: u32,
     held: Option<(Held, Step)>,
     /// The tab is reviewing the paste.
@@ -404,8 +426,12 @@ impl Client for Terminal {
                     Some(bytes) => data.extend_from_slice(bytes.as_slice()),
                     None => continue,
                 },
-                Input::Resize(w, h) => {
-                    let (w, h) = latest_queued_size((w, h), &self.commands, &mut self.deferred);
+                Input::Resize(mut w, mut h) => {
+                    // A console that rewraps the screen itself has to follow every step of the
+                    // terminal. Skipping one leaves the two with different rows at the top.
+                    if !self.reflows.load(Relaxed) {
+                        (w, h) = latest_queued_size((w, h), &self.commands, &mut self.deferred);
+                    }
                     return Action::Resize(w, h);
                 }
                 Input::Paste(bytes) => {
@@ -652,6 +678,7 @@ mod tests {
             output: Arc::new(Mailbox::new(true)),
             more: Cell::new(false),
             answer: Cell::new(false),
+            reflows: Arc::default(),
             handle: Some(hub.open(|_| Box::new(Patient(tx)), connect)),
         };
         let limit = Duration::from_secs(30);
@@ -665,11 +692,45 @@ mod tests {
         while events.recv_timeout(limit).unwrap() != "flush" {}
     }
 
-    #[test]
-    fn only_input_of_the_user_is_followed_by_an_echo() {
+    fn terminal(input: Vec<Input>, reflows: bool) -> Terminal {
         let failed = || Err(io::ErrorKind::NotFound.into());
         let client = |_| Box::new(Patient(mpsc::channel().0)) as Box<dyn Client>;
-        let handle = hub().unwrap().open(client, failed);
+        let (tx, commands) = mpsc::channel();
+        for input in input {
+            tx.send(input).unwrap();
+        }
+        Terminal {
+            commands,
+            deferred: None,
+            output: Tab::new(true).outbox,
+            handle: hub().unwrap().open(client, failed),
+            reflows: Arc::new(AtomicBool::new(reflows)),
+            pid: 0,
+            held: None,
+            waiting: false,
+            typed: false,
+            #[cfg(feature = "measure-ui")]
+            paused: None,
+        }
+    }
+
+    #[test]
+    fn a_console_that_rewraps_the_screen_itself_gets_every_size() {
+        let sizes = [(80, 3), (128, 5), (100, 30)];
+        for (reflows, expected) in [(false, &sizes[2..]), (true, &sizes[..])] {
+            let input = sizes.map(|(w, h)| Input::Resize(w, h)).into();
+            let mut terminal = terminal(input, reflows);
+            let mut data = Vec::new();
+            let mut told = Vec::new();
+            while let Action::Resize(w, h) = terminal.next(&mut data) {
+                told.push((w, h));
+            }
+            assert_eq!(told, expected);
+        }
+    }
+
+    #[test]
+    fn only_input_of_the_user_is_followed_by_an_echo() {
         let motion = Motion::default();
         motion.replace(PtyBytes::copy(b"\x1b[<35;1;1M"));
         for (input, written, echo) in [
@@ -677,20 +738,7 @@ mod tests {
             (Input::Reply((*b"\x1b[1;1R").into()), b"\x1b[1;1R", false),
             (Input::Motion(motion), b"\x1b[<35;1;1M", false),
         ] {
-            let (tx, commands) = mpsc::channel();
-            tx.send(input).unwrap();
-            let mut terminal = Terminal {
-                commands,
-                deferred: None,
-                output: Tab::new(true).outbox,
-                handle: handle.clone(),
-                pid: 0,
-                held: None,
-                waiting: false,
-                typed: false,
-                #[cfg(feature = "measure-ui")]
-                paused: None,
-            };
+            let mut terminal = terminal(vec![input], false);
             let mut data = Vec::new();
             assert!(matches!(terminal.next(&mut data), Action::Write));
             terminal.writing(0);
