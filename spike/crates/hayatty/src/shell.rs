@@ -1663,6 +1663,49 @@ exec /bin/zsh "$@"
         }
     }
 
+    #[test]
+    fn options_in_zshrc_make_the_integration_show_no_errors() {
+        // zsh suggests the rest of the first line while the second one is typed.
+        let lines = ["echo hello", "echo hel"];
+        for options in ["ksh_arrays", "no_unset", "ksh_arrays no_unset"] {
+            let mut term = type_in_zsh(&format!("setopt {options}"), &lines);
+            let start = term.commands()[0].prompt;
+            let shown = term.extract_text(start, term.cursor_position());
+            // Spaces are left where a suggestion was.
+            let shown: Vec<_> = shown.lines().map(str::trim_end).collect();
+            let expected = ["$ echo hello", "hello", "$ echo hel", "hel", "$"];
+            assert_eq!(shown, expected, "{options}");
+        }
+    }
+
+    #[test]
+    fn clearing_a_suggestion_keeps_the_highlights_of_other_plugins() {
+        let check = concat!(
+            include_str!("integration.zsh"),
+            r#"
+        POSTDISPLAY=
+        others=('0 4 bold' '5 6 fg=red memo=other')
+        for set in '' ksh_arrays no_unset 'ksh_arrays no_unset'; do
+            for count in 0 1 2; do
+                region_highlight=($others[1,count] '6 9 fg=8 memo=hayatty')
+                () { (( ! $# )) || setopt $@; _hayatty_clear } ${=set}
+                emulate zsh
+                [[ ${(j:|:)region_highlight} == ${(j:|:)others[1,count]} ]] &&
+                    (( $#region_highlight == count )) || { print -r -- "$set: $count"; exit 1 }
+            done
+        done
+        "#
+        );
+        let output = std::process::Command::new("/bin/zsh")
+            .args(["-fc", check])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{output:?}"
+        );
+    }
+
     // powerlevel10k keeps its own hook last in the same way, and builds PROMPT there.
     #[test]
     fn commands_are_recorded_with_a_theme_that_moves_its_hook_to_the_end() {

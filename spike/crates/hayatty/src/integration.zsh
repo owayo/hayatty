@@ -1,7 +1,7 @@
 autoload -Uz add-zsh-hook
 _hayatty_precmd() {
   local code=$?
-  (( $#_hayatty_images )) && _hayatty_withdraw_images
+  (( ${#_hayatty_images[@]} )) && _hayatty_withdraw_images
   printf '\033]133;D;%s\a\033]133;A;cwd=%s\a' "$code" "$PWD"
   local mark=$'%{\033]133;B\a%}'
   [[ "$PROMPT" == *"$mark" ]] || PROMPT+="$mark"
@@ -107,7 +107,7 @@ else
   _hayatty_clear() {
     [[ $POSTDISPLAY == "$_hayatty_suffix" ]] && POSTDISPLAY=''
     _hayatty_suffix=''
-    region_highlight=("${(@)region_highlight:#* memo=hayatty}")
+    region_highlight=("${(@)region_highlight[@]:#* memo=hayatty}")
   }
   _hayatty_suggest() {
     emulate -L zsh
