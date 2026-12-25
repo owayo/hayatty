@@ -22,6 +22,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
         mpsc,
     },
+    time::Instant,
 };
 
 const LONG: Duration = Duration::from_secs(10);

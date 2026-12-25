@@ -247,6 +247,9 @@ fn drive(
         beat.enter("受信");
         match console.recv(Duration::from_millis(20)) {
             Some(Event::Output(bytes)) => receiver.feed(&bytes, &console)?,
+            Some(Event::Late(late)) => {
+                return Err(format!("出力の知らせが {} ms 遅れた", late.as_millis()));
+            }
             Some(Event::Ended(result)) => break Some(result),
             None => {}
         }

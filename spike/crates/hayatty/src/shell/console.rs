@@ -11,6 +11,7 @@ use hayatty_pty::{
     hub::{Action, Client, Connection, Flow, Handle, Hub},
 };
 use std::{
+    cell::Cell,
     io,
     sync::{Arc, OnceLock, mpsc::Receiver},
     time::{Duration, Instant},
@@ -39,23 +40,71 @@ pub(super) fn wait_for_shutdown(timeout: Duration) {
 /// The tab's side of a live console. Dropping it closes the console.
 pub(super) struct Console {
     output: Arc<Mailbox>,
+    more: Cell<bool>,
+    answer: Cell<bool>,
     /// `None` if the I/O thread could not start.
     handle: Option<Handle>,
 }
 
 impl Console {
     pub(super) fn take(&self) -> Option<Output> {
-        let (event, resume) = self.output.take()?;
-        if resume && let Some(handle) = &self.handle {
+        let taken = self.output.take();
+        self.more
+            .set(taken.as_ref().is_some_and(|taken| taken.more));
+        let taken = taken?;
+        self.answer.set(taken.answer);
+        if taken.resume
+            && let Some(handle) = &self.handle
+        {
             handle.resume();
         }
-        Some(event)
+        Some(taken.event)
+    }
+
+    /// Whether the last [`Self::take`] left something behind.
+    pub(super) fn has_more(&self) -> bool {
+        self.more.get()
+    }
+
+    /// Whether the last [`Self::take`] may contain the answer to the last input.
+    pub(super) fn may_answer(&self) -> bool {
+        self.answer.get()
+    }
+
+    /// The user sends input.
+    pub(super) fn sent(&self) {
+        self.output.sent();
     }
 
     #[cfg(any(test, feature = "measure-ui"))]
     pub(super) fn wait(&self, timeout: Duration) -> Option<Output> {
         self.output.wait(timeout);
         self.take()
+    }
+
+    /// A console without a process. The function adds what the I/O thread would.
+    #[cfg(test)]
+    pub(super) fn mock() -> (Self, impl Fn(Output)) {
+        let output = Arc::new(Mailbox::new(true));
+        let mailbox = output.clone();
+        let console = Self {
+            output,
+            more: Cell::new(false),
+            answer: Cell::new(false),
+            handle: None,
+        };
+        let add = move |event| match event {
+            Output::Data(bytes) => {
+                mailbox.push(bytes.as_slice());
+            }
+            event => mailbox.send(event),
+        };
+        (console, add)
+    }
+
+    #[cfg(test)]
+    pub(super) fn writing(&self) {
+        self.output.writing(0);
     }
 
     #[cfg(test)]
@@ -70,7 +119,12 @@ impl Console {
     }
 
     pub(super) fn set_foreground(&self, foreground: bool) {
-        self.output.set_foreground(foreground);
+        // Output that waited with the background tabs is on the screen now.
+        if self.output.set_foreground(foreground)
+            && let Some(handle) = &self.handle
+        {
+            handle.flush();
+        }
     }
 }
 
@@ -110,6 +164,8 @@ pub(super) fn start(
             outbox.send(Output::End(err.to_string()));
             return Console {
                 output,
+                more: Cell::new(false),
+                answer: Cell::new(false),
                 handle: None,
             };
         }
@@ -124,6 +180,7 @@ pub(super) fn start(
                 pid: 0,
                 held: None,
                 waiting: false,
+                typed: false,
                 #[cfg(feature = "measure-ui")]
                 paused: None,
             })
@@ -132,6 +189,8 @@ pub(super) fn start(
     );
     Console {
         output,
+        more: Cell::new(false),
+        answer: Cell::new(false),
         handle: Some(handle),
     }
 }
@@ -213,9 +272,14 @@ impl Outbox {
         let pause = self.mailbox.push(bytes);
         let flush = delay.filter(|_| !pause);
         if flush.is_none() {
-            (self.wake)();
+            self.flush(now);
         }
         Flow { pause, flush }
+    }
+
+    fn flush(&mut self, now: Instant) {
+        self.wakes.woken(now);
+        (self.wake)();
     }
 
     fn send(&mut self, event: Output) {
@@ -240,6 +304,8 @@ struct Terminal {
     held: Option<(Held, Step)>,
     /// The tab is reviewing the paste.
     waiting: bool,
+    /// The next write is input of the user.
+    typed: bool,
     #[cfg(feature = "measure-ui")]
     paused: Option<Instant>,
 }
@@ -277,11 +343,12 @@ impl Terminal {
                     data.extend_from_slice(&paste.wrapped()[range.clone()]);
                 }
                 self.held = None;
-                self.output.wakes.typed();
+                self.typed = true;
                 Some(Action::Write)
             }
             Step::Drop => {
                 self.held = None;
+                self.output.mailbox.dropped();
                 None
             }
         }
@@ -327,7 +394,12 @@ impl Client for Terminal {
                 return Action::Wait;
             };
             match input {
-                Input::Write(bytes) => encode_input(&bytes, data),
+                Input::Write(bytes) => {
+                    encode_input(&bytes, data);
+                    self.typed = true;
+                }
+                // The user is not waiting to see the answer to these two.
+                Input::Reply(bytes) => data.extend_from_slice(&bytes),
                 Input::Motion(motion) => match motion.take() {
                     Some(bytes) => data.extend_from_slice(bytes.as_slice()),
                     None => continue,
@@ -345,8 +417,14 @@ impl Client for Terminal {
                     continue;
                 }
             }
-            self.output.wakes.typed();
             return Action::Write;
+        }
+    }
+
+    fn writing(&mut self, unread: usize) {
+        if std::mem::take(&mut self.typed) {
+            self.output.wakes.typed(Instant::now());
+            self.output.mailbox.writing(unread);
         }
     }
 
@@ -366,7 +444,7 @@ impl Client for Terminal {
     }
 
     fn flush(&mut self) {
-        (self.output.wake)();
+        self.output.flush(Instant::now());
     }
 
     fn urgent(&self) -> bool {
@@ -430,6 +508,8 @@ fn encode_input(bytes: &PtyBytes, data: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::Motion;
+    use hayatty_pty::hub::Flush;
     use std::sync::mpsc;
 
     struct Tab {
@@ -457,7 +537,8 @@ mod tests {
         }
 
         fn take(&self) -> Vec<u8> {
-            let Some((Output::Data(bytes), _)) = self.outbox.mailbox.take() else {
+            let Some(Output::Data(bytes)) = self.outbox.mailbox.take().map(|taken| taken.event)
+            else {
                 panic!("output is missing")
             };
             bytes.as_slice().to_vec()
@@ -473,7 +554,7 @@ mod tests {
         let mut tab = Tab::new(false);
         for part in [b"\x1b[?2026h".as_slice(), b"step 1", b"\x1b[?2026l"] {
             let flow = tab.read(part);
-            assert!(!flow.pause && flow.flush.is_some());
+            assert!(!flow.pause && flow.flush.is_some_and(|flush| flush.rest));
         }
         assert_eq!(tab.woken(), 0);
         assert_eq!(tab.take(), b"\x1b[?2026hstep 1\x1b[?2026l");
@@ -493,10 +574,8 @@ mod tests {
         tab.read(b"last words");
         tab.outbox.send(Output::End("Exit 0".into()));
         assert_eq!((tab.woken(), tab.take()), (1, b"last words".to_vec()));
-        assert!(matches!(
-            tab.outbox.mailbox.take(),
-            Some((Output::End(_), false))
-        ));
+        let end = tab.outbox.mailbox.take().unwrap();
+        assert!(matches!(end.event, Output::End(_)) && !end.more);
     }
 
     #[test]
@@ -512,6 +591,114 @@ mod tests {
                 }
             };
             assert_eq!((flow.flush, tab.woken()), (None, 1));
+        }
+    }
+
+    #[test]
+    fn every_kind_of_wake_postpones_the_next_one() {
+        let mut tab = Tab::new(true);
+        let step = Duration::from_micros(400);
+        let next = |tab: &mut Tab| tab.read(b"x").flush.map(|flush| flush.at);
+        // The first read of a burst.
+        assert_eq!(next(&mut tab), None);
+        assert_eq!(next(&mut tab), Some(tab.now + step));
+        // The end of a wait.
+        tab.now += 2 * step;
+        tab.outbox.flush(tab.now);
+        assert_eq!(next(&mut tab), Some(tab.now + step));
+        // A full mailbox.
+        tab.now += step / 2;
+        while !tab.read(&[b'x'; 64 * 1024]).pause {}
+        while tab.outbox.mailbox.take().is_some() {}
+        assert_eq!(next(&mut tab), Some(tab.now + step));
+    }
+
+    /// Rests after its first output until long after the test.
+    struct Patient(mpsc::Sender<&'static str>);
+
+    impl Client for Patient {
+        fn started(&mut self, _: u32) {}
+        fn output(&mut self, _: &[u8]) -> Flow {
+            let _ = self.0.send("output");
+            Flow {
+                pause: false,
+                flush: Some(Flush {
+                    at: Instant::now() + Duration::from_secs(3600),
+                    rest: true,
+                }),
+            }
+        }
+        fn next(&mut self, _: &mut Vec<u8>) -> Action {
+            Action::Wait
+        }
+        fn answer(&mut self, _: bool) {}
+        fn flush(&mut self) {
+            let _ = self.0.send("flush");
+        }
+        fn end(self: Box<Self>, _: io::Result<Option<u32>>) {}
+    }
+
+    #[test]
+    fn selecting_a_tab_ends_the_wait_of_its_output() {
+        // Background tabs on the same thread are told together. Other tests must not end the wait.
+        let hub = Hub::new().unwrap();
+        let (tx, events) = mpsc::channel();
+        let connect = || {
+            let env = EnvPlan::product();
+            let command = "cmd.exe /d /q /k";
+            Connection::open(&SessionOptions::new(&Backend::Inbox, command, &env))
+        };
+        let console = Console {
+            output: Arc::new(Mailbox::new(true)),
+            more: Cell::new(false),
+            answer: Cell::new(false),
+            handle: Some(hub.open(|_| Box::new(Patient(tx)), connect)),
+        };
+        let limit = Duration::from_secs(30);
+        assert_eq!(events.recv_timeout(limit).unwrap(), "output");
+        // Every drain passes on whether the tab is selected.
+        for foreground in [true, false, false] {
+            console.set_foreground(foreground);
+        }
+        assert!(events.recv_timeout(limit / 100).is_err());
+        console.set_foreground(true);
+        while events.recv_timeout(limit).unwrap() != "flush" {}
+    }
+
+    #[test]
+    fn only_input_of_the_user_is_followed_by_an_echo() {
+        let failed = || Err(io::ErrorKind::NotFound.into());
+        let client = |_| Box::new(Patient(mpsc::channel().0)) as Box<dyn Client>;
+        let handle = hub().unwrap().open(client, failed);
+        let motion = Motion::default();
+        motion.replace(PtyBytes::copy(b"\x1b[<35;1;1M"));
+        for (input, written, echo) in [
+            (Input::Write(PtyBytes::copy(b"x")), b"x".as_slice(), true),
+            (Input::Reply((*b"\x1b[1;1R").into()), b"\x1b[1;1R", false),
+            (Input::Motion(motion), b"\x1b[<35;1;1M", false),
+        ] {
+            let (tx, commands) = mpsc::channel();
+            tx.send(input).unwrap();
+            let mut terminal = Terminal {
+                commands,
+                deferred: None,
+                output: Tab::new(true).outbox,
+                handle: handle.clone(),
+                pid: 0,
+                held: None,
+                waiting: false,
+                typed: false,
+                #[cfg(feature = "measure-ui")]
+                paused: None,
+            };
+            let mut data = Vec::new();
+            assert!(matches!(terminal.next(&mut data), Action::Write));
+            terminal.writing(0);
+            assert_eq!(data, written);
+            let now = Instant::now();
+            terminal.output.wakes.woken(now);
+            let delay = terminal.output.wakes.delay(b"x", true, now);
+            assert_eq!(delay.is_none(), echo, "{written:?}");
         }
     }
 }

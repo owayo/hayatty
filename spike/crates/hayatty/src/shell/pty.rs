@@ -8,13 +8,17 @@ mod tab;
 #[cfg(test)]
 mod tests;
 
-use super::{Input, Launch, Output, Wake, mailbox::Mailbox, output_wake::Wakes};
+use super::{
+    Input, Launch, Output, Wake,
+    mailbox::Mailbox,
+    query::{Prefix, Seen},
+};
 use hub::{Handle, Hub};
 use launch::Started;
 use std::{
     io,
     sync::{Arc, OnceLock, mpsc::Receiver},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// The most that reaches the UI in one piece.
@@ -23,6 +27,9 @@ pub(super) const BATCH: usize = 64 * 1024;
 pub(super) const LIMIT: usize = 2 * BATCH;
 /// Look for a question at the end of a longer batch. This much holds any of them.
 const QUESTION: usize = 1024;
+/// Only the header of a background tab is visible. Collect its output for a fraction of a
+/// frame, so that many busy tabs together wake the UI a few hundred times a second.
+const BACKGROUND: Duration = Duration::from_millis(4);
 
 static HUB: OnceLock<Hub> = OnceLock::new();
 
@@ -46,11 +53,13 @@ pub(super) struct Console {
 
 impl Console {
     pub(super) fn take(&self) -> Option<Output> {
-        let (event, resume) = self.output.take()?;
-        if resume && let Some(handle) = &self.handle {
+        let taken = self.output.take()?;
+        if taken.resume
+            && let Some(handle) = &self.handle
+        {
             handle.resume();
         }
-        Some(event)
+        Some(taken.event)
     }
 
     #[cfg(any(test, feature = "measure-ui"))]
@@ -116,7 +125,8 @@ fn start(
 struct Outbox {
     mailbox: Arc<Mailbox>,
     wake: Wake,
-    wakes: Wakes,
+    /// A question can be split between two batches.
+    prefix: Prefix,
     /// Do not read on before the UI says that it has caught up.
     full: bool,
     /// Tell the UI within this time.
@@ -128,7 +138,7 @@ impl Outbox {
         Self {
             mailbox,
             wake,
-            wakes: Wakes::default(),
+            prefix: Prefix::default(),
             full: false,
             flush: None,
         }
@@ -146,9 +156,9 @@ impl Outbox {
             // A program that asks something waits for the answer, so nothing follows it.
             let end = &bytes[bytes.len().saturating_sub(QUESTION)..];
             if end.len() < bytes.len() {
-                self.wakes = Wakes::default();
+                self.prefix = Prefix::default();
             }
-            self.wakes.delay(end, false, Instant::now())
+            (self.prefix.scan(end) != Seen::Query).then_some(BACKGROUND)
         };
         self.full = self.mailbox.push(bytes);
         match delay {
