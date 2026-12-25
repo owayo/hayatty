@@ -86,18 +86,19 @@ mod tests {
     }
 
     #[test]
-    fn a_double_clicked_word_stays_put_while_its_text_enters_history() {
+    fn a_double_clicked_word_follows_its_text_into_history() {
         let mut a = output();
         let x = a.left() + PAD + 2 * a.font.cell_width();
         a.click_count(x, TOP + 2 * a.font.line_height(), 2);
         a.finish_selection();
-        assert_eq!(a.range(), Some(((2, 2), (2, 4))));
-        for _ in 0..3 {
+        for row in [Some(2), Some(1), Some(0), None] {
             let before = Highlight::new(&a);
+            let points = before.map(|h| (h.start, h.end));
+            assert_eq!(points, row.map(|row| ((row, 2), (row, 4))));
+            assert_eq!(a.copy(), "34");
             a.tab_mut().term.feed(b"\r\nmore");
             let after = Highlight::new(&a);
-            assert_eq!(changed_rows(before, after, Some((&(0..19), -1))), [1, 2]);
-            assert_eq!(a.copy(), "34");
+            assert!(changed_rows(before, after, Some((&(0..19), -1))).is_empty());
         }
     }
 
