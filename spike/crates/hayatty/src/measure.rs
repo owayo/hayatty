@@ -340,6 +340,8 @@ pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
             #[cfg(windows)]
             b"W" if wheel::enabled() => wheel::echo(&send),
             #[cfg(windows)]
+            b"F" if wheel::enabled() => wheel::pager(&send),
+            #[cfg(windows)]
             b"D" if drag::requested() => {
                 send(drag::log());
             }

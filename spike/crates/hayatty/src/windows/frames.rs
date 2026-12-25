@@ -72,7 +72,8 @@ impl Frames {
         self.requested || self.waiting()
     }
 
-    fn cancel(&mut self, hwnd: HWND) {
+    /// 期限を待つのをやめる。待っていた出力は、呼び出し側が無効にしておく。
+    pub(super) fn cancel(&mut self, hwnd: HWND) {
         self.timer = None;
         self.fast = false;
         if self.deadline.take().is_some() {
@@ -123,11 +124,6 @@ impl Frames {
     }
 
     pub(super) fn painting(&mut self, hwnd: HWND) {
-        if self.deadline.is_some() {
-            // An unrelated update may expose only a few pixels. Include the
-            // deferred output before BeginPaint consumes the update region.
-            unsafe { InvalidateRect(hwnd, null(), 0) };
-        }
         self.cancel(hwnd);
         self.last = Some(Instant::now());
         self.requested = false;
@@ -219,6 +215,10 @@ impl Frames {
                 self.schedule(now, delay, follow, Self::precision_timer);
             } else {
                 self.requested = invalidate();
+                if !self.requested {
+                    // 見た目の変わらない出力が続いても、調べるのは更新周期ごとに 1 回にする。
+                    self.last = Some(now);
+                }
             }
         }
     }
@@ -487,6 +487,26 @@ mod tests {
         frames.request(null_mut(), Request::Timer, || panic!());
         assert!(frames.requested);
         assert!(frames.deadline.is_none());
+    }
+
+    #[test]
+    fn output_that_changes_nothing_is_checked_once_per_frame() {
+        let mut frames = Frames {
+            // Long enough that a slow machine cannot reach the next frame.
+            interval: Duration::from_secs(3600),
+            ..Frames::new()
+        };
+        frames.request(null_mut(), Request::Output, || false);
+        assert!(!frames.pending());
+        frames.request(null_mut(), Request::Output, || panic!("checked again"));
+        assert!(frames.waiting() && !frames.requested());
+        // A response to a key is still checked at once.
+        let mut checked = false;
+        frames.request(null_mut(), Request::Input, || {
+            checked = true;
+            true
+        });
+        assert!(checked && frames.requested() && !frames.waiting());
     }
 
     #[test]

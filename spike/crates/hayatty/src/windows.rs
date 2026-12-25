@@ -114,6 +114,9 @@ mod mark;
 mod mixed;
 #[path = "windows/narrow.rs"]
 mod narrow;
+#[cfg(test)]
+#[path = "windows/tests/operations.rs"]
+mod operations;
 #[path = "windows/repaint.rs"]
 mod repaint;
 #[path = "windows/rounded.rs"]
@@ -1649,13 +1652,21 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     state(|s| f(&mut s.app))
 }
 impl State {
-    fn scroll_repaint(&mut self, hwnd: HWND) -> bool {
-        if self.app.tab().history.rows.is_empty() && !self.repaint.reading() {
-            return false;
-        }
+    /// 前回の描画から変わった所だけを無効にする。何も変わっていなければ false を返す。
+    fn invalidate(&mut self, hwnd: HWND) -> bool {
         self.repaint
-            .invalidate(hwnd, &self.app, self.resources.emoji.as_deref_mut());
-        true
+            .invalidate(hwnd, &self.app, self.resources.emoji.as_deref_mut())
+    }
+
+    /// 操作の後に、変わった所だけを描く。
+    fn refresh(&mut self, hwnd: HWND) {
+        if self.invalidate(hwnd) {
+            // 期限を待っていた出力も、この描画に入った。
+            self.frames.cancel(hwnd);
+        } else {
+            // 描画が来ないので、点滅はここで今の時刻に合わせる。
+            self.sync_cursor(hwnd, false);
+        }
     }
 
     fn request_output(&mut self, hwnd: HWND, request: frames::Request) {
@@ -1663,6 +1674,9 @@ impl State {
             self.repaint
                 .invalidate(hwnd, &self.app, self.resources.emoji.as_deref_mut())
         });
+        if !self.frames.pending() {
+            self.sync_cursor(hwnd, false);
+        }
     }
 
     /// カーソルの点灯と消灯を今の時刻に合わせ、変わったときだけその範囲を無効にする。
@@ -2351,6 +2365,7 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
         && (shift || with_app(|a| a.filtering() || a.searching()) == Some(true))
     {
         clipboard(hwnd, k == VK_C, alt.then_some(Part::Output));
+        *repaint = state(|s| s.refresh(hwnd)).is_none();
         return true;
     }
     let mods = KeyModifiers { shift, alt, ctrl };
@@ -2360,9 +2375,11 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
         // 無ければ、Ctrl + V を自分で処理するアプリに任せる。
         && (!first || paste(hwnd))
     {
+        *repaint = state(|s| s.refresh(hwnd)).is_none();
         return true;
     }
-    let mut scroll = false;
+    // 変わった所だけを描けば済む操作。
+    let mut partial = false;
     let action = with_app(|a| {
         if order_shortcut(a, k, mods) {
             update_drag_timer(hwnd, a);
@@ -2392,7 +2409,7 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
                     false,
                     a.size().1 as i32 * if k == VK_PRIOR { 1 } else { -1 },
                 );
-                scroll = true;
+                partial = true;
             }
             VK_UP | VK_DOWN | VK_RIGHT | VK_LEFT | VK_HOME | VK_END => {
                 let code = match k {
@@ -2407,6 +2424,7 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
                     return Some(Action::None);
                 }
                 *repaint = a.send_key(TerminalKey::Cursor(code), mods);
+                partial = *repaint;
             }
             // 通常の Backspace は従来どおり ConPTY に WM_CHAR の BS を渡す。
             VK_BACK
@@ -2437,14 +2455,15 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
                     return None;
                 };
                 *repaint = a.send_key(key, mods);
+                partial = *repaint;
             }
         }
         Some(Action::None)
     })
     .flatten();
     if let Some(action) = action {
-        if scroll && state(|s| s.scroll_repaint(hwnd)) == Some(true) {
-            *repaint = false;
+        if partial {
+            *repaint = state(|s| s.refresh(hwnd)).is_none();
         }
         act(hwnd, action);
         true
@@ -2720,6 +2739,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         crate::measure::blinked();
                         return;
                     }
+                    if s.frames.waiting() || !s.repaint.scheduled() {
+                        // 描き終えると、いまの状態をすべて描いたことになる。待っている出力や、
+                        // OS から頼まれた範囲の外で変わった所も、更新範囲に入れる。
+                        s.invalidate(hwnd);
+                    }
                     s.frames.painting(hwnd);
                     s.sync_cursor(hwnd, false);
                     s.repaint.paint(hwnd, &mut s.app, &mut s.resources);
@@ -2854,8 +2878,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         return true;
                     }
                     if s.app.selecting {
-                        s.repaint
-                            .invalidate(hwnd, &s.app, s.resources.emoji.as_deref_mut());
+                        s.refresh(hwnd);
                     }
                     s.app.selecting
                 });
@@ -2933,6 +2956,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 {
                     act(hwnd, action);
                 }
+                // 本文のクリックで変わるのは、選んだコマンドの行と操作のボタン、文字の強調。
+                // 検索を閉じたときなどは、比べた結果が全面になる。
+                if target == Some(Target::Screen) && state(|s| s.refresh(hwnd)).is_some() {
+                    return 0;
+                }
             }
             WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
                 let (x, y) = position(hwnd, l);
@@ -2962,21 +2990,23 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         DefWindowProcW(hwnd, msg, w, l)
                     };
                 }
-                if GetCapture() == hwnd {
-                    // ReleaseCapture synchronously dispatches WM_CAPTURECHANGED.
-                    let (selecting, copy) = with_app(|a| {
-                        let selecting = a.selecting;
-                        a.finish_reorder(x, y);
-                        (selecting, a.finish_selection())
-                    })
-                    .unwrap_or_default();
-                    ReleaseCapture();
-                    if copy {
-                        clipboard(hwnd, true, None);
-                    }
-                    if selecting {
-                        return 0;
-                    }
+                if GetCapture() != hwnd {
+                    return 0;
+                }
+                // ReleaseCapture synchronously dispatches WM_CAPTURECHANGED.
+                let (selecting, moved, copy) =
+                    with_app(|a| (a.selecting, a.finish_reorder(x, y), a.finish_selection()))
+                        .unwrap_or_default();
+                ReleaseCapture();
+                if copy {
+                    clipboard(hwnd, true, None);
+                }
+                if selecting {
+                    state(|s| s.refresh(hwnd));
+                }
+                // 並べ替えの後だけは、見出しとサイドバーを描き直す。
+                if !moved {
+                    return 0;
                 }
             }
             WM_CAPTURECHANGED => {
@@ -2996,8 +3026,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 if state(|s| {
                     let changed = s.app.pointer_wheel(x, y, delta, false, mouse_modifiers(w));
                     update_drag_timer(hwnd, &mut s.app);
-                    changed && (x < s.app.left() || !s.scroll_repaint(hwnd))
-                }) != Some(true)
+                    if changed {
+                        s.refresh(hwnd);
+                    }
+                })
+                .is_some()
                 {
                     return 0;
                 }
@@ -3022,13 +3055,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         s.surrogate = None;
                     });
                 }
-                with_app(|a| {
+                if state(|s| {
                     if msg == WM_SETFOCUS {
-                        a.set_caret(system_caret());
+                        s.app.set_caret(system_caret());
                     }
-                    a.set_focused(msg == WM_SETFOCUS);
-                    update_drag_timer(hwnd, a);
-                });
+                    s.app.set_focused(msg == WM_SETFOCUS);
+                    update_drag_timer(hwnd, &mut s.app);
+                    s.refresh(hwnd);
+                })
+                .is_some()
+                {
+                    return 0;
+                }
             }
             WM_CHAR => {
                 // 日本語入力の確定は、1 文字ずつの WM_CHAR に分かれて届く。入力のたびに画面を
@@ -3062,7 +3100,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         a.drag_timer && a.drag_scroll_tick()
                     };
                     update_drag_timer(hwnd, a);
-                    changed && (!a.selecting || !s.scroll_repaint(hwnd))
+                    if changed && a.selecting {
+                        s.refresh(hwnd);
+                        return false;
+                    }
+                    changed
                 }) != Some(true)
                 {
                     return 0;
@@ -3384,6 +3426,8 @@ pub fn run(launch: Launch) -> ExitCode {
         while next_message(hwnd, &mut msg) {
             #[cfg(feature = "measure-ui")]
             crate::measure::drag::message(&msg);
+            #[cfg(feature = "measure-ui")]
+            crate::measure::wheel::message(&msg);
             let mut repaint = true;
             if msg.hwnd == hwnd
                 && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
@@ -3795,15 +3839,16 @@ mod tests {
 
     /// 合成した出力を本物のメッセージループに流し、1 件ずつ進める。
     pub(super) struct Pump {
-        hwnd: HWND,
-        msg: MSG,
+        pub(super) hwnd: HWND,
+        pub(super) msg: MSG,
         output: std::sync::mpsc::Sender<crate::shell::Output>,
     }
 
     impl Pump {
-        const SIZE: (i32, i32) = (1000, 600);
+        pub(super) const SIZE: (i32, i32) = (1000, 600);
         /// 来るはずのメッセージが来ないときに、待ち続けずに失敗させるタイマー。
-        const LIMIT: usize = 1;
+        /// フォーカスのあるウィンドウでは、番号 1 のタイマーを OS が使うことがある。
+        const LIMIT: usize = SYNC_TIMER + 6;
 
         /// キューも State もスレッドごとに分かれるので、専用のスレッドで動かす。
         pub(super) fn run(test: impl FnOnce(&mut Self) + Send + 'static) {
@@ -3887,22 +3932,38 @@ mod tests {
         }
 
         /// `procedure` はクラスに登録せず、受け取ったものだけを渡す。閉じるときの保存は動かない。
-        fn dispatch(&self) {
+        pub(super) fn dispatch(&self) {
             let m = self.msg;
             // SAFETY: ポインタを含むメッセージは、このウィンドウのキューに入れていない。
             unsafe { procedure(self.hwnd, m.message, m.wParam, m.lParam) };
         }
 
-        fn step(&mut self) -> (u32, WPARAM) {
+        pub(super) fn step(&mut self) -> (u32, WPARAM) {
             let received = self.next();
             self.dispatch();
             received
         }
 
+        /// 届いているメッセージをすべて処理する。無効になっている所も描く。
+        pub(super) fn flush(&mut self) {
+            // SAFETY: このスレッドのメッセージだけを取り出す。
+            while unsafe { PeekMessageW(&mut self.msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                let received = (self.msg.message, self.msg.wParam);
+                assert_ne!(received, (WM_TIMER, Self::LIMIT), "nothing settled");
+                self.dispatch();
+            }
+        }
+
         /// 要求済みか、期限を待っている描画を済ませる。
-        fn settle(&mut self) {
+        pub(super) fn settle(&mut self) {
+            // 長い試験でも、進んでいる間は失敗させない。
+            // SAFETY: 作ったときと同じタイマーを、初めから数え直す。
+            unsafe { SetTimer(self.hwnd, Self::LIMIT, 60_000, None) };
+            self.flush();
             while state(|s| s.frames.pending()) == Some(true) {
-                self.step();
+                // 期限に描くものが無ければ、次のメッセージは来ない。
+                std::thread::sleep(Duration::from_millis(1));
+                self.flush();
             }
         }
 
@@ -3917,7 +3978,7 @@ mod tests {
             }
         }
 
-        fn print(&self, text: &str) {
+        pub(super) fn print(&self, text: &str) {
             self.writer()(text);
         }
 
@@ -3929,7 +3990,7 @@ mod tests {
         }
 
         /// 出力を取り込み、その描画を次の更新時刻まで待たせる。
-        fn print_between_frames(&mut self, text: &str) {
+        pub(super) fn print_between_frames(&mut self, text: &str) {
             for _ in 0..100 {
                 self.print(text);
                 while self.next().0 != DATA {
@@ -3972,34 +4033,41 @@ mod tests {
         }
 
         /// 描き直しを待っている端末の行。
-        fn stale_rows(&self) -> Vec<usize> {
+        pub(super) fn stale_rows(&self) -> Vec<usize> {
             let (left, right, height, rows) = with_app(|a| {
                 let rows = a.tab().term.rows();
                 (a.left(), a.width, a.font.line_height(), rows)
             })
             .unwrap();
+            self.stale((0..rows).map(|row| {
+                let top = TOP + row as i32 * height;
+                (row, [left, top, right, top + height])
+            }))
+        }
+
+        /// 渡した範囲のうち、描き直しを待っているもの。
+        pub(super) fn stale<T>(&self, parts: impl Iterator<Item = (T, [i32; 4])>) -> Vec<T> {
             // SAFETY: 領域は、この関数の中だけで使う。
             unsafe {
                 let region = CreateRectRgn(0, 0, 0, 0);
                 GetUpdateRgn(self.hwnd, region, 0);
-                let stale = (0..rows).filter(|&row| {
-                    let top = TOP + row as i32 * height;
+                let stale = parts.filter(|&(_, [left, top, right, bottom])| {
                     let rect = RECT {
                         left,
                         top,
                         right,
-                        bottom: top + height,
+                        bottom,
                     };
                     RectInRegion(region, &rect) != 0
                 });
-                let stale = stale.collect();
+                let stale = stale.map(|(part, _)| part).collect();
                 DeleteObject(region);
                 stale
             }
         }
 
         /// ウィンドウに描かれている画素。
-        fn pixels(&self) -> Vec<u32> {
+        pub(super) fn pixels(&self) -> Vec<u32> {
             let (width, height) = Self::SIZE;
             let mut pixels = vec![0u32; (width * height) as usize];
             let bytes = size_of_val(&*pixels) as i32;

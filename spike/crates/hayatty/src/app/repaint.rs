@@ -65,7 +65,7 @@ impl Pointed {
     }
 }
 
-/// The areas whose highlight differs from the last paint.
+/// The bars that changed and the areas whose highlight differs from the last paint.
 #[derive(Default)]
 pub(crate) struct PointerDamage {
     pub(crate) title: bool,
@@ -83,12 +83,7 @@ impl PointerDamage {
     #[cfg(any(windows, test))]
     pub(crate) fn span(&self) -> Range<usize> {
         let [old, new] = &self.rows;
-        match (old.is_empty(), new.is_empty()) {
-            _ if !self.changed => 0..0,
-            (true, _) => new.clone(),
-            (_, true) => old.clone(),
-            _ => old.start.min(new.start)..old.end.max(new.end),
-        }
+        if self.changed { join(old, new) } else { 0..0 }
     }
 
     /// Whether the pixels from `source`, now at `row`, have the wrong highlight.
@@ -133,6 +128,8 @@ impl App {
     pub(crate) fn pointer_damage(&self) -> PointerDamage {
         let now = Pointed::new(self);
         let mut damage = PointerDamage {
+            title: self.title_dirty,
+            status: self.status_dirty,
             rows: [self.pointed.rows(), now.rows()],
             changed: now != self.pointed,
             ..Default::default()
@@ -190,12 +187,13 @@ impl App {
 }
 
 pub(crate) type CommandState = (TextPos, Option<TextPos>, Option<i32>);
-// 桁、形、点滅。どれかが変われば、文字が同じでもカーソルの行を描き直す。
-type CursorState = (usize, Option<hayatty_vt::CursorShape>, bool);
+// 行、桁、形、点滅、フォーカス。どれかが変われば、文字が同じでもカーソルの行を描き直す。
+// 隠れている間は None。どこへ動いても、描くものは無い。
+type CursorState = Option<(usize, usize, hayatty_vt::CursorShape, bool, bool)>;
 
 fn cursor_state(app: &App) -> CursorState {
-    let ((_, col), shape) = app.display_cursor();
-    (col, shape, app.display_blinks())
+    let ((row, col), shape) = app.display_cursor();
+    shape.map(|shape| (row, col, shape, app.display_blinks(), app.focused))
 }
 
 impl Tab {
@@ -293,6 +291,16 @@ fn version(images: Option<&Arc<Images>>) -> u64 {
     images.map_or(0, |images| images.version())
 }
 
+/// 両方を含む範囲。空の範囲は、位置を問わず数えない。
+#[cfg(any(windows, test))]
+pub(crate) fn join(a: &Range<usize>, b: &Range<usize>) -> Range<usize> {
+    match (a.is_empty(), b.is_empty()) {
+        (true, _) => b.clone(),
+        (_, true) => a.clone(),
+        _ => a.start.min(b.start)..a.end.max(b.end),
+    }
+}
+
 /// 条件に合う行を、続いたまとまりごとに上から渡す。
 pub(crate) fn runs(
     rows: Range<usize>,
@@ -317,6 +325,8 @@ pub(crate) fn runs(
 struct View {
     tab: (usize, usize),
     tabs: (usize, usize),
+    // サイドバーの先頭に出すワークスペース。
+    first: usize,
     size: (i32, i32),
     dpi: f32,
     alternate: bool,
@@ -326,15 +336,16 @@ struct View {
     // Whether an open search field has a caret.
     search: Option<bool>,
     mouse: Option<&'static str>,
-    selected: Option<TextPos>,
     #[cfg(not(windows))]
     bars: Bars,
 }
 
-/// 行の外に出る表示。Windows は変わった帯だけを描き、macOS は全体を描き直す。
+/// コマンドの選択と、行の外に出る表示。Windows は変わった行と帯だけを描き、macOS は
+/// 全体を描き直す。
 #[cfg(not(windows))]
 #[derive(PartialEq)]
 struct Bars {
+    selected: Option<TextPos>,
     command: Option<CommandState>,
     actions: bool,
     reading: bool,
@@ -357,6 +368,7 @@ impl View {
         Some(Self {
             tab: (app.workspace().id, tab.id),
             tabs: (app.workspace().first, app.workspace().tabs.len()),
+            first: app.first,
             size: (app.width, app.height),
             dpi,
             alternate: tab.term.alternate_screen(),
@@ -365,9 +377,9 @@ impl View {
             running: tab.shell.is_some(),
             search: app.searching().then_some(app.focused),
             mouse: app.mouse_status(),
-            selected: tab.selected,
             #[cfg(not(windows))]
             bars: Bars {
+                selected: tab.selected,
                 command: app.display_commands().1,
                 actions: app.block().is_some(),
                 reading: !tab.history.rows.is_empty(),
@@ -385,11 +397,12 @@ pub(crate) struct OutputDamage {
 }
 
 impl OutputDamage {
+    /// カーソルの位置か見た目が、前回の描画から変わった。
     pub(crate) fn cursor_moved(&self, app: &App) -> bool {
-        self.cursor != app.display_cursor().0.0 || self.cursor_state != cursor_state(app)
+        self.cursor_state != cursor_state(app)
     }
 
-    /// What the pointer highlights, unless the whole window needs a paint.
+    /// What the pointer highlights and which bars changed, unless the whole window needs a paint.
     pub(crate) fn pointer(&self, app: &App, dpi: f32) -> Option<PointerDamage> {
         if app.chrome_dirty || self.view.as_ref()? != &View::current(app, dpi)? {
             return None;
@@ -397,34 +410,22 @@ impl OutputDamage {
         Some(app.pointer_damage()).filter(|pointer| !pointer.window)
     }
 
+    /// 変わった行をすべて含む範囲。何も変わっていなければ空になる。
     #[cfg(any(windows, test))]
     pub(crate) fn rows(&self, app: &App, dpi: f32) -> Option<Range<usize>> {
         let pointer = self.pointer(app, dpi)?;
-        let term = &app.tab().term;
-        let cursor = app.display_cursor().0.0;
-        let mut rows = self.cursor.min(cursor)..self.cursor.max(cursor) + 1;
+        let count = app.tab().term.rows();
         if self.scroll != Some(app.display_scroll()) {
-            rows = 0..term.rows();
-        } else {
-            let mut dirty = false;
-            for row in 0..term.rows() {
-                if app.display_dirty(row) {
-                    dirty = true;
-                    rows.start = rows.start.min(row);
-                    rows.end = rows.end.max(row + 1);
-                }
-            }
-            let span = pointer.span();
-            if (app.headers.0 != 0 || pointer.changed)
-                && !dirty
-                && self.cursor == cursor
-                && self.cursor_state == cursor_state(app)
-            {
-                return Some(span);
-            }
-            if !span.is_empty() {
-                rows = rows.start.min(span.start)..rows.end.max(span.end);
-            }
+            return Some(0..count);
+        }
+        let mut rows = pointer.span();
+        if self.cursor_moved(app) {
+            let cursor = app.display_cursor().0.0;
+            let (first, last) = (self.cursor.min(cursor), self.cursor.max(cursor));
+            rows = join(&rows, &(first..last + 1));
+        }
+        for row in (0..count).filter(|&row| app.display_dirty(row)) {
+            rows = join(&rows, &(row..row + 1));
         }
         Some(rows)
     }
@@ -437,6 +438,8 @@ impl OutputDamage {
         app.pointed = Pointed::new(app);
         self.scroll = Some(app.display_scroll());
         app.chrome_dirty = false;
+        app.title_dirty = false;
+        app.status_dirty = false;
         app.clear_displayed_marks();
     }
 }
@@ -859,13 +862,13 @@ mod tests {
         assert!(damage.rows(&a, 1.).is_none());
         damage.presented(&mut a, 1.);
         a.tab_mut().term.feed(changes);
-        assert_eq!(damage.rows(&a, 1.), Some(0..1));
+        assert_eq!(damage.rows(&a, 1.), Some(0..0));
         a.tab_mut().term.feed(b"\x1b]4;1;?\x07\x1b]11;#invalid\x07");
-        assert_eq!(damage.rows(&a, 1.), Some(0..1));
+        assert_eq!(damage.rows(&a, 1.), Some(0..0));
         a.tab_mut().term.feed(b"\x1b]104\x07\x1b]111\x07");
         assert!(damage.rows(&a, 1.).is_none());
         damage.presented(&mut a, 1.);
-        assert_eq!(damage.rows(&a, 1.), Some(0..1));
+        assert_eq!(damage.rows(&a, 1.), Some(0..0));
     }
 
     #[test]

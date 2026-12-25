@@ -259,6 +259,7 @@ impl App {
         report(self.tab(), cell, 32 + button + mods.bits(), false, 1);
     }
 
+    /// Whether anything in the window changed. Reports to the application don't count.
     pub fn pointer_wheel(
         &mut self,
         x: i32,
