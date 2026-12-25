@@ -131,7 +131,7 @@ fn main() -> ExitCode {
         }
         #[cfg(feature = "measure-ui")]
         [flag] if flag == "--measure-ui-trial" => return measure::trial(),
-        #[cfg(all(windows, feature = "measure-ui"))]
+        #[cfg(feature = "measure-ui")]
         [flag, role] if flag == "--measure-terminal" => {
             return measure::terminals::child(role.to_str().unwrap_or_default());
         }

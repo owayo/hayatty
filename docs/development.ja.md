@@ -289,13 +289,13 @@ macOS では `HAYATTY_MEASURE_LOG=1 make measure-ui` で固定ログを残した
 
 環境変数 `HAYATTY_MEASURE_HEADERS` を `1` に設定して `make measure-ui` を実行すると、背面 19 タブを静止させた場合（`idle`）と、各タブが 50 ms ごとに時刻をずらして進捗（`progress`）やタイトル（`title`）を更新する場合を比較できます。Git の差分表示は無効です。`headers` の各結果で、指定した大きさ（`requested_size`）、実際の描画領域（`size`）、列数と行数（`grid`）、見えているタブ数（`visible_tabs`）を確認してください。前面に 40 回キーを送り、応答の行を描き終えるまでの p99 が静止時からどれだけ延びたかを `p99_delta_ms` に記録します。目標は 2 ms 以内です。`events.full_paints` は入力中、`without_input.full_paints` はその前の 0.5 秒間の全面描画回数です。見出しだけの変更では 0 回が目標です。ほかの計測の前に変数を削除してください。
 
-Windows で `HAYATTY_MEASURE_TERMINALS=1` を設定して `make measure-ui` を実行すると、本物の ConPTY につないだ端末を 1 個だけ開いた場合と 20 個開いた場合の入力の遅れを比べます。前面の端末に 200 回キーを送り、送信からエコーの行を描き終えるまでを測ります。その間、背面の 19 個は待機（`idle`）、毎秒 30 回の小さな描き直し（`agent`）、毎秒 300 行のログ（`log`）、休みのない出力（`flood`）の順に動きます。`terminals` の各結果で次の値を確認してください。
+`HAYATTY_MEASURE_TERMINALS=1` を設定して `make measure-ui` を実行すると、本物の端末（Windows は ConPTY、macOS は PTY）を 1 個だけ開いた場合と 20 個開いた場合の入力の遅れを比べます。前面の端末に 200 回キーを送り、送信からエコーの行を描き終えるまでを測ります。その間、背面の 19 個は待機（`idle`）、毎秒 30 回の小さな描き直し（`agent`）、毎秒 300 行のログ（`log`）、休みのない出力（`flood`）の順に動きます。`terminals` の各結果で次の値を確認してください。
 
 - `p99_delta_ms`: 端末が 1 個で待機しているときと比べた p99 の差。目標は 2 ms 以内です。`flood` では子プロセスが CPU を使い切るため、目標には含めません
-- `threads`: プロセスのスレッド数。端末の数で変わらないことを確かめます
+- `threads`: プロセスのスレッド数。端末の数で変わらないことを確かめます。macOS では負荷で増減する dispatch のワーカーも数えるので、それを除いた `threads_without_workers` で比べます
 - `cpu_percent` と `background_mb_per_s`: 本体の CPU 使用率（1 コアで 100%）と、背面の出力を処理した速度
 
-既定では OS 標準の ConPTY を使います。同梱版で測るには、`HAYATTY_CONPTY_DIR` に `conpty.dll` と `OpenConsole.exe` のあるフォルダを指定します。計測後は両方の変数を削除してください。
+Windows では、既定で OS 標準の ConPTY を使います。同梱版で測るには、`HAYATTY_CONPTY_DIR` に `conpty.dll` と `OpenConsole.exe` のあるフォルダを指定します。計測後は、設定した変数を削除してください。
 
 Windows で `HAYATTY_MEASURE_DRAG=1` を設定して `make measure-ui` を実行すると、試験用ウィンドウに 2 秒間で 250 回のマウス移動を送り、文字を選択します。自動コピーは無効です。`HAYATTY_MEASURE_ROWS=1` を併用すると 2510 × 1370 を指定できます。実際の大きさと倍率は `drag.window_px` と `drag.dpi` で確認します。`drag.ui_cpu_ms` は UI スレッドの CPU 時間、`drag.full_paints` は押下直後を含む全面描画回数です。試験中はウィンドウを前面に保ち、ポインターを動かさないでください。試験後は両方の変数を削除してください。
 
