@@ -383,7 +383,7 @@ impl Tab {
         let pid = self.shell.id();
         // SAFETY: the shell has not been reaped, so the PIDs still name its processes.
         unsafe {
-            if foreground > 1 && foreground != pid && libc::getsid(foreground) == pid {
+            if foreground > 1 && foreground != pid && has_job(pid, foreground) {
                 libc::killpg(foreground, signal);
             }
             // The child of a tab that has just been opened may not lead a group yet.
@@ -455,6 +455,20 @@ impl Tab {
         } else if self.failure.is_none() {
             crate::measure::pipeline::reader_finished();
         }
+    }
+}
+
+/// Whether any process of this job is in the session. The first one of a pipeline gives the
+/// job its number, but can end before the others.
+fn has_job(session: libc::pid_t, job: libc::pid_t) -> bool {
+    let mut pids = [0; 64];
+    let size = size_of_val(&pids) as libc::c_int;
+    // SAFETY: the buffer is writable for its size. Asking for a session has no effect.
+    unsafe {
+        let count = libc::proc_listpgrppids(job, pids.as_mut_ptr().cast(), size);
+        let pids = pids.iter().take(count.max(0) as usize);
+        // Zombies are listed, too, but have no session any more.
+        pids.into_iter().any(|&pid| libc::getsid(pid) == session)
     }
 }
 
