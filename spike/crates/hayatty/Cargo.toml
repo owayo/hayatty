@@ -50,8 +50,8 @@ objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std", "NSString", "NSGeometry", "NSRange", "NSObject", "NSAttributedString", "NSDictionary",
-    "NSArray", "NSData", "NSAffineTransform", "NSAppleEventDescriptor", "NSScriptCommand", "NSValue", "objc2-core-services",
-    "NSLocale", "NSError", "NSTask", "NSURL",
+    "NSArray", "NSData", "NSAffineTransform", "NSAppleEventDescriptor", "NSAppleEventManager", "NSScriptCommand", "NSValue",
+    "objc2-core-services", "NSLocale", "NSError", "NSTask", "NSURL",
 ] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std", "NSApplication", "NSWindow", "NSScreen", "NSView", "NSResponder", "NSEvent", "NSColor", "NSColorSpace", "NSFontManager",
