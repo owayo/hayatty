@@ -1730,18 +1730,21 @@ fn terminal_images(app: &App, c: &mut impl Canvas, rows: std::ops::Range<usize>)
         f64::from(cw) * f64::from(scale),
         f64::from(app.row_grid().pixels()),
     );
-    let mut cache = app.images.borrow_mut();
-    cache.begin();
-    for strip in image_strips(app, rows) {
-        let Some((image, place)) = images.find(strip.image, strip.placement) else {
-            continue;
-        };
+    let fit = |strip: &ImageStrip| {
+        let (image, place) = images.find(strip.image, strip.placement)?;
         let native = app
             .tab()
             .image_click
             .as_ref()
             .is_some_and(|click| click.native(image, strip.placement, place));
-        let fit = Fit::new(image, place, cell, native);
+        Some((image, Fit::new(image, place, cell, native)))
+    };
+    let mut cache = app.images.borrow_mut();
+    cache.begin();
+    for strip in image_strips(app, rows) {
+        let Some((image, fit)) = fit(&strip) else {
+            continue;
+        };
         let Some(bitmap) = cache.get(image, fit.size, app.waker()) else {
             continue;
         };
@@ -1760,9 +1763,20 @@ fn terminal_images(app: &App, c: &mut impl Canvas, rows: std::ops::Range<usize>)
             scale,
         });
     }
-    if all {
-        cache.trim();
+    if !all {
+        // 書き直しの多くは、変わった行だけを描いて済ませる。全体を描くのを待つと、見えなくなった
+        // 画像の画素が、合計の上限までたまる。
+        if !cache.crowded() {
+            return;
+        }
+        for (image, fit) in image_strips(app, 0..app.tab().term.rows())
+            .iter()
+            .filter_map(fit)
+        {
+            cache.keep(image, fit.size);
+        }
     }
+    cache.trim();
 }
 
 fn image_strips(app: &App, rows: std::ops::Range<usize>) -> Vec<ImageStrip> {
@@ -5533,6 +5547,45 @@ mod tests {
             assert!(a.tab().image_click.is_none());
             assert!(Pictures::of(&a, 0..20).is_empty());
         }
+    }
+
+    #[test]
+    fn painting_some_rows_also_releases_the_pixels_of_unseen_images() {
+        let mut a = crate::app::tests::app();
+        a.set_display_scale(2.);
+        a.resize(1600, 900);
+        let (cols, rows) = (a.tab().term.cols() - 1, 20);
+        assert!(a.tab().term.rows() > rows + 3);
+        for id in 1..=5 {
+            send_image(&mut a, id, cols, rows, (16, 4));
+        }
+        // 下の行に、ずっと見えている小さな画像がある。
+        send_image(&mut a, 9, 2, 1, (2, 1));
+        a.tab_mut()
+            .term
+            .feed(format!("\x1b[{};1H", rows + 2).as_bytes());
+        put_image(&mut a, 9, 2, 1);
+        let small = rows + 1..rows + 2;
+        assert_eq!(Pictures::of(&a, small.clone()).len(), 1);
+        let mut held = Vec::new();
+        // 上の行を書き直し、届いてある画像を 1 枚ずつ見せる。画面の全体は描かない。
+        for id in 1..=5 {
+            a.tab_mut().term.feed(b"\x1b[H");
+            put_image(&mut a, id, cols, rows);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while Pictures::of(&a, 0..rows).is_empty() {
+                assert!(std::time::Instant::now() < until);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                a.images.get_mut().collect();
+            }
+            assert!(!a.images.borrow().crowded(), "{id}");
+            held.push(a.images.borrow().bytes());
+            // 描かなかった行に見えている画像は、復号し直さずに描ける。
+            assert_eq!(Pictures::of(&a, small.clone()).len(), 1, "{id}");
+        }
+        // 5 枚を全部持つと、見えない 4 枚で 16 MiB を超える。
+        assert!(4 * held[0] > 16 << 20, "{held:?}");
+        assert!(held[4] <= held[0] + (16 << 20), "{held:?}");
     }
 
     #[test]

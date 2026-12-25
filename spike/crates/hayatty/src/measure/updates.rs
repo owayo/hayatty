@@ -33,10 +33,12 @@ enum Scene {
     Hover,
     /// Every line is rewritten to change one, split between two reads.
     Sync,
+    /// The same frames, each in a single read.
+    Rewrite,
 }
 
 impl Scene {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Log,
         Self::Shared,
         Self::Selection,
@@ -44,6 +46,7 @@ impl Scene {
         Self::Search,
         Self::Hover,
         Self::Sync,
+        Self::Rewrite,
     ];
 
     fn name(self) -> &'static str {
@@ -55,6 +58,7 @@ impl Scene {
             Self::Search => "search",
             Self::Hover => "hover",
             Self::Sync => "sync",
+            Self::Rewrite => "rewrite",
         }
     }
 
@@ -97,7 +101,7 @@ impl Scene {
                     term.feed(link.as_bytes());
                 }
             }
-            Self::Sync => {
+            Self::Sync | Self::Rewrite => {
                 for part in sync_frame(0) {
                     app.tab_mut().term.feed(part.as_bytes());
                 }
@@ -129,6 +133,8 @@ impl Scene {
                 let [first, last] = sync_frame(step / 2);
                 if step.is_multiple_of(2) { first } else { last }
             }
+            // `prepare` left frame 0 on the screen.
+            Self::Rewrite => sync_frame(step + 1 - 2 * rows).concat(),
             Self::Region => {
                 let (bottom, spinner) = (rows - 8, rows - 6);
                 let text = line(step);
@@ -205,6 +211,10 @@ fn sample(app: &mut App, scene: Scene, paint: &mut dyn FnMut(&mut App) -> Option
         full += usize::from(count.is_none());
         painted += count.unwrap_or(rows);
     }
+    if app.holding_frame() {
+        // The rest of the frame. Its hold would hide the next scene.
+        scene.receive(app, &tx, updates);
+    }
     json!({
         "scene": scene.name(), "width": app.width, "height": app.height,
         "cols": cols, "rows": rows, "updates": updates, "full_paints": full,
@@ -222,7 +232,10 @@ mod tests {
         let mut app = crate::app::tests::app();
         for case in run(&mut app) {
             assert_eq!(case["full_paints"], 0, "{case}");
-            assert!(case["rows_per_update"].as_f64().unwrap() <= 5., "{case}");
+            let rows = case["rows_per_update"].as_f64().unwrap();
+            assert!(rows <= 5., "{case}");
+            // Only the spinner changes. The cursor is back where it was.
+            assert!(rows == 1. || case["scene"] != "rewrite", "{case}");
         }
     }
 }

@@ -1165,11 +1165,13 @@ impl History {
     /// 続きが画面に残っている行（開いた行）があれば、そこで終わらせる。
     ///
     /// 画面の先頭に空の行が入って、続きだった行が下へ動いたときに呼ぶ。この後に画面から来る行は、
-    /// 新しい論理行になる。
-    pub(crate) fn end_open_line(&mut self) {
-        if self.open {
+    /// 新しい論理行になる。開いた行が無ければ、何もせずに偽を返す。
+    pub(crate) fn end_open_line(&mut self) -> bool {
+        let open = self.open;
+        if open {
             self.close_line();
         }
+        open
     }
 
     /// ASCII だけの行を足す。文字はまとめて 1 バイトへ詰める。`src` は空でないこと。

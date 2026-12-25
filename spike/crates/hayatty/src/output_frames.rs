@@ -80,9 +80,64 @@ impl OutputFrames {
     }
 }
 
+/// Finds the moment when painting has stopped for a second, to drop what only
+/// helps consecutive paints. A dispatched callback cannot be moved, so a single
+/// one checks the time of the last paint instead of one per paint.
+#[derive(Default)]
+pub struct IdleTimer {
+    painted: Option<Instant>,
+    armed: bool,
+}
+
+impl IdleTimer {
+    const DELAY: Duration = Duration::from_secs(1);
+
+    /// The delay to schedule, unless a callback is already on its way.
+    pub fn painted(&mut self, now: Instant) -> Option<Duration> {
+        self.painted = Some(now);
+        let armed = std::mem::replace(&mut self.armed, true);
+        (!armed).then_some(Self::DELAY)
+    }
+
+    /// The callback ran. The time left to schedule if a later paint moved the moment.
+    pub fn fired(&mut self, now: Instant) -> Option<Duration> {
+        let due = self.painted.map(|last| last + Self::DELAY);
+        let left = due.map(|due| due.saturating_duration_since(now));
+        let left = left.filter(|left| !left.is_zero());
+        self.armed = left.is_some();
+        left
+    }
+
+    /// No callback could be scheduled. The next paint tries again.
+    pub fn failed(&mut self) {
+        self.armed = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_callback_follows_the_last_paint() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let mut idle = IdleTimer::default();
+        assert_eq!(idle.painted(start), Some(ms(1000)));
+        for n in 1..60 {
+            assert_eq!(idle.painted(start + ms(16 * n)), None);
+        }
+        // The last paint came after 944 ms, so the first callback is too early.
+        assert_eq!(idle.fired(start + ms(1003)), Some(ms(941)));
+        assert_eq!(idle.painted(start + ms(1500)), None);
+        assert_eq!(idle.fired(start + ms(1944)), Some(ms(556)));
+        assert_eq!(idle.fired(start + ms(2500)), None);
+        // Nothing wakes the app again until the next paint.
+        assert_eq!(idle.painted(start + ms(9000)), Some(ms(1000)));
+        idle.failed();
+        assert_eq!(idle.painted(start + ms(9016)), Some(ms(1000)));
+        assert_eq!(idle.fired(start + ms(10_100)), None);
+    }
 
     #[test]
     fn burst_has_one_deadline_and_no_timer_at_rest() {

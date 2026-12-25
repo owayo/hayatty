@@ -651,6 +651,11 @@ impl Terminal {
         self.scrolled
     }
 
+    /// 書式の表を詰め直して、セルの番号を振り直した回数。違えば、前に読んだセルとは比べられない。
+    pub fn style_generation(&self) -> u64 {
+        self.counters.style_compactions
+    }
+
     /// 変更の印を消してから、履歴と表示行の境目で再描画が必要な移動があったか。
     /// 履歴へ送った行数とスクロール世代の変化も呼び出し側で照合する。
     pub fn changed_scroll(&self) -> bool {
@@ -1232,8 +1237,10 @@ impl Terminal {
     pub(crate) fn begin_line_at(&mut self, row: usize) {
         if row > 0 {
             self.cut_wrap_below(row - 1);
-        } else if self.hist_on {
-            self.hist.end_open_line();
+        } else if self.hist_on && self.hist.end_open_line() {
+            // 画面の行の数え方が、先頭から 1 行ずれる。
+            let top = self.phys(0);
+            self.meta[top].flags |= row_flag::DIRTY;
         }
     }
 
@@ -1755,6 +1762,10 @@ impl Terminal {
     // ----- 消去 -----
 
     /// 物理的な行の `[from, to)` を消去する。
+    ///
+    /// 書かれた範囲の外を既定の背景で消しても、セルは変わらない。その行には、変更の印を新しく
+    /// 付けない。行末までの消去で次の行とのつながりが切れるときは、下の行が別の論理行になるので、
+    /// セルが同じでも付ける。
     fn erase_range(&mut self, phys: usize, from: usize, to: usize) {
         if self.style_dirty {
             self.sync_style();
@@ -1764,8 +1775,18 @@ impl Terminal {
         if from >= to {
             return;
         }
+        let meta = self.meta[phys];
+        let changed = self.erase_cell != Cell::EMPTY
+            || from < usize::from(meta.hw)
+            || (to == cols && meta.is_wrapped());
+        let dirty = if changed {
+            row_flag::DIRTY
+        } else {
+            meta.flags & row_flag::DIRTY
+        };
         if from == 0 && to == cols {
             self.reset_row(phys);
+            self.meta[phys].flags = dirty;
             return;
         }
         let base = phys * cols;
@@ -1786,7 +1807,7 @@ impl Terminal {
             self.cells[base + from..base + to].fill(self.erase_cell);
             meta.hw = meta.hw.max(to as u16);
         }
-        meta.flags |= row_flag::DIRTY;
+        meta.flags |= dirty;
         if to == cols {
             // 行末まで消した。右端のセルの中身が変わったので、次の行へ続く印も消す。
             meta.cut_wrap(&mut self.cells[base + cols - 1]);
