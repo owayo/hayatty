@@ -1816,6 +1816,39 @@ exec /bin/zsh "$@"
         }
     }
 
+    // powerlevel10k keeps its own hook last in the same way, and builds PROMPT there.
+    #[test]
+    fn commands_are_recorded_with_a_theme_that_moves_its_hook_to_the_end() {
+        let theme = r#"
+theme() {
+  emulate -L zsh
+  precmd_functions=(${precmd_functions:#theme} theme)
+  PROMPT='> '
+}
+other() { : }
+precmd_functions+=(theme other)"#;
+        let lines = [
+            "echo 1",
+            "(exit 3)",
+            "echo 3; false",
+            "echo $precmd_functions",
+        ];
+        let expected = [
+            ("1", 0),
+            ("", 3),
+            ("3", 1),
+            ("other theme _hayatty_precmd", 0),
+        ];
+        let mut term = type_in_zsh(theme, &lines);
+        let blocks = term.commands().clone();
+        assert_eq!(blocks.len(), lines.len());
+        for ((block, line), (output, status)) in blocks.iter().zip(lines).zip(expected) {
+            assert_eq!(extract(&mut term, block, Part::Command), line);
+            assert_eq!(extract(&mut term, block, Part::Output), output);
+            assert_eq!(block.status, Some(status), "{line}");
+        }
+    }
+
     #[test]
     fn the_mark_of_zsh_is_changed_once_and_only_if_it_can_be() {
         let check = concat!(

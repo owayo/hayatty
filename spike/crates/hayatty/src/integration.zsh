@@ -5,6 +5,10 @@ _hayatty_precmd() {
   printf '\033]133;D;%s\a\033]133;A;cwd=%s\a' "$code" "$PWD"
   local mark=$'%{\033]133;B\a%}'
   [[ "$PROMPT" == *"$mark" ]] || PROMPT+="$mark"
+  # powerlevel10k moves its own hook to the end before every prompt and builds PROMPT there,
+  # which drops the mark. Go behind it again for the next prompt.
+  [[ ${precmd_functions[-1]} == _hayatty_precmd ]] ||
+    precmd_functions=("${(@)precmd_functions[@]:#_hayatty_precmd}" _hayatty_precmd)
   # Leave a value alone that is read-only or would not be kept as it is.
   case ${(t)PROMPT_EOL_MARK-} in
     (''|scalar|scalar-export)
