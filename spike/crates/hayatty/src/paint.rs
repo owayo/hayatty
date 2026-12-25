@@ -2714,6 +2714,10 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                     "名前とフォルダを復元し、コマンドは実行しません。",
                     "Restore names and folders. No commands run."
                 )),
+                Setting::Confirm if cfg!(windows) => Some(tr!(
+                    "複数のタブを閉じる前と、シャットダウンの前にも確認します。",
+                    "Also ask for multiple tabs and at shutdown."
+                )),
                 Setting::Confirm => Some(tr!(
                     "タブをまとめて閉じるときも確認します。",
                     "Also ask before closing multiple tabs."
