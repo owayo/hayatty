@@ -42,6 +42,8 @@ pub(super) struct PackedLog {
     chunks: VecDeque<Option<Chunk>>,
     allocated: usize,
     stored: usize,
+    /// 残っているブロックの、圧縮する前の長さの合計。
+    plain: usize,
     /// 出力が止まった後か。次のブロックが閉じるまで続く。
     settled: bool,
 }
@@ -60,6 +62,7 @@ impl PackedLog {
             chunks: VecDeque::new(),
             allocated: 0,
             stored: 0,
+            plain: 0,
             settled: false,
         }
     }
@@ -72,6 +75,11 @@ impl PackedLog {
     /// 残っているブロックの、圧縮後の長さの合計。塊の余りと、捨てたブロックの跡は含まない。
     pub(super) fn stored_bytes(&self) -> usize {
         self.stored
+    }
+
+    /// 圧縮して空いた量。塊の余りと、捨てたブロックの跡の分だけ小さく見積もる。
+    pub(super) fn saved_bytes(&self) -> usize {
+        self.plain.saturating_sub(self.allocated)
     }
 
     /// 塊の一覧に確保しているバイト数。
@@ -106,6 +114,7 @@ impl PackedLog {
             rest = later;
         }
         self.stored += bytes.len();
+        self.plain += plain_len as usize;
         PackedRef {
             start,
             len: bytes.len() as u32,
@@ -183,6 +192,7 @@ impl PackedLog {
     /// ブロック 1 つを捨てる。残っているブロックが無くなった塊は、すぐに手放す。
     pub(super) fn release(&mut self, at: PackedRef) {
         self.stored -= at.len as usize;
+        self.plain -= at.plain_len as usize;
         for i in self.span(&at) {
             let entry = &mut self.chunks[i];
             if let Some(chunk) = entry {
@@ -227,6 +237,10 @@ impl PackedLog {
     /// 出力がまた続き始めた。次の塊からは、全体を確保する。
     pub(super) fn resume(&mut self) {
         self.settled = false;
+    }
+
+    pub(super) fn is_settled(&self) -> bool {
+        self.settled
     }
 }
 

@@ -167,6 +167,20 @@ pub struct Counters {
     pub audit_dropped: u64,
 }
 
+/// 書式の表を前回調べた結果と、その後に画面から消えた文字の数。
+///
+/// 使われなくなった書式の数は、消えた文字の数を超えない。これだけで、画面を調べ直しても減らないと
+/// 分かることが多い。文字を書く経路では数えず、届いたバイト数で代える。
+#[derive(Default)]
+pub(crate) struct StylesSeen {
+    /// 画面が使っていた書式の数。0 なら、調べ直すまで分からない。
+    used: usize,
+    /// 調べたときの [`Terminal::scrolled`]。その後に流れた行の数が分かる。
+    scrolled: u64,
+    /// 流れた行のほかに、その後に消えた文字の数の上限。
+    pub(crate) lost: usize,
+}
+
 /// 端末内のアプリが要求したマウスイベント。座標の符号化（?1006）は独立に切り替える。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MouseTracking {
@@ -413,6 +427,7 @@ pub struct Terminal {
     tabs: tabs::TabStops,
     /// 画像を受け取るまでは作らない。
     pub(crate) graphics: Option<Box<crate::graphics::Graphics>>,
+    pub(crate) styles_seen: StylesSeen,
 }
 
 impl Terminal {
@@ -471,6 +486,7 @@ impl Terminal {
             charsets: Charsets::default(),
             tabs: tabs::TabStops::default(),
             graphics: None,
+            styles_seen: StylesSeen::default(),
             spare_extra: None,
         }
     }
@@ -815,6 +831,8 @@ impl Terminal {
     fn compact_styles(&mut self) {
         let live = self.live_styles();
         self.renumber_styles(&live);
+        // 表の確保は大きいまま残っている。次に落ち着いたときに調べて返す。
+        self.styles_seen.used = 0;
     }
 
     /// 画面のセルが使っているスタイルの番号に印を付ける。
@@ -866,9 +884,20 @@ impl Terminal {
 
     /// 画面のために、使っていないかもしれない確保を持っているか。すぐに分かることだけで判断する。
     pub fn holds_spare_memory(&self) -> bool {
-        self.styles.allocated_bytes() > SPARE_STYLE_BYTES
+        self.styles_may_shrink()
             || (self.off.is_some() && !self.alternate_screen())
             || self.holds_erased_images()
+    }
+
+    /// 書式の表が、詰め直せば減るかもしれないか。
+    ///
+    /// 登録した書式の半分以上が画面に残っている間は減らない。調べ直さずにそう言えるなら、偽を返す。
+    fn styles_may_shrink(&self) -> bool {
+        let seen = &self.styles_seen;
+        let rows = usize::try_from(self.scrolled - seen.scrolled).unwrap_or(usize::MAX);
+        let lost = rows.saturating_mul(self.cols).saturating_add(seen.lost);
+        self.styles.allocated_bytes() > SPARE_STYLE_BYTES
+            && seen.used.saturating_sub(lost) * 2 < self.styles.len()
     }
 
     /// 履歴と画面が使わなくなった確保を返す。出力が止まって落ち着いたときに呼ぶ。
@@ -877,19 +906,25 @@ impl Terminal {
         self.hist.trim();
         self.discard_erased_images();
         self.spare_extra = None;
-        if !self.alternate_screen() {
+        if !self.alternate_screen() && self.off.take().is_some() {
             // 主画面の大きさを変えたときと同じく、代替画面の内容は残さない。
-            self.off = None;
+            self.styles_seen.used = 0;
         }
-        if self.styles.allocated_bytes() > SPARE_STYLE_BYTES {
+        if self.styles_may_shrink() {
             let live = self.live_styles();
+            let used = live.iter().filter(|&&used| used).count();
             // 多くが画面に残っている間は、詰め直しても減らない。
-            if live.iter().filter(|&&used| used).count() * 2 < live.len() {
+            if used * 2 < live.len() {
                 self.renumber_styles(&live);
                 // 番号が変わったので、書き込みと消去に使う雛形も作り直す。
                 self.sync_style();
             }
             self.styles.shrink();
+            self.styles_seen = StylesSeen {
+                used,
+                scrolled: self.scrolled,
+                lost: 0,
+            };
         }
     }
 
@@ -1535,6 +1570,7 @@ impl Terminal {
         self.palette.reset();
         self.leave_alt_screen();
         self.off = None;
+        self.styles_seen.used = 0;
         self.hist.clear();
         self.graphics = None;
         self.hyperlinks = None;
@@ -1776,14 +1812,15 @@ impl Terminal {
             return;
         }
         let meta = self.meta[phys];
-        let changed = self.erase_cell != Cell::EMPTY
-            || from < usize::from(meta.hw)
-            || (to == cols && meta.is_wrapped());
+        let written = usize::from(meta.hw);
+        let changed =
+            self.erase_cell != Cell::EMPTY || from < written || (to == cols && meta.is_wrapped());
         let dirty = if changed {
             row_flag::DIRTY
         } else {
             meta.flags & row_flag::DIRTY
         };
+        self.styles_seen.lost += to.min(written).saturating_sub(from);
         if from == 0 && to == cols {
             self.reset_row(phys);
             self.meta[phys].flags = dirty;
@@ -1985,6 +2022,7 @@ impl Terminal {
             // カーソルより右には何も無い。
             return;
         }
+        self.styles_seen.lost += n;
         let row = &mut self.cells[base..base + cols];
         if meta.flags & row_flag::HAS_WIDE != 0 {
             // カーソルが全角文字の右半分にあれば、その文字は 2 つに割れる。両方を空にする。
@@ -2029,6 +2067,7 @@ impl Terminal {
             // カーソルより右には何も無い。右端のセルも変わらない。
             return;
         }
+        self.styles_seen.lost += n;
         let row = &mut self.cells[base..base + cols];
         // 右端に空のセルが入るので、次の行とのつながりは切れる。右端の詰め物は、左へずれる前に、
         // 空のセルに戻す。
@@ -2058,6 +2097,8 @@ impl Terminal {
         let Some(c) = self.last_printed else {
             return;
         };
+        // 全角なら、1 文字で 2 セルに上書きする。右端に入り切らなければ、空ける 1 セルも消える。
+        self.styles_seen.lost += n * 3;
         if c.is_ascii() {
             // 現在の文字集合で変換し直さず、保存済みの文字をまとめて書く。
             let run = [c as u8; 64];
@@ -2090,6 +2131,7 @@ impl Terminal {
         if new_cols == self.cols && new_rows == self.rows {
             return;
         }
+        self.styles_seen.used = 0;
         if !self.alternate_screen() {
             // 次に代替画面に入るまで空の画面を持たない。
             self.off = None;

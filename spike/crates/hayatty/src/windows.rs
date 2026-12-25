@@ -3222,7 +3222,12 @@ fn char_input(pending: &mut Option<u16>, mut words: &[u16]) -> String {
 }
 
 fn next_message(hwnd: HWND, msg: &mut MSG) -> bool {
-    next_message_with(hwnd, msg, wait_for_frame)
+    let received = next_message_with(hwnd, msg, wait_for_frame);
+    // 検索欄やサイドバーの操作も含めて、手が止まるまでメモリーの返却を待たせる。
+    if matches!(msg.message, WM_KEYFIRST..=WM_KEYLAST | WM_MOUSEFIRST..=WM_MOUSELAST) {
+        crate::compression::input();
+    }
+    received
 }
 
 // Return at the frame deadline or as soon as a message is available. The
@@ -3821,6 +3826,10 @@ mod tests {
                 ([DATA, DATA, WM_CHAR], [DATA, WM_CHAR, DATA]),
                 // 打鍵を処理する間に、出力の後ろへ文字が投稿される。
                 ([WM_KEYDOWN, DATA, WM_CHAR], [WM_KEYDOWN, WM_CHAR, DATA]),
+                (
+                    [WM_MOUSEWHEEL, DATA, WM_LBUTTONDOWN],
+                    [WM_MOUSEWHEEL, DATA, WM_LBUTTONDOWN],
+                ),
             ] {
                 // SAFETY: NULL はこのスレッド宛て。メッセージにポインタは含めない。
                 unsafe {
@@ -3830,8 +3839,12 @@ mod tests {
                     }
                 }
                 for expected in expected {
+                    crate::compression::LAST_INPUT.lock().unwrap().take();
                     assert!(next_message(null_mut(), &mut msg));
                     assert_eq!(msg.message, expected);
+                    // 出力は、操作に数えない。
+                    let input = crate::compression::LAST_INPUT.lock().unwrap().is_some();
+                    assert_eq!(input, expected != DATA);
                 }
             }
             unsafe { PostQuitMessage(0) };

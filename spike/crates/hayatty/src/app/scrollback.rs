@@ -80,7 +80,7 @@ pub(super) mod limited {
     use crate::app::App;
     use hayatty_vt::{
         HistoryConfig, Terminal,
-        history::{CompressJob, Compressed, CompressionQueue},
+        history::{CompressJob, Compressed, CompressionQueue, Refused},
     };
     use std::{
         collections::VecDeque,
@@ -91,6 +91,7 @@ pub(super) mod limited {
     struct State {
         jobs: VecDeque<CompressJob>,
         held: bool,
+        busy: bool,
     }
 
     #[derive(Clone, Default)]
@@ -101,11 +102,25 @@ pub(super) mod limited {
         pub fn hold(&self, held: bool) {
             self.0.lock().unwrap().held = held;
         }
+
+        /// 真の間は、出力が止まった履歴のブロックを受け取らない。
+        pub fn refuse_idle(&self, busy: bool) {
+            self.0.lock().unwrap().busy = busy;
+        }
     }
 
     impl CompressionQueue for Compressor {
         fn submit(&mut self, job: CompressJob) -> Result<(), CompressJob> {
             self.0.lock().unwrap().jobs.push_back(job);
+            Ok(())
+        }
+
+        fn submit_idle(&mut self, job: CompressJob) -> Result<(), Refused> {
+            let mut state = self.0.lock().unwrap();
+            if state.busy {
+                return Err(Refused::Busy(job));
+            }
+            state.jobs.push_back(job);
             Ok(())
         }
 
@@ -143,6 +158,287 @@ pub(super) mod limited {
 
     pub fn first_id(a: &App) -> u64 {
         a.tab().term.history().first_id()
+    }
+}
+
+/// 出力が止まった後の履歴。
+#[cfg(test)]
+mod idle_tests {
+    use super::limited::{Compressor, lines};
+    use crate::{
+        app::{
+            Action, App, CloseScope, Selection,
+            sync_output::HOLD,
+            tests::{app, connect_output},
+        },
+        shell::Output,
+    };
+    use hayatty_vt::{History, HistoryConfig, Terminal};
+    use std::{
+        sync::mpsc::Sender,
+        time::{Duration, Instant},
+    };
+
+    const PROMPT: &str = "\x1b]133;A\x07$ ";
+
+    fn run(output: &str) -> String {
+        format!("{PROMPT}\x1b]133;B\x07log\r\n\x1b]133;C\x07{output}\x1b]133;D;0\x07")
+    }
+
+    fn connect(a: &mut App) -> (Sender<Output>, Compressor) {
+        let config = HistoryConfig {
+            block_bytes: 2048,
+            ..Default::default()
+        };
+        let compressor = Compressor::default();
+        let tab = a.tab_mut();
+        tab.term = Terminal::new(72, 20, config);
+        tab.term
+            .history_mut()
+            .set_compression_queue(Box::new(compressor.clone()), 64 << 10);
+        (connect_output(tab), compressor)
+    }
+
+    fn history(a: &App) -> &History {
+        a.tab().term.history()
+    }
+
+    fn raw(a: &App) -> usize {
+        history(a).memory().raw_blocks
+    }
+
+    /// 出力と、その間に出した圧縮の結果を届ける。起きる予約をしたかを返す。
+    fn receive(a: &mut App, tx: &Sender<Output>, bytes: &str) -> bool {
+        tx.send(Output::from_bytes(bytes.as_bytes())).unwrap();
+        let mut armed = false;
+        a.output_event(false, |delay| {
+            assert!(delay <= HOLD);
+            armed = true;
+            true
+        });
+        notified(a);
+        armed
+    }
+
+    /// 出力が止まって、予約した時が来た。もう一度起きる予約をしたかを返す。
+    fn quiet(a: &mut App) -> bool {
+        assert!(a.tab().trim_after.is_some());
+        a.tab_mut().trim_after = Some(Instant::now());
+        let mut armed = false;
+        assert!(!a.output_event(true, |_| {
+            armed = true;
+            true
+        }));
+        armed
+    }
+
+    /// 圧縮が済んだという通知だけが届いた。
+    fn notified(a: &mut App) {
+        a.output_event(false, |_| panic!("nothing is left to wait for"));
+    }
+
+    #[test]
+    fn closed_blocks_are_packed_after_output_stops_and_nothing_wakes_again() {
+        for end in ["", PROMPT] {
+            let mut a = app();
+            let (tx, compressor) = connect(&mut a);
+            assert!(receive(&mut a, &tx, &(lines(0..600) + end)));
+            assert_eq!(raw(&a), 2);
+            // 合図では出すだけで、画面のスレッドでは圧縮しない。
+            compressor.hold(true);
+            assert!(!quiet(&mut a));
+            assert_eq!(raw(&a), 2);
+            assert!(history(&a).pending_bytes() > 0 && !history(&a).is_settled());
+            assert_eq!(history(&a).stats().compressed_inline, 0);
+            // 結果は、出力が無くても取り込む。
+            compressor.hold(false);
+            notified(&mut a);
+            assert!(history(&a).is_settled());
+            let memory = history(&a).memory();
+            assert_eq!((memory.raw_blocks, history(&a).pending_bytes()), (0, 0));
+            assert!(memory.active > 0 && memory.packed - memory.packed_data_bytes < 2048 / 8);
+            // もう起きない。小さな出力では、次のブロックが閉じるまで予約もしない。
+            assert!(a.tab().trim_after.is_none());
+            notified(&mut a);
+            assert!(!receive(&mut a, &tx, "\r$ "));
+            assert!(a.tab().trim_after.is_none());
+        }
+    }
+
+    #[test]
+    fn output_that_follows_a_prompt_keeps_the_newest_blocks_ready() {
+        let mut a = app();
+        let (tx, _) = connect(&mut a);
+        assert!(receive(&mut a, &tx, &(lines(0..600) + PROMPT)));
+        let first = a.tab().trim_after.unwrap();
+        for n in 1..6 {
+            // 起きる予約は 1 つで、前の予約が済むまで足さない。
+            assert!(!receive(
+                &mut a,
+                &tx,
+                &(lines(n * 600..n * 600 + 40) + PROMPT)
+            ));
+            assert!(a.tab().trim_after.unwrap() > first);
+            assert_eq!((raw(&a), history(&a).pending_bytes()), (2, 0));
+        }
+        // 古い予約で起きても、まだ止まっていなければ出さずに待つ。
+        a.tab_mut().trim_after = Some(Instant::now() + Duration::from_secs(60));
+        let mut armed = false;
+        a.output_event(true, |_| {
+            armed = true;
+            true
+        });
+        assert!(armed);
+        assert_eq!((raw(&a), history(&a).pending_bytes()), (2, 0));
+        // 止まれば圧縮し、また出力が続けば、直近の 2 個を残す決まりに戻る。
+        assert!(!quiet(&mut a));
+        notified(&mut a);
+        assert_eq!(raw(&a), 0);
+        for n in 10..14 {
+            receive(&mut a, &tx, &lines(n * 600..n * 600 + 300));
+        }
+        assert_eq!(raw(&a), 2);
+    }
+
+    #[test]
+    fn a_busy_queue_is_tried_again_and_loses_nothing() {
+        let mut a = app();
+        let (tx, compressor) = connect(&mut a);
+        receive(&mut a, &tx, &(lines(0..600) + PROMPT));
+        compressor.refuse_idle(true);
+        for _ in 0..3 {
+            assert!(quiet(&mut a));
+            assert_eq!((raw(&a), history(&a).pending_bytes()), (2, 0));
+        }
+        compressor.refuse_idle(false);
+        assert!(!quiet(&mut a));
+        notified(&mut a);
+        assert!(history(&a).is_settled());
+    }
+
+    #[test]
+    fn packing_quiet_tabs_pushes_out_no_history() {
+        let mut a = app();
+        let (tx, _) = connect(&mut a);
+        let used = |a: &App| {
+            let tabs = a.spaces.iter().flat_map(|w| &w.tabs);
+            tabs.map(|t| t.term.history().shared_budget_bytes())
+                .sum::<usize>()
+        };
+        // 短い履歴でも、上限いっぱいのときに止まって圧縮しただけでは、何も捨てない。
+        let mut from = 0;
+        for _ in 0..6 {
+            receive(&mut a, &tx, &lines(from..from + 90));
+            from += 90;
+            a.scrollback.total = used(&a);
+            assert!(raw(&a) > 0);
+            assert!(!quiet(&mut a));
+            notified(&mut a);
+            assert_eq!(raw(&a), 0);
+            assert!(used(&a) <= a.scrollback.total);
+            assert_eq!(history(&a).stats().evicted_blocks, 0);
+            a.scrollback.total = usize::MAX;
+        }
+    }
+
+    #[test]
+    fn a_picture_that_stays_on_the_screen_is_examined_once() {
+        let mut a = app();
+        let (tx, _) = connect(&mut a);
+        let picture: String = (0..1000)
+            .map(|n| format!("\x1b[38;2;1;{};{}m#", n / 256, n % 256))
+            .collect();
+        assert!(receive(&mut a, &tx, &picture));
+        assert!(!quiet(&mut a));
+        assert!(a.tab().term.style_count() > 1000);
+        // 進み具合の表示などが少し続いても、調べ直す予約をしない。
+        for n in 0..40 {
+            assert!(!receive(&mut a, &tx, &format!("\r\x1b[32m{n}\x1b[m")));
+        }
+        // 消えたら、書き足さなくても調べる。
+        assert!(receive(&mut a, &tx, "\x1b[2J"));
+        assert!(!quiet(&mut a));
+        assert!(a.tab().term.style_count() < 10);
+    }
+
+    #[test]
+    fn unused_memory_is_returned_after_packing_and_after_every_way_to_close() {
+        let requests = || crate::compression::tests::REQUESTS.take();
+        let mut a = app();
+        let (tx, _) = connect(&mut a);
+        requests();
+        receive(&mut a, &tx, &(lines(0..600) + PROMPT));
+        assert_eq!(requests(), 0);
+        assert!(!quiet(&mut a));
+        notified(&mut a);
+        assert_eq!(requests(), 1);
+        // ブロックが閉じるまでは、返すものが増えない。
+        receive(&mut a, &tx, &(lines(600..610) + PROMPT));
+        assert_eq!(requests(), 0);
+
+        // タブ 1 個、ほかのタブ、右のタブ、ワークスペース、ほかのワークスペース。
+        for (close, tabs) in [
+            ((|a| a.close(0)) as fn(&mut App) -> Action, 1),
+            (|a| a.request_close(0, CloseScope::Others(1)), 1),
+            (|a| a.request_close(0, CloseScope::Right(0)), 1),
+            (|a| a.close_workspace(1), 1),
+            (|a| a.request_close(1, CloseScope::OtherWorkspaces), 2),
+        ] {
+            let mut a = app();
+            requests();
+            if let Action::ConfirmClose(request) = close(&mut a) {
+                assert_eq!(requests(), 0);
+                a.apply_close(request);
+            }
+            assert_eq!(requests(), tabs);
+        }
+    }
+
+    #[test]
+    fn reading_back_finds_the_same_text_after_the_blocks_are_packed() {
+        let read = |a: &mut App| {
+            // さかのぼって選んだ行。
+            a.scroll(false, 60);
+            let page: Vec<_> = (0..20)
+                .map(|r| a.tab().history.row_text(r).to_owned())
+                .collect();
+            a.selection = Some(Selection::Drag((0, 0), (12, 20)));
+            let copied = a.copy();
+            a.selection = None;
+            a.scroll(false, i32::MIN / 2);
+            // 最後に閉じたブロックの行と、古い行の検索。
+            let found = [500, 50].map(|line| {
+                a.toggle_history_search();
+                a.write(lines(line..line + 1).trim_end());
+                assert!((0..1000).any(|_| {
+                    a.search_tick(false);
+                    a.search_hit().is_some()
+                }));
+                let found = (a.search_hit(), a.copy());
+                a.toggle_history_search();
+                found
+            });
+            a.scroll(false, i32::MIN / 2);
+            // コマンドの出力全体と、絞り込んだ出力。
+            a.tab_mut().selected = Some(a.tab().term.commands()[0].prompt);
+            let output = a.copy();
+            a.toggle_filter();
+            a.write("abc");
+            let filtered = a.copy();
+            a.toggle_filter();
+            a.tab_mut().selected = None;
+            assert!(copied.lines().count() == 13 && !filtered.is_empty());
+            (page, copied, found, output, filtered)
+        };
+        let mut a = app();
+        let (tx, _) = connect(&mut a);
+        receive(&mut a, &tx, &(run(&lines(0..600)) + PROMPT));
+        assert_eq!(raw(&a), 2);
+        let before = read(&mut a);
+        assert!(!quiet(&mut a));
+        notified(&mut a);
+        assert_eq!(raw(&a), 0);
+        assert!(read(&mut a) == before);
     }
 }
 
