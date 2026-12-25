@@ -473,6 +473,23 @@ impl GlyphPass {
         CGContext::fill_rect(Some(&self.context), rect(x, top, w, h));
     }
 
+    // 画素を補間せず、area の大きさに合わせて描く。cells の外には描かない。
+    fn draw_image(
+        &mut self,
+        image: &objc2_core_graphics::CGImage,
+        area: NSRect,
+        [x, y, w, h]: [i32; 4],
+    ) {
+        // 上下を反転しているので、画像は正しい向きになる。
+        let cg = Some(self.begin());
+        let origin = NSPoint::new(area.origin.x, -area.origin.y - area.size.height);
+        CGContext::save_g_state(cg);
+        CGContext::clip_to_rect(cg, rect(x, -y - h, w, h));
+        CGContext::set_interpolation_quality(cg, objc2_core_graphics::CGInterpolationQuality::None);
+        CGContext::draw_image(cg, NSRect::new(origin, area.size), Some(image));
+        CGContext::restore_g_state(cg);
+    }
+
     fn finish(&mut self) {
         if let Some(matrix) = self.matrix.take() {
             let cg = Some(&*self.context);
@@ -1010,6 +1027,8 @@ impl UnderlineMask {
 
 #[path = "macos/corners.rs"]
 mod corners;
+#[path = "macos/half_blocks.rs"]
+mod half_blocks;
 #[path = "macos/mark.rs"]
 mod mark;
 
@@ -1102,8 +1121,9 @@ impl<'a> AppKitSurface<'a> {
     // 遅れて画面に載るが、インクが触れなければ画素は変わらない。矩形のたびに控えを
     // 描き切る順序と、いつも同じ画素にする。
     //
-    // - 矩形は、塗る前にこの関数を呼ぶ。同じ行で、控えた文字のインクより右にあれば、
-    //   文字を控えたまま先に塗る。色の違う文字が触れたまま控えてあれば、先に描き切る。
+    // - 矩形と、半分のブロック文字をまとめた画像は、塗る前にこの関数を呼ぶ。同じ行で、
+    //   控えた文字のインクより右にあれば、文字を控えたまま先に塗る。色の違う文字が
+    //   触れたまま控えてあれば、先に描き切る。
     // - 右に続く文字は、セルが重ならなければ控え続ける。先に塗った矩形があるときは、
     //   インクが触れる場合と、色の領域が足りない場合に、矩形より前の控えを描き切る。
     // - ほかのものは、flush_ascii で控えをすべて描き切ってから描く。
@@ -1201,9 +1221,9 @@ impl Drop for AppKitSurface<'_> {
 impl Canvas for AppKitSurface<'_> {
     const SINGLE_GLYPH_RUNS: bool = true;
     const IMAGES: bool = true;
+    const HALF_BLOCKS: bool = true;
 
     fn image(&mut self, part: &paint::ImagePart<'_>) {
-        use objc2_core_graphics::CGInterpolationQuality;
         self.flush_ascii();
         let (Some(pass), Some(image)) = (&mut self.pass, image_of(part.bitmap)) else {
             return;
@@ -1212,15 +1232,12 @@ impl Canvas for AppKitSurface<'_> {
         let size = NSSize::new(points(part.bitmap.width), points(part.bitmap.height));
         let left = f64::from(part.frame.0) + points(part.offset.0);
         let top = f64::from(part.frame.1) + points(part.offset.1);
-        let [x, y, w, h] = part.cells;
-        // GlyphPass は上下を反転しているので、画像は正しい向きになる。
-        let cg = Some(pass.begin());
-        CGContext::save_g_state(cg);
-        CGContext::clip_to_rect(cg, rect(x, -y - h, w, h));
-        CGContext::set_interpolation_quality(cg, CGInterpolationQuality::None);
-        let area = NSRect::new(NSPoint::new(left, -top - size.height), size);
-        CGContext::draw_image(cg, area, Some(&image));
-        CGContext::restore_g_state(cg);
+        let area = NSRect::new(NSPoint::new(left, top), size);
+        pass.draw_image(&image, area, part.cells);
+    }
+
+    fn half_blocks(&mut self, cell: [i32; 4], colors: &[paint::HalfColors]) -> bool {
+        self.draw_half_blocks(cell, colors)
     }
 
     fn clipped(&mut self, [x, y, w, h]: [i32; 4], draw: impl FnOnce(&mut Self)) {
@@ -3722,11 +3739,17 @@ mod tests {
     }
 
     // deep なら、広色域の画面で使われる 16 ビット浮動小数の Display P3 に描く。
-    fn bitmap_bytes(w: usize, h: usize, scale: f64, deep: bool, draw: impl FnOnce()) -> Vec<u8> {
+    pub(super) fn bitmap_bytes(
+        w: usize,
+        h: usize,
+        scale: f64,
+        deep: bool,
+        draw: impl FnOnce(),
+    ) -> Vec<u8> {
         use objc2_core_graphics::{
             CGImageAlphaInfo, CGImageByteOrderInfo, CGImageComponentInfo, kCGColorSpaceDisplayP3,
         };
-        let (space, bits, info) = if deep {
+        let format = if deep {
             // SAFETY: Core Graphics が公開する定数。
             let name = unsafe { kCGColorSpaceDisplayP3 };
             let info = CGImageAlphaInfo::PremultipliedLast.0
@@ -3737,6 +3760,31 @@ mod tests {
             let info = CGImageAlphaInfo::NoneSkipLast.0;
             (CGColorSpace::new_device_rgb(), 8, info)
         };
+        let mut bytes = bytes_in(format, w, h, scale, draw);
+        if !deep {
+            // 4 バイト目は画素に使われず、何が入るかは決まっていない。
+            bytes.iter_mut().skip(3).step_by(4).for_each(|b| *b = 0);
+        }
+        bytes
+    }
+
+    // ウィンドウと同じ、8 ビットの sRGB に描く。
+    pub(super) fn window_bytes(w: usize, h: usize, scale: f64, draw: impl FnOnce()) -> Vec<u8> {
+        use objc2_core_graphics::{CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB};
+        // SAFETY: Core Graphics が公開する定数。
+        let name = unsafe { kCGColorSpaceSRGB };
+        let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+        let format = (CGColorSpace::with_name(Some(name)), 8, info);
+        bytes_in(format, w, h, scale, draw)
+    }
+
+    fn bytes_in(
+        (space, bits, info): (Option<CFRetained<CGColorSpace>>, usize, u32),
+        w: usize,
+        h: usize,
+        scale: f64,
+        draw: impl FnOnce(),
+    ) -> Vec<u8> {
         let stride = w * bits / 2;
         // SAFETY: Core Graphics allocates the surface with this row stride.
         let cg = unsafe {
@@ -3761,12 +3809,7 @@ mod tests {
         let data = CGBitmapContextGetData(Some(&cg));
         assert!(!data.is_null());
         // SAFETY: the owned bitmap stays live while we copy its pixels.
-        let mut bytes =
-            unsafe { std::slice::from_raw_parts(data.cast::<u8>(), stride * h) }.to_vec();
-        if !deep {
-            // 4 バイト目は画素に使われず、何が入るかは決まっていない。
-            bytes.iter_mut().skip(3).step_by(4).for_each(|b| *b = 0);
-        }
+        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), stride * h) }.to_vec();
         NSGraphicsContext::restoreGraphicsState_class();
         bytes
     }
@@ -4245,6 +4288,7 @@ mod tests {
             "\x1b[1;4mgÅ日\x1b[m",
             "\x1b[3mfgj日\x1b[m",
             "\x1b[44m \u{e0b0}g\x1b[m",
+            "\x1b[33;44m▀▄▀\x1b[35m▄█▀ ▄\x1b[m▀▄",
             &tall,
         ];
         autoreleasepool(|_| {

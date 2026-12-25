@@ -176,14 +176,24 @@ pub(crate) struct ImagePart<'a> {
     pub scale: f32,
 }
 
+/// 1 セルの上半分と下半分の色。
+pub(crate) type HalfColors = [Option<u32>; 2];
+
 pub trait Canvas {
     // 個別描画よりも前後の文字と同じ経路で処理した方が速い場合に有効にする。
     const SINGLE_GLYPH_RUNS: bool = false;
     /// 端末の画像を描けるか。描かない描画先では復号もしない。
     const IMAGES: bool = false;
+    /// 並んだ半分のブロック文字をまとめて描けるか。描かない描画先では色も集めない。
+    const HALF_BLOCKS: bool = false;
 
     /// 画素を拡大も縮小もせずに写す。
     fn image(&mut self, _part: &ImagePart<'_>) {}
+    /// `cell` から右へ続くセルの、上半分と下半分を塗る。`None` の半分は塗らない。
+    /// false なら、呼び出し元が矩形で塗る。
+    fn half_blocks(&mut self, _cell: [i32; 4], _colors: &[HalfColors]) -> bool {
+        false
+    }
     fn theme_button(&mut self, x: i32, y: i32, width: i32, frame: u32, fill: u32) {
         self.rect(x, y, width, 36, 7, frame);
         self.rect(x + 1, y + 1, width - 2, 34, 6, fill);
@@ -1198,6 +1208,74 @@ impl CellRun {
     }
 }
 
+/// 横に並ぶ半分のブロック文字。画像や動画ではセルごとに書式が変わるので、色だけを集める。
+#[derive(Default)]
+struct HalfRun {
+    /// 最初のセル。
+    cell: [i32; 4],
+    colors: Vec<HalfColors>,
+}
+
+impl HalfRun {
+    /// 形や色を変えるか、文字に線を重ねる属性。
+    const DECORATED: u16 =
+        attr::DIM | attr::ITALIC | attr::UNDERLINE | attr::HIDDEN | attr::STRIKE | attr::OVERLINE;
+
+    /// 並びに加えたら true を返す。加えないときは、並びをそこで描き終える。
+    fn push(
+        &mut self,
+        c: &mut impl Canvas,
+        cell: [i32; 4],
+        cells: usize,
+        text: &str,
+        colors: Option<(u32, Option<u32>)>,
+    ) -> bool {
+        let end = self.cell[0] + self.colors.len() as i32 * self.cell[2];
+        let joined = !self.colors.is_empty() && end == cell[0];
+        let pair = colors.and_then(|(ink, background)| match text {
+            "▀" => Some([Some(ink), background]),
+            "▄" => Some([background, Some(ink)]),
+            "█" => Some([Some(ink); 2]),
+            _ => text.bytes().all(|b| b == b' ').then_some([background; 2]),
+        });
+        if !joined || pair.is_none() {
+            self.flush(c);
+            self.cell = cell;
+        }
+        let Some(pair) = pair else {
+            return false;
+        };
+        self.colors.extend(std::iter::repeat_n(pair, cells));
+        true
+    }
+
+    fn flush(&mut self, c: &mut impl Canvas) {
+        let parts = || self.colors.chunk_by(|a, b| a == b);
+        // CPU で塗る描画先では、画像 1 枚に矩形 6 つほどの手間がかかる。
+        if parts().nth(3).is_none() || !c.half_blocks(self.cell, &self.colors) {
+            let [mut x, y, w, h] = self.cell;
+            let middle = h / 2;
+            for same in parts() {
+                let [upper, lower] = same[0];
+                let width = same.len() as i32 * w;
+                let mut fill = |y, h, color: Option<u32>| {
+                    if let Some(color) = color {
+                        c.rect(x, y, width, h, 0, color);
+                    }
+                };
+                if upper == lower {
+                    fill(y, h, upper);
+                } else {
+                    fill(y, middle, upper);
+                    fill(y + middle, h - middle, lower);
+                }
+                x += width;
+            }
+        }
+        self.colors.clear();
+    }
+}
+
 fn terminal(app: &App, c: &mut impl Canvas) {
     let bg = app.terminal_background();
     if bg != app.colors().base {
@@ -1239,6 +1317,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
         style: Style::default(),
         selected: false,
     };
+    let mut halves = HalfRun::default();
     // 右端の印をコマンドの先頭にだけ描くため、更新範囲の直前も 1 行だけ調べる。
     let mut blocks = app.blocks_in(rows.start.saturating_sub(1)..rows.end);
     let mut previous = if rows.start == 0 {
@@ -1339,6 +1418,14 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
                 }
                 if selected(col, cells) {
                     bg = ui.selection;
+                }
+                if C::HALF_BLOCKS && (!halves.colors.is_empty() || matches!(text, "▀" | "▄")) {
+                    let plain =
+                        replay.is_none() && deferred.is_none() && s.attrs & HalfRun::DECORATED == 0;
+                    let colors = plain.then_some((fg, (bg != ui.base).then_some(bg)));
+                    if halves.push(c, [x, y, cw, lh], cells, text, colors) {
+                        return;
+                    }
                 }
                 if bg != ui.base {
                     if replay.is_none() {
@@ -1464,6 +1551,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
         if let Some(first) = paint_row(None) {
             paint_row(Some(first));
         }
+        halves.flush(c);
     }
     if C::IMAGES {
         terminal_images(app, c, rows.clone());
@@ -4976,6 +5064,177 @@ mod tests {
         assert!(cells(7, 2, shade(a.colors().base)));
         assert!(c.rects.contains(&(x + 7 * cw, TOP + h - 3, 2 * cw, 1, fg)));
         assert!(cells(11, 1, fg));
+    }
+
+    /// 塗った面を画素に残す。`JOIN` なら、並んだ半分のブロック文字をまとめて受け取る。
+    struct Pixels<const JOIN: bool> {
+        width: i32,
+        colors: Vec<u32>,
+        /// まとめて受け取った並びの、上端とセルの数。
+        runs: Vec<(i32, usize)>,
+        rects: usize,
+    }
+
+    impl<const JOIN: bool> Pixels<JOIN> {
+        fn of(a: &App, rows: usize) -> Self {
+            let height = TOP + rows as i32 * a.font.line_height();
+            let mut c = Self {
+                width: a.width,
+                colors: vec![0; (a.width * height) as usize],
+                runs: Vec::new(),
+                rects: 0,
+            };
+            terminal_rows(a, &mut c, 0..rows);
+            c
+        }
+        fn fill(&mut self, [x, y, w, h]: [i32; 4], color: u32) {
+            for y in y..y + h {
+                let start = (y * self.width + x) as usize;
+                self.colors[start..start + w as usize].fill(color);
+            }
+        }
+    }
+
+    impl<const JOIN: bool> Canvas for Pixels<JOIN> {
+        const HALF_BLOCKS: bool = JOIN;
+        fn half_blocks(&mut self, [x, y, w, h]: [i32; 4], colors: &[HalfColors]) -> bool {
+            self.runs.push((y, colors.len()));
+            for (x, [upper, lower]) in (x..).step_by(w as usize).zip(colors) {
+                for (y, h, color) in [(y, h / 2, upper), (y + h / 2, h - h / 2, lower)] {
+                    if let Some(color) = *color {
+                        self.fill([x, y, w, h], color);
+                    }
+                }
+            }
+            true
+        }
+        fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, _: i32, color: u32) {
+            self.rects += 1;
+            self.fill([x, y, w, h], color);
+        }
+        fn ui_icon(&mut self, _: i32, _: i32, _: UiIcon, _: bool) {
+            unreachable!()
+        }
+        fn text_width(&self, _: Font, _: &str) -> i32 {
+            unreachable!()
+        }
+        // 隣のセルと上の行にはみ出す字形の代わり。描く順序が変わると、画素も変わる。
+        fn text(&mut self, x: i32, y: i32, _: Font, color: u32, _: &str) {
+            self.fill([x - 2, y - 2, 14, 14], color);
+        }
+    }
+
+    // 並びをまとめても、1 セルずつ描いた画面と同じ画素になる。
+    #[test]
+    fn half_blocks_join_across_colors_without_changing_a_pixel() {
+        let eight =
+            "\x1b[31;42m▀\x1b[92;43m▄\x1b[7m▀\x1b[27;1m▄\x1b[0;38;5;99m▀\x1b[36m▄\x1b[33;41m▀▄";
+        let three = "\x1b[31;42m▀▀\x1b[33m▄\x1b[34m▀";
+        let mut rows = vec![
+            (eight.to_owned(), vec![8]),
+            (eight.repeat(7), vec![56]),
+            // 色の組が 3 つまでなら、矩形で塗る。
+            (three.to_owned(), vec![]),
+            (format!("{three}\x1b[35m▀"), vec![5]),
+            (format!("{three}{}", "\x1b[m \x1b[44m ".repeat(9)), vec![22]),
+            (
+                format!("{eight}█████████\x1b[45m         \x1b[m   \x1b[35m▄"),
+                vec![30],
+            ),
+            (format!("ab日{eight}cd{eight}"), vec![8, 8]),
+            // `▀` か `▄` が来るまでは、まとめない。
+            (
+                "\x1b[41m \x1b[42m█\x1b[43m \x1b[44m \x1b[45m ".to_owned(),
+                vec![],
+            ),
+            // 斜体より右は、背景をすべて塗ってから文字を描く。
+            (format!("\x1b[3ma\x1b[23m{eight}"), vec![]),
+        ];
+        rows.extend(
+            [
+                "a▀",
+                " a▀",
+                "日▀",
+                "▌▀",
+                "░▀",
+                "─▀",
+                "\x1b[2m▀",
+                "\x1b[3m▀",
+                "\x1b[4m▀",
+                "\x1b[8m▀",
+                "\x1b[9m▀",
+                "\x1b[53m▀",
+            ]
+            .map(|end| (format!("{eight}{end}"), vec![8])),
+        );
+        let link = rows.len() as i32;
+        rows.push((
+            format!("\x1b]8;;https://example.com\x07{eight}\x1b]8;;\x07"),
+            vec![8],
+        ));
+        let count = rows.len();
+        let mut a = crate::app::tests::app();
+        let _output = crate::app::tests::connect_output(a.tab_mut());
+        a.focused = true;
+        let text = rows.iter().map(|row| &*row.0).collect::<Vec<_>>();
+        let term = &mut a.tab_mut().term;
+        *term = hayatty_vt::Terminal::new(56, count, Default::default());
+        // 全体を 1 つのコマンドの出力にする。
+        term.feed(b"\x1b]133;A\x07\x1b]133;B\x07a\x1b]133;C\x07\r");
+        term.feed(text.join("\x1b[m\r\n").as_bytes());
+        // 並びの途中のセルに、ブロックのカーソルを重ねる。
+        term.feed(b"\x1b[m\x1b[2 q\x1b[1;4H");
+        let line = a.font.line_height();
+        let runs = |a: &App, state: &str| {
+            let (apart, joined) = (Pixels::<false>::of(a, count), Pixels::<true>::of(a, count));
+            assert!(apart.colors == joined.colors, "{state}");
+            joined.runs
+        };
+        let expected: Vec<_> = (TOP..)
+            .step_by(line as usize)
+            .zip(&rows)
+            .flat_map(|(y, (_, runs))| runs.iter().map(move |&cells| (y, cells)))
+            .collect();
+        assert_eq!(runs(&a, "plain"), expected);
+        // 選択の色は、並びを区切らない。
+        a.selection = Some(crate::app::Selection::Drag((0, 3), (0, 5)));
+        assert_eq!(runs(&a, "a part of a run"), expected);
+        a.selection = Some(crate::app::Selection::Drag((0, 3), (count - 1, 5)));
+        runs(&a, "every row");
+        a.selection = None;
+        a.tab_mut().selected = Some(a.tab().term.commands()[0].prompt);
+        assert_eq!(runs(&a, "a command"), expected);
+        a.tab_mut().selected = None;
+        let (x, y) = (a.left() + PAD + 1, TOP + link * line + 1);
+        assert!(a.update_hover(Target::Screen, x, y));
+        assert_eq!(runs(&a, "a link"), expected[..expected.len() - 1]);
+        a.update_hover(Target::None, 0, 0);
+        let scroll = format!("\x1b[{count}H{}", "\r\n".repeat(count));
+        a.tab_mut().term.feed(scroll.as_bytes());
+        a.scroll(false, count as i32);
+        assert_eq!(a.tab().history.rows.len(), count);
+        assert_eq!(runs(&a, "history"), expected);
+    }
+
+    // 何も書かれていないセルは描かないので、並びもそこで分かれる。
+    #[test]
+    fn unwritten_cells_split_a_half_block_run() {
+        let mut a = crate::app::tests::app();
+        let part = "\x1b[31;42m▀\x1b[33m▀\x1b[34m▀\x1b[35m▀";
+        let row = format!("{part}\x1b[2C{part}");
+        a.tab_mut().term.feed(row.as_bytes());
+        let c = Pixels::<true>::of(&a, 1);
+        assert_eq!(c.runs, [(TOP, 4); 2]);
+        assert!(c.colors == Pixels::<false>::of(&a, 1).colors);
+    }
+
+    #[test]
+    fn a_half_block_run_with_few_colors_fills_equal_cells_at_once() {
+        let mut a = crate::app::tests::app();
+        a.tab_mut().term.feed("\x1b[35;44m▄███▄▄▄".as_bytes());
+        let c = Pixels::<true>::of(&a, 1);
+        assert_eq!((c.runs.len(), c.rects), (0, 5));
+        assert!(c.colors == Pixels::<false>::of(&a, 1).colors);
     }
 
     #[test]
