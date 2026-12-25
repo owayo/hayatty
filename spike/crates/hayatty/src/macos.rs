@@ -2368,6 +2368,12 @@ define_class!(
             self.show_window(sender);
             false
         }
+        // Dock の「終了」、ログアウト、ほかのアプリからの終了では、この後すぐに exit が呼ばれ、
+        // run から戻らない。
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _note: &NSNotification) {
+            finish(self.ivars(), self.bounds().size);
+        }
     }
     unsafe impl NSWindowDelegate for View {
         #[unsafe(method(windowWillStartLiveResize:))]
@@ -3254,6 +3260,11 @@ fn spawn_window(dir: std::path::PathBuf) -> std::io::Result<()> {
 
 thread_local! {
     static QUIT: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
+    // applicationWillTerminate: の後は run から戻らないので、run の変数には持たせない。
+    static LAUNCH_ENDPOINT: std::cell::Cell<Option<crate::window_launch::WindowEndpoint>> =
+        const { std::cell::Cell::new(None) };
+    static MCP_WINDOW: std::cell::Cell<Option<crate::mcp::WindowGuard>> =
+        const { std::cell::Cell::new(None) };
 }
 
 pub fn update_quit_title() {
@@ -3264,17 +3275,38 @@ pub fn update_quit_title() {
     });
 }
 
+/// ウィンドウの大きさと配置を保存し、全タブのシェルを終わらせる。
+pub(crate) fn finish(app: &RefCell<App>, size: NSSize) {
+    crate::session::save_size(size.width.round() as i32, size.height.round() as i32);
+    let saved = app
+        .try_borrow()
+        .map_or(Ok(()), |app| crate::session::save(&app));
+    // シェルを待つ間に起動した Hayatty は、このウィンドウに頼らず自分で開く。
+    LAUNCH_ENDPOINT.take();
+    if let Ok(mut app) = app.try_borrow_mut() {
+        // この後に AppKit がもう一度描いてもよいように、タブは残す。
+        for tab in app.spaces.iter_mut().flat_map(|space| &mut space.tabs) {
+            tab.share = None;
+            tab.shell = None;
+        }
+        drop(app);
+        crate::shell::wait_for_shutdown();
+    }
+    MCP_WINDOW.take();
+    if let Err(err) = saved {
+        error(&err.to_string());
+    }
+}
+
 pub fn run(launch: Launch) -> ExitCode {
-    let _endpoint = if launch.transient() {
-        None
-    } else {
+    if !launch.transient() {
         let single = crate::preferences::read(crate::preferences::Setting::SingleWindow);
         match crate::window_launch::register_or_forward(
             &launch.dir,
             single,
             open_forwarded_directory,
         ) {
-            Ok(Some(endpoint)) => Some(endpoint),
+            Ok(Some(endpoint)) => LAUNCH_ENDPOINT.set(Some(endpoint)),
             Ok(None) => return ExitCode::SUCCESS,
             Err(err) => {
                 crate::preferences::init_language();
@@ -3285,7 +3317,7 @@ pub fn run(launch: Launch) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
-    };
+    }
     let mtm = MainThreadMarker::new().expect("AppKit needs the main thread");
     autoreleasepool(|_| {
         // Cocoa looks up the command class by its name in Hayatty.sdef.
@@ -3296,7 +3328,7 @@ pub fn run(launch: Launch) -> ExitCode {
         let (width, height) = crate::session::window_size().unwrap_or((1080, 660));
         let frame = rect(0, 0, width, height);
         // 保存したサイズで端末を先に開き、ウィンドウの生成中にシェルを起動する。
-        let _mcp_window = crate::mcp::WindowGuard::register().ok();
+        MCP_WINDOW.set(crate::mcp::WindowGuard::register().ok());
         let mut app = App::new(width, height, Arc::new(wake), launch);
         app.set_caret(cursor::system_caret());
         let menu = NSMenu::new(mtm);
@@ -3399,19 +3431,12 @@ pub fn run(launch: Launch) -> ExitCode {
             }));
         });
         ns.run();
-        let size = view.bounds().size;
-        crate::session::save_size(size.width.round() as i32, size.height.round() as i32);
-        if let Err(err) = crate::session::save(&view.ivars().borrow()) {
-            error(&err.to_string());
-        }
         ns.setDelegate(None);
         window.setDelegate(None);
         #[cfg(feature = "measure-ui")]
         crate::measure::offscreen(&mut view.ivars().borrow_mut());
         VIEW.with(|slot| slot.borrow_mut().take());
-        // AppKit can retain the view after the run loop has stopped.
-        view.ivars().borrow_mut().spaces.clear();
-        crate::shell::wait_for_shutdown();
+        finish(view.ivars(), view.bounds().size);
     });
     ExitCode::SUCCESS
 }
