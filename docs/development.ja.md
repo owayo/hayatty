@@ -87,6 +87,15 @@ PR と main への push では、Ubuntu の `make ci-linux` が Apple silicon �
 
 `make release` は手元にアプリと検証ツールを作ります。`make installer` は Windows でユーザーごとのセットアップ EXE（NSIS）と ZIP、Mac で arm64 の PKG と Hayatty.app を含む tar.gz を作ります。
 
+Windows の実行ファイルには C ランタイムを組み込み、Visual C++ 再頒布可能パッケージが入っていない PC でも起動するようにしています。指定は [.cargo/config.toml](../.cargo/config.toml) にあり、Cargo をリポジトリの中で動かしたときに効きます。環境変数 `RUSTFLAGS` があると Cargo はこの指定を使わないので、外してからビルドしてください。
+
+`make install`、`make dev`、`make verify-install`、`make installer`、`make store` は、Windows では実行ファイルと DLL が必要とする DLL を調べ、[Hayatty が使う Windows の DLL の一覧](../packaging/imports.ps1)に無いものがあれば止まります。OS の DLL を新しく使うときは、この一覧にも足してください。必要な DLL の名前は、リポジトリ直下の PowerShell で次のように表示できます。`VCRUNTIME140.dll` が出なければ、組み込めています。
+
+```powershell
+. .\packaging\imports.ps1
+Get-HayattyImport "$env:LOCALAPPDATA\Programs\Hayatty\hayatty.exe"
+```
+
 GitHub Actions の [Release](../.github/workflows/release.yml) では、`dry_run` は既定でオフです。`main` でそのまま実行すると、版更新コミットと注釈付きタグをまとめて push し、そのタグから Windows 版と Mac 版をビルドします。検証に成功すると配布ファイルと SHA256SUMS を公開します。ビルドや検証に失敗しても、コミットとタグは残ります。
 
 **公開せずに検証する場合は、実行前に `dry_run` にチェックを入れてください。** コミット、タグ、Release を作成せずに両 OS のインストーラーを検証します。成果物は実行結果からダウンロードできます。
@@ -322,7 +331,7 @@ mise exec -- cargo run --locked --manifest-path spike/Cargo.toml -p hayatty-rec 
 
 ### Microsoft Store 用の MSIX
 
-Windows 11 x64 と Windows SDK を使います。`make store-check` はテスト用の識別情報で MSIX を作り、展開して ConPTY と端末コアを検査した後、テスト用パッケージを削除します。アプリのインストールや証明書の登録は行いません。
+Windows 11 x64 と Windows SDK を使います。`make store-check` はテスト用の識別情報で MSIX を作り、展開して、必要とする DLL、ConPTY、端末コアを検査した後、テスト用パッケージを削除します。アプリのインストールや証明書の登録は行いません。
 
 展開した Explorer 拡張の起動と初期状態を検査し、一時フォルダでショートカットの作成・解除、編集や差し替え後の表示と解除、リンク先が違う同名ファイルの保護を確認します。署名済みの版では、通常版と併用して両方のスイッチを個別に切り替えます。日本語と空白を含むフォルダ本体と空白部分から Store 版が開くことを、再起動後と更新後にも確認してください。
 

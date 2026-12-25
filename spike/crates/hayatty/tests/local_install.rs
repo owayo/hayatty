@@ -2,6 +2,16 @@ use std::process::Command;
 
 const CLI: &str = env!("CARGO_BIN_EXE_hayatty");
 
+#[cfg(windows)]
+fn packaging_script(name: &str) -> Command {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packaging");
+    let mut command = Command::new("powershell.exe");
+    command
+        .args(["-NoProfile", "-NonInteractive", "-File"])
+        .arg(folder.join(name));
+    command
+}
+
 #[test]
 fn checks_all_three_behaviors_and_rejects_unknown_options() {
     let result = Command::new(CLI).arg("--check").output().unwrap();
@@ -39,15 +49,139 @@ fn store_build_rejects_installer_verbs_and_passes_msix_validation() {
         let output = Command::new(CLI).args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");
     }
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../packaging/store/package.ps1");
-    let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-File"])
-        .arg(script)
+    let output = packaging_script("store/package.ps1")
         .args(["-Binary", CLI, "-TestOnly"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+}
+
+#[cfg(windows)]
+fn failure(command: &mut Command) -> Option<String> {
+    let output = command.output().unwrap();
+    // PowerShell can break an error message in the middle of a word.
+    let error = String::from_utf8_lossy(&output.stderr).replace("\r\n", "");
+    (!output.status.success()).then_some(error)
+}
+
+/// Holds only what the import check reads, so it cannot run.
+#[cfg(windows)]
+fn executable(is_64_bit: bool, imports: &[&str], delayed: &[&str]) -> Vec<u8> {
+    const ADDRESS: u32 = 0x1000;
+    const OFFSET: u32 = 0x200;
+    // The only section contains both tables and the names.
+    let mut section = Vec::new();
+    let tables = [(imports, 20, 12), (delayed, 32, 4)].map(|(names, row_size, name_at)| {
+        let table = section.len();
+        section.resize(table + row_size * (names.len() + 1), 0);
+        for (row, name) in names.iter().enumerate() {
+            let address = ADDRESS + section.len() as u32;
+            section.extend_from_slice(name.as_bytes());
+            section.push(0);
+            let field = table + row_size * row + name_at;
+            section[field..field + 4].copy_from_slice(&address.to_le_bytes());
+        }
+        ADDRESS + table as u32
+    });
+
+    let mut file = vec![0; OFFSET as usize];
+    let mut put = |at: usize, value: u32| file[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    let (magic, directories) = if is_64_bit { (0x20b, 112) } else { (0x10b, 96) };
+    let header_size = directories + 16 * 8;
+    put(0, u32::from_le_bytes(*b"MZ\0\0"));
+    put(0x3c, 0x40);
+    put(0x40, u32::from_le_bytes(*b"PE\0\0"));
+    put(0x44, 1 << 16); // the number of sections
+    put(0x54, header_size as u32);
+    put(0x58, magic);
+    put(0x58 + directories + 8, tables[0]);
+    put(0x58 + directories + 13 * 8, tables[1]);
+    let section_header = 0x58 + header_size;
+    put(section_header + 12, ADDRESS);
+    put(section_header + 16, section.len() as u32);
+    put(section_header + 20, OFFSET);
+    file.extend(section);
+    file
+}
+
+#[cfg(windows)]
+#[test]
+fn the_app_needs_only_dlls_that_windows_includes() {
+    use std::{env, fs, path::Path};
+
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packaging/imports.ps1");
+    let check = |file: &Path| {
+        failure(
+            Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg(". $env:SCRIPT; Assert-HayattyImport $env:FILE")
+                .env("SCRIPT", &script)
+                .env("FILE", file),
+        )
+    };
+    assert_eq!(check(Path::new(CLI)), None);
+
+    let file = env::temp_dir().join(format!("hayatty imports {}.exe", std::process::id()));
+    for (is_64_bit, imports, delayed, missing) in [
+        (
+            true,
+            &["KERNEL32.dll", "api-ms-win-crt-heap-l1-1-0.dll"][..],
+            &["icu.dll"][..],
+            "",
+        ),
+        (
+            true,
+            &["VCRUNTIME140.dll", "kernel32.dll", "ucrtbased.dll"],
+            &[],
+            "VCRUNTIME140.dll, ucrtbased.dll",
+        ),
+        (
+            true,
+            &["kernel32.dll"],
+            &["user32.dll", "MSVCP140.dll"],
+            "MSVCP140.dll",
+        ),
+        // The setup program is a 32-bit file.
+        (
+            false,
+            &["KERNEL32.dll", "CONCRT140.dll"],
+            &["vcomp140.dll"],
+            "CONCRT140.dll, vcomp140.dll",
+        ),
+    ] {
+        fs::write(&file, executable(is_64_bit, imports, delayed)).unwrap();
+        match check(&file) {
+            None => assert_eq!(missing, ""),
+            Some(error) => {
+                assert!(error.contains(&format!(" needs {missing}. ")), "{error}");
+            }
+        }
+    }
+    fs::remove_file(file).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn packages_refuse_an_app_that_needs_the_visual_cpp_runtime() {
+    use std::{env, fs};
+
+    let root = env::temp_dir().join(format!("hayatty runtime {}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let app = root.join("hayatty.exe");
+    let imports = ["KERNEL32.dll", "VCRUNTIME140.dll"];
+    fs::write(&app, executable(true, &imports, &[])).unwrap();
+    let target = root.join("installed");
+    for (script, args) in [
+        ("local-windows.ps1", &["install"][..]),
+        ("package-windows.ps1", &[]),
+        ("store/package.ps1", &["-TestOnly"]),
+    ] {
+        let mut command = packaging_script(script);
+        let error = failure(command.args(args).arg(&app).env("INSTALL_DIR", &target)).unwrap();
+        assert!(error.contains(" needs VCRUNTIME140.dll. "), "{error}");
+    }
+    assert!(!target.exists());
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(any(all(windows, not(feature = "store")), target_os = "macos"))]
@@ -69,16 +203,11 @@ fn installs_updates_and_removes_only_the_managed_binary() {
     fs::write(&other, "keep").unwrap();
 
     let installer = |action: &str| {
-        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packaging");
         #[cfg(windows)]
-        let mut command = {
-            let mut ps = Command::new("powershell.exe");
-            ps.args(["-NoProfile", "-NonInteractive", "-File"])
-                .arg(scripts.join("local-windows.ps1"));
-            ps
-        };
+        let mut command = packaging_script("local-windows.ps1");
         #[cfg(target_os = "macos")]
         let mut command = {
+            let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packaging");
             let mut bash = Command::new("/bin/bash");
             bash.arg(scripts.join("local-macos.sh"));
             bash

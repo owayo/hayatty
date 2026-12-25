@@ -87,6 +87,15 @@ The first build fetches the [emoji dictionaries](../spike/crates/hayatty/build/e
 
 `make release` builds the app and tools locally. `make installer` creates a per-user NSIS setup executable and ZIP on Windows, or an arm64 PKG and a tar.gz of Hayatty.app on Mac.
 
+The Windows executables include the C runtime, so they start on PCs without the Visual C++ Redistributable. The setting is in [.cargo/config.toml](../.cargo/config.toml) and applies when Cargo runs inside the repository. Cargo ignores it while the `RUSTFLAGS` environment variable is set, so unset that variable before building.
+
+On Windows, `make install`, `make dev`, `make verify-install`, `make installer` and `make store` read which DLLs each executable and DLL needs. They stop at any name missing from the [list of Windows DLLs that Hayatty uses](../packaging/imports.ps1), so add a DLL there when you start using another one from Windows. To see the names, run this in PowerShell from the repository root. The runtime is included if `VCRUNTIME140.dll` does not appear.
+
+```powershell
+. .\packaging\imports.ps1
+Get-HayattyImport "$env:LOCALAPPDATA\Programs\Hayatty\hayatty.exe"
+```
+
 The [Release](../.github/workflows/release.yml) workflow leaves `dry_run` unchecked by default. With this setting, a run on `main` pushes the version commit and annotated tag together, then builds the Windows and Mac packages from that tag. The workflow publishes the files and SHA256SUMS after verification. The commit and tag remain even if a build or verification fails.
 
 **To test without publishing, check `dry_run` before starting the workflow.** The workflow verifies both installers without creating a commit, tag or release. You can download the artifacts from the workflow run.
@@ -315,7 +324,7 @@ Run [the AppleScript check](../scripts/check-applescript.applescript) with `osas
 
 ### Microsoft Store MSIX
 
-Use Windows 11 x64 and the Windows SDK. Run `make store-check` to pack and unpack a temporary test MSIX, verify ConPTY and the terminal core, then discard the package. This step does not install the app or register a certificate.
+Use Windows 11 x64 and the Windows SDK. Run `make store-check` to pack and unpack a temporary test MSIX, verify the DLLs it needs, ConPTY and the terminal core, then discard the package. This step does not install the app or register a certificate.
 
 Package icons come from `assets/icons/app_512.png`. To keep the taskbar from filling the background with a color, the script adds unplated versions (`altform-unplated`, and `altform-lightunplated` for the light theme) at sizes from 16 to 256 px and indexes them in `resources.pri` with MakePri from the Windows SDK. The check verifies that every unpacked image has transparent corners and the expected size and qualifiers. After an update, look at the taskbar icon both pinned and running, the Start menu and `Alt` + `Tab` in light and dark themes.
 
