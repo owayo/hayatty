@@ -816,6 +816,15 @@ pub fn offscreen(app: &mut App) {
             "italic",
             "bold-italic",
             "italic-japanese",
+            "code-rule",
+            "code-ascii",
+            "split-rule",
+            "split-ascii",
+            "table-rule",
+            "table-ascii",
+            "command",
+            "command-selected",
+            "listing",
         ];
         let styles = env::var_os("HAYATTY_MEASURE_STYLES").is_some();
         let scenes: &[_] = if rain {
@@ -886,7 +895,8 @@ pub fn offscreen(app: &mut App) {
                 }
                 _ => "a".repeat(width),
             };
-            if scene == "markers" {
+            let command = scene == "markers" || scene.starts_with("command");
+            if command {
                 term.feed(b"\x1b]133;A\x07\x1b]133;B\x07a\x1b]133;C\x07\r");
             }
             if scene == "gauge" {
@@ -912,6 +922,11 @@ pub fn offscreen(app: &mut App) {
                 term.feed(video::frame(width, rows, 0).as_bytes());
             } else if scene == "rain" {
                 term.feed(rain::clip(width, rows, 1)[0].as_bytes());
+            } else if let Some(screen) = (0..rows)
+                .map(|row| tool_row(scene, row, cols))
+                .collect::<Option<Vec<_>>>()
+            {
+                term.feed(screen.join("\r\n").as_bytes());
             } else {
                 term.feed(
                     vec![line; if scene == "prompt" { 1 } else { rows }]
@@ -923,13 +938,15 @@ pub fn offscreen(app: &mut App) {
             if history {
                 term.feed(&b"\r\n".repeat(rows));
             }
+            let selected = scene == "command-selected";
+            app.tab_mut().selected = selected.then(|| term.commands()[0].prompt);
             app.tab_mut().term = term;
             if history {
                 app.scroll(false, rows as i32);
                 assert_eq!(app.tab().history.rows.len(), rows);
             }
             let markers = app.visible_blocks().filter(Option::is_some).count();
-            assert_eq!(markers, if scene == "markers" { rows } else { 0 });
+            assert_eq!(markers, if command { rows } else { 0 });
             let before = platform::usage();
             let (first, durations) = platform::draw_samples(app);
             let cpu_ms = before
@@ -938,6 +955,7 @@ pub fn offscreen(app: &mut App) {
             if history {
                 app.scroll(false, -(rows as i32));
             }
+            app.tab_mut().selected = None;
             let total = durations.iter().sum::<Duration>();
             cases.push(json!({ "width": w, "height": h, "cols": cols, "rows": rows,
                 "scene": scene, "cpu_ms": cpu_ms, "first_draw_ms": first.as_secs_f64() * 1000.,
@@ -950,6 +968,57 @@ pub fn offscreen(app: &mut App) {
         report["offscreen"] = Value::Array(cases);
         report["updates"] = Value::Array(updates);
     }
+}
+
+/// One row of a screen that ordinary tools show, with other text in every row. `None` for the
+/// scenes that repeat a line. The `-ascii` scenes replace the rules with ASCII, to compare with.
+fn tool_row(scene: &str, row: usize, cols: usize) -> Option<String> {
+    let ascii = scene.ends_with("-ascii");
+    let (bar, dash) = if ascii { ("|", "-") } else { ("│", "─") };
+    let code = |n: usize| {
+        let color = [141, 81, 186, 114, 215, 246, 253][n % 7];
+        format!(
+            "\x1b[38;5;{color}mlet\x1b[39m value_{n} = \x1b[38;5;81mcompute\x1b[39m(\x1b[38;5;186m\"項目 {}\"\x1b[39m, \x1b[38;5;141m{}\x1b[39m);",
+            n % 50,
+            n * 7 % 997
+        )
+    };
+    Some(match scene {
+        // A file with line numbers.
+        "code-rule" | "code-ascii" => {
+            format!("\x1b[38;5;238m{:4}   {bar}\x1b[39m {}", row + 1, code(row))
+        }
+        // Two panes side by side.
+        "split-rule" | "split-ascii" => format!(
+            "{}\x1b[{}G\x1b[38;5;238m{bar}\x1b[39m{}",
+            code(row),
+            cols / 2,
+            code(row + 40)
+        ),
+        "table-rule" | "table-ascii" if row.is_multiple_of(4) => {
+            let line = |n| dash.repeat(n);
+            format!("{bar}{}{bar}{}{bar}{}{bar}", line(16), line(28), line(22))
+        }
+        "table-rule" | "table-ascii" => format!(
+            "{bar} 項目 {row:<10}{bar} 処理 {:06} 完了 ok        {bar} {:>20} {bar}",
+            row * 37,
+            row * 91
+        ),
+        "command" | "command-selected" => format!(
+            "\x1b[32m{row:06}\x1b[0m 行目 \x1b[36mmodule_{}\x1b[0m を処理しました \x1b[33m{} ms\x1b[0m 残り \x1b[35m{}\x1b[0m 件",
+            row % 40,
+            row * 7 % 997,
+            row * 3
+        ),
+        // Only the names at the end are not plain ASCII.
+        "listing" => format!(
+            "-rw-r--r--  1 sample staff {:8} Dec 25 11:{:02} {}_{row:03}.txt",
+            row * 7919,
+            row % 60,
+            ["報告書", "写真の一覧", "議事録", "見積もり", "設計の資料"][row % 5]
+        ),
+        _ => return None,
+    })
 }
 
 pub fn timed(mut draw: impl FnMut()) -> (Duration, Vec<Duration>) {
@@ -975,6 +1044,29 @@ mod tests {
         for (n, median) in [(31, 16.), (40, 20.5)] {
             let times = (1..=n).rev().map(Duration::from_millis).collect();
             assert_eq!(distribution(times), json!({"p50": median, "p99": n as f64}));
+        }
+    }
+
+    #[test]
+    fn tool_scenes_fit_the_smallest_window_and_match_their_ascii_twins() {
+        let (cols, rows) = (97, 34);
+        let used = |scene: &str| {
+            let mut term = hayatty_vt::Terminal::new(cols, rows, Default::default());
+            let screen: Option<Vec<_>> = (0..rows).map(|row| tool_row(scene, row, cols)).collect();
+            term.feed(screen.unwrap().join("\r\n").as_bytes());
+            let used: Vec<_> = (0..rows).map(|row| term.row_meta(row).hw).collect();
+            // A row that wraps would fill all the columns.
+            assert!(used.iter().all(|n| (16..97).contains(n)), "{scene}");
+            used
+        };
+        for name in ["code", "split", "table"] {
+            assert_eq!(
+                used(&format!("{name}-rule")),
+                used(&format!("{name}-ascii"))
+            );
+        }
+        for scene in ["command", "command-selected", "listing"] {
+            used(scene);
         }
     }
 

@@ -1,6 +1,7 @@
 //! Cache only the foreground of rounded UI controls. Larger controls use
 //! unscaled corners and opaque fills, so resizing does not grow the images.
 use super::*;
+use paint::rounded::{Corner, MAX_RADIUS};
 
 const MAX_TILES: usize = 32;
 const MAX_BYTES: usize = 128 * 1024;
@@ -25,6 +26,79 @@ struct LineKey {
 fn premultiplied(color: u32, alpha: u32) -> u32 {
     let channel = |shift: u32| (((color >> shift) & 255) * alpha + 127) / 255;
     alpha << 24 | channel(16) << 16 | channel(8) << 8 | channel(0)
+}
+
+/// Corners are drawn from samples only at multiples of 25% and up to this size.
+/// The rectangles in `paint::rounded::draw` replace them elsewhere.
+pub(super) fn quarter_scale(dpi: f32, width: i32, height: i32) -> Option<i32> {
+    let scale = dpi * 4.;
+    (scale.fract() == 0. && (1..=64).contains(&width) && (1..=128).contains(&height))
+        .then_some(scale as i32)
+}
+
+/// The straight arms and the arc of a corner with their coverage, in pixels from the
+/// top left of its cell. No two of them overlap.
+fn corner_parts(
+    corner: Corner,
+    dpi: f32,
+    rows: Option<&RowTable>,
+    mut fill: impl FnMut([i32; 4], u32),
+) {
+    let [x, y, _, _] = corner.cell;
+    let px = |n: i32| (dpi * n as f32).round() as i32;
+    let across = |n: i32| px(n) - px(x);
+    let down = |n: i32| match rows {
+        Some(rows) => rows.offset(n - y),
+        None => px(n) - px(y),
+    };
+    for [x, y, w, h] in corner.arms() {
+        fill([across(x), down(y), across(x + w), down(y + h)], 255);
+    }
+    let samples = if dpi > 1. { 2 } else { 1 };
+    // A terminal row starts on a whole pixel, so its phase is zero.
+    let shift = if rows.is_some() { y } else { 0 };
+    let edges = |pos: i32, start: i32| {
+        std::array::from_fn::<_, { 2 * MAX_RADIUS + 1 }, _>(|i| {
+            ((pos as f32 + i as f32 / samples as f32) * dpi).round() as i32 - px(start)
+        })
+    };
+    let columns = edges(corner.x, x);
+    let lines = edges(corner.y - shift, y - shift);
+    corner.samples(samples, |dx, dy, alpha| {
+        if alpha > 0 {
+            let part = [columns[dx], lines[dy], columns[dx + 1], lines[dy + 1]];
+            fill(part, u32::from(alpha));
+        }
+    });
+}
+
+/// `color` over an opaque pixel, rounded in the same way as by `AlphaBlend`.
+fn over(below: u32, color: u32, alpha: u32) -> u32 {
+    let ink = premultiplied(color, alpha);
+    let channel = |shift: u32| {
+        let rest = ((below >> shift) & 255) * (255 - alpha) + 128;
+        ((ink >> shift) & 255) + ((rest + (rest >> 8)) >> 8)
+    };
+    channel(16) << 16 | channel(8) << 8 | channel(0)
+}
+
+/// Draw a corner of a terminal row straight into its pixels. `left` and `top` are those of
+/// the cell. The result is the same as that of blending the image.
+pub(super) fn corner_pixels(
+    dst: &mut [u32],
+    stride: usize,
+    (left, top): (i32, i32),
+    (corner, dpi, rows): (Corner, f32, Option<&RowTable>),
+    color: u32,
+) {
+    corner_parts(corner, dpi, rows, |[l, t, r, b], alpha| {
+        for row in top + t..top + b {
+            let line = &mut dst[row as usize * stride..];
+            for pixel in &mut line[(left + l) as usize..(left + r) as usize] {
+                *pixel = over(*pixel, color, alpha);
+            }
+        }
+    });
 }
 
 impl Key {
@@ -173,15 +247,14 @@ impl Tile {
 
 impl Surface<'_> {
     // 角と両端の直線を 1 回で合成する。透明な部分には隣の字形を残す。
-    pub(super) fn paint_line_corner(&mut self, corner: paint::rounded::Corner, color: u32) -> bool {
+    pub(super) fn paint_line_corner(&mut self, corner: Corner, color: u32) -> bool {
         let [x, y, w, h] = corner.cell;
         let (left, top) = (self.x(x), self.y(y));
         let width = self.x(x + w) - left;
         let height = self.y(y + h) - top;
-        let scale = self.dpi * 4.;
-        if scale.fract() != 0. || !(1..=64).contains(&width) || !(1..=128).contains(&height) {
+        let Some(quarter_scale) = quarter_scale(self.dpi, width, height) else {
             return false;
-        }
+        };
         // 125% などでは同じセル幅でも、左上の座標によって物理画素への丸めが変わる。
         let key = Key {
             width,
@@ -191,46 +264,20 @@ impl Surface<'_> {
             corner: Some(LineKey {
                 direction: corner.index(),
                 cell: [w, h],
-                quarter_scale: scale as i32,
+                quarter_scale,
                 phase: [x, if self.rows.is_some() { 0 } else { y }]
-                    .map(|pos| (pos.rem_euclid(4) * scale as i32).rem_euclid(4)),
+                    .map(|pos| (pos.rem_euclid(4) * quarter_scale).rem_euclid(4)),
             }),
         };
         let dc = self.dc;
         self.tile(key, |s| {
             let mut image = Dib::new(dc, width, height)?;
             let pixels = image.pixels()?;
-            let mut fill = |l: i32, t: i32, r: i32, b: i32, alpha: u32| {
+            corner_parts(corner, s.dpi, s.rows.as_ref(), |[l, t, r, b], alpha| {
                 let pixel = premultiplied(color, alpha);
                 for row in t..b {
                     let offset = row * width;
                     pixels[(offset + l) as usize..(offset + r) as usize].fill(pixel);
-                }
-            };
-            for [x, y, w, h] in corner.arms() {
-                fill(
-                    s.x(x) - left,
-                    s.y(y) - top,
-                    s.x(x + w) - left,
-                    s.y(y + h) - top,
-                    255,
-                );
-            }
-            let samples = if s.dpi > 1. { 2 } else { 1 };
-            // A terminal row starts on a whole pixel, so its phase is zero.
-            let shift = if s.rows.is_some() { y } else { 0 };
-            let edge = |pos: i32, i: usize, start: i32| {
-                ((pos as f32 + i as f32 / samples as f32) * s.dpi).round() as i32 - s.px(start)
-            };
-            corner.samples(samples, |dx, dy, alpha| {
-                if alpha > 0 {
-                    fill(
-                        edge(corner.x, dx, x),
-                        edge(corner.y - shift, dy, y - shift),
-                        edge(corner.x, dx + 1, x),
-                        edge(corner.y - shift, dy + 1, y - shift),
-                        u32::from(alpha),
-                    );
                 }
             });
             Some(Tile { key, image })
@@ -359,6 +406,36 @@ mod tests {
     }
 
     #[test]
+    fn blending_in_memory_rounds_like_alpha_blend_for_every_coverage() {
+        const SIDE: i32 = 256;
+        let below = |i: usize| {
+            let level = i as u32 % 256;
+            level << 16 | (255 - level) << 8 | level
+        };
+        for color in [0xf4af65, 0xffffff, 0, 0x0180fe] {
+            let mut dst = Dib::new(null_mut(), SIDE, SIDE).unwrap();
+            for (i, pixel) in dst.pixels().unwrap().iter_mut().enumerate() {
+                *pixel = below(i);
+            }
+            let mut image = Dib::new(null_mut(), SIDE, SIDE).unwrap();
+            for (i, pixel) in image.pixels().unwrap().iter_mut().enumerate() {
+                *pixel = premultiplied(color, i as u32 / 256);
+            }
+            let key = Key::new([0, 0, 1, 1], 1, color).unwrap();
+            assert!(Tile { key, image }.blend(dst.dc, [0, 0, SIDE, SIDE, 0, 0]));
+            for (i, &pixel) in dst.pixels().unwrap().iter().enumerate() {
+                let alpha = i as u32 / 256;
+                let expected = over(below(i), color, alpha);
+                assert_eq!(
+                    pixel & 0xffffff,
+                    expected,
+                    "{color:06x} at {alpha}, pixel {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rounded_lines_match_the_next_cell_at_fractional_scales() {
         let mut resources = RenderResources::default();
         let mut dst = Dib::new(null_mut(), 96, 96).unwrap();
@@ -369,7 +446,7 @@ mod tests {
                 for y in 4..8 {
                     // 奇数幅のセルでは同じ大きさの画像でも線の位置や太さが変わる。
                     s.rect(0, 0, 48, 48, 0, bg);
-                    for (dx, dy, ch) in [(0, 0, "╭"), (14, 0, "╮"), (0, 28, "╰"), (14, 28, "╯")]
+                    for (dx, dy, ch) in [(0, 0, '╭'), (14, 0, '╮'), (0, 28, '╰'), (14, 28, '╯')]
                     {
                         paint::rounded::draw(&mut s, [x + dx, y + dy, 7, 14], ch, (fg, bg));
                     }

@@ -8,15 +8,22 @@ pub(crate) fn handles(ch: u32) -> bool {
 }
 
 /// 罫線を描く。ほかの文字には `false` を返す。まとめて渡せるのは、同じ横罫線が続く
-/// 場合だけである。細い直線は表に多いので、線の位置を求めずに矩形 1 つで描く。
+/// 場合だけである。
 pub(crate) fn paint(c: &mut impl Canvas, ch: char, cell: [i32; 4], cells: usize, ink: u32) -> bool {
-    let [x, y, w, h] = cell;
-    match ch {
-        '─' => c.rect(x, y + h / 2, w * cells as i32, 1, 0, ink),
-        '│' => c.rect(x + w / 2, y, 1, h, 0, ink),
-        _ => return handles(ch as u32) && c.box_drawing(ch, cell, cells, ink),
+    if let Some([x, y, w, h]) = thin(ch, cell, cells) {
+        c.rect(x, y, w, h, 0, ink);
+        return true;
     }
-    true
+    handles(ch as u32) && c.box_drawing(ch, cell, cells, ink)
+}
+
+/// 細い直線は表に多いので、線の位置を求めずに矩形 1 つで描く。座標は `cell` と同じ単位。
+pub(crate) fn thin(ch: char, [x, y, w, h]: [i32; 4], cells: usize) -> Option<[i32; 4]> {
+    match ch {
+        '─' => Some([x, y + h / 2, w * cells as i32, 1]),
+        '│' => Some([x + w / 2, y, 1, h]),
+        _ => None,
+    }
 }
 
 pub(crate) fn horizontal(ch: char) -> bool {
@@ -465,6 +472,44 @@ mod tests {
             }
         }
     }
+
+    // 画素へ直接塗る描画先は、GDI と違って、はみ出した分を切り落とさない。
+    #[test]
+    fn strokes_stay_inside_the_cell_at_every_size_and_scale() {
+        for size in 10..=24 {
+            let w = (size * 3 + 2) / 5;
+            for dpi in (96..=480).step_by(6) {
+                let scale = dpi as f32 / 96.;
+                let px = |n: i32| (n as f32 * scale).round() as i32;
+                let rows = crate::app::RowGrid::new(2 * w, scale);
+                for (col, row) in [(0, 0), (1, 1), (2, 3), (7, 2)] {
+                    let top = crate::app::TOP + row * 2 * w;
+                    let cell = [
+                        Axis::new(300 + col * w, w, w, px),
+                        Axis::new(top, 2 * w, w, |n| rows.device(n)),
+                    ];
+                    let [x, y] = cell;
+                    for ch in ('─'..='╿').filter(|&ch| handles(ch as u32)) {
+                        draw(
+                            ch,
+                            1,
+                            |_| cell,
+                            |left, top, w, h| {
+                                assert!(
+                                    w > 0
+                                        && h > 0
+                                        && (x.start..=x.end() - w).contains(&left)
+                                        && (y.start..=y.end() - h).contains(&top),
+                                    "{ch} size {size}, scale {scale}, {col},{row}"
+                                );
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn mixed_junctions_keep_the_weight_and_gap_of_each_branch() {
         for (ch, rows) in [

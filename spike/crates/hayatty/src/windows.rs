@@ -1088,7 +1088,9 @@ impl Canvas for Surface<'_> {
                     .is_some()
         };
         if head.iter().all(|c| matches!(c.0, 32..=126)) {
-            return self.plain_row(x, y, cells, colors.fg) || mixed(self);
+            return self.plain_row(x, y, cells, colors.fg)
+                || self.cached_row(x, y, cells, styles, colors)
+                || mixed(self);
         }
         if self.cached_row(x, y, cells, styles, colors) {
             return true;
@@ -4388,6 +4390,7 @@ mod tests {
         let colors = paint::RowInk {
             fg: 0,
             base: 0,
+            row: 0,
             palette: term.palette(),
         };
         let runs = InkRun::group(
