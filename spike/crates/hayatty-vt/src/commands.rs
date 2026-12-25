@@ -224,7 +224,8 @@ impl Terminal {
         let (mut text, mut from) = (String::new(), start);
         for to in rows.into_iter().chain([end]) {
             text += &self.extract_text_bounded(from, to, SCREEN_MAX_BYTES, usize::MAX)?;
-            if to.cell > 0 && text.ends_with(' ') {
+            let continued = to.cell > 0 || self.line_continues_previous(to.line);
+            if continued && text.ends_with(' ') {
                 text.push('\n');
             }
             from = to;
@@ -272,42 +273,68 @@ impl Terminal {
         cleared: bool,
     ) -> Option<Typed> {
         let screen = self.extract_text_bounded(prompt, at, SCREEN_MAX_BYTES, usize::MAX)?;
-        // `prompt` は行頭にある。長い行の続きなら、セルの番号は 0 から始まらない。
-        let row_start = |row: usize| TextPos {
-            line: prompt.line + row as u64,
-            cell: if row == 0 { prompt.cell } else { 0 },
-        };
         let mut starts = typed::starts(command, &screen).take(FIND_MAX_TRIES);
         let found = starts.find_map(|(row, bytes)| {
-            let row = row_start(row);
-            let input = self.text_pos_after(row, bytes)?;
-            let column = (input.cell - row.cell) as usize;
+            let row = self.text_line_after(prompt, row);
+            let (input, column) = self.text_pos_after(row, bytes)?;
             self.typed_command(command, input, at, column, 0..0)
         });
         // `!!` の展開などで画面と違えば、描き直していないときと同じように、画面のまま取り出す。画面を
         // 消した後は、見えているのが途中の行からかもしれない。
         found.or(marked).or_else(|| {
             let (row, bytes) = typed::typing(&screen).filter(|_| !cleared)?;
-            Some((self.text_pos_after(row_start(row), bytes)?, None))
+            let row = self.text_line_after(prompt, row);
+            Some((self.text_pos_after(row, bytes)?.0, None))
         })
     }
 
-    /// `start` から、同じ論理行の文字を `bytes` バイトぶん進んだ位置。
-    fn text_pos_after(&mut self, start: TextPos, mut bytes: usize) -> Option<TextPos> {
-        self.with_logical_line(start.line, |text, _, clusters| {
-            let mut cell = 0;
-            for (unit, width) in clusters.cells(text) {
-                if cell >= start.cell {
-                    if bytes == 0 {
-                        break;
-                    }
-                    bytes = bytes.checked_sub(unit.len())?;
-                }
-                cell += u32::from(width);
+    /// `prompt` から、改行を `count` 個挟んだ行の始まり。長すぎて区切った所は、改行に数えない。
+    ///
+    /// `prompt` は行頭にある。長い行の続きなら、セルの番号は 0 から始まらない。
+    fn text_line_after(&mut self, prompt: TextPos, count: usize) -> TextPos {
+        let mut pos = prompt;
+        for _ in 0..count {
+            pos = TextPos {
+                line: pos.line + 1,
+                cell: 0,
+            };
+            while self.line_continues_previous(pos.line) {
+                pos.line += 1;
             }
-            let cell = cell.max(start.cell);
-            (bytes == 0).then_some(TextPos { cell, ..start })
-        })?
+        }
+        pos
+    }
+
+    /// `start` から、改行を挟まずに続く文字を `bytes` バイトぶん進んだ位置と、進んだセル数。
+    fn text_pos_after(&mut self, start: TextPos, mut bytes: usize) -> Option<(TextPos, usize)> {
+        let (mut pos, mut passed) = (start, 0);
+        loop {
+            let cell = self.with_logical_line(pos.line, |text, _, clusters| {
+                let mut cell = 0;
+                for (unit, width) in clusters.cells(text) {
+                    if cell >= pos.cell {
+                        if bytes == 0 {
+                            break;
+                        }
+                        bytes = bytes.checked_sub(unit.len())?;
+                    }
+                    cell += u32::from(width);
+                }
+                Some(cell.max(pos.cell))
+            })??;
+            passed += (cell - pos.cell) as usize;
+            if bytes == 0 {
+                return Some((TextPos { cell, ..pos }, passed));
+            }
+            // 長すぎて区切った行なら、続きから数える。
+            pos = TextPos {
+                line: pos.line + 1,
+                cell: 0,
+            };
+            if !self.line_continues_previous(pos.line) {
+                return None;
+            }
+        }
     }
 
     /// カーソルの右側に書いてある文字の列の範囲。間の空白は含めない。
@@ -489,6 +516,38 @@ mod tests {
         let b = t.commands()[0].clone();
         assert_eq!(b.status, Some(5));
         assert_eq!(t.extract_text(b.output, b.end.unwrap()).trim_end(), "a=b");
+    }
+
+    #[test]
+    fn positions_in_the_copied_text_pass_over_the_splits_of_a_long_line() {
+        use crate::history::MAX_LINE_CELLS;
+        let limit = MAX_LINE_CELLS as usize / 80 * 80;
+        let mut t = Terminal::new(80, 24, Default::default());
+        t.feed(format!("ab\r\n{}日本\r\nend\r\nlast", "x".repeat(limit)).as_bytes());
+        let first = TextPos { line: 0, cell: 1 };
+        // 2 行目は 2 つの番号に分かれている。改行だけを数える。
+        let lines = [(0, 1), (1, 0), (3, 0), (4, 0)];
+        for (count, (line, cell)) in lines.into_iter().enumerate() {
+            assert_eq!(t.text_line_after(first, count), TextPos { line, cell });
+        }
+        let long = t.text_line_after(first, 1);
+        for (bytes, line, cell, passed) in [
+            (0, 1, 0, 0),
+            (limit - 1, 1, limit - 1, limit - 1),
+            // 区切りの所は、前の行の終わりとして数える。
+            (limit, 1, limit, limit),
+            (limit + 3, 2, 2, limit + 2),
+            (limit + 6, 2, 4, limit + 4),
+        ] {
+            let cell = cell as u32;
+            let found = t.text_pos_after(long, bytes);
+            assert_eq!(found, Some((TextPos { line, cell }, passed)), "{bytes}");
+        }
+        // 文字の途中と、改行の先には進めない。
+        for bytes in [limit + 1, limit + 7] {
+            assert_eq!(t.text_pos_after(long, bytes), None, "{bytes}");
+        }
+        assert_eq!(t.extract_text(long, t.cursor_position()).lines().count(), 3);
     }
 
     // 右側に `1 I` を出す zsh で `lines` を打ったときの出力。右側は、入力を待つ前に書いてある。

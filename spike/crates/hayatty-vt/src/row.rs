@@ -5,6 +5,7 @@ use crate::cell::{Cell, WidthKind};
 /// 行のうち、文字列として取り出すセルの数を返す。
 ///
 /// 折り返して次の行へ続く行は、右端まで取る（全角文字が入り切らずに空けた 1 セルは除く）。
+/// 幅を変えて、行の途中に区切りが来た行は、区切りまでを取る。
 /// そうでない行は、最後に書かれたセルまでを取り、右側の何も書かれていないセルは捨てる。
 /// 画面からのコピーと、履歴への移動の両方がこの関数を使うので、両者の結果は一致する。
 pub fn row_take_len(cells: &[Cell], meta: &RowMeta) -> usize {
@@ -15,6 +16,8 @@ pub fn row_take_len(cells: &[Cell], meta: &RowMeta) -> usize {
         } else {
             cols
         }
+    } else if meta.is_split() {
+        usize::from(meta.hw).min(cols)
     } else {
         let mut n = usize::from(meta.hw).min(cols);
         while n > 0 && cells[n - 1].is_unwritten() {
@@ -43,9 +46,18 @@ pub mod row_flag {
     pub const NON_ASCII: u16 = 1 << 4;
     /// 書記素クラスタの表を持っている。
     pub const HAS_EXTRA: u16 = 1 << 5;
+    /// 長すぎる論理行を、この行の後で区切った。文字は改行を挟まずに次の行へ続くが、次の行からは
+    /// 新しい論理行として数える。
+    ///
+    /// 折り返しを実行したときに、`WRAPPED` と一緒に付く。行と一緒に動き、履歴へ移るときも同じ所で
+    /// 区切るので、付いた後に行の番号は変わらない。幅を変えて、区切りが行の途中に来たときは、
+    /// `WRAPPED` を伴わない。その行の中身は `hw` までである。
+    pub const SPLIT: u16 = 1 << 6;
 
+    /// 次の行とのつながりを表す印。
+    pub(crate) const LINK: u16 = WRAPPED | WIDE_PAD | SPLIT;
     /// 行を消去しても残す印は無い。消去のときは全部を落とす。
-    pub const CONTENT: u16 = WRAPPED | WIDE_PAD | HAS_WIDE | NON_ASCII | HAS_EXTRA;
+    pub const CONTENT: u16 = LINK | HAS_WIDE | NON_ASCII | HAS_EXTRA;
 }
 
 /// 行ごとの情報（6 バイト）。
@@ -63,6 +75,24 @@ impl RowMeta {
     #[inline]
     pub fn is_wrapped(&self) -> bool {
         self.flags & row_flag::WRAPPED != 0
+    }
+
+    /// 長すぎる論理行を、この行の後で区切ったか。
+    #[inline]
+    pub fn is_split(&self) -> bool {
+        self.flags & row_flag::SPLIT != 0
+    }
+
+    /// 次の行が、同じ論理行の続きか。論理行の番号を数えるときに使う。
+    #[inline]
+    pub fn joins_next(&self) -> bool {
+        self.flags & (row_flag::WRAPPED | row_flag::SPLIT) == row_flag::WRAPPED
+    }
+
+    /// 改行を挟まずに次の行へ続くか。論理行を区切った所も含む。
+    #[inline]
+    pub fn continues(&self) -> bool {
+        self.flags & (row_flag::WRAPPED | row_flag::SPLIT) != 0
     }
 
     #[inline]
@@ -95,7 +125,7 @@ impl RowMeta {
     /// 経路は、[`Self::cut_wrap_written`] を使う。
     #[inline(always)]
     pub(crate) fn cut_wrap(&mut self, last: &mut Cell) {
-        if self.flags & (row_flag::WRAPPED | row_flag::WIDE_PAD) != 0 {
+        if self.flags & row_flag::LINK != 0 {
             self.cut_wrap_slow(last);
         }
     }
@@ -108,7 +138,7 @@ impl RowMeta {
             *last = Cell::blank(last.style());
         }
         // 下の行は、別の論理行になる。セルが同じでも、コマンドの印は動くことがある。
-        self.flags = self.flags & !(row_flag::WRAPPED | row_flag::WIDE_PAD) | row_flag::DIRTY;
+        self.flags = self.flags & !row_flag::LINK | row_flag::DIRTY;
     }
 
     /// 右端のセルを書き換えた直後に、この行と次の行のつながりを切る。
@@ -124,7 +154,7 @@ impl RowMeta {
     /// 右端のセルを書き換えていない所から呼んではいけない。詰め物が、印の無い行に残る。
     #[inline(always)]
     pub(crate) fn cut_wrap_written(&mut self) {
-        self.flags &= !(row_flag::WRAPPED | row_flag::WIDE_PAD);
+        self.flags &= !row_flag::LINK;
     }
 }
 
