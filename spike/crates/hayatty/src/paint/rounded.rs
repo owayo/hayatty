@@ -48,6 +48,22 @@ pub(crate) struct Corner {
 }
 
 impl Corner {
+    pub(crate) fn new([x, y, w, h]: [i32; 4], ch: char) -> Self {
+        let left = matches!(ch, '╮' | '╯');
+        let up = matches!(ch, '╰' | '╯');
+        let (mx, my) = (x + w / 2, y + h / 2);
+        // 左右のどちらにも、セル端に 1 画素以上の直線を残す。
+        let size = (w / 2 - 1).clamp(0, MAX_RADIUS as i32);
+        Self {
+            cell: [x, y, w, h],
+            x: if left { mx + 1 - size } else { mx },
+            y: if up { my + 1 - size } else { my },
+            size,
+            left,
+            up,
+        }
+    }
+
     pub(crate) fn index(self) -> usize {
         usize::from(self.left) + 2 * usize::from(self.up)
     }
@@ -88,27 +104,15 @@ impl Corner {
     }
 }
 
-pub(crate) fn draw(c: &mut impl Canvas, [x, y, w, h]: [i32; 4], text: &str, (ink, bg): (u32, u32)) {
-    let left = matches!(text, "╮" | "╯");
-    let up = matches!(text, "╰" | "╯");
-    let (mx, my) = (x + w / 2, y + h / 2);
-    // 左右のどちらにも、セル端に 1 画素以上の直線を残す。
-    let size = (w / 2 - 1).clamp(0, MAX_RADIUS as i32);
-    let corner = Corner {
-        cell: [x, y, w, h],
-        x: if left { mx + 1 - size } else { mx },
-        y: if up { my + 1 - size } else { my },
-        size,
-        left,
-        up,
-    };
-    if size > 0 && c.rounded_corner(corner, ink) {
+pub(crate) fn draw(c: &mut impl Canvas, cell: [i32; 4], ch: char, (ink, bg): (u32, u32)) {
+    let corner = Corner::new(cell, ch);
+    if corner.size > 0 && c.rounded_corner(corner, ink) {
         return;
     }
     for [x, y, w, h] in corner.arms() {
         c.rect(x, y, w, h, 0, ink);
     }
-    if size == 0 {
+    if corner.size == 0 {
         return;
     }
     // 画像を使えない描画先でも、同じ濃淡と表示中の背景色で描く。

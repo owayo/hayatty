@@ -6,16 +6,26 @@ use hayatty_vt::{
     Cell, Style, WidthKind,
     style::{Underline, attr},
 };
+use paint::box_drawing::{self, Axis};
+use std::cell::LazyCell;
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
-const SLOTS: usize = 2048;
+/// Twice the number of tiles. A selected command has tiles of its own, and so do cells that
+/// round to one more pixel, so a screen can need several times the characters it shows.
+const SLOTS: usize = 4096;
 const MAX_COLUMNS: usize = 4 * paint::MAX_RUN;
 const MAX_MISSES: usize = 64;
+/// The room around a glyph that shows whether its ink leaves the cell.
+const GUARD: usize = 6;
+/// The bitmap for drawing glyphs stays until the cache goes, so keep it small. Drawing fewer
+/// glyphs at a time takes no longer.
+const SCRATCH_BYTES: usize = 64 * 1024;
 /// How many varied rows to draw without tiles after a full cache turned out to be useless.
-const SKIPPED_ROWS: usize = 128;
+const SKIPPED_ROWS: usize = 256;
 
-// Keep the device bitmap for ordinary logs and echoes. Check only the
-// prefix inspected by grouped_row, and only on the rows about to be drawn.
+// Keep the device bitmap for ordinary logs and echoes. A row can turn to colors or
+// Japanese after any number of ASCII cells, so check all of them, but only on the rows
+// about to be drawn.
 pub(super) fn needed(app: &App, mut rows: std::ops::Range<usize>) -> bool {
     let history = &app.tab().history;
     rows.any(|row| {
@@ -24,10 +34,7 @@ pub(super) fn needed(app: &App, mut rows: std::ops::Range<usize>) -> bool {
         };
         let (cells, used, _) = app.display_row(live);
         let len = used.min(cells.len());
-        (16..=MAX_COLUMNS).contains(&len)
-            && cells[..len.min(32)]
-                .iter()
-                .any(|c| !matches!(c.0, 32..=126))
+        (16..=MAX_COLUMNS).contains(&len) && cells[..len].iter().any(|c| !matches!(c.0, 32..=126))
     })
 }
 
@@ -75,8 +82,8 @@ impl Bitmap {
             },
             ..Default::default()
         };
-        // SAFETY: each row contains exactly width DWORDs. Initialize before
-        // selecting into a DC, including any unused part of a reused strip.
+        // SAFETY: each row contains exactly width DWORDs. Windows hands out new pages
+        // filled with zeros. Every paint covers the part that it reads or copies.
         unsafe {
             let mut bits = null_mut();
             let handle = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
@@ -87,11 +94,9 @@ impl Bitmap {
                 DeleteObject(handle);
                 return None;
             }
-            let bits = bits.cast::<u32>();
-            bits.write_bytes(0, len);
             Some(Self {
                 handle,
-                bits,
+                bits: bits.cast(),
                 width,
                 height,
             })
@@ -167,13 +172,19 @@ struct Tile {
 
 #[derive(Default)]
 pub(super) struct CellCache {
-    slots: Box<[Option<Tile>]>,
-    count: usize,
+    /// By hash, one more than the number of the tile. Zero marks a free slot.
+    index: Box<[u16]>,
+    tiles: Vec<Tile>,
     bytes: usize,
     /// Glyphs copied from tiles that were already here.
     hits: usize,
     /// Varied rows left to draw without tiles.
     skip: usize,
+    /// Where the glyphs are drawn before their pixels become tiles.
+    scratch: Option<repaint::Buffer>,
+    /// Rows drawn from tiles and fills.
+    #[cfg(test)]
+    rows: usize,
 }
 
 impl CellCache {
@@ -182,40 +193,42 @@ impl CellCache {
     }
 
     fn reserve(&mut self, count: usize, bytes: usize, temporary: usize) -> bool {
-        let index = SLOTS * size_of::<Option<Tile>>();
-        if self.count + count > SLOTS / 2 || index + self.bytes + bytes + temporary > MAX_BYTES {
+        const INDEX: usize = SLOTS * size_of::<u16>() + SLOTS / 2 * size_of::<Tile>();
+        if self.tiles.len() + count > SLOTS / 2
+            || INDEX + self.bytes + bytes + temporary > MAX_BYTES
+        {
             // No stale indices in a plan: abandon this row before copying.
-            let useless = self.hits < self.count;
+            let useless = self.hits < self.tiles.len();
             self.release();
             // Colors that never come back would fill the cache again and again.
             self.skip = if useless { SKIPPED_ROWS } else { 0 };
             return false;
         }
-        if self.slots.is_empty() {
-            self.slots = std::iter::repeat_with(|| None).take(SLOTS).collect();
+        if self.index.is_empty() {
+            self.index = vec![0; SLOTS].into_boxed_slice();
         }
         true
     }
 
     fn lookup(&self, key: Key) -> Option<usize> {
         for slot in key.probes() {
-            let tile = self.slots.get(slot)?.as_ref()?;
-            if tile.key == key {
-                return Some(slot);
+            let tile = usize::from(*self.index.get(slot)?).checked_sub(1)?;
+            if self.tiles[tile].key == key {
+                return Some(tile);
             }
         }
         None
     }
 
     fn insert(&mut self, key: Key, pixels: Box<[u32]>) -> Option<usize> {
-        let Some(slot) = key.probes().find(|&i| self.slots[i].is_none()) else {
+        let Some(slot) = key.probes().find(|&i| self.index[i] == 0) else {
             self.release();
             return None;
         };
         self.bytes += size_of_val(&*pixels);
-        self.count += 1;
-        self.slots[slot] = Some(Tile { key, pixels });
-        Some(slot)
+        self.tiles.push(Tile { key, pixels });
+        self.index[slot] = self.tiles.len() as u16;
+        Some(self.tiles.len() - 1)
     }
 }
 
@@ -223,7 +236,7 @@ impl CellCache {
 struct Miss {
     key: Key,
     x: i32,
-    slot: usize,
+    tile: usize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -232,6 +245,8 @@ enum Image {
     Blank,
     Block(char, u32),
     Braille(char, u32),
+    /// A box drawing character. Only a horizontal rule can span several cells.
+    Rule(char, u32, u16),
     Cached(usize),
     Pending(usize),
 }
@@ -276,7 +291,7 @@ impl Plan {
         s.render_misses(y, &mut self.missing[..self.count])?;
         for placement in &mut self.placements[..self.len] {
             if let Image::Pending(i) = placement.image {
-                placement.image = Image::Cached(self.missing[i].slot);
+                placement.image = Image::Cached(self.missing[i].tile);
             }
         }
         self.count = 0;
@@ -286,15 +301,15 @@ impl Plan {
     fn image(&mut self, cache: &CellCache, key: Key, x: i32) -> Option<Image> {
         self.count_draws(key);
         self.glyphs += 1;
-        if let Some(slot) = cache.lookup(key) {
+        if let Some(tile) = cache.lookup(key) {
             self.hits += 1;
-            return (!cache.slots[slot].as_ref()?.pixels.is_empty()).then_some(Image::Cached(slot));
+            return (!cache.tiles[tile].pixels.is_empty()).then_some(Image::Cached(tile));
         }
         if let Some(index) = self.missing[..self.count].iter().position(|m| m.key == key) {
             return Some(Image::Pending(index));
         }
         let index = self.count;
-        *self.missing.get_mut(index)? = Miss { key, x, slot: 0 };
+        *self.missing.get_mut(index)? = Miss { key, x, tile: 0 };
         self.count += 1;
         // A long sequence of different characters is cheaper as a few glyph runs.
         // Stop before allocating or issuing any GDI. If the usual renderer needs
@@ -329,31 +344,46 @@ impl Plan {
                 return None;
             }
             let wide = match cell.kind() {
-                WidthKind::Narrow => false,
+                WidthKind::Narrow | WidthKind::WrapPad => false,
                 WidthKind::WideLeft if cells.get(col + 1)?.kind() == WidthKind::WideRight => true,
                 _ => return None,
             };
-            let at = x + col as i32 * s.cell.0;
+            let ch = char::from_u32(cell.codepoint())?;
+            let first = col;
             col += 1 + usize::from(wide);
+            // Blanks and horizontal rules go on over equal cells.
+            if !wide && (matches!(ch, '\0' | ' ') || box_drawing::horizontal(ch)) {
+                col += cells[col..].iter().take_while(|&&c| c == cell).count();
+            }
+            let at = x + first as i32 * s.cell.0;
             let right = s.x(x + col as i32 * s.cell.0);
             let mut fg = colors.palette.resolve(style.fg, colors.fg);
             let mut bg = colors.palette.resolve(style.bg, colors.base);
             if style.attrs & attr::REVERSE != 0 {
                 std::mem::swap(&mut fg, &mut bg);
             }
+            // The color of the terminal itself is not painted. The row shows through.
+            if bg == colors.base {
+                bg = colors.row;
+            }
             if style.attrs & attr::DIM != 0 {
                 fg = crate::theme::mix(fg, bg, 50);
             }
             let hidden = style.attrs & attr::HIDDEN != 0;
-            let ch = char::from_u32(cell.codepoint())?;
             let image = match ch {
                 '\0' | ' ' => Image::Blank,
                 _ if hidden => Image::Blank,
                 '\u{1}'..='\u{1f}' | '\u{7f}' => return None,
                 '▀'..='▟' if !wide => Image::Block(ch, fg),
                 '\u{2800}'..='\u{28ff}' if !wide => Image::Braille(ch, fg),
-                // Box rules, emoji and clusters use specialised drawing
-                // paths. A partial row is never copied.
+                // Without samples for this scale, GDI fills other pixels for the arc.
+                '╭'..='╰' if !wide => {
+                    rounded::quarter_scale(s.dpi, right - left, i32::from(height))?;
+                    Image::Rule(ch, fg, 1)
+                }
+                '─'..='╿' if !wide => Image::Rule(ch, fg, (col - first) as u16),
+                // Emoji and clusters use specialised drawing paths. A partial
+                // row is never copied.
                 '\u{2500}'..='\u{259f}' | '\u{10000}'.. => return None,
                 '\u{2300}'..='\u{27ff}' if wide => return None,
                 _ => {
@@ -432,7 +462,12 @@ impl Surface<'_> {
         if self.dib.is_none() || !(16..=MAX_COLUMNS).contains(&cells.len()) {
             return false;
         }
-        self.copy_cells(x, y, cells, styles, colors).is_some()
+        let drawn = self.copy_cells(x, y, cells, styles, colors).is_some();
+        #[cfg(test)]
+        {
+            self.cells.rows += usize::from(drawn);
+        }
+        drawn
     }
 
     fn copy_cells(
@@ -484,17 +519,21 @@ impl Surface<'_> {
             None => px(n) - origin.1,
         };
         let (dot, dot_columns, dot_rows) = paint::braille_grid(cw, lh);
-        let dot_rows = std::cell::LazyCell::new(|| {
-            dot_rows.map(|dy| [dy, dy + dot].map(|edge| down(y + edge) as usize))
+        let dot_rows =
+            LazyCell::new(|| dot_rows.map(|dy| [dy, dy + dot].map(|edge| down(y + edge) as usize)));
+        // An axis measures its lengths over many cells, which reach below this row.
+        let rule_rows = LazyCell::new(|| {
+            let device = |n| rows.map_or_else(|| px(n), |rows| rows.device(n));
+            Axis::new(y, lh, cw, |n| device(n) - origin.1)
         });
         let dst = self.dib.as_mut()?.pixels()?;
         // A previous row drawn directly (e.g. in italic) may have extended into
         // this one. Never erase that ink with a precomposited default background.
-        if plan.glyphs != 0 && placements.iter().any(|p| p.bg == colors.base) {
+        if plan.glyphs != 0 && placements.iter().any(|p| p.bg == colors.row) {
             for row in top..bottom {
                 let at = row as usize * stride;
                 let row = &dst[at + left as usize..at + right as usize];
-                if !all_equal(row, colors.base) {
+                if !all_equal(row, colors.row) {
                     return None;
                 }
             }
@@ -507,38 +546,53 @@ impl Surface<'_> {
         };
         for &p in placements {
             match p.image {
-                Image::Blank | Image::Block(..) | Image::Braille(..) => {
-                    if p.bg != colors.base {
-                        fill(dst, p.left, top, p.right, bottom, p.bg);
-                    }
-                    if let Image::Block(ch, fg) = p.image {
-                        // Most blocks reach an edge of the cell, which is known.
-                        let across = |n: i32| match n - p.x {
-                            0 => p.left,
-                            width if width == cw => p.right,
-                            _ => across(n),
-                        };
-                        paint::block_element(ch, p.x, y, cw, lh, (fg, p.bg), |x, y, w, h, ink| {
-                            fill(dst, across(x), down(y), across(x + w), down(y + h), ink);
-                        });
-                    } else if let Image::Braille(ch, fg) = p.image {
-                        let columns = dot_columns
-                            .map(|dx| [dx, dx + dot].map(|edge| across(p.x + edge) as usize));
-                        fill_dots(dst, stride, (columns, &dot_rows), ch, fg);
-                    }
-                }
                 Image::Pending(i) | Image::Cached(i) => {
-                    let slot = if matches!(p.image, Image::Pending(_)) {
-                        plan.missing[i].slot
+                    let tile = if matches!(p.image, Image::Pending(_)) {
+                        plan.missing[i].tile
                     } else {
                         i
                     };
-                    let tile = self.cells.slots[slot].as_ref().unwrap();
+                    let tile = &self.cells.tiles[tile];
                     let width = (p.right - p.left) as usize;
                     let mut offset = top as usize * stride + p.left as usize;
                     for row in tile.pixels.chunks_exact(width) {
                         dst[offset..offset + width].copy_from_slice(row);
                         offset += stride;
+                    }
+                }
+                _ if p.bg != colors.row => fill(dst, p.left, top, p.right, bottom, p.bg),
+                _ => {}
+            }
+            match p.image {
+                Image::Blank | Image::Pending(_) | Image::Cached(_) => {}
+                Image::Block(ch, fg) => {
+                    // Most blocks reach an edge of the cell, which is known.
+                    let across = |n: i32| match n - p.x {
+                        0 => p.left,
+                        width if width == cw => p.right,
+                        _ => across(n),
+                    };
+                    paint::block_element(ch, p.x, y, cw, lh, (fg, p.bg), |x, y, w, h, ink| {
+                        fill(dst, across(x), down(y), across(x + w), down(y + h), ink);
+                    });
+                }
+                Image::Braille(ch, fg) => {
+                    let columns = dot_columns
+                        .map(|dx| [dx, dx + dot].map(|edge| across(p.x + edge) as usize));
+                    fill_dots(dst, stride, (columns, &dot_rows), ch, fg);
+                }
+                Image::Rule(ch, fg, cells) => {
+                    let (cell, cells) = ([p.x, y, cw, lh], usize::from(cells));
+                    if let Some([x, y, w, h]) = box_drawing::thin(ch, cell, cells) {
+                        fill(dst, across(x), down(y), across(x + w), down(y + h), fg);
+                    } else if matches!(ch, '╭'..='╰') {
+                        let place = (paint::rounded::Corner::new(cell, ch), dpi, rows);
+                        rounded::corner_pixels(dst, stride, (p.left, top), place, fg);
+                    } else {
+                        let axes = |i| [Axis::new(p.x + i as i32 * cw, cw, cw, across), *rule_rows];
+                        box_drawing::draw(ch, cells, axes, |x, y, w, h| {
+                            fill(dst, x, y, x + w, y + h, fg);
+                        });
                     }
                 }
             }
@@ -550,20 +604,41 @@ impl Surface<'_> {
     }
 
     fn render_misses(&mut self, y: i32, missing: &mut [Miss]) -> Option<()> {
-        const GUARD: usize = 6;
-        let width = usize::from(missing.iter().map(|m| m.key.width).max()?) + 2 * GUARD;
-        let height = usize::from(missing[0].key.height) + 2 * GUARD;
+        // Any glyph fits a box for a wide cell, which takes one more pixel in some columns.
+        let width = self.px(2 * self.cell.0) as usize + 1 + 2 * GUARD;
+        let height = usize::from(missing.first()?.key.height) + 2 * GUARD;
         let area = width * height;
+        let batch = (SCRATCH_BYTES / (area * size_of::<u32>())).clamp(1, MAX_MISSES);
         let bytes = missing.iter().map(|m| m.key.bytes()).sum();
-        if !self.cells.reserve(
-            missing.len(),
-            bytes,
-            area * missing.len() * size_of::<u32>(),
-        ) {
+        if !self
+            .cells
+            .reserve(missing.len(), bytes, area * batch * size_of::<u32>())
+        {
             return None;
         }
-        let mut scratch =
-            repaint::Buffer::new(self.dc, width as i32, (height * missing.len()) as i32)?;
+        let size = (width as i32, (height * batch) as i32);
+        let kept = self.cells.scratch.take();
+        let mut scratch = kept
+            .filter(|scratch| (scratch.dib.width, scratch.dib.height) == size)
+            .or_else(|| repaint::Buffer::new(self.dc, size.0, size.1))?;
+        let mut fits = true;
+        for part in missing.chunks_mut(batch) {
+            fits &= self.render_batch(y, part, &mut scratch, (width, height))?;
+        }
+        self.cells.scratch = Some(scratch);
+        fits.then_some(())
+    }
+
+    /// Draw glyphs below each other and keep their pixels. `None` leaves some without a tile.
+    /// The result tells whether all the ink stayed inside the cells.
+    fn render_batch(
+        &mut self,
+        y: i32,
+        missing: &mut [Miss],
+        scratch: &mut repaint::Buffer,
+        (width, height): (usize, usize),
+    ) -> Option<bool> {
+        let area = width * height;
         // Give each channel in the guard high contrast, even on cells with
         // identical foreground and background. Neighbours may have other colours.
         let guard_color = |fg: u32| ((!fg & 0x808080) >> 7) * 255;
@@ -585,10 +660,15 @@ impl Surface<'_> {
 
         // Use the same Surface methods and absolute coordinates as the direct
         // path, shifting only the physical origin into this temporary strip.
-        // SAFETY: scratch owns its private DC and restores the bitmap on drop.
-        if unsafe { SetBkMode(scratch.dc, TRANSPARENT as i32) } == 0 {
-            return None;
-        }
+        // SAFETY: scratch owns its private DC. Restoring it deselects our fonts,
+        // which can go before the bitmap does.
+        let saved = unsafe {
+            let saved = SaveDC(scratch.dc);
+            if saved == 0 || SetBkMode(scratch.dc, TRANSPARENT as i32) == 0 {
+                return None;
+            }
+            saved
+        };
         let (dc, origin) = (self.dc, self.origin);
         self.dc = scratch.dc;
         for (i, m) in missing.iter().enumerate() {
@@ -610,6 +690,8 @@ impl Surface<'_> {
             }
         }
         (self.dc, self.origin) = (dc, origin);
+        // SAFETY: the state was saved above, on the same DC.
+        unsafe { RestoreDC(scratch.dc, saved) };
 
         let mut fits = true;
         for (rect, m) in scratch.dib.pixels()?.chunks_exact(area).zip(missing) {
@@ -620,18 +702,18 @@ impl Surface<'_> {
             let outside = rect.chunks_exact(width).enumerate().any(|(i, row)| {
                 if (GUARD..height - GUARD).contains(&i) {
                     pixels.extend_from_slice(&row[GUARD..end]);
-                    row[..GUARD].iter().chain(&row[end..]).any(|&p| p != guard)
+                    !all_equal(&row[..GUARD], guard) || !all_equal(&row[end..], guard)
                 } else {
-                    row.iter().any(|&p| p != guard)
+                    !all_equal(row, guard)
                 }
             });
             if outside {
                 fits = false;
                 pixels.clear();
             }
-            m.slot = self.cells.insert(k, pixels.into_boxed_slice())?;
+            m.tile = self.cells.insert(k, pixels.into_boxed_slice())?;
         }
-        fits.then_some(())
+        Some(fits)
     }
 }
 
@@ -650,16 +732,23 @@ mod tests {
         cached: bool,
     ) -> Vec<u32> {
         let px = |x: i32| (x as f32 * dpi).round() as i32;
-        let y = |r: usize| TOP + r as i32 * a.font.line_height();
-        let (left, top) = (px(a.left()), px(y(rows.start)));
-        let mut buffer =
-            repaint::Buffer::new(null_mut(), px(a.width) - left, px(y(rows.end)) - top).unwrap();
+        let height = a.font.line_height();
+        let grid = RowGrid::new(height, dpi);
+        let y = |r: usize| TOP + r as i32 * height;
+        let (left, top) = (px(a.left()), grid.device(y(rows.start)));
+        let mut buffer = repaint::Buffer::new(
+            null_mut(),
+            px(a.width) - left,
+            grid.device(y(rows.end)) - top,
+        )
+        .unwrap();
         // SAFETY: buffer and resources outlive the selected bitmap and fonts.
         unsafe {
             let saved = SaveDC(buffer.dc);
             SetBkMode(buffer.dc, TRANSPARENT as i32);
             let mut s = Surface::new(buffer.dc, dpi, &a.font, resources);
             s.origin = (left, top);
+            s.rows(Some(height));
             if cached {
                 s.dib = Some(&mut buffer.dib);
             }
@@ -675,7 +764,326 @@ mod tests {
             drop(s);
             RestoreDC(buffer.dc, saved);
         }
-        buffer.dib.pixels().unwrap().to_vec()
+        // The high byte has no display meaning. AlphaBlend sets it, unlike a fill.
+        let pixels = buffer.dib.pixels().unwrap();
+        pixels.iter().map(|pixel| pixel & 0xffffff).collect()
+    }
+
+    /// Draw the rows from tiles, and compare them with GDI in groups and one run at a time.
+    /// Return how many rows came from tiles.
+    fn compare(
+        a: &App,
+        dpi: f32,
+        rows: std::ops::Range<usize>,
+        resources: &mut RenderResources,
+        label: &str,
+    ) -> usize {
+        resources.cells.rows = 0;
+        let pixels = render(a, dpi, rows.clone(), resources, true);
+        let drawn = resources.cells.rows;
+        for sequential in [false, true] {
+            let mut reference = RenderResources {
+                sequential,
+                ..Default::default()
+            };
+            let expected = render(a, dpi, rows.clone(), &mut reference, false);
+            let width = expected.len() / rows.len();
+            let wrong = pixels.iter().zip(&expected).position(|(a, b)| a != b);
+            assert_eq!(
+                wrong.map(|at| (rows.start + at / width, at % width)),
+                None,
+                "{label}, scale {dpi}, apart {sequential}"
+            );
+        }
+        drawn
+    }
+
+    fn feed(a: &mut App, lines: &[String]) {
+        let t = &mut a.tab_mut().term;
+        t.feed(b"\x1b[0m\x1b[2J\x1b[H");
+        t.feed(lines.join("\x1b[0m\r\n").as_bytes());
+        t.feed(b"\x1b[0m");
+    }
+
+    const SCALES: [f32; 5] = [1., 1.25, 1.5, 1.75, 2.];
+
+    #[test]
+    fn every_rule_matches_direct_drawing_from_the_same_path_as_text() {
+        let rules: Vec<char> = ('\u{2500}'..='\u{257f}').collect();
+        let mut lines = Vec::new();
+        for sgr in [
+            "0",
+            "1",
+            "31;44",
+            "1;2;32",
+            "7",
+            "2;7;33;45",
+            "4",
+            "4;58;5;3;42",
+            "8;41",
+            "1;2;4;7;35",
+        ] {
+            for part in rules.chunks(43) {
+                lines.push(format!("\x1b[{sgr}m{}", part.iter().collect::<String>()));
+            }
+        }
+        // Runs of one rule end where the character, the colors or the underline change.
+        for ch in "─━═┄┅┈┉╌╍".chars() {
+            let run = ch.to_string().repeat(9);
+            lines.push(format!(
+                "{run}\x1b[4m{run}\x1b[24;31m{run}\x1b[44m{run}\x1b[2m{run}┼{run}"
+            ));
+        }
+        let mut a = app();
+        a.sidebar = false;
+        for size in [10, 13, 15, 24] {
+            a.font.terminal_size = size;
+            let (w, h) = a
+                .grid_window_size(72, lines.len() as i32, (0, 0), (i32::MAX, i32::MAX))
+                .unwrap();
+            a.resize(w, h);
+            feed(&mut a, &lines);
+            let mut resources = RenderResources::default();
+            let label = format!("size {size}");
+            for dpi in SCALES {
+                let drawn = compare(&a, dpi, 0..lines.len(), &mut resources, &label);
+                assert_eq!(drawn, lines.len(), "{label}, scale {dpi}");
+                // A band that starts below the first row.
+                assert_eq!(compare(&a, dpi, 7..12, &mut resources, &label), 5);
+            }
+            // At a scale between the steps of 25%, GDI fills other pixels for the corners.
+            let corners = |line: &&String| line.contains('╭') && !line.contains("[8;");
+            let drawn = compare(&a, 106. / 96., 0..lines.len(), &mut resources, &label);
+            assert_eq!(drawn, lines.len() - lines.iter().filter(corners).count());
+            // Rules take no memory of their own.
+            assert!(resources.cells.tiles.is_empty());
+        }
+    }
+
+    #[test]
+    fn rules_never_move_the_text_beside_them_off_the_tiles() {
+        let lines: Vec<String> = [
+            // A file with line numbers.
+            "\x1b[38;5;238m  12   │\x1b[39m \x1b[38;5;141mlet\x1b[39m value = \x1b[38;5;81mcompute\x1b[39m(\x1b[38;5;186m\"項目 3\"\x1b[39m, \x1b[38;5;215m42\x1b[39m);",
+            // Panes side by side.
+            "\x1b[32mfn\x1b[39m main() { \x1b[33mrun\x1b[39m(); }  \x1b[90m│\x1b[39m \x1b[36muse\x1b[39m std::io;  \x1b[35m日本語\x1b[39m",
+            // A tree.
+            "│   ├── src/日本語のファイル.rs",
+            "│   └── tests/長い名前のファイル.rs",
+            // Tables and frames.
+            "┏━━━━━━━━━━┳━━━━━━━━━━━━┓ ╔═══════╦═══════╗",
+            "┃ 名前     ┃ Value      ┃ ║ 項目  ║ two   ║",
+            "┡━━━━━━━━━━╇━━━━━━━━━━━━┩ ╟───────╫───────╢",
+            "│ \x1b[1mbold\x1b[22m     │ 0001 完了  │ ╚═══════╩═══════╝",
+            "╭──────────────────────────────╮",
+            "│ > 端末の描画を速くして │ ok  │",
+            "╰──────────────────────────────╯",
+            "\x1b[2m╭─ log ─────────╮\x1b[22;7m╭─ 反転 ─╮\x1b[27;44m╭─ bg ─╮",
+            "\x1b[1;4;33m│ underlined │ 下線 ├──┤ text ╰───╯",
+        ]
+        .map(String::from)
+        .to_vec();
+        let blank = |line: &String| {
+            line.chars()
+                .map(|ch| match ch {
+                    '\u{2500}'..='\u{257f}' => ' ',
+                    ch => ch,
+                })
+                .collect::<String>()
+        };
+        let plain: Vec<String> = lines.iter().map(blank).collect();
+        for history in [false, true] {
+            let mut screens = [&plain, &lines].map(|lines| {
+                let mut a = app();
+                a.resize(960, 400);
+                feed(&mut a, lines);
+                a
+            });
+            let rows = screens[0].tab().term.rows();
+            if history {
+                for a in &mut screens {
+                    a.tab_mut().term.feed(&b"\r\n".repeat(2 * rows));
+                    a.scroll(false, 1000);
+                    assert_eq!(a.tab().history.rows.len(), rows);
+                }
+            }
+            let mut resources = [(); 2].map(|_| RenderResources::default());
+            for dpi in SCALES {
+                // Rows that hold nothing but blanks without the rules.
+                let rules = lines
+                    .iter()
+                    .zip(&plain)
+                    .filter(|(_, p)| p.trim().is_empty());
+                let [text, both] = std::array::from_fn(|i| {
+                    let label = format!("history {history}, rules {}", i == 1);
+                    compare(&screens[i], dpi, 0..rows, &mut resources[i], &label)
+                });
+                assert_eq!(both, text + rules.count(), "history {history}, scale {dpi}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_selected_command_is_drawn_from_tiles_on_its_own_background() {
+        let mut a = app();
+        a.resize(960, 440);
+        let base = a.colors().base;
+        let rgb = format!("2;{};{};{}", base >> 16, base >> 8 & 255, base & 255);
+        assert_ne!(base, a.colors().block);
+        let lines = [
+            "\x1b[32m000123\x1b[0m 行目 \x1b[36mmodule\x1b[0m を処理しました 残り \x1b[35m42\x1b[0m 件".into(),
+            "\x1b[44m背景の色\x1b[41m と文字\x1b[0m default \x1b[42;30m ok ".into(),
+            "\x1b[7m反転した文字 reversed\x1b[27m \x1b[2m薄い文字 dim\x1b[22m \x1b[8mhidden".into(),
+            // The color of the terminal itself is not painted over the row.
+            format!("\x1b[48;{rgb}m端末の背景と同じ色\x1b[0m \x1b[38;{rgb};7m反転しても同じ色"),
+            "\x1b[4m下線 underline\x1b[58;5;1m 赤い下線\x1b[0m \x1b[1;34m太字 bold".into(),
+            "ファイルか\u{3099}き\u{3099}く\u{3099} ハ\u{309a}フ\u{309a}ヘ\u{309a} の一覧".into(),
+            "├── 罫線 ──┤ │ \x1b[33m┃ ═══ ╬ ┄┄┄\x1b[0m ╭──────╮ 終わり".into(),
+            "\x1b[32m▀▄█░▒▓\x1b[34;43m▌▐▖▟\x1b[0m ⣿⣷⠁ 進み具合 \x1b[2m░░░░".into(),
+            "├────────┤ ▀▄█▀▄█ ⣿⣷⣶ ╭──────╮".into(),
+            "\x1b[41m行の終わりまで\x1b[K".into(),
+            "plain text of a build log without any color 0123456789".into(),
+        ];
+        let rows = a.tab().term.rows();
+        a.tab_mut()
+            .term
+            .feed(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07");
+        for line in lines.iter().cycle().take(rows - 2) {
+            a.tab_mut().term.feed(line.as_bytes());
+            a.tab_mut().term.feed(b"\x1b[0m\r\n");
+        }
+        let command = a.tab().term.commands()[0].prompt;
+        for history in [0, rows / 2] {
+            if history > 0 {
+                a.tab_mut().term.feed(&b"\r\n".repeat(history));
+                a.scroll(false, history as i32);
+                assert_eq!(a.tab().history.rows.len(), history);
+            }
+            let mut resources = RenderResources::default();
+            for dpi in SCALES {
+                let mut drawn = [0; 3];
+                for (i, selected) in [None, Some(command), None].into_iter().enumerate() {
+                    a.tab_mut().selected = selected;
+                    let label = format!("history {history}, selected {}", selected.is_some());
+                    drawn[i] = compare(&a, dpi, 0..rows, &mut resources, &label);
+                    // The second paint finds every tile.
+                    let count = resources.cells.tiles.len();
+                    let again = compare(&a, dpi, 0..rows, &mut resources, &label);
+                    assert_eq!(
+                        (again, resources.cells.tiles.len()),
+                        (drawn[i], count),
+                        "{label}"
+                    );
+                }
+                assert_eq!(drawn, [drawn[0]; 3], "history {history}, scale {dpi}");
+                assert!(drawn[0] > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_selected_command_and_the_rows_beside_it_keep_their_tiles_together() {
+        let mut a = app();
+        a.sidebar = false;
+        let (w, h) = a
+            .grid_window_size(120, 40, (0, 0), (i32::MAX, i32::MAX))
+            .unwrap();
+        a.resize(w, h);
+        // The same output twice, with about as many kinds of cells as a full screen of prose.
+        let kana: Vec<char> = ('\u{ff71}'..='\u{ff9d}').collect();
+        for command in ["one", "two"] {
+            let prompt = format!("\x1b]133;A\x07\x1b]133;B\x07{command}\x1b]133;C\x07\r");
+            a.tab_mut().term.feed(prompt.as_bytes());
+            for i in 0..20 * 120 {
+                let (color, ch) = (16 + i / 45 % 14, kana[i % 45]);
+                let end = if i % 120 == 119 && (command, i) != ("two", 2399) {
+                    "\r\n"
+                } else {
+                    ""
+                };
+                let cell = format!("\x1b[38;5;{color}m{ch}{end}");
+                a.tab_mut().term.feed(cell.as_bytes());
+            }
+            a.tab_mut().term.feed(b"\x1b[0m\x1b]133;D;0\x07");
+        }
+        a.tab_mut().selected = Some(a.tab().term.commands()[0].prompt);
+        let rows = a.tab().term.rows();
+        assert_eq!(rows, 40);
+        for dpi in [1., 2.] {
+            let mut resources = RenderResources::default();
+            let mut paint = || {
+                render(&a, dpi, 0..rows, &mut resources, true);
+                let cells = &resources.cells;
+                let rejected = cells.tiles.iter().any(|tile| tile.pixels.is_empty());
+                (cells.hits, cells.tiles.len(), rejected)
+            };
+            let (first, count, rejected) = paint();
+            // With this font, a letter leaves its cell. No row can use the tiles.
+            if rejected {
+                continue;
+            }
+            assert_eq!(count, 2 * 14 * kana.len(), "scale {dpi}");
+            // Every later paint finds all the tiles of both backgrounds.
+            for n in 1..3 {
+                let expected = (first + n * rows * 120, count, false);
+                assert_eq!(paint(), expected, "scale {dpi}, paint {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn tiles_are_tried_after_a_long_ascii_prefix_but_not_for_plain_rows() {
+        let prefix = "-rw-r--r--  1 sample staff   156 Dec 25 11:50 ";
+        assert!(prefix.len() > 32);
+        let tails = [
+            "報告書の一覧.txt",
+            "\x1b[31mred\x1b[32mgreen\x1b[33myellow\x1b[34mblue\x1b[35mpink",
+            "├── │ ───",
+            "\x1b[44m \x1b[K",
+            "한국어 ｶﾀｶﾅ",
+        ];
+        let mut a = app();
+        a.resize(960, 400);
+        for (case, tail) in tails.into_iter().enumerate() {
+            // The same cells after a colored letter already used the tiles.
+            feed(
+                &mut a,
+                &[
+                    format!("\x1b[36m-\x1b[0m{}{tail}", &prefix[1..]),
+                    format!("{prefix}{tail}"),
+                    prefix.repeat(2),
+                ],
+            );
+            assert!(needed(&a, 0..1) && needed(&a, 1..2), "case {case}");
+            assert!(!needed(&a, 2..3), "case {case}");
+            let mut resources = RenderResources::default();
+            for dpi in SCALES {
+                let [colored, ascii, plain] =
+                    [0, 1, 2].map(|row| compare(&a, dpi, row..row + 1, &mut resources, tail));
+                assert_eq!((ascii, plain), (colored, 0), "case {case}, scale {dpi}");
+            }
+        }
+    }
+
+    #[test]
+    fn rows_that_end_before_a_wide_character_stay_on_the_tiles() {
+        let lines = ["31", "44", "4;7;32"]
+            .map(|sgr| format!("\x1b[{sgr}m{}", "端末の描画を速くする".repeat(4)));
+        // In an odd number of columns, the last cell of a full row is left blank.
+        let drawn = [60, 61].map(|cols| {
+            let mut a = app();
+            a.sidebar = false;
+            let (w, h) = a
+                .grid_window_size(cols, 6, (0, 0), (i32::MAX, i32::MAX))
+                .unwrap();
+            a.resize(w, h);
+            feed(&mut a, &lines);
+            let last = a.display_row(0).0[cols as usize - 1];
+            assert_eq!(last.kind() == WidthKind::WrapPad, cols == 61);
+            let mut resources = RenderResources::default();
+            SCALES.map(|dpi| compare(&a, dpi, 0..6, &mut resources, "wrapped"))
+        });
+        assert_eq!(drawn[0], drawn[1]);
     }
 
     #[test]
@@ -711,7 +1119,7 @@ mod tests {
                 let mismatch = cached.iter().zip(direct).position(|(a, b)| *a != b);
                 assert_eq!(mismatch, None, "dpi {dpi} rows {rows:?}");
             }
-            assert!(!resources.cells.slots.is_empty());
+            assert!(!resources.cells.tiles.is_empty());
             a.tab_mut()
                 .term
                 .feed(b"\x1b]4;1;#123456\x07\x1b[1;3H\x1b[31mabc\x1b[0m");
@@ -775,7 +1183,7 @@ mod tests {
             let cached = render(&a, 1.25, 0..1, &mut resources, true);
             let direct = render(&a, 1.25, 0..1, &mut RenderResources::default(), false);
             assert!(cached == direct);
-            assert!(resources.cells.slots.is_empty());
+            assert!(resources.cells.tiles.is_empty());
         }
     }
 
@@ -806,9 +1214,9 @@ mod tests {
                     assert!(cached == direct, "{colors} colors at {dpi}");
                 }
                 // A glyph that leaves its cell stops the row after the batch with that glyph.
-                let count = resources.cells.count;
+                let count = resources.cells.tiles.len();
                 let rejected = |tile: &Tile| tile.pixels.is_empty();
-                if !resources.cells.slots.iter().flatten().any(rejected) {
+                if !resources.cells.tiles.iter().any(rejected) {
                     assert_eq!(count, kinds, "{colors} colors at {dpi}");
                 }
                 assert!(count >= kinds.min(MAX_MISSES));
@@ -840,7 +1248,7 @@ mod tests {
             .feed(page(&|i| format!("\x1b[38;2;{};{};9m", i / 256, i % 256)).as_bytes());
         let cached = render(&a, 1., 0..40, &mut resources, true);
         assert!(cached == render(&a, 1., 0..40, &mut RenderResources::default(), false));
-        assert_eq!(resources.cells.count, 0);
+        assert_eq!(resources.cells.tiles.len(), 0);
         assert!(resources.cells.skip > 0);
         // Letters that do come back are collected again a few screens later.
         a.tab_mut().term.feed(b"\x1b[0m\x1b[2J\x1b[H");
@@ -849,7 +1257,7 @@ mod tests {
             let cached = render(&a, 1., 0..40, &mut resources, true);
             assert!(cached == render(&a, 1., 0..40, &mut RenderResources::default(), false));
         }
-        assert_eq!((resources.cells.count, resources.cells.skip), (45, 0));
+        assert_eq!((resources.cells.tiles.len(), resources.cells.skip), (45, 0));
     }
 
     #[test]
@@ -863,6 +1271,7 @@ mod tests {
         let colors = paint::RowInk {
             fg: 0xffcc00,
             base: 0,
+            row: 0,
             palette: a.display_palette(),
         };
         let styles = [Style::default(); 2];
@@ -874,9 +1283,10 @@ mod tests {
             fg: colors.fg,
             ..Default::default()
         };
+        s.dib.as_mut().unwrap().pixels().unwrap().fill(0);
         // A synthetic tile makes both paths independent of installed fonts.
         assert!(s.cells.reserve(1, key.bytes(), 0));
-        let slot = s
+        let tile = s
             .cells
             .insert(key, vec![colors.fg; (w * h) as usize].into_boxed_slice())
             .unwrap();
@@ -891,7 +1301,7 @@ mod tests {
         let pixels = s.dib.as_mut().unwrap().pixels().unwrap();
         assert!(pixels.iter().all(|&p| p == colors.fg));
         pixels.fill(0);
-        s.cells.slots[slot].as_mut().unwrap().pixels = Box::default();
+        s.cells.tiles[tile].pixels = Box::default();
         assert!(!s.cached_row(0, 0, &cells, &styles, colors));
         assert!(
             s.dib
@@ -905,10 +1315,10 @@ mod tests {
         drop(s);
         a.font.terminal_size += 1;
         drop(Surface::new(buffer.dc, 1., &a.font, &mut resources));
-        assert!(resources.cells.slots.is_empty());
+        assert!(resources.cells.index.is_empty() && resources.cells.tiles.is_empty());
         assert!(resources.cells.reserve(1, 512, 128));
         repaint::Repaint::default().release(null_mut(), &mut resources);
-        assert!(resources.cells.slots.is_empty());
+        assert!(resources.cells.index.is_empty() && resources.cells.tiles.is_empty());
     }
 
     #[test]
@@ -984,12 +1394,57 @@ mod tests {
     }
 
     #[test]
+    fn glyphs_share_one_small_bitmap_until_idle() {
+        let mut a = app();
+        a.sidebar = false;
+        a.font.terminal_size = 24;
+        a.resize(960, 300);
+        // Each row brings its own letters.
+        let lines = [
+            "あいうえおかきく",
+            "けこさしすせそた",
+            "ちつてとなにぬね",
+            "のはひふへほまみ",
+        ]
+        .map(|text| format!("\x1b[31m{text}"));
+        feed(&mut a, &lines);
+        let mut resources = RenderResources::default();
+        for dpi in [1., 1.25, 2., 3.] {
+            let mut used = Vec::new();
+            for row in 0..lines.len() {
+                let count = resources.cells.tiles.len();
+                render(&a, dpi, row..row + 1, &mut resources, true);
+                assert!(
+                    row == 0 || resources.cells.tiles.len() > count,
+                    "scale {dpi}"
+                );
+                let scratch = resources.cells.scratch.as_ref().unwrap();
+                let bytes = scratch.dib.width * scratch.dib.height * 4;
+                assert!(bytes as usize <= SCRATCH_BYTES, "scale {dpi}");
+                // The fonts can be deleted while this bitmap stays.
+                // SAFETY: the bitmap owns its DC, and GDI owns the stock font.
+                let fonts = unsafe {
+                    (
+                        GetCurrentObject(scratch.dc, OBJ_FONT as u32),
+                        GetStockObject(SYSTEM_FONT),
+                    )
+                };
+                assert_eq!(fonts.0, fonts.1, "scale {dpi}");
+                used.push(scratch.dc);
+            }
+            assert!(used.iter().all(|dc| *dc == used[0]), "scale {dpi}");
+        }
+        repaint::Repaint::default().release(null_mut(), &mut resources);
+        assert!(resources.cells.scratch.is_none());
+    }
+
+    #[test]
     fn cache_budget_includes_the_index_and_idle_drops_both() {
         let mut cache = CellCache::default();
         assert!(cache.reserve(1, 256, 128));
-        assert!(!cache.slots.is_empty());
+        assert!(!cache.index.is_empty());
         assert!(!cache.reserve(1, MAX_BYTES - 1, 0));
-        assert!(cache.slots.is_empty());
+        assert!(cache.index.is_empty());
         assert!(cache.reserve(1, 1024, 128));
         let key = Key {
             ch: '水',
@@ -998,11 +1453,11 @@ mod tests {
             wide: true,
             ..Default::default()
         };
-        let slot = cache
+        let tile = cache
             .insert(key, vec![0u32; 256].into_boxed_slice())
             .unwrap();
         assert_eq!(cache.bytes, 1024);
-        assert_eq!(cache.lookup(key), Some(slot));
+        assert_eq!(cache.lookup(key), Some(tile));
         assert_eq!(cache.lookup(Key { width: 17, ..key }), None);
         assert_eq!(
             cache.lookup(Key {
@@ -1014,8 +1469,7 @@ mod tests {
         assert_eq!(cache.lookup(Key { bold: true, ..key }), None);
         assert_eq!(cache.lookup(Key { wide: false, ..key }), None);
         cache.release();
-        assert!(cache.slots.is_empty());
+        assert!(cache.index.is_empty() && cache.tiles.is_empty());
         assert_eq!(cache.bytes, 0);
-        assert_eq!(cache.count, 0);
     }
 }

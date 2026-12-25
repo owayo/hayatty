@@ -288,6 +288,7 @@ mod tests {
             paint::RowInk {
                 fg: 0xffffff,
                 base: 0,
+                row: 0,
                 palette: app.display_palette(),
             },
         )?;

@@ -788,6 +788,9 @@ impl Repaint {
             self.buffer = Buffer::create(dst, drawn.width, drawn.height, drawn.direct);
         }
         if let Some(buffer) = &mut self.buffer {
+            if band.is_none() {
+                buffer.fill_edges(app, dpi, w, h);
+            }
             buffer.draw(resources, app, dpi, band);
             // SAFETY: the source bitmap covers the entire strip.
             if unsafe { BitBlt(dst, rect.left, rect.top, w, h, buffer.dc, 0, 0, SRCCOPY) } != 0 {
@@ -987,6 +990,28 @@ pub(super) struct Buffer {
 }
 
 impl Buffer {
+    // ウィンドウの大きさは切り捨てて論理座標に直すので、倍率によっては、右端と下端に
+    // 1〜2 画素が余る。前に描いた帯の画素を見せないように、余りだけを先に塗る。
+    fn fill_edges(&self, app: &App, dpi: f32, w: i32, h: i32) {
+        let px = |n: i32| (n as f32 * dpi).round() as i32;
+        let (right, bottom) = (px(app.width), px(app.height));
+        for (left, top) in [(right, 0), (0, bottom)] {
+            if left < w && top < h {
+                let rect = RECT {
+                    left,
+                    top,
+                    right: w,
+                    bottom: h,
+                };
+                // SAFETY: the buffer owns the DC, and GDI owns the brush.
+                unsafe {
+                    SetDCBrushColor(self.dc, rgb(app.colors().base));
+                    FillRect(self.dc, &rect, GetStockObject(DC_BRUSH));
+                }
+            }
+        }
+    }
+
     fn draw(&mut self, resources: &mut RenderResources, app: &App, dpi: f32, band: Option<&Band>) {
         let dib = self.dib.accessible().then_some(&mut self.dib);
         draw_surface(self.dc, dib, resources, app, dpi, band);
@@ -1948,6 +1973,62 @@ mod tests {
             // 最初の描画で大きさが決まれば、後の描画のどの帯でも作り直さない。
             let settled = &used[bands.len() - 1..];
             assert!(settled.iter().all(|dc| *dc == settled[0]), "{case}");
+        }
+    }
+
+    #[test]
+    fn no_paint_shows_what_its_bitmap_held_before() {
+        // 使うビットマップの種類は、描く行の中身で決まる。
+        for text in [
+            "plain log",
+            "日本語で進み具合を示す行\r\n│ 罫線のある行 ├────┤ ╭─╮",
+        ] {
+            let mut a = app();
+            let _tx = connect_output(a.tab_mut());
+            a.tab_mut().term.feed(text.as_bytes());
+            for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+                // 切り捨てて論理座標に直すと同じ大きさになる、最大のウィンドウ。
+                let client = |n: i32| ((n + 1) as f32 * dpi).ceil() as i32 - 1;
+                let window = RECT {
+                    left: 0,
+                    top: 0,
+                    right: client(a.width),
+                    bottom: client(a.height),
+                };
+                assert_eq!((window.right as f32 / dpi) as i32, a.width);
+                for (case, band) in [
+                    ("window", None),
+                    ("rows", Some(Band::new(&a, dpi, 0..4))),
+                    ("tab header", Some(Band::headers(&a, dpi, 0..1))),
+                    ("title", Some(Band::bar(&a, dpi, true))),
+                    ("status", Some(Band::bar(&a, dpi, false))),
+                ] {
+                    let rect = band.as_ref().map_or(window, |band| band.rect);
+                    let direct = cell_cache::needed(&a, 0..a.tab().term.rows());
+                    let [first, second] = [WHITE_BRUSH, BLACK_BRUSH].map(|stale| {
+                        let mut repaint = Repaint::default();
+                        capture(rect.right, rect.bottom, |dc| {
+                            let all = RECT {
+                                left: 0,
+                                top: 0,
+                                right: rect.right - rect.left,
+                                bottom: rect.bottom - rect.top,
+                            };
+                            let buffer = Buffer::create(dc, all.right, all.bottom, direct).unwrap();
+                            // SAFETY: the bitmap is selected, and GDI owns the brush.
+                            unsafe { FillRect(buffer.dc, &all, GetStockObject(stale)) };
+                            let used = buffer.dc;
+                            repaint.buffer = Some(buffer);
+                            let mut resources = RenderResources::default();
+                            repaint.copy(dc, &mut resources, &a, dpi, rect, band.as_ref());
+                            assert_eq!(repaint.buffer.as_ref().unwrap().dc, used);
+                        })
+                    });
+                    let wrong = first.iter().zip(second).position(|(a, b)| *a != b);
+                    let at = wrong.map(|i| (i % rect.right as usize, i / rect.right as usize));
+                    assert_eq!(at, None, "{text:?}, {case}, scale {dpi}");
+                }
+            }
         }
     }
 

@@ -321,7 +321,10 @@ pub(crate) const ANSI: [u32; 16] = [
 #[derive(Clone, Copy)]
 pub(crate) struct RowInk<'a> {
     pub fg: u32,
+    /// 端末の背景色。背景がこの色になるセルは塗らず、行の色を見せる。
     pub base: u32,
+    /// 行に塗ってある色。選んだコマンドの行では `base` と違う。
+    pub row: u32,
     pub palette: &'a hayatty_vt::Palette,
 }
 
@@ -872,12 +875,12 @@ fn terminal_text(
 ) {
     let (ink, background) = colors;
     let (w, h) = (app.font.cell_width(), app.font.line_height());
+    let Some(ch) = text.chars().next() else {
+        return;
+    };
     match text {
-        "╭" | "╮" | "╰" | "╯" => rounded::draw(c, [x, y, w, h], text, colors),
+        "╭" | "╮" | "╰" | "╯" => rounded::draw(c, [x, y, w, h], ch, colors),
         _ => {
-            let Some(ch) = text.chars().next() else {
-                return;
-            };
             if text.len() == 3 && box_drawing::paint(c, ch, [x, y, w, h], 1, ink) {
                 return;
             }
@@ -1363,7 +1366,6 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
         let highlight = link.filter(|link| (link.start.0..=link.end.0).contains(&row));
         #[cfg(windows)]
         if highlight.is_none()
-            && row_bg == ui.base
             && !selection.is_some_and(|(start, end)| {
                 if rectangle {
                     (start.0..=end.0).contains(&row)
@@ -1375,6 +1377,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
             let ink = RowInk {
                 fg: ui.fg,
                 base: ui.base,
+                row: row_bg,
                 palette,
             };
             let grouped = if let Some((cells, used, extra)) = live {
