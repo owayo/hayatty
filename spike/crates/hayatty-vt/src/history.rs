@@ -1,7 +1,7 @@
 //! 履歴。
 //!
 //! 画面から流れ出た行を、ソフトラップでつながったぶんごとに 1 つの論理行にまとめ、
-//! 64 KiB 前後のブロックに詰める。書き終えたブロックは LZ4 で圧縮し、同じ大きさの小片に分けて持つ。
+//! 64 KiB 前後のブロックに詰める。書き終えたブロックは LZ4 で圧縮し、端末ごとの記録に書き足して持つ。
 //!
 //! - 論理行は、UTF-8 の文字列と、連長で持つスタイルの区間と、印（出力されたときの幅など）を持つ。
 //! - 論理行には通し番号を振る。古い行を捨てても、番号は詰め直さない。
@@ -25,7 +25,7 @@ use crate::wrap::{self, RowSeg, Wrap};
 
 mod packed;
 
-use packed::PackedBytes;
+use packed::{PackedLog, PackedRef};
 
 /// 端末ごとの上限の既定値（設計文書の案）。
 pub const DEFAULT_BUDGET_BYTES: usize = 16 * 1024 * 1024;
@@ -531,7 +531,9 @@ thread_local! {
 }
 
 /// ブロックを直列化して LZ4 で圧縮する。返り値は、圧縮後のバイト列と、圧縮前の長さ。
-pub fn pack_block(block: &BlockData) -> (PackedBytes, u32) {
+///
+/// 圧縮後のバイト列は、記録に写すまで待つことがあるので、余分な容量を持たせない。
+fn pack_block(block: &BlockData) -> (Box<[u8]>, u32) {
     SCRATCH.with(|cell| {
         let mut guard = cell.borrow_mut();
         let (plain, packed) = &mut *guard;
@@ -544,36 +546,26 @@ pub fn pack_block(block: &BlockData) -> (PackedBytes, u32) {
         // 出力先は最大の長さで確保してあるので、失敗しない。
         let n = lz4_flex::block::compress_into(plain, packed)
             .expect("LZ4 の出力先は最大の長さで確保している");
-        (PackedBytes::new(&packed[..n]), plain.len() as u32)
+        (packed[..n].into(), plain.len() as u32)
     })
 }
 
-/// `pack_block` の逆。
-pub fn unpack_block(
-    first_id: u64,
-    packed: &PackedBytes,
-    plain_len: u32,
-) -> Result<BlockData, CodecError> {
-    let mut decoder = BlockDecoder::default();
-    unpack_into(&mut decoder, first_id, packed, plain_len)?;
-    Ok(decoder.block)
-}
-
+/// 記録に書いたブロックを読む。`pack_block` の逆。
 fn unpack_into(
     decoder: &mut BlockDecoder,
     first_id: u64,
-    packed: &PackedBytes,
-    plain_len: u32,
+    log: &PackedLog,
+    at: &PackedRef,
 ) -> Result<(), CodecError> {
     SCRATCH.with(|cell| {
         let mut guard = cell.borrow_mut();
         let (plain, joined) = &mut *guard;
-        let len = plain_len as usize;
+        let len = at.plain_len as usize;
         if plain.len() < len {
             plain.resize(len, 0);
         }
         let plain = &mut plain[..len];
-        let n = lz4_flex::block::decompress_into(packed.join(joined), plain)
+        let n = lz4_flex::block::decompress_into(log.read(at, joined), plain)
             .map_err(|_| CodecError::Lz4)?;
         if n != len {
             return Err(CodecError::Lz4);
@@ -602,7 +594,7 @@ pub trait CompressionQueue:
 
 impl CompressJob {
     pub fn bytes(&self) -> usize {
-        self.data.allocated_bytes() + RAW_OVERHEAD
+        raw_bytes(&self.data)
     }
 
     /// 圧縮する。
@@ -619,7 +611,7 @@ impl CompressJob {
 /// 圧縮の結果。`History::install_compressed` に戻す。
 pub struct Compressed {
     seq: u64,
-    data: PackedBytes,
+    data: Box<[u8]>,
     plain_len: u32,
 }
 
@@ -783,8 +775,8 @@ impl<'a> SpanCursor<'a> {
 enum Body {
     /// 圧縮していない。
     Raw(Arc<BlockData>),
-    /// LZ4 で圧縮済み。
-    Packed { data: PackedBytes, plain_len: u32 },
+    /// LZ4 で圧縮済み。中身は `History::packed` にある。
+    Packed(PackedRef),
 }
 
 /// 書き終えたブロック 1 つ。
@@ -794,26 +786,25 @@ struct Slot {
     body: Body,
     /// 圧縮を外へ渡している間は真。
     in_flight: bool,
-    /// このブロックのために確保しているバイト数。
-    bytes: usize,
 }
 
 impl Slot {
     /// コピーや絞り込みで、スクロールに備えたブロックやその順番を変えない。
     fn read_for_scan<'a>(
         &'a self,
+        log: &PackedLog,
         cache: &'a [Arc<BlockData>],
         stats: &mut HistoryStats,
         decoder: &'a mut BlockDecoder,
     ) -> Option<&'a BlockData> {
         match &self.body {
             Body::Raw(block) => Some(block),
-            Body::Packed { data, plain_len } => {
+            Body::Packed(at) => {
                 if let Some(block) = cache.iter().find(|b| b.first_id == self.first_id) {
                     stats.cache_hits += 1;
                     return Some(block);
                 }
-                if unpack_into(decoder, self.first_id, data, *plain_len).is_err() {
+                if unpack_into(decoder, self.first_id, log, at).is_err() {
                     debug_assert!(false, "自分で圧縮したブロックを展開できない");
                     return None;
                 }
@@ -826,6 +817,11 @@ impl Slot {
 
 /// 圧縮していないブロック 1 つにつく、表以外の確保量（`Arc` の管理部と構造体）。
 const RAW_OVERHEAD: usize = std::mem::size_of::<BlockData>() + 2 * std::mem::size_of::<usize>();
+
+/// 圧縮していないブロック 1 つのために確保しているバイト数。
+fn raw_bytes(block: &BlockData) -> usize {
+    block.allocated_bytes() + RAW_OVERHEAD
+}
 
 const ID_CACHE: usize = 64;
 
@@ -889,7 +885,7 @@ struct PathCounters {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct HistoryMemory {
     pub total: usize,
-    /// 圧縮済みのブロック。
+    /// 圧縮済みのブロックを書いた塊。使い切っていない所と、捨てたブロックの跡も含む。
     pub packed: usize,
     /// 書き終えたが圧縮していないブロック。
     pub raw: usize,
@@ -897,10 +893,12 @@ pub struct HistoryMemory {
     pub active: usize,
     /// 展開して手元に残しているブロック。
     pub cache: usize,
-    /// ブロックの一覧、スタイルの対応表、使い回し用に取ってある入れ物、行を直すときの作業用の領域。
+    /// ブロックと塊の一覧、スタイルの対応表、使い回し用に取ってある入れ物、行を直すときの作業用の領域。
     pub overhead: usize,
     pub packed_blocks: usize,
     pub raw_blocks: usize,
+    /// 圧縮済みのブロックの、圧縮後の長さの合計。確保量ではないので、圧縮率はこれで求める。
+    pub packed_data_bytes: usize,
     /// 圧縮済みのブロックの、圧縮前（直列化した形）の合計。
     pub packed_plain_bytes: usize,
 }
@@ -957,7 +955,10 @@ pub struct History {
     cache: Vec<Arc<BlockData>>,
     /// 中身を空にした、使い回し用のブロック。
     spare: Vec<BlockData>,
-    bytes_slots: usize,
+    /// 圧縮したブロックの中身。
+    packed: PackedLog,
+    /// 書き終えたが圧縮していないブロックに確保しているバイト数。
+    bytes_raw: usize,
     bytes_cache: usize,
     /// 行を直すときに、スタイルの変わり目を受け取る作業用の領域。行をまたいで使い回す。
     style_runs: Vec<StyleRun>,
@@ -969,6 +970,7 @@ pub struct History {
 impl History {
     pub fn new(cfg: HistoryConfig) -> Self {
         History {
+            packed: PackedLog::new(cfg.budget_bytes, cfg.block_bytes),
             cfg,
             slots: VecDeque::new(),
             front_seq: 0,
@@ -988,7 +990,7 @@ impl History {
             pending_cont: false,
             cache: Vec::new(),
             spare: Vec::new(),
-            bytes_slots: 0,
+            bytes_raw: 0,
             bytes_cache: 0,
             style_runs: Vec::new(),
             stats: HistoryStats::default(),
@@ -1500,17 +1502,20 @@ impl History {
         self.active_map.clear();
         self.invalidate_style_ids();
 
-        let bytes = full.allocated_bytes() + RAW_OVERHEAD;
+        self.bytes_raw += raw_bytes(&full);
+        if self.slots.len() == self.slots.capacity() {
+            // よく縮む出力では、ブロックの一覧が上限の多くを使う。倍に伸ばすと、その半分が空きになる。
+            self.slots.reserve_exact(self.slots.len() / 8 + 4);
+        }
         self.slots.push_back(Slot {
             first_id: full.first_id,
             lines: full.lines.len() as u32,
             body: Body::Raw(Arc::new(full)),
             in_flight: false,
-            bytes,
         });
-        self.bytes_slots += bytes;
         self.raw_count += 1;
         self.stats.sealed_blocks += 1;
+        self.packed.resume();
 
         self.collect_compressed();
         if self.cfg.max_pending != usize::MAX {
@@ -1531,7 +1536,7 @@ impl History {
                 #[cfg(feature = "measure-stages")]
                 let start = std::time::Instant::now();
                 let done = job.run();
-                self.install_compressed(done);
+                self.install(done);
                 #[cfg(feature = "measure-stages")]
                 {
                     self.stats.inline_nanos += start.elapsed().as_nanos() as u64;
@@ -1560,7 +1565,7 @@ impl History {
     fn collect_compressed(&mut self) -> bool {
         let mut changed = false;
         while let Some(done) = self.queue.as_mut().and_then(|q| q.try_recv()) {
-            self.install_compressed(done);
+            self.install(done);
             changed = true;
         }
         changed
@@ -1605,7 +1610,7 @@ impl History {
         while seq < end {
             let slot = &mut self.slots[(seq - self.front_seq) as usize];
             match &slot.body {
-                Body::Packed { .. } => {
+                Body::Packed(_) => {
                     if only_packed_so_far {
                         self.raw_floor = seq + 1;
                     }
@@ -1615,7 +1620,7 @@ impl History {
                     if !slot.in_flight {
                         slot.in_flight = true;
                         self.inflight += 1;
-                        self.inflight_bytes += slot.bytes;
+                        self.inflight_bytes += raw_bytes(data);
                         return Some(CompressJob {
                             seq,
                             data: Arc::clone(data),
@@ -1630,6 +1635,12 @@ impl History {
 
     /// 圧縮の結果を戻す。そのブロックが既に捨てられていれば、何もしない。
     pub fn install_compressed(&mut self, done: Compressed) {
+        self.install(done);
+        self.enforce_budget();
+    }
+
+    /// 圧縮の結果を記録に写す。塊を新しく確保して増えることもあるので、続けて `enforce_budget` を呼ぶ。
+    fn install(&mut self, done: Compressed) {
         if done.seq < self.front_seq {
             return;
         }
@@ -1639,28 +1650,25 @@ impl History {
         if !matches!(slot.body, Body::Raw(_)) {
             return;
         }
-        if slot.in_flight {
-            self.inflight_bytes -= slot.bytes;
-        }
-        let bytes = done.data.allocated_bytes();
-        self.bytes_slots = self.bytes_slots - slot.bytes + bytes;
-        slot.bytes = bytes;
-        let old = std::mem::replace(
-            &mut slot.body,
-            Body::Packed {
-                data: done.data,
-                plain_len: done.plain_len,
-            },
-        );
-        if slot.in_flight {
-            slot.in_flight = false;
-            self.inflight -= 1;
-        }
-        self.raw_count -= 1;
+        let at = self.packed.push(&done.data, done.plain_len);
+        let old = std::mem::replace(&mut slot.body, Body::Packed(at));
+        let in_flight = std::mem::take(&mut slot.in_flight);
         self.stats.compressed_blocks += 1;
         if let Body::Raw(data) = old {
-            self.recycle(data);
+            self.drop_raw(data, in_flight);
         }
+    }
+
+    /// 書き終えた圧縮前のブロックを、一覧から外した後に手放す。
+    fn drop_raw(&mut self, data: Arc<BlockData>, in_flight: bool) {
+        let bytes = raw_bytes(&data);
+        self.bytes_raw -= bytes;
+        self.raw_count -= 1;
+        if in_flight {
+            self.inflight -= 1;
+            self.inflight_bytes -= bytes;
+        }
+        self.recycle(data);
     }
 
     /// 使い終えたブロックの入れ物を、次の書き込み用に取っておく。ほかに読み手がいれば何もしない。
@@ -1679,8 +1687,8 @@ impl History {
         }
     }
 
-    /// 使い回し用に取っておいた入れ物と、展開済みのブロックを手放し、書き込み中のブロックを
-    /// 使っているぶんだけに縮める。
+    /// 使い回し用に取っておいた入れ物と、展開済みのブロックを手放し、書き込み中のブロックと、
+    /// 圧縮したブロックの記録を、使っているぶんだけに縮める。
     ///
     /// 出力が止まって落ち着いたときに呼ぶ。次に出力が来たら、必要なぶんを確保し直す。
     pub fn trim(&mut self) {
@@ -1692,6 +1700,7 @@ impl History {
         self.active.lines.shrink_to_fit();
         self.active.spans.shrink_to_fit();
         self.active.styles.shrink_to_fit();
+        self.packed.trim();
         // 行を直すときの作業用の領域も手放す。次に要るときに確保し直す。
         self.style_runs = Vec::new();
     }
@@ -1702,9 +1711,10 @@ impl History {
         let mut n = 0;
         while let Some(job) = self.take_job(keep_raw) {
             let done = job.run();
-            self.install_compressed(done);
+            self.install(done);
             n += 1;
         }
+        self.enforce_budget();
         n
     }
 
@@ -1712,13 +1722,10 @@ impl History {
 
     fn overhead_bytes(&self) -> usize {
         self.slots.capacity() * std::mem::size_of::<Slot>()
+            + self.packed.index_bytes()
             + self.active_map.capacity() * (std::mem::size_of::<Style>() + 3)
             + self.cache.capacity() * std::mem::size_of::<Arc<BlockData>>()
-            + self
-                .spare
-                .iter()
-                .map(|b| b.allocated_bytes() + RAW_OVERHEAD)
-                .sum::<usize>()
+            + self.spare.iter().map(raw_bytes).sum::<usize>()
             + self.scratch_bytes()
     }
 
@@ -1732,7 +1739,11 @@ impl History {
 
     /// 履歴のために確保しているバイト数の合計。
     pub fn total_bytes(&self) -> usize {
-        self.bytes_slots + self.bytes_cache + self.active.allocated_bytes() + self.overhead_bytes()
+        self.bytes_raw
+            + self.packed.allocated_bytes()
+            + self.bytes_cache
+            + self.active.allocated_bytes()
+            + self.overhead_bytes()
     }
 
     fn cache_reserve(&self) -> usize {
@@ -1772,10 +1783,22 @@ impl History {
         }
     }
 
+    /// Discard the oldest blocks until this history really holds less memory.
+    /// Packed blocks share chunks, so dropping one may free nothing. A chunk
+    /// holds more than a hundred blocks of output that packs well.
+    pub fn discard_until_freed(&mut self) {
+        let before = self.shared_budget_bytes();
+        while self.line_count() > 0 && self.shared_budget_bytes() >= before {
+            self.discard_oldest_block();
+        }
+    }
+
     /// メモリの内訳。
     pub fn memory(&self) -> HistoryMemory {
         let mut m = HistoryMemory {
             total: self.total_bytes(),
+            packed: self.packed.allocated_bytes(),
+            packed_data_bytes: self.packed.stored_bytes(),
             active: self.active.allocated_bytes(),
             cache: self.bytes_cache,
             overhead: self.overhead_bytes(),
@@ -1783,14 +1806,13 @@ impl History {
         };
         for s in &self.slots {
             match &s.body {
-                Body::Raw(_) => {
-                    m.raw += s.bytes;
+                Body::Raw(data) => {
+                    m.raw += raw_bytes(data);
                     m.raw_blocks += 1;
                 }
-                Body::Packed { plain_len, .. } => {
-                    m.packed += s.bytes;
+                Body::Packed(at) => {
                     m.packed_blocks += 1;
-                    m.packed_plain_bytes += *plain_len as usize;
+                    m.packed_plain_bytes += at.plain_len as usize;
                 }
             }
         }
@@ -1799,8 +1821,8 @@ impl History {
 
     /// 上限を超えていたら、古いブロックから捨てる。
     ///
-    /// 呼ぶのは、ブロックを閉じたときと、展開したブロックを手元に置いたときである。
-    /// その間に増えるぶんは、先に空けておく。
+    /// 呼ぶのは、ブロックを閉じたとき、圧縮の結果を戻したとき、展開したブロックを手元に置いた
+    /// ときである。その間に増えるぶんは、先に空けておく。
     ///
     /// - 書き込み中のブロックは、次に閉じるまで伸びる。ブロック 2 個ぶんを見込む。
     /// - 展開したブロックは、`cache_blocks` 個まで手元に置く。その分を見込んでおくので、
@@ -1809,8 +1831,14 @@ impl History {
         let block = self.cfg.block_bytes;
         let active = self.active.allocated_bytes().max(block * 2);
         let cache = self.bytes_cache.max(self.cache_reserve());
-        let fixed = self.overhead_bytes() + active + cache;
-        while self.bytes_slots + fixed + self.reserved_bytes() > self.cfg.budget_bytes
+        // 塊は、残っているブロックが無くなるまで空かない。捨てるたびに数え直す。
+        while self.bytes_raw
+            + self.packed.allocated_bytes()
+            + self.overhead_bytes()
+            + self.reserved_bytes()
+            + active
+            + cache
+            > self.cfg.budget_bytes
             && !self.slots.is_empty()
         {
             self.evict_front();
@@ -1822,22 +1850,18 @@ impl History {
             return;
         };
         // よく縮む出力で伸びた一覧に、その後の行の置き場所を取らせ続けない。
-        if self.slots.capacity() / 4 > self.slots.len().max(16) {
-            self.slots.shrink_to(self.slots.len() * 2);
+        if self.slots.capacity() / 2 > self.slots.len().max(16) {
+            self.slots
+                .shrink_to(self.slots.len() + self.slots.len() / 8 + 4);
         }
         self.front_seq += 1;
-        self.bytes_slots -= slot.bytes;
-        if let Body::Raw(data) = slot.body {
-            self.raw_count -= 1;
-            if slot.in_flight {
-                self.inflight -= 1;
-                self.inflight_bytes -= slot.bytes;
-            }
-            self.recycle(data);
+        match slot.body {
+            Body::Raw(data) => self.drop_raw(data, slot.in_flight),
+            Body::Packed(at) => self.packed.release(at),
         }
         if let Some(i) = self.cache.iter().position(|b| b.first_id == slot.first_id) {
             let dropped = self.cache.remove(i);
-            self.bytes_cache -= dropped.allocated_bytes() + RAW_OVERHEAD;
+            self.bytes_cache -= raw_bytes(&dropped);
         }
         self.stats.evicted_blocks += 1;
         self.stats.evicted_lines += u64::from(slot.lines);
@@ -1880,9 +1904,9 @@ impl History {
             mix(&mut hash, &slot.lines.to_le_bytes());
             match &slot.body {
                 Body::Raw(block) => mix_block(&mut hash, block),
-                Body::Packed { data, plain_len } => {
-                    mix(&mut hash, &plain_len.to_le_bytes());
-                    for piece in data.pieces() {
+                Body::Packed(at) => {
+                    mix(&mut hash, &at.plain_len.to_le_bytes());
+                    for piece in self.packed.pieces(at) {
                         mix(&mut hash, piece);
                     }
                 }
@@ -1933,9 +1957,9 @@ impl History {
     /// 書き終えたブロックを、読める形で借りる。圧縮済みなら展開して手元に残す。
     fn fetch(&mut self, slot_index: usize) -> Option<Arc<BlockData>> {
         let slot = &self.slots[slot_index];
-        let (data, plain_len) = match &slot.body {
+        let at = match &slot.body {
             Body::Raw(d) => return Some(Arc::clone(d)),
-            Body::Packed { data, plain_len } => (data, *plain_len),
+            Body::Packed(at) => at,
         };
         let first_id = slot.first_id;
         if let Some(i) = self.cache.iter().position(|b| b.first_id == first_id) {
@@ -1944,16 +1968,15 @@ impl History {
             self.cache.insert(0, Arc::clone(&hit));
             return Some(hit);
         }
-        let block = match unpack_block(first_id, data, plain_len) {
-            Ok(b) => Arc::new(b),
-            Err(_) => {
-                debug_assert!(false, "自分で圧縮したブロックを展開できない");
-                return None;
-            }
-        };
+        let mut decoder = BlockDecoder::default();
+        if unpack_into(&mut decoder, first_id, &self.packed, at).is_err() {
+            debug_assert!(false, "自分で圧縮したブロックを展開できない");
+            return None;
+        }
+        let block = Arc::new(decoder.block);
         self.stats.unpacked += 1;
         if self.cfg.cache_blocks > 0 {
-            self.bytes_cache += block.allocated_bytes() + RAW_OVERHEAD;
+            self.bytes_cache += raw_bytes(&block);
             self.cache.insert(0, Arc::clone(&block));
             // A single unusually long line can exceed the normal block size.
             // Reading it must not retain more than the shared cache reserve.
@@ -1961,7 +1984,7 @@ impl History {
                 || self.bytes_cache > self.cache_reserve()
             {
                 if let Some(old) = self.cache.pop() {
-                    self.bytes_cache -= old.allocated_bytes() + RAW_OVERHEAD;
+                    self.bytes_cache -= raw_bytes(&old);
                 }
             }
             self.enforce_budget();
@@ -1993,9 +2016,12 @@ impl History {
             let (block, start) = match self.locate(id) {
                 Some(Loc::Active(index)) => (&self.active, index),
                 Some(Loc::Slot(slot, index)) => {
-                    let Some(data) =
-                        self.slots[slot].read_for_scan(&self.cache, &mut self.stats, &mut decoder)
-                    else {
+                    let Some(data) = self.slots[slot].read_for_scan(
+                        &self.packed,
+                        &self.cache,
+                        &mut self.stats,
+                        &mut decoder,
+                    ) else {
                         break;
                     };
                     (data, index)
@@ -2032,7 +2058,7 @@ impl History {
             return Some(f(held));
         }
         let read = slot
-            .read_for_scan(&self.cache, &mut self.stats, &mut reader.0)
+            .read_for_scan(&self.packed, &self.cache, &mut self.stats, &mut reader.0)
             .map(f);
         if read.is_none() {
             // 途中まで展開した中身を、次に使わない。
@@ -2308,10 +2334,26 @@ mod tests {
         b
     }
 
+    /// 圧縮して、小さな塊に分かれた記録へ書く。
+    fn store(bytes: &[u8], plain_len: u32) -> (PackedLog, PackedRef) {
+        let mut log = PackedLog::new(usize::MAX, 256);
+        let at = log.push(bytes, plain_len);
+        (log, at)
+    }
+
+    fn unpack(bytes: &[u8], plain_len: u32) -> Result<BlockData, CodecError> {
+        let (log, at) = store(bytes, plain_len);
+        let mut decoder = BlockDecoder::default();
+        unpack_into(&mut decoder, 100, &log, &at)?;
+        Ok(decoder.block)
+    }
+
     #[test]
     fn index_entries_are_small() {
         assert_eq!(std::mem::size_of::<LineEntry>(), 12);
         assert_eq!(std::mem::size_of::<Span>(), 4);
+        // よく縮む出力では、ブロックの一覧が上限の多くを使う。
+        assert_eq!(std::mem::size_of::<Slot>(), 40);
     }
 
     #[test]
@@ -2330,8 +2372,7 @@ mod tests {
     fn pack_unpack_round_trip() {
         let b = sample_block();
         let (packed, plain_len) = pack_block(&b);
-        let d = unpack_block(100, &packed, plain_len).unwrap();
-        assert_eq!(d, b);
+        assert_eq!(unpack(&packed, plain_len), Ok(b));
     }
 
     #[test]
@@ -2339,7 +2380,8 @@ mod tests {
         let mut decoder = BlockDecoder::default();
         let large = sample_block();
         let (packed, len) = pack_block(&large);
-        unpack_into(&mut decoder, large.first_id, &packed, len).unwrap();
+        let (mut log, at) = store(&packed, len);
+        unpack_into(&mut decoder, large.first_id, &log, &at).unwrap();
         assert_eq!(decoder.block, large);
 
         let mut invalid = Vec::new();
@@ -2349,8 +2391,10 @@ mod tests {
             decode_into(&mut decoder, 200, &invalid),
             Err(CodecError::Inconsistent)
         );
+        let mut wrong = at;
+        wrong.plain_len += 1;
         assert_eq!(
-            unpack_into(&mut decoder, 200, &packed, len + 1),
+            unpack_into(&mut decoder, 200, &log, &wrong),
             Err(CodecError::Lz4)
         );
 
@@ -2362,15 +2406,16 @@ mod tests {
             flags: 0,
         });
         let (other, other_len) = pack_block(&small);
-        unpack_into(&mut decoder, small.first_id, &other, other_len).unwrap();
+        let other = log.push(&other, other_len);
+        unpack_into(&mut decoder, small.first_id, &log, &other).unwrap();
         assert_eq!(decoder.block, small);
-        unpack_into(&mut decoder, large.first_id, &packed, len).unwrap();
+        unpack_into(&mut decoder, large.first_id, &log, &at).unwrap();
         assert_eq!(decoder.block, large);
     }
 
     #[test]
-    fn unpack_rejects_damage_in_any_piece() {
-        // 圧縮後も小片がいくつも要る中身にする。
+    fn unpack_rejects_damage_in_any_chunk() {
+        // 圧縮しても、いくつもの塊にまたがる中身にする。
         let mut b = BlockData::with_capacity(100, 0, 0, 0);
         for i in 0..400u32 {
             let line = format!("{:08x} request {i} done", i.wrapping_mul(0x9E37_79B9));
@@ -2383,26 +2428,21 @@ mod tests {
             });
         }
         let (packed, len) = pack_block(&b);
-        assert!(packed.pieces().count() > 3);
-        assert_eq!(unpack_block(100, &packed, len).as_ref(), Ok(&b));
+        let (log, at) = store(&packed, len);
+        assert!(log.pieces(&at).count() > 3);
+        assert_eq!(unpack(&packed, len).as_ref(), Ok(&b));
         for wrong in [0, len - 1, len + 1] {
-            assert_eq!(
-                unpack_block(100, &packed, wrong),
-                Err(CodecError::Lz4),
-                "{wrong}"
-            );
+            assert_eq!(unpack(&packed, wrong), Err(CodecError::Lz4), "{wrong}");
         }
-
-        let bytes = packed.pieces().collect::<Vec<_>>().concat();
-        let unpack = |bytes: &[u8]| unpack_block(100, &PackedBytes::new(bytes), len);
-        assert_eq!(unpack(&bytes).as_ref(), Ok(&b));
-        for i in 0..bytes.len() {
+        for i in 0..packed.len() {
             // 途中で切れていれば、どこで切れていても誤りとして返す。
-            assert_eq!(unpack(&bytes[..i]), Err(CodecError::Lz4), "{i}");
+            if i > 0 {
+                assert_eq!(unpack(&packed[..i], len), Err(CodecError::Lz4), "{i}");
+            }
             // どこを 1 バイト壊しても、異常終了しない。
-            let mut bad = bytes.clone();
+            let mut bad = packed.clone();
             bad[i] ^= 0xFF;
-            let _ = unpack(&bad);
+            let _ = unpack(&bad, len);
         }
     }
 

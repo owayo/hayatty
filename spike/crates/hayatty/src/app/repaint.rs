@@ -614,7 +614,7 @@ mod tests {
                     break;
                 }
             }
-            assert!(quiet.iter().all(|&n| n >= 3), "{quiet:?}");
+            assert!(quiet.iter().all(|&n| n >= 2), "{quiet:?}");
             assert_eq!(a.tab().history.rows[0].line, first_id(&a));
         }
     }

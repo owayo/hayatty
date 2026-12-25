@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Rng, random_text};
+use common::{Rng, closed_history_lines, random_text};
 use hayatty_vt::history::BlockReader;
 use hayatty_vt::{HistoryConfig, Terminal, ViewPos, ViewRows};
 
@@ -248,6 +248,67 @@ fn compression_jobs_can_run_on_another_thread() {
     assert_eq!(m.raw_blocks, 1);
     assert_eq!(m.packed_blocks, raw_blocks - 1);
     assert_eq!(t.debug_dump(), before);
+}
+
+#[test]
+fn results_in_any_order_keep_every_remaining_line_readable() {
+    let cfg = HistoryConfig {
+        budget_bytes: 96 * 1024,
+        block_bytes: 1024,
+        keep_raw: 0,
+        max_pending: usize::MAX,
+        cache_blocks: 2,
+        ..HistoryConfig::default()
+    };
+    for seed in 0..4 {
+        let mut rng = Rng::new(0x0DD5 + seed);
+        let mut t = Terminal::new(100, 5, cfg);
+        let mut lines = Vec::new();
+        let mut jobs = Vec::new();
+        for _ in 0..4000 {
+            // 縮み方を変えて、小さなブロックと、いくつもの塊にまたがる長い行を混ぜる。
+            let text = match rng.below(60) {
+                0 => random_text(&mut rng, 5000, 100, false),
+                1..=25 => "=".repeat(rng.below(90)),
+                n => random_text(&mut rng, n, 70, false),
+            };
+            t.feed(text.as_bytes());
+            t.feed(b"\r\n");
+            lines.push(text);
+            while let Some(job) = t.history_mut().next_compress_job() {
+                jobs.push(job);
+            }
+            // 取り出した順とは違う順に戻す。先に捨てられたブロックの結果も混ざる。
+            while jobs.len() > rng.below(10) {
+                let job = jobs.swap_remove(rng.below(jobs.len()));
+                t.history_mut().install_compressed(job.run());
+                assert!(t.history().total_bytes() <= cfg.budget_bytes);
+            }
+            // 行の途中で全部を消すと、続きは別の行になり、番号がずれる。
+            let open = t.history().open_line_id();
+            match rng.below(500) {
+                0 if open.is_none() => t.history_mut().clear(),
+                1..=25 if open.is_none() => t.history_mut().discard_oldest_block(),
+                26..=50 => t.trim(),
+                _ => {}
+            }
+            // 続きが画面に残っている行は、まだ途中までしか無い。
+            let h = t.history_mut();
+            let (first, end) = (h.first_id(), open.unwrap_or(h.next_id()));
+            if first < end {
+                let id = first + rng.below((end - first) as usize) as u64;
+                assert_eq!(h.line_text(id).unwrap(), lines[id as usize], "{seed}");
+            }
+        }
+        let stats = t.history().stats();
+        assert!(stats.evicted_blocks > 100 && stats.compressed_blocks > 200);
+        // 残っている行は、1 つも欠けていない。
+        let first = t.history().first_id() as usize;
+        let rest = closed_history_lines(&mut t);
+        assert!(rest.iter().eq(&lines[first..first + rest.len()]), "{seed}");
+        t.history_mut().clear();
+        assert_eq!(t.history().memory().packed, 0);
+    }
 }
 
 #[test]
