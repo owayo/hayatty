@@ -260,6 +260,54 @@ fn closing_tabs_and_workspaces_reaps_only_their_processes() {
     assert!(!exists(survivor[0]));
 }
 
+// 保存先は環境変数で決まるので、設定フォルダを変えた子プロセスで試す。
+#[test]
+fn ending_the_app_saves_its_layout_and_reaps_every_shell() {
+    const CHILD: &str = "HAYATTY_TEST_END_APP";
+    if std::env::var_os(CHILD).is_some() {
+        let mut app = crate::app::tests::app();
+        app.spaces[0].tabs[1].custom_name = Some("build".into());
+        let (stubborn, first) = start("trap '' HUP; echo $$; sleep 12");
+        let (other, second) = start("echo $$; sleep 12");
+        app.spaces[0].tabs[1].shell = Some(stubborn);
+        app.spaces[1].tabs[0].shell = Some(other);
+        let app = std::cell::RefCell::new(app);
+        let size = objc2_foundation::NSSize::new(900., 600.);
+        // ほかの処理が使っている間は、触らずに戻る。
+        let busy = app.borrow_mut();
+        crate::platform::finish(&app, size);
+        drop(busy);
+        assert!(exists(first[0]) && exists(second[0]));
+        // もう一度呼ばれても、同じ配置を書く。
+        for _ in 0..2 {
+            crate::platform::finish(&app, size);
+            assert!(!exists(first[0]) && !exists(second[0]));
+            assert_eq!(crate::session::window_size(), Some((900, 600)));
+            let mut next = crate::app::App::empty(900, 600, Arc::new(|| {}));
+            assert!(crate::session::restore(&mut next, false));
+            assert_eq!(next.spaces.len(), app.borrow().spaces.len());
+            assert_eq!(next.spaces[0].tabs[1].display_name(), "build");
+        }
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("hayatty-end-app-{}", std::process::id()));
+    let dir = root.join("hayatty");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), "restore-workspaces = true\n").unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("XDG_CONFIG_HOME", &root)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 #[test]
 fn closing_a_tab_reaps_a_shell_that_writes_on_hangup() {
     let (shell, ids) = start("trap 'echo goodbye; exit 0' HUP; echo $$; read -r line");
