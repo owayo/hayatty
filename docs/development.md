@@ -89,12 +89,14 @@ The first build fetches the [emoji dictionaries](../spike/crates/hayatty/build/e
 
 The Windows executables include the C runtime, so they start on PCs without the Visual C++ Redistributable. The setting is in [.cargo/config.toml](../.cargo/config.toml) and applies when Cargo runs inside the repository. Cargo ignores it while the `RUSTFLAGS` environment variable is set, so unset that variable before building.
 
-On Windows, `make install`, `make dev`, `make verify-install`, `make installer` and `make store` read which DLLs each executable and DLL needs. They stop at any name missing from the [list of Windows DLLs that Hayatty uses](../packaging/imports.ps1), so add a DLL there when you start using another one from Windows. To see the names, run this in PowerShell from the repository root. The runtime is included if `VCRUNTIME140.dll` does not appear.
+On Windows, `make install`, `make dev`, `make verify-install`, `make installer` and `make store` read which DLLs each executable and DLL needs. They stop at any name missing from the [list of Windows DLLs that Hayatty uses](../packaging/imports.ps1). To see the names, run this in PowerShell from the repository root. The runtime is included if `VCRUNTIME140.dll` does not appear.
 
 ```powershell
 . .\packaging\imports.ps1
 Get-HayattyImport "$env:LOCALAPPDATA\Programs\Hayatty\hayatty.exe"
 ```
+
+When you start using another DLL from Windows, add it to that list. If the MCP relay (`hayatty --mcp`) does not use it, also add it to `delay_load` in [build.rs](../spike/crates/hayatty/build.rs), which loads it on first use. Only DLLs that every Windows installation includes belong there.
 
 The [Release](../.github/workflows/release.yml) workflow leaves `dry_run` unchecked by default. With this setting, a run on `main` pushes the version commit and annotated tag together, then builds the Windows and Mac packages from that tag. The workflow publishes the files and SHA256SUMS after verification. The commit and tag remain even if a build or verification fails.
 

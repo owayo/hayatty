@@ -32,7 +32,28 @@ fn main() {
         embed_resource::compile_for("app.rc", ["hayatty"], embed_resource::NONE)
             .manifest_required()
             .expect("failed to embed the Hayatty icons and manifest");
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            delay_load();
+        }
     }
+}
+
+// The MCP relay and flags such as --version run this executable without a window. Load the DLLs
+// they do not use on the first call instead. Windows includes all of these, so that call cannot
+// fail because a file is missing. The hook in src/windows/delay_load.rs chooses where to look.
+// Leave out ws2_32: std spells it WS2_32.dll and other crates ws2_32.dll. If a delayed DLL has two
+// spellings, link.exe breaks its table without a warning.
+#[cfg(windows)]
+fn delay_load() {
+    for dll in [
+        "advapi32", "comctl32", "dwmapi", "dwrite", "gdi32", "gdiplus", "imm32", "iphlpapi",
+        "msimg32", "shell32", "user32", "userenv",
+    ] {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
+    }
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    // Take the DLLs that still load at startup from System32 (LOAD_LIBRARY_SEARCH_SYSTEM32).
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
 }
 
 // Build packed, read-only UTF-8 lists. No JSON parser or lookup table is

@@ -104,6 +104,8 @@ fn forward_folder(class: &[u16], dir: &std::path::Path) -> bool {
 
 #[path = "windows/cell_cache.rs"]
 mod cell_cache;
+#[path = "windows/delay_load.rs"]
+mod delay_load;
 #[path = "windows/font_warmup.rs"]
 mod font_warmup;
 #[path = "windows/frames.rs"]

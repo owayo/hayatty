@@ -421,3 +421,155 @@ fn mcp_flag_responds_over_stdio_without_a_window() {
     assert_eq!(lines[1]["result"]["tools"][0]["name"], "connect_tab");
     assert_eq!(lines[2]["result"]["content"][0]["text"], r#"{"tabs":[]}"#);
 }
+
+#[cfg(windows)]
+#[test]
+fn the_mcp_relay_does_not_load_dlls_for_the_window() {
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+
+    let mut relay = Command::new(CLI)
+        .arg("--mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = relay.stdin.take().unwrap();
+    let mut output = BufReader::new(relay.stdout.take().unwrap());
+    for (method, params) in [
+        (
+            "initialize",
+            json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
+        ),
+        ("tools/list", json!({})),
+        (
+            "tools/call",
+            json!({"name":"list_pending_tabs","arguments":{}}),
+        ),
+        (
+            "tools/call",
+            json!({"name":"list_shared_tabs","arguments":{}}),
+        ),
+    ] {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        writeln!(input, "{request}").unwrap();
+        let mut reply = String::new();
+        output.read_line(&mut reply).unwrap();
+        assert!(reply.contains(r#""result""#), "{reply}");
+    }
+    let modules = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(format!(
+            "(Get-Process -Id {}).Modules.ModuleName",
+            relay.id()
+        ))
+        .output()
+        .unwrap();
+    drop(input);
+    assert!(relay.wait().unwrap().success());
+    let modules = String::from_utf8_lossy(&modules.stdout).to_lowercase();
+    let modules: Vec<_> = modules.lines().collect();
+    assert!(modules.contains(&"kernel32.dll"), "{modules:?}");
+    for dll in ["user32.dll", "gdi32.dll", "gdiplus.dll", "dwrite.dll"] {
+        assert!(!modules.contains(&dll), "{modules:?}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn dlls_beside_the_app_are_not_loaded() {
+    use std::{env, fs, thread, time::Duration};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetErrorMode(mode: u32) -> u32;
+    }
+    // SAFETY: this only sets a flag, SEM_FAILCRITICALERRORS. The app inherits it, so a bad DLL
+    // ends the start with an exit code instead of a dialog.
+    unsafe { SetErrorMode(1) };
+
+    let root = env::temp_dir().join(format!("hayatty dlls {}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let app = root.join("hayatty.exe");
+    fs::copy(CLI, &app).unwrap();
+    for dll in [
+        "bcryptprimitives",
+        "dwmapi",
+        "dwrite",
+        "iphlpapi",
+        "msimg32",
+        "userenv",
+    ] {
+        fs::write(root.join(dll).with_extension("dll"), "not a DLL").unwrap();
+    }
+    let output = Command::new(app)
+        .arg("--help")
+        // The app then has to ask userenv.dll for the profile folder.
+        .env_remove("USERPROFILE")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    // Windows can keep the executable open for a moment after it exits.
+    let mut left = 100;
+    while let Err(error) = fs::remove_dir_all(&root) {
+        left -= 1;
+        assert!(left > 0, "{error}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// link.exe breaks the delay-load table of a DLL if import libraries spell its name in two ways.
+/// Some of the calls then use slots outside the table and crash, so count both.
+#[cfg(windows)]
+#[test]
+fn every_delayed_call_has_a_slot_in_the_table_of_its_dll() {
+    use std::collections::HashSet;
+
+    let file = std::fs::read(CLI).unwrap();
+    let number = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+    let header = number(0x3c) as usize + 24;
+    let sections: Vec<_> = (0..number(header - 18) as usize & 0xffff)
+        .map(|i| header + (number(header - 4) as usize & 0xffff) + 40 * i)
+        .map(|at| [12, 16, 20].map(|field| number(at + field)))
+        .collect();
+    // Tables hold memory addresses. Sections map them to positions in the file.
+    let find = |address: u32| {
+        sections
+            .iter()
+            .find(|[start, size, _]| (*start..start + size).contains(&address))
+            .map(|[start, _, at]| (address - start + at) as usize)
+    };
+
+    let (mut tables, mut slots) = (HashSet::new(), 0);
+    let mut table = number(header + 112 + 8 * 13);
+    while number(find(table).unwrap() + 4) != 0 {
+        let names = number(find(table).unwrap() + 16);
+        slots += (0..)
+            .take_while(|i| number(find(names + 8 * i).unwrap()) != 0)
+            .count();
+        tables.insert(table);
+        table += 32;
+    }
+
+    // A call goes through `lea rax, [slot]` and `jmp` to code with `lea rcx, [table]`.
+    let [start, size, at] = sections[0].map(|n| n as usize);
+    let code = &file[at..at + size];
+    // The distance is signed and counts from the end of the instruction.
+    let target = |end: usize| ((start + end) as u32).wrapping_add(number(at + end - 4));
+    let calls = (12..size)
+        .filter(|&end| code[end - 12..].starts_with(&[0x48, 0x8d, 0x05]) && code[end - 5] == 0xe9)
+        .filter_map(|end| find(target(end))?.checked_sub(at))
+        .filter(|&shared| {
+            let load = [0x48, 0x8d, 0x0d];
+            (shared..size.min(shared + 96) - 7)
+                .find(|&i| code[i..].starts_with(&load))
+                .is_some_and(|i| tables.contains(&target(i + 7)))
+        })
+        .count();
+    assert!(slots > 0);
+    assert_eq!(calls, slots, "see delay_load in build.rs");
+}
