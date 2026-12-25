@@ -336,7 +336,7 @@ impl App {
                     self.rectangle_columns()
                 };
                 let tab = self.tab_mut();
-                if start.line < tab.term.history().first_id() {
+                if start < tab.term.history().first_pos() {
                     panel.note = tr!(
                         "履歴から消えた行があります。選び直してください",
                         "Some lines expired. Select again."

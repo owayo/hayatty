@@ -1634,6 +1634,7 @@ impl Terminal {
         self.leave_alt_screen();
         self.off = None;
         self.styles_seen.used = 0;
+        self.hist.end_open_line();
         self.hist.clear();
         self.graphics = None;
         self.hyperlinks = None;
@@ -2424,7 +2425,8 @@ impl Terminal {
     /// 行を指す。
     pub fn first_screen_line_id(&self) -> u64 {
         if self.alternate_screen() {
-            return self.hist.next_id();
+            // 先頭を捨てた行の残りだけが主画面にあるときも、その行の番号は使わない。
+            return self.hist.next_id() + u64::from(self.hist.next_line_is_cut());
         }
         self.hist
             .open_line_id()
@@ -2438,7 +2440,7 @@ impl Terminal {
         if self.alternate_screen() {
             0
         } else {
-            self.hist.open_cells()
+            self.hist.cells_before_screen()
         }
     }
 
@@ -2495,7 +2497,8 @@ impl Terminal {
         self.line_text_and_clusters(id, None)
     }
 
-    /// Read the original cell widths even if DECSET 2027 has changed since printing.
+    /// Read the original cell widths even if DECSET 2027 has changed since printing. The text starts
+    /// at [`History::first_cell`].
     pub fn with_logical_line<R>(
         &mut self,
         id: u64,
@@ -2626,6 +2629,10 @@ impl Terminal {
     ) -> Option<()> {
         let first = start.line.max(self.hist.first_id());
         let screen = self.first_screen_line_id();
+        let [start, end] = [start, end].map(|pos| TextPos {
+            cell: self.hist.cell_in_text(pos),
+            ..pos
+        });
         let mut append =
             |id: u64, text: &str, ascii: bool, continued: bool, clusters: Clusters<'_>| {
                 let from = if id == start.line { start.cell } else { 0 };

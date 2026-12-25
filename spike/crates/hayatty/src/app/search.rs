@@ -131,11 +131,16 @@ impl Blocks {
 // Both ends of a cell and its text.
 type Cell<'t> = (&'t str, TextPos, TextPos);
 
-fn cells<'t>(line: u64, text: &'t str, clusters: Clusters<'t>) -> impl Iterator<Item = Cell<'t>> {
-    clusters.cells(text).scan(0, move |cell, (unit, width)| {
-        let start = TextPos { line, cell: *cell };
-        *cell += u32::from(width);
-        Some((unit, start, TextPos { line, cell: *cell }))
+// The text starts at `first`.
+fn cells<'t>(
+    first: TextPos,
+    text: &'t str,
+    clusters: Clusters<'t>,
+) -> impl Iterator<Item = Cell<'t>> {
+    clusters.cells(text).scan(first, |pos, (unit, width)| {
+        let start = *pos;
+        pos.cell += u32::from(width);
+        Some((unit, start, *pos))
     })
 }
 
@@ -240,10 +245,11 @@ impl Scan {
         }
     }
 
-    // Check one line and move on to the next.
+    // Check one line and move on to the next. The text starts at the cell `first`.
     fn visit(
         &mut self,
         (text, ascii, clusters): (&str, bool, Clusters<'_>),
+        first: u32,
         split: bool,
         matcher: &mut Matcher,
         missed: &Range<u64>,
@@ -251,11 +257,12 @@ impl Scan {
     ) -> ControlFlow<Stop> {
         #[cfg(test)]
         tests::LINES_READ.set(tests::LINES_READ.get() + u64::from(!matcher.partial()));
+        let starts = self.starts();
         let found = matcher.line(
             text,
             ascii,
             clusters,
-            self.starts(),
+            starts.start.saturating_sub(first)..starts.end.saturating_sub(first),
             self.previous,
             clock.deadline,
         );
@@ -265,7 +272,7 @@ impl Scan {
         matcher.reset_line();
         let pos = |cell| TextPos {
             line: self.line,
-            cell,
+            cell: first + cell,
         };
         let found = found.map(|(start, end)| (pos(start), pos(end)));
         // A match that ends in the next line comes after all the others.
@@ -324,8 +331,12 @@ impl Scan {
             let part = parts.partition_point(|&(_, start, _)| start <= byte) - 1;
             let (line, start, before) = parts[part];
             let mut left = before + byte - start;
+            let first = TextPos {
+                line,
+                cell: term.history().first_cell(line),
+            };
             blocks.line(term, line, |text, clusters| {
-                cells(line, text, clusters).find_map(|(unit, start, end)| {
+                cells(first, text, clusters).find_map(|(unit, start, end)| {
                     let found = left < unit.len();
                     left = left.saturating_sub(unit.len());
                     found.then_some((start, end))
@@ -363,6 +374,8 @@ pub(super) struct HistorySearch {
     reveal: bool,
     screen: u64,
     settled: u64,
+    // The first position which was left in the history or on the screen.
+    kept: Option<TextPos>,
     // Each history line in this range failed to match. Output never changes a
     // complete line. The live screen (including a partially scrolled line) is
     // always mutable, so leave it out.
@@ -396,6 +409,7 @@ impl HistorySearch {
         self.stop();
         self.screen = term.first_screen_line_id();
         self.settled = self.blocks.settled(term, self.matcher.pattern().len());
+        self.kept = Some(term.history().first_pos());
         self.hit = None;
         self.scan = (!self.query.is_empty())
             .then(|| Scan::new(term, self.settled, previous, origin, &self.missed));
@@ -413,11 +427,14 @@ impl HistorySearch {
 
     fn update(&mut self, term: &mut Terminal, received: bool) {
         let screen = term.first_screen_line_id();
-        let first = term.history().first_id();
+        let kept = term.history().first_pos();
+        let first = kept.line;
+        // The first line has lost its start, so it reads differently.
+        let cut = self.kept.replace(kept) != Some(kept) && kept.cell > 0;
         // Lines dropped from the history no longer count for its length.
         self.missed.start = self.missed.start.max(first);
         if !received
-            && self.hit.is_none_or(|(pos, _)| pos.line >= first)
+            && self.hit.map_or(!cut, |(pos, _)| pos >= kept)
             && self.scan.as_ref().is_none_or(|s| s.first >= first)
         {
             return;
@@ -430,7 +447,7 @@ impl HistorySearch {
         self.settled = settled;
         self.missed.end = self.missed.end.min(closed);
         if let Some((start, end)) = self.hit {
-            if start.line < first {
+            if start < kept {
                 self.restart(term, true, None);
             } else if end.line >= changed {
                 // The screen is mutable. Check the same position first, then
@@ -452,7 +469,7 @@ impl HistorySearch {
             scan.closed = scan.closed.min(closed);
             if scan.last < first {
                 self.restart(term, true, None);
-            } else if scan.line < first {
+            } else if scan.line < first || (cut && scan.line == first) {
                 self.matcher.reset_line();
                 scan.line = first;
             } else if scan.line >= changed && self.matcher.partial() {
@@ -470,6 +487,8 @@ impl HistorySearch {
 
     fn step(&mut self, term: &mut Terminal, deadline: Instant) {
         let screen = term.first_screen_line_id();
+        let kept = term.history().first_pos();
+        let first_cell = |line| if line == kept.line { kept.cell } else { 0 };
         let mut clock = Clock {
             deadline,
             unread: 0,
@@ -485,14 +504,17 @@ impl HistorySearch {
                         let line = block.line((scan.line - first) as usize);
                         let split = line.is_split();
                         let line = (line.text, line.is_ascii(), line.clusters);
-                        scan.visit(line, split, matcher, missed, &mut clock)?;
+                        let cell = first_cell(scan.line);
+                        scan.visit(line, cell, split, matcher, missed, &mut clock)?;
                     }
                     ControlFlow::Continue(())
                 })
             } else {
                 let split = term.line_continues_previous(scan.line + 1);
+                let cell = first_cell(scan.line);
                 term.with_logical_line(scan.line, |text, ascii, clusters| {
-                    scan.visit((text, ascii, clusters), split, matcher, missed, &mut clock)
+                    let line = (text, ascii, clusters);
+                    scan.visit(line, cell, split, matcher, missed, &mut clock)
                 })
             };
             let stop = match read {

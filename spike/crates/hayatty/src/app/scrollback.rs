@@ -46,10 +46,10 @@ impl App {
                 let active = (i, j) == front;
                 let visible = active && !self.presentation.hidden;
                 let history = tab.term.history();
-                let (first, empty) = (history.first_id(), history.line_count() == 0);
+                let (first, empty) = (history.first_pos(), history.line_count() == 0);
                 if tab
                     .history_anchor
-                    .is_some_and(|anchor| anchor.line < first || empty)
+                    .is_some_and(|anchor| anchor < first || empty)
                 {
                     tab.refresh_history(visible);
                     moved |= active;
@@ -661,9 +661,157 @@ mod filter_tests {
 
 #[cfg(test)]
 mod tests {
-    use crate::app::tests::{app, connect_output};
+    use crate::app::{
+        App, PAD, Selection, TOP, TextPos,
+        tests::{app, connect_output, grid},
+    };
+    use crate::blocks::{Part, extract};
     use crate::{preferences::scrollback, shell::Output};
     use hayatty_vt::{HistoryConfig, Terminal};
+    use std::sync::mpsc::Sender;
+
+    /// 先頭が履歴へ移った 1 行を出したコマンドと、その下で実行しているコマンド。`one` のある行と、
+    /// 画面に残っている長い行の文字も返す。
+    fn long_line_above_a_running_command() -> (App, Sender<Output>, usize, String) {
+        let mut a = app();
+        grid(&mut a, 40, 10);
+        let tx = connect_output(a.tab_mut());
+        let start = |name: &str| format!("\x1b]133;A\x07$ \x1b]133;B\x07{name}\r\n\x1b]133;C\x07");
+        let line = "x".repeat(299) + " needle " + &"x".repeat(98);
+        let long = start("long") + &line + "\r\n\x1b]133;D;0\x07";
+        let output = long + &start("tail") + "one\r\n";
+        tx.send(Output::from_bytes(output.as_bytes())).unwrap();
+        a.handle_wake();
+        let term = &a.tab().term;
+        let row = (0..10).find(|&row| term.row_text(row) == "one").unwrap();
+        let (kept, below) = (term.text_pos_of(0, 0), term.text_pos_of(row, 0));
+        assert!((40..300).contains(&kept.cell) && kept.line < below.line);
+        (a, tx, row, line[kept.cell as usize..].to_owned())
+    }
+
+    /// 履歴だけを消す。`limit` なら、全部のタブの合計を上限に収める処理で捨てさせる。
+    fn erase(a: &mut App, tx: &Sender<Output>, limit: bool) {
+        if limit {
+            a.scrollback.total = 0;
+            a.enforce_scrollback();
+            a.clear_expired_drag();
+            a.scrollback.total = usize::MAX;
+        } else {
+            tx.send(Output::from_bytes(b"\x1b[3J")).unwrap();
+            a.handle_wake();
+        }
+        assert_eq!(a.tab().term.history().line_count(), 0);
+    }
+
+    #[test]
+    fn what_points_to_the_screen_stays_when_the_start_of_a_line_is_erased() {
+        for limit in [false, true] {
+            let (mut a, tx, row, left) = long_line_above_a_running_command();
+            let running = a.tab().term.commands().back().unwrap().prompt;
+            a.tab_mut().selected = Some(running);
+            // 長い行の残りと、その下の行。
+            for (row, text) in [(0, &left[1..4]), (row, "one")] {
+                let start = a.tab().term.text_pos_of(row, usize::from(row == 0));
+                let end = TextPos {
+                    cell: start.cell + 3,
+                    ..start
+                };
+                a.selection = Some(Selection::Anchored {
+                    anchor: end,
+                    end: start,
+                    pointer: (0, 0),
+                });
+                erase(&mut a, &tx, limit);
+                assert_eq!(a.text_range(), Some((start, end)), "{limit}");
+                assert_eq!(a.copy(), text, "{limit}");
+            }
+            assert_eq!(a.block().unwrap().prompt, running);
+            let term = &mut a.tab_mut().term;
+            let blocks: Vec<_> = term.commands().iter().cloned().collect();
+            let mut copy = |b, part| extract(term, b, part);
+            assert_eq!(copy(&blocks[0], Part::Command), "");
+            assert_eq!(copy(&blocks[0], Part::Output), left);
+            assert_eq!(copy(&blocks[1], Part::Both), "tail\none");
+            // 実行中のコマンドの絞り込みは、この後の出力も追う。
+            a.selection = None;
+            a.toggle_filter();
+            tx.send(Output::from_bytes(b"\x1b[3Jtwo\r\n")).unwrap();
+            a.handle_wake();
+            assert_eq!(a.tab().filter.as_ref().unwrap().result(), "one\ntwo");
+
+            // 検索の結果は、出力が届かなくても同じ文字を指す。
+            let (mut a, tx, ..) = long_line_above_a_running_command();
+            a.toggle_history_search();
+            a.write("needle");
+            while a.search_tick(false) {}
+            assert_eq!(a.copy(), "needle");
+            erase(&mut a, &tx, limit);
+            assert_eq!(a.copy(), "needle", "{limit}");
+
+            // 残った文字をダブルクリックすると、その語だけを選ぶ。
+            a.toggle_history_search();
+            let at = 300 - a.tab().term.text_pos_of(0, 0).cell as i32;
+            let (w, h) = (a.font.cell_width(), a.font.line_height());
+            let (x, y) = (a.left() + PAD + at % 40 * w, TOP + at / 40 * h);
+            a.local_click(x + w / 2, y + h / 2, 2, Default::default());
+            assert_eq!(a.copy(), "needle", "{limit}");
+        }
+    }
+
+    #[test]
+    fn what_points_to_the_erased_start_of_a_line_is_dropped() {
+        for limit in [false, true] {
+            // 消えた文字から選んでいたら、残りだけを写さずに取り消す。
+            let (mut a, tx, row, left) = long_line_above_a_running_command();
+            let kept = a.tab().term.text_pos_of(0, 0);
+            a.selection = Some(Selection::Anchored {
+                anchor: a.tab().term.text_pos_of(row, 1),
+                end: TextPos {
+                    cell: kept.cell - 1,
+                    ..kept
+                },
+                pointer: (0, 0),
+            });
+            erase(&mut a, &tx, limit);
+            assert!(a.selection.is_none(), "{limit}");
+            // 終わったコマンドの絞り込みからも、消えた文字を除く。
+            let (mut a, tx, ..) = long_line_above_a_running_command();
+            a.tab_mut().selected = a.tab().term.commands().front().map(|b| b.prompt);
+            a.toggle_filter();
+            let filtered = |a: &App| a.tab().filter.as_ref().unwrap().result();
+            assert_eq!(filtered(&a).len(), 405);
+            erase(&mut a, &tx, limit);
+            assert_eq!(filtered(&a), left, "{limit}");
+        }
+        // 画面を占めていた出力が短くなったら、見出しに固定しない。
+        let (mut a, tx, ..) = long_line_above_a_running_command();
+        let output = "x".repeat(405) + "\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07";
+        tx.send(Output::from_bytes(output.as_bytes())).unwrap();
+        a.handle_wake();
+        assert_eq!(a.pinned_name(), Some("tail"));
+        erase(&mut a, &tx, false);
+        assert_eq!(a.pinned_name(), None);
+        // 続けて届いた出力で新しい履歴ができても、消えた文字は表示に残らない。
+        let (mut a, tx, ..) = long_line_above_a_running_command();
+        a.scroll(false, 3);
+        assert_eq!(a.tab().history.rows.len(), 3);
+        let output = "\x1b[3J".to_owned() + &"next\r\n".repeat(12);
+        tx.send(Output::from_bytes(output.as_bytes())).unwrap();
+        assert!(a.handle_wake());
+        let tab = a.tab();
+        let top = &tab.history.rows[0];
+        let first = tab.term.history().first_pos();
+        assert!(first.cell > 0);
+        assert_eq!((top.line, top.cell_start), (first.line, first.cell));
+        // 途中から始まる行を読んでいるときに幅を変えても、同じ文字が先頭の行にある。
+        a.scroll(false, -2);
+        let anchor = a.tab().history_anchor.unwrap();
+        assert!(anchor.line == first.line && anchor.cell > first.cell);
+        grid(&mut a, 30, 10);
+        let top = &a.tab().history.rows[0];
+        let cells = top.cell_start..top.cell_start + u32::from(top.cells);
+        assert!(top.line == anchor.line && cells.contains(&anchor.cell));
+    }
 
     #[test]
     fn reads_mib_limits_and_rejects_invalid_or_overflowing_sizes() {

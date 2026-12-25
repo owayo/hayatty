@@ -4,9 +4,9 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use common::{Rng, closed_history_lines, random_text};
+use common::{Rng, closed_history_lines, random_text, term_with_small_blocks};
 use hayatty_vt::history::{BlockReader, CompressJob, Compressed, CompressionQueue, Refused};
-use hayatty_vt::{HistoryConfig, Terminal, ViewPos, ViewRows};
+use hayatty_vt::{HistoryConfig, Terminal, TextPos, ViewPos, ViewRows};
 
 /// 色つきの行、日本語の行、長い行を混ぜて出力する。
 fn feed_mixed(t: &mut Terminal, rng: &mut Rng, lines: usize) {
@@ -286,7 +286,7 @@ fn results_in_any_order_keep_every_remaining_line_readable() {
                 t.history_mut().install_compressed(job.run());
                 assert!(t.history().total_bytes() <= cfg.budget_bytes);
             }
-            // 行の途中で全部を消すと、続きは別の行になり、番号がずれる。
+            // 行の途中で全部を消すと、その行は途中から始まる。
             let open = t.history().open_line_id();
             match rng.below(500) {
                 0 if open.is_none() => t.history_mut().clear(),
@@ -652,4 +652,139 @@ fn clearing_history_frees_memory_and_keeps_numbering() {
     assert_eq!(t.history().first_id(), next);
     t.feed(b"after\r\n");
     assert_eq!(t.history_mut().line_text(next).unwrap(), "line 49991");
+    // 端末を初期化した後の行には、続きが画面に残っていた行の番号も使わない。
+    t.feed("x".repeat(80 * 12).as_bytes());
+    let open = t.history().open_line_id().unwrap();
+    t.feed(b"\x1bc");
+    assert_eq!(t.first_screen_line_id(), open + 1);
+    assert_eq!(t.history().line_count(), 0);
+}
+
+/// 履歴の表示行ごとの、先頭の位置と文字。
+fn history_rows(t: &mut Terminal, width: u16) -> Vec<(TextPos, String)> {
+    let mut rows = ViewRows::new();
+    let first = ViewPos {
+        line: t.history().first_id(),
+        row: 0,
+    };
+    t.history_mut()
+        .rows_forward(first, width, usize::MAX, &mut rows);
+    let pos = |i: usize| TextPos {
+        line: rows.rows[i].line,
+        cell: rows.rows[i].cell_start,
+    };
+    (0..rows.rows.len())
+        .map(|i| (pos(i), rows.row_text(i).to_owned()))
+        .collect()
+}
+
+/// コマンドごとの位置。`from` までに終わったものは、何も残っていないので除く。
+fn command_positions(t: &Terminal, from: TextPos) -> Vec<[Option<TextPos>; 4]> {
+    let left = |b: &&hayatty_vt::CommandBlock| b.end.is_none_or(|end| end > from);
+    t.commands()
+        .iter()
+        .filter(left)
+        .map(|b| [Some(b.prompt), Some(b.input), Some(b.output), b.end])
+        .collect()
+}
+
+#[test]
+fn erasing_the_history_never_moves_the_text_that_is_left() {
+    let mut cuts = 0;
+    for seed in 0..600 {
+        let mut rng = Rng::new(seed);
+        let (cols, rows) = (rng.range(5, 30), rng.range(2, 12));
+        // 片方だけ、履歴を消す。
+        let mut pair = [(); 2].map(|()| term_with_small_blocks(cols, rows));
+        // 大きさを変えると画面に出る範囲が変わるので、カーソルを動かす操作とは分ける。
+        let (resizes, moves) = (seed % 3 == 0, seed % 3 == 1);
+        for step in 0..80 {
+            let context = format!("{seed}, {step}");
+            let mut bytes = String::new();
+            match rng.below(14) {
+                0..=5 => bytes = random_text(&mut rng, 80, 80, false),
+                6..=8 => bytes += "\r\n",
+                9 => bytes += "\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07",
+                10 => bytes += "\x1b]133;D;0\x07",
+                11 if resizes => {
+                    let (cols, rows) = (rng.range(5, 40), rng.range(2, 12));
+                    pair.iter_mut().for_each(|t| t.resize(cols, rows));
+                }
+                11 if moves => {
+                    bytes += rng.pick(&[
+                        "\x1b[2J",
+                        "\x1b[H\x1b[J",
+                        "\x1b[H",
+                        "\x1bM",
+                        "\x1b[L",
+                        "\x1b[?1049h",
+                        "\x1b[?1049l",
+                        "\x1bc",
+                    ]);
+                }
+                n => {
+                    let open = pair[0].history().open_line_id().is_some();
+                    match (n, rng.below(3)) {
+                        // 代替画面では、履歴に触らない。
+                        (11 | 12, _) => pair[0].feed(b"\x1b[3J"),
+                        (_, 0) => pair[0].history_mut().clear(),
+                        _ => pair[0].history_mut().discard_until_freed(),
+                    }
+                    let left = pair[0].history();
+                    cuts += usize::from(open && left.open_line_id().is_none());
+                }
+            }
+            pair.iter_mut().for_each(|t| t.feed(bytes.as_bytes()));
+
+            let [erased, whole] = &mut pair;
+            let kept = erased.history().first_pos();
+            assert!(kept >= whole.history().first_pos(), "{context}");
+            assert_eq!(
+                command_positions(erased, kept),
+                command_positions(whole, kept),
+                "{context}"
+            );
+            // カーソルより下の空の行は、大きさを変えると数が違ってくる。
+            let end = |t: &Terminal| match resizes {
+                true => t.cursor_position(),
+                false => TextPos {
+                    line: t.end_line_id(),
+                    cell: 0,
+                },
+            };
+            let end = [end(erased), end(whole)];
+            assert_eq!(end[0], end[1], "{context}");
+            let end = end[0];
+            assert_eq!(
+                erased.extract_text(kept, end),
+                whole.extract_text(kept, end),
+                "{context}"
+            );
+            if resizes {
+                continue;
+            }
+            assert!(erased.row_starts().eq(whole.row_starts()), "{context}");
+            // 矩形の選択は、表示行の先頭の位置で指す。
+            let rectangle = |t: &mut Terminal, top, bottom| {
+                t.extract_rectangle_bounded(top, bottom, 1..4, usize::MAX, usize::MAX)
+            };
+            let [top, bottom] = [0, rows - 1].map(|row| whole.text_pos_of(row, 0));
+            let copied = rectangle(erased, top, bottom);
+            assert!(copied.is_some(), "{context}");
+            assert_eq!(copied, rectangle(whole, top, bottom), "{context}");
+            if moves {
+                // カーソルを動かしてつなげた行は、履歴では別の所で折り返す。
+                continue;
+            }
+            let mut expected = history_rows(whole, cols as u16);
+            expected.retain(|(pos, _)| *pos >= kept);
+            assert_eq!(history_rows(erased, cols as u16), expected, "{context}");
+            if let [(top, _), .., (bottom, _)] = expected[..] {
+                let copied = rectangle(erased, top, bottom);
+                assert!(copied.is_some(), "{context}");
+                assert_eq!(copied, rectangle(whole, top, bottom), "{context}");
+            }
+        }
+    }
+    assert!(cuts > 500, "{cuts}");
 }

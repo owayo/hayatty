@@ -142,9 +142,7 @@ impl App {
             _ => return false,
         };
         let term = &self.tab().term;
-        if term.alternate_screen() != alternate
-            || anchor.line.min(end.line) < term.history().first_id()
-        {
+        if term.alternate_screen() != alternate || anchor.min(end) < term.history().first_pos() {
             // Do not silently copy a different range after history eviction.
             self.selection = None;
             self.selecting = false;
@@ -296,8 +294,9 @@ impl Tab {
     }
 
     fn segment(&mut self, line: u64, cell: u32, whole: bool) -> Option<Segment> {
+        let first = self.term.history().first_cell(line);
         self.term.with_logical_line(line, |text, _, clusters| {
-            segment(text, clusters, cell, whole)
+            segment(text, clusters, first, cell, whole)
         })?
     }
 
@@ -313,7 +312,7 @@ impl Tab {
             line: at.line,
             cell: unit.end,
         };
-        while start.cell == 0
+        while start.cell == self.term.history().first_cell(start.line)
             && start.line > self.term.history().first_id()
             && self.term.line_continues_previous(start.line)
         {
@@ -383,18 +382,25 @@ struct Segment {
     at_end: bool,
 }
 
-// u32::MAX asks for the final run of the previous history record.
-fn segment(text: &str, clusters: Clusters<'_>, cell: u32, whole: bool) -> Option<Segment> {
+// The text starts at the cell `first`. u32::MAX asks for the final run of the previous history record.
+fn segment(
+    text: &str,
+    clusters: Clusters<'_>,
+    first: u32,
+    cell: u32,
+    whole: bool,
+) -> Option<Segment> {
     if whole {
+        let cells: u32 = clusters.cells(text).map(|(_, w)| u32::from(w)).sum();
         return Some(Segment {
             kind: Kind::Line,
-            start: 0,
-            end: clusters.cells(text).map(|(_, w)| u32::from(w)).sum(),
+            start: first,
+            end: first + cells,
             at_end: true,
         });
     }
-    let mut start = 0;
-    let mut end = 0;
+    let mut start = first;
+    let mut end = first;
     let mut current = None;
     for (unit, width) in clusters.cells(text) {
         let width = u32::from(width);

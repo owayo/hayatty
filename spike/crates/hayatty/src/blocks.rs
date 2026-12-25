@@ -25,7 +25,7 @@ pub fn extract(term: &mut Terminal, block: &CommandBlock, part: Part) -> String 
     // コマンドの行には、右側のプロンプトや続きの印も混ざっている。先頭の行が履歴から消えた後は、
     // ほかのコマンドと同じように、残っている行だけを取り出す。
     if let (Part::Command | Part::Both, Some(command)) = (part, &block.command)
-        && start.line >= term.history().first_id()
+        && start >= term.history().first_pos()
     {
         text = format!("{command}\n");
         start = block.output;
@@ -47,10 +47,7 @@ pub fn extract(term: &mut Terminal, block: &CommandBlock, part: Part) -> String 
 pub fn with_prompt(term: &mut Terminal, block: &CommandBlock, part: Part, shell: &str) -> String {
     let mut text = extract(term, block, part);
     // The command is not part of the text if its position is unknown or it left the history.
-    if text.is_empty()
-        || block.input == block.output
-        || block.input.line < term.history().first_id()
-    {
+    if text.is_empty() || block.input == block.output || block.input < term.history().first_pos() {
         return text;
     }
     let prompt = extract(term, block, Part::Prompt);
@@ -235,7 +232,7 @@ impl Filter {
     }
     /// 読み出した行が、履歴から消えたか。それより前の行だけが消えても、結果は変わらない。
     pub fn expired(&self, term: &Terminal) -> bool {
-        self.total > 0 && self.first.line < term.history().first_id()
+        self.total > 0 && self.first < term.history().first_pos()
     }
 
     /// コマンドの記録が無くなったので、いまの結果を残し、この先は更新しない。
@@ -246,10 +243,7 @@ impl Filter {
 
     pub fn refresh(&mut self, term: &mut Terminal, b: &CommandBlock, cols: usize) {
         self.pending = false;
-        let first = b.output.max(TextPos {
-            line: term.history().first_id(),
-            cell: 0,
-        });
+        let first = b.output.max(term.history().first_pos());
         let end = b.end.unwrap_or_else(|| term.cursor_position());
         let screen = term.first_screen_line_id();
         let mut start = first;
