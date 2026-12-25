@@ -424,6 +424,41 @@ fn closing_a_tab_reaps_a_shell_that_writes_on_hangup() {
 }
 
 #[test]
+fn closing_a_tab_ends_whatever_is_left_of_its_foreground_job() {
+    // The first process gives the job its number, but it can end before the others.
+    let (gone, dies, stays) = ("echo $$", "echo $$; exec sleep 12", "trap \"\" HUP; ");
+    for (first, last) in [
+        (gone.into(), stays),
+        (dies.into(), stays),
+        (format!("{stays}{dies}"), ""),
+        (gone.into(), ""),
+    ] {
+        let (shell, ids) = start(&format!(
+            "set -m; /bin/sh -c '{first}' | \
+             /bin/sh -c '{last}read first; echo $PPID $first $$; exec sleep 12'"
+        ));
+        // SAFETY: this only asks for the group of a process that was started above.
+        assert_eq!(unsafe { libc::getpgid(ids[2]) }, ids[1]);
+        if first == gone {
+            assert_gone(&ids[1..2]);
+        }
+        drop(shell);
+        assert_gone(&ids);
+    }
+}
+
+#[test]
+fn closing_a_tab_spares_its_jobs_in_the_background() {
+    let (shell, ids) = start("set -m; sleep 12 & echo $$ $!; wait");
+    drop(shell);
+    // All signals have been sent by the time the shell is reaped.
+    assert_gone(&ids[..1]);
+    assert!(exists(ids[1]));
+    // SAFETY: the job was started above and still runs under this PID.
+    unsafe { libc::kill(ids[1], libc::SIGKILL) };
+}
+
+#[test]
 fn closing_a_blocked_paste_releases_the_foreground_job() {
     let (shell, ids) =
         start("stty raw -echo; set -m; /bin/sh -c 'trap \"\" HUP; echo $PPID $$; exec sleep 12'");
