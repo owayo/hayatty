@@ -16,10 +16,13 @@ If a proposed feature conflicts with these goals, explain the expected impact an
 - Keep terminal recordings and screen dumps outside the repository. They can contain private output. Use synthetic data for tests.
 - Keep Hayatty's memory footprint low. Avoid increasing idle memory when adding features. Load optional resources on demand, render only visible items, bound caches and release temporary data when the feature closes. Reuse system fonts and shared resources across tabs. Review allocation and lifetime changes even when measurements are out of scope.
 - Keep performance measurements separate from setup, tests and CI. Run `make measure-ui` on an idle desktop before and after UI changes. Compare the same scene, size and scaling across several runs.
+- When the machine is under heavy load, do not hold a change back for detailed measurements. Check briefly that it works and is not clearly slower, state in the pull request what was not measured, then merge it and close its issue. Collect the remaining measurements in one open issue with the `measurement` label. List the commits to compare, the commands, scenes and number of runs, and the results that would need a follow-up. Run them later on an idle desktop and post the results there.
 - Keep the default Japanese `README.md` and English `README.en.md` in sync. Record design decisions in `docs/adr/12-decisions.md`.
 
 ## GitHub Issues
 
 When opening an issue, add `Windows`, `macOS` or both according to where the problem occurs or the requested change applies. Use both labels for shared features, project-wide documentation and common CI checks. Ignore platforms mentioned only for comparison or testing.
+
+Add `measurement` as well when the issue collects performance measurements, such as a comparison of releases or the values left to measure after a change.
 
 Choose the matching template on GitHub. With the CLI or API, specify the OS labels explicitly alongside any category labels. For both platforms, pass `--label Windows --label macOS` to `gh issue create`. Verify the labels after creation and update them if the scope changes.
