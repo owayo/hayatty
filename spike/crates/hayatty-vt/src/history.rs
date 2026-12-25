@@ -32,6 +32,9 @@ pub const DEFAULT_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 /// ブロックの大きさの目安。
 pub const DEFAULT_BLOCK_BYTES: usize = 64 * 1024;
 /// 1 つの論理行に入れるセル数の上限。超える行は区切り、「続き」の印でつなぐ。
+///
+/// 区切る所は、画面で折り返すときに決める（[`crate::row::row_flag::SPLIT`]）。画面にある間と履歴へ
+/// 移った後で、行の番号が変わらないようにするためである。
 pub const MAX_LINE_CELLS: u32 = 16 * 1024;
 
 /// 画面の行を論理行へ直す方法。どれを選んでも、できる論理行は同じである。
@@ -887,6 +890,8 @@ pub struct RowPaths {
     pub bulk_fallback: u64,
     /// ASCII だけの行として扱おうとして扱えず、1 セルずつ直した行。
     pub ascii_fallback: u64,
+    /// 長すぎて、履歴の側で論理行を区切った回数。画面で先に区切るので、ふつうは増えない。
+    pub forced_splits: u64,
 }
 
 /// 経路ごとの数のうち、[`HistoryStats`] に無いもの。
@@ -895,6 +900,7 @@ struct PathCounters {
     empty_rows: u64,
     bulk_fallback_rows: u64,
     ascii_fallback_rows: u64,
+    forced_splits: u64,
 }
 
 /// メモリの内訳。どれも、実際に確保しているバイト数である。
@@ -967,6 +973,11 @@ pub struct History {
     open_span_start: u32,
     /// 次に始める論理行に「続き」の印を付けるか。
     pending_cont: bool,
+    /// 画面で区切らなかった行を、履歴で区切るセル数。ふつうは届かない。
+    ///
+    /// カーソルを動かして長い行どうしをつなげたときや、幅を変えた後に書き足したときは、
+    /// [`MAX_LINE_CELLS`] を画面 1 枚分まで超えることがある。
+    hard_cells: u32,
     /// 展開したブロック。先頭が最も新しく使ったもの。
     cache: Vec<Arc<BlockData>>,
     /// 中身を空にした、使い回し用のブロック。
@@ -1004,6 +1015,7 @@ impl History {
             open_covered: 0,
             open_span_start: 0,
             pending_cont: false,
+            hard_cells: MAX_LINE_CELLS,
             cache: Vec::new(),
             spare: Vec::new(),
             bytes_raw: 0,
@@ -1045,6 +1057,7 @@ impl History {
                 .saturating_sub(p.bulk_fallback_rows + p.ascii_fallback_rows),
             bulk_fallback: p.bulk_fallback_rows,
             ascii_fallback: p.ascii_fallback_rows,
+            forced_splits: p.forced_splits,
         }
     }
 
@@ -1102,8 +1115,10 @@ impl History {
         // 履歴へ移すセルの数。折り返した行は右端まで、そうでない行は書かれた所まで。
         let n = row_take_len(cells, &meta);
 
-        if self.open && self.open_cells + n as u32 > MAX_LINE_CELLS {
+        let total = self.open_cells + n as u32;
+        if self.open && total > MAX_LINE_CELLS && total > self.hard_cells {
             // 長すぎる行は、ここで区切って「続き」の印でつなぐ。
+            self.paths.forced_splits += 1;
             self.close_line();
             self.pending_cont = true;
         }
@@ -1146,7 +1161,11 @@ impl History {
         entry.text_end = self.active.text.len() as u32;
         entry.span_end = self.active.spans.len() as u32;
 
-        if !wrapped {
+        if meta.is_split() {
+            // 画面で決めた区切りを、そのまま引き継ぐ。
+            self.close_line();
+            self.pending_cont = true;
+        } else if !wrapped {
             self.close_line();
         }
     }
@@ -1178,11 +1197,18 @@ impl History {
         }
     }
 
-    /// 続きが画面に残っている行（開いた行）があれば、そこで終わらせる。
+    /// 画面のセルの数を伝える。画面の行が全部つながっても、履歴の側では区切らないようにする。
+    pub(crate) fn fit_screen(&mut self, cells: usize) {
+        // 画面を小さくした後も、大きかったときにつながった行が届く。
+        self.hard_cells = self.hard_cells.max(MAX_LINE_CELLS + cells as u32);
+    }
+
+    /// 続きが画面に残っている行（開いた行か、区切った行）があれば、そこで終わらせる。
     ///
     /// 画面の先頭に空の行が入って、続きだった行が下へ動いたときに呼ぶ。この後に画面から来る行は、
-    /// 新しい論理行になる。開いた行が無ければ、何もせずに偽を返す。
+    /// 新しい論理行になる。開いた行があったら真を返す。画面の行の番号が 1 つずつ増える。
     pub(crate) fn end_open_line(&mut self) -> bool {
+        self.pending_cont = false;
         let open = self.open;
         if open {
             self.close_line();

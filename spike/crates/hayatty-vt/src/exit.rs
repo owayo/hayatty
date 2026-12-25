@@ -46,14 +46,15 @@ impl Terminal {
         // カーソルを上へ戻したまま終わったアプリの文字には重ねない。
         let used = |&row: &usize| {
             let meta = self.row_meta(row);
-            meta.is_wrapped() || row_take_len(self.row_cells(row), &meta) > 0
+            meta.continues() || row_take_len(self.row_cells(row), &meta) > 0
         };
         if let Some(last) = (self.row..self.rows).rfind(used) {
             self.cursor_to(last, 0);
             self.linefeed();
         }
         // 空の行でも、途中の桁や、上の行から折り返した続きのことがある。
-        if self.cursor_position().cell != 0 {
+        let at = self.cursor_position();
+        if at.cell != 0 || self.line_continues_previous(at.line) {
             self.carriage_return();
             self.linefeed();
         }

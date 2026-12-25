@@ -11,7 +11,7 @@ use crate::bulk;
 use crate::cell::{Cell, WidthKind};
 use crate::clusters::{self, Cluster, Clusters};
 use crate::graphics::Placeholder;
-use crate::history::{History, HistoryConfig, OpenLine};
+use crate::history::{History, HistoryConfig, MAX_LINE_CELLS, OpenLine};
 use crate::palette::Palette;
 use crate::parser::{Parser, ParserExt};
 use crate::row::{RowExtra, RowMeta, row_flag, row_take_len};
@@ -428,13 +428,18 @@ pub struct Terminal {
     /// 画像を受け取るまでは作らない。
     pub(crate) graphics: Option<Box<crate::graphics::Graphics>>,
     pub(crate) styles_seen: StylesSeen,
+    /// 最後に折り返した先の行（`map` の値）と、その行の先頭までにある、同じ論理行のセル数の上限。長い
+    /// 1 行が続く間、折り返すたびに数え直さないように覚えておく。区切る前には、正確に数え直す。
+    /// 番号は行と一緒に動くので、スクロールしても指す行は変わらない。
+    wrapped_to: (usize, u32),
 }
 
 impl Terminal {
     pub fn new(cols: usize, rows: usize, history: HistoryConfig) -> Self {
         let cols = cols.clamp(MIN_COLS, MAX_COLS);
         let rows = rows.clamp(1, MAX_ROWS);
-        let hist = History::new(history);
+        let mut hist = History::new(history);
+        hist.fit_screen(cols * rows);
         Terminal {
             cols,
             rows,
@@ -487,6 +492,7 @@ impl Terminal {
             tabs: tabs::TabStops::default(),
             graphics: None,
             styles_seen: StylesSeen::default(),
+            wrapped_to: (usize::MAX, 0),
             spare_extra: None,
         }
     }
@@ -1243,19 +1249,67 @@ impl Terminal {
     fn wrap_to_next_row(&mut self) {
         self.pending_wrap = false;
         self.col = 0;
-        if self.row == self.region_bot {
-            self.meta[self.cur_phys].flags |= row_flag::WRAPPED;
-            if self.region_top == 0 && self.row + 1 == self.rows {
-                self.scroll_one_full();
-            } else {
-                // いま付けた印は、スクロールの後も、動いた行に残す。
-                self.scroll_region_up(1, true);
-            }
-        } else if self.row + 1 < self.rows {
-            self.meta[self.cur_phys].flags |= row_flag::WRAPPED;
+        let bottom = self.row == self.region_bot;
+        if !bottom && self.row + 1 == self.rows {
+            return;
+        }
+        let before = self.link_to_next_row();
+        if !bottom {
             self.row += 1;
             self.cur_phys = self.phys(self.row);
+        } else if self.region_top == 0 && self.row + 1 == self.rows {
+            self.scroll_one_full();
+        } else {
+            // いま付けた印は、スクロールの後も、動いた行に残す。
+            self.scroll_region_up(1, true);
         }
+        if self.hist_on {
+            self.wrapped_to = (self.cur_phys, before);
+        }
+    }
+
+    /// カーソルのある行を、次の行へ続ける。次の行の先頭までにある、同じ論理行のセル数を返す。
+    ///
+    /// 次の 1 行まで足すと論理行が長くなりすぎるなら、ここで区切る。履歴へ移るときに区切ると、
+    /// 記録したコマンドや選択の範囲が、1 行ずれた所を指すようになる。代替画面の行は履歴へ移らない
+    /// ので、数えない。
+    fn link_to_next_row(&mut self) -> u32 {
+        let phys = self.cur_phys;
+        self.meta[phys].flags |= row_flag::WRAPPED;
+        if !self.hist_on {
+            return 0;
+        }
+        let cols = self.cols as u32;
+        let (known, before) = self.wrapped_to;
+        let mut cells = cols
+            + if known == phys {
+                before
+            } else {
+                self.cells_before(self.row)
+            };
+        if cells + cols > MAX_LINE_CELLS {
+            // 覚えた数は、上の行とのつながりを切った後などに、大きすぎることがある。
+            cells = self.cells_before(self.row + 1);
+            if cells + cols > MAX_LINE_CELLS {
+                self.meta[phys].flags |= row_flag::SPLIT;
+                cells = 0;
+            }
+        }
+        cells
+    }
+
+    /// 画面の `row` 行目より前にある、同じ論理行のセル数。履歴と同じように、全角文字が入り切らずに
+    /// 空けた 1 セルは数えない。
+    fn cells_before(&self, row: usize) -> u32 {
+        let mut cells = 0;
+        for r in (0..row).rev() {
+            let meta = self.meta[self.phys(r)];
+            if !meta.joins_next() {
+                return cells;
+            }
+            cells += self.cols as u32 - u32::from(meta.has_wide_pad());
+        }
+        cells + self.open_cells_before_screen()
     }
 
     /// 画面の行 `row` と、その下の行のつながりを切る。行の並びが変わって、下の行が別の行に
@@ -1394,13 +1448,19 @@ impl Terminal {
         n = n.saturating_sub(usize::from(pending));
         while n > self.col && self.row > self.region_top {
             let prev = self.phys(self.row - 1);
-            if !self.meta[prev].is_wrapped() {
+            let meta = self.meta[prev];
+            if !meta.continues() {
                 break;
             }
             n -= self.col + 1;
             self.row -= 1;
             self.cur_phys = prev;
-            self.col = self.cols - 1;
+            // 幅を変えて、行の途中に区切りが来た行は、区切りの手前へ戻る。
+            self.col = if meta.is_wrapped() {
+                self.cols - 1
+            } else {
+                usize::from(meta.hw).clamp(1, self.cols) - 1
+            };
         }
         self.col = self.col.saturating_sub(n);
     }
@@ -1615,7 +1675,7 @@ impl Terminal {
         let cols = self.cols;
         let p = usize::from(self.map[self.top]);
         if self.hist_on {
-            self.changed_scroll |= self.meta[p].flags & (row_flag::DIRTY | row_flag::WRAPPED) != 0;
+            self.changed_scroll |= self.meta[p].flags & (row_flag::DIRTY | row_flag::LINK) != 0;
             let extra = if self.meta[p].flags & row_flag::HAS_EXTRA != 0 {
                 self.extras[p].as_deref()
             } else {
@@ -1677,8 +1737,7 @@ impl Terminal {
         for _ in 0..n {
             let p = self.phys(top);
             if top == 0 && self.hist_on {
-                self.changed_scroll |=
-                    self.meta[p].flags & (row_flag::DIRTY | row_flag::WRAPPED) != 0;
+                self.changed_scroll |= self.meta[p].flags & (row_flag::DIRTY | row_flag::LINK) != 0;
                 self.hist.push_row(
                     &self.cells[p * cols..(p + 1) * cols],
                     self.meta[p],
@@ -1814,7 +1873,7 @@ impl Terminal {
         let meta = self.meta[phys];
         let written = usize::from(meta.hw);
         let changed =
-            self.erase_cell != Cell::EMPTY || from < written || (to == cols && meta.is_wrapped());
+            self.erase_cell != Cell::EMPTY || from < written || (to == cols && meta.continues());
         let dirty = if changed {
             row_flag::DIRTY
         } else {
@@ -1836,7 +1895,8 @@ impl Terminal {
             // `hw` より右は、もともと空である。
             if from < hw {
                 self.cells[base + from..base + to.min(hw)].fill(Cell::EMPTY);
-                if to >= hw {
+                // 行の途中に区切りがある行では、消した所も区切りまでの中身として残す。
+                if to >= hw && !meta.is_split() {
                     meta.hw = from as u16;
                 }
             }
@@ -2132,6 +2192,8 @@ impl Terminal {
             return;
         }
         self.styles_seen.used = 0;
+        self.wrapped_to.0 = usize::MAX;
+        self.hist.fit_screen(new_cols * new_rows);
         if !self.alternate_screen() {
             // 次に代替画面に入るまで空の画面を持たない。
             self.off = None;
@@ -2186,7 +2248,7 @@ impl Terminal {
             meta.flags |= row_flag::DIRTY;
             if new_cols != old_cols {
                 // 右端が変わったので、次の行へ続く印は意味を持たなくなる。
-                meta.flags &= !(row_flag::WRAPPED | row_flag::WIDE_PAD);
+                meta.flags &= !row_flag::LINK;
                 if let Some(last) = dst.last_mut() {
                     match last.kind() {
                         // 右半分が切り落とされた全角文字と、右端でなくなった詰め物は、空のセルにする。
@@ -2219,7 +2281,7 @@ impl Terminal {
         let mut last = self.row;
         for r in (self.row + 1..self.rows).rev() {
             let meta = self.row_meta(r);
-            if meta.is_wrapped() || row_take_len(self.row_cells(r), &meta) > 0 {
+            if meta.continues() || row_take_len(self.row_cells(r), &meta) > 0 {
                 last = r;
                 break;
             }
@@ -2254,15 +2316,18 @@ impl Terminal {
                 out.to_cursor = Some(self.col + usize::from(self.pending_wrap));
             }
             let extra = self.extras[p].take();
-            if !continued && !meta.is_wrapped() && cells.len() <= new_cols {
+            if !continued && !meta.continues() && cells.len() <= new_cols {
                 out.copy_complete_row(cells, meta.flags, extra);
             } else {
                 out.append_cells(cells, extra.as_deref());
-                if !meta.is_wrapped() || r == last {
+                if !meta.joins_next() || r == last {
                     out.finish_line();
                 }
+                if meta.is_split() && r != last {
+                    out.split_line();
+                }
             }
-            continued = meta.is_wrapped();
+            continued = meta.joins_next();
         }
 
         let overflow = out.total.saturating_sub(new_rows);
@@ -2359,7 +2424,7 @@ impl Terminal {
     pub fn line_id_of_row(&self, row: usize) -> u64 {
         let mut id = self.first_screen_line_id();
         for r in 0..row.min(self.rows) {
-            if !self.meta[self.phys(r)].is_wrapped() {
+            if !self.meta[self.phys(r)].joins_next() {
                 id += 1;
             }
         }
@@ -2381,7 +2446,7 @@ impl Terminal {
             if row > 0 {
                 let p = self.phys(row - 1);
                 let m = self.meta[p];
-                if m.is_wrapped() {
+                if m.joins_next() {
                     let cells = &self.cells[p * self.cols..(p + 1) * self.cols];
                     pos.cell += row_take_len(cells, &m) as u32;
                 } else {
@@ -2451,7 +2516,7 @@ impl Terminal {
                 found = true;
                 self.append_row_text(p, &mut out, clusters.as_deref_mut());
             }
-            if !self.meta[p].is_wrapped() {
+            if !self.meta[p].joins_next() {
                 if cur == id {
                     break;
                 }
@@ -2467,9 +2532,22 @@ impl Terminal {
             self.hist
                 .with_line(id, |l| l.continues_previous())
                 .unwrap_or(false)
+        } else if self.alternate_screen() {
+            // 代替画面の行は、履歴の続きではない。長さでも区切らない。
+            false
+        } else if id == self.first_screen_line_id() {
+            self.hist.next_line_continues()
         } else {
-            // 履歴の次の番号の行は、主画面の先頭の行である。代替画面の行は、履歴の続きではない。
-            !self.alternate_screen() && id == self.hist.next_id() && self.hist.next_line_continues()
+            // 画面の中で区切った行の次か。
+            let mut line = self.first_screen_line_id();
+            let mut ends = (0..self.rows - 1)
+                .map(|row| self.meta[self.phys(row)])
+                .filter(|meta| !meta.joins_next());
+            ends.find(|_| {
+                line += 1;
+                line == id
+            })
+            .is_some_and(|meta| meta.is_split())
         }
     }
 
@@ -2567,7 +2645,8 @@ impl Terminal {
         let mut continued = id > first && self.line_continues_previous(id);
         for row in 0..self.rows {
             let p = self.phys(row);
-            let wraps = self.meta[p].is_wrapped() && row + 1 < self.rows;
+            let more = row + 1 < self.rows;
+            let joins = self.meta[p].joins_next() && more;
             if id >= first {
                 // セルの途中で切る行だけを連結する。全体を取る行は折り返しごとに渡せる。
                 let partial = (id == start.line && start.cell != 0)
@@ -2575,7 +2654,7 @@ impl Terminal {
                 if id != end.line || end.cell != 0 {
                     self.append_row_text(p, &mut line, partial.then_some(&mut clusters));
                 }
-                if !wraps || !partial {
+                if !joins || !partial {
                     append(
                         id,
                         &line,
@@ -2585,10 +2664,11 @@ impl Terminal {
                     )?;
                     clusters.clear();
                     line.clear();
-                    continued = wraps;
+                    // 長すぎて区切った所にも、改行は入れない。
+                    continued = self.meta[p].continues() && more;
                 }
             }
-            if !wraps {
+            if !joins {
                 if id == end.line {
                     break;
                 }
@@ -2633,8 +2713,9 @@ impl Terminal {
             let m = self.meta[p];
             let _ = write!(
                 s,
-                "row {r}: wrapped={} pad={} out_width={} |",
+                "row {r}: wrapped={} split={} pad={} out_width={} |",
                 m.is_wrapped(),
+                m.is_split(),
                 m.has_wide_pad(),
                 m.out_width
             );
@@ -2925,6 +3006,15 @@ impl<'a> Reflow<'a> {
                 (self.col + beyond).min(self.cols - 1),
                 beyond == 0 && self.col == self.cols,
             );
+        }
+    }
+
+    /// いまの行で論理行を区切る。続きは、次の行の先頭から始まる。
+    fn split_line(&mut self) {
+        let meta = &mut self.screen.meta[self.phys];
+        meta.flags |= row_flag::SPLIT;
+        if self.col == self.cols {
+            meta.flags |= row_flag::WRAPPED;
         }
     }
 

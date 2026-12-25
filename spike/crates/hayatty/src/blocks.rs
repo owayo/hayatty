@@ -1055,6 +1055,30 @@ mod tests {
     }
 
     #[test]
+    fn copies_and_filters_stay_the_same_while_a_very_long_line_leaves_the_screen() {
+        for long in ["x".repeat(17_000), "日本語".repeat(6000)] {
+            let mut t = Terminal::new(80, 24, Default::default());
+            let runs = [("long", long.as_str()), ("echo next", "next")];
+            for (command, output) in runs {
+                t.feed(format!("\x1b]133;A\x07$ \x1b]133;B\x07{command}\r\n").as_bytes());
+                t.feed(format!("\x1b]133;C\x07{output}\r\n\x1b]133;D;0\x07").as_bytes());
+            }
+            let blocks = [0, 1].map(|n| t.commands()[n].clone());
+            let mut filters = blocks.each_ref().map(|b| Filter::new(&mut t, b, false, 80));
+            for lines in 0..300 {
+                for ((command, output), (b, f)) in runs.iter().zip(blocks.iter().zip(&mut filters))
+                {
+                    assert_eq!(extract(&mut t, b, Part::Command), *command, "{lines}");
+                    assert_eq!(extract(&mut t, b, Part::Output), *output, "{lines}");
+                    f.refresh(&mut t, b, 80);
+                    assert_eq!(f.result(), *output, "{lines}");
+                }
+                t.feed(b"more\r\n");
+            }
+        }
+    }
+
+    #[test]
     fn right_and_continuation_prompts_are_left_out_of_a_copied_command() {
         for lines in [
             &["echo hello"][..],
