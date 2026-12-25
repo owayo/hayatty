@@ -89,12 +89,14 @@ PR と main への push では、Ubuntu の `make ci-linux` が Apple silicon �
 
 Windows の実行ファイルには C ランタイムを組み込み、Visual C++ 再頒布可能パッケージが入っていない PC でも起動するようにしています。指定は [.cargo/config.toml](../.cargo/config.toml) にあり、Cargo をリポジトリの中で動かしたときに効きます。環境変数 `RUSTFLAGS` があると Cargo はこの指定を使わないので、外してからビルドしてください。
 
-`make install`、`make dev`、`make verify-install`、`make installer`、`make store` は、Windows では実行ファイルと DLL が必要とする DLL を調べ、[Hayatty が使う Windows の DLL の一覧](../packaging/imports.ps1)に無いものがあれば止まります。OS の DLL を新しく使うときは、この一覧にも足してください。必要な DLL の名前は、リポジトリ直下の PowerShell で次のように表示できます。`VCRUNTIME140.dll` が出なければ、組み込めています。
+`make install`、`make dev`、`make verify-install`、`make installer`、`make store` は、Windows では実行ファイルと DLL が必要とする DLL を調べ、[Hayatty が使う Windows の DLL の一覧](../packaging/imports.ps1)に無いものがあれば止まります。必要な DLL の名前は、リポジトリ直下の PowerShell で次のように表示できます。`VCRUNTIME140.dll` が出なければ、組み込めています。
 
 ```powershell
 . .\packaging\imports.ps1
 Get-HayattyImport "$env:LOCALAPPDATA\Programs\Hayatty\hayatty.exe"
 ```
+
+OS の DLL を新しく使うときは、上の一覧に足してください。MCP の中継（`hayatty --mcp`）が使わない DLL は、[build.rs](../spike/crates/hayatty/build.rs) の `delay_load` の一覧にも足し、最初に使うときに読み込ませます。こちらに足せるのは、Windows に必ず含まれる DLL だけです。
 
 GitHub Actions の [Release](../.github/workflows/release.yml) では、`dry_run` は既定でオフです。`main` でそのまま実行すると、版更新コミットと注釈付きタグをまとめて push し、そのタグから Windows 版と Mac 版をビルドします。検証に成功すると配布ファイルと SHA256SUMS を公開します。ビルドや検証に失敗しても、コミットとタグは残ります。
 
