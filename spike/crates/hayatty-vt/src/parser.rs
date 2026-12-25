@@ -462,7 +462,10 @@ impl Terminal {
                 input = &input[1..];
             }
         }
-        initial_len - input.len()
+        let used = initial_len - input.len();
+        // 1 文字は 1 バイト以上なので、上書きで消える文字は、届いたバイト数より多くない。
+        self.styles_seen.lost += used;
+        used
     }
 
     /// 通常の出力を伴わず、BEL だけを実行する入力か。OSC 終端などは通常の解析に任せる。

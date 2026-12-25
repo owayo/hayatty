@@ -403,7 +403,9 @@ impl App {
             for tab in self.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
                 if tab.trim_after.is_some_and(|due| now >= due) {
                     tab.term.trim();
-                    tab.trim_after = None;
+                    // 多くのタブが同時に止まると、一度には出しきれない。残りは次の回に出す。
+                    let waiting = tab.term.history_mut().compress_idle();
+                    tab.trim_after = waiting.then(|| now + HOLD);
                 }
             }
             self.images.get_mut().drop_dead();

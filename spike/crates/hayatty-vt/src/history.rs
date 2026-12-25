@@ -530,6 +530,11 @@ thread_local! {
     static SCRATCH: RefCell<(Vec<u8>, Vec<u8>)> = const { RefCell::new((Vec::new(), Vec::new())) };
 }
 
+/// 呼び出したスレッドの作業バッファを手放す。仕事がしばらく無いスレッドで呼ぶ。
+pub fn release_scratch() {
+    SCRATCH.take();
+}
+
 /// ブロックを直列化して LZ4 で圧縮する。返り値は、圧縮後のバイト列と、圧縮前の長さ。
 ///
 /// 圧縮後のバイト列は、記録に写すまで待つことがあるので、余分な容量を持たせない。
@@ -589,7 +594,18 @@ pub trait CompressionQueue:
     Send + Sync + std::panic::RefUnwindSafe + std::panic::UnwindSafe
 {
     fn submit(&mut self, job: CompressJob) -> Result<(), CompressJob>;
+    /// Take a block of a history that stopped growing. It can wait, so leave
+    /// the queue free for histories that are still growing.
+    fn submit_idle(&mut self, job: CompressJob) -> Result<(), Refused>;
     fn try_recv(&mut self) -> Option<Compressed>;
+}
+
+/// Why a queue did not take an idle block.
+pub enum Refused {
+    /// Other blocks are waiting. Offer it again later.
+    Busy(CompressJob),
+    /// Nothing will ever run it. The block stays as it is.
+    Never(CompressJob),
 }
 
 impl CompressJob {
@@ -1635,6 +1651,44 @@ impl History {
         None
     }
 
+    /// 取り出した仕事を、圧縮せずに戻す。
+    fn put_back(&mut self, job: &CompressJob) {
+        let slot = &mut self.slots[(job.seq - self.front_seq) as usize];
+        slot.in_flight = false;
+        self.inflight -= 1;
+        self.inflight_bytes -= job.bytes();
+    }
+
+    /// 閉じたのに、まだ圧縮に出していないブロックがあるか。出す先が無ければ偽。
+    pub fn has_idle_blocks(&self) -> bool {
+        self.queue.is_some() && self.raw_count > self.inflight
+    }
+
+    /// 出力が止まった後に、残っている未圧縮のブロックを圧縮に出す。
+    ///
+    /// 急がないので、キューが混んでいれば残し、真を返す。後でもう一度呼ぶ。書き込み中のブロックは
+    /// 出さない。続きの行を書き足せるようにしておく。
+    pub fn compress_idle(&mut self) -> bool {
+        while self.has_idle_blocks()
+            && let Some(job) = self.take_job(0)
+            && let Some(queue) = &mut self.queue
+        {
+            let (job, busy) = match queue.submit_idle(job) {
+                Ok(()) => continue,
+                Err(Refused::Busy(job)) => (job, true),
+                Err(Refused::Never(job)) => (job, false),
+            };
+            self.put_back(&job);
+            return busy;
+        }
+        false
+    }
+
+    /// 出力が止まっていて、閉じたブロックがすべて圧縮済みか。
+    pub fn is_settled(&self) -> bool {
+        self.packed.is_settled() && self.raw_count == 0
+    }
+
     /// 圧縮の結果を戻す。そのブロックが既に捨てられていれば、何もしない。
     pub fn install_compressed(&mut self, done: Compressed) {
         self.install(done);
@@ -1753,20 +1807,17 @@ impl History {
         self.cfg.cache_blocks * (block + block / 4 + RAW_OVERHEAD)
     }
 
+    /// Room to keep for reading compressed blocks. Never more than compression
+    /// has freed, or packing a short history would push out another terminal's.
+    fn read_allowance(&self) -> usize {
+        let list = self.cfg.cache_blocks.saturating_mul(2) * size_of::<Arc<BlockData>>();
+        self.packed.saved_bytes().min(self.cache_reserve() + list)
+    }
+
     /// Count actual allocations and reserve room for reading compressed blocks.
-    /// A terminal with no packed history needs no decompression cache.
     pub fn shared_budget_bytes(&self) -> usize {
-        let mut bytes = self.total_bytes() + self.reserved_bytes();
-        if self.slots.len() > self.raw_count || self.inflight > 0 {
-            bytes += self.cache_reserve().saturating_sub(self.bytes_cache);
-            bytes += self
-                .cfg
-                .cache_blocks
-                .saturating_mul(2)
-                .saturating_sub(self.cache.capacity())
-                * size_of::<Arc<BlockData>>();
-        }
-        bytes
+        let cache = self.bytes_cache + self.cache.capacity() * size_of::<Arc<BlockData>>();
+        self.total_bytes() + self.reserved_bytes() + self.read_allowance().saturating_sub(cache)
     }
 
     /// Reclaim one block for a shared budget. Only discard the active block
@@ -1982,8 +2033,10 @@ impl History {
             self.cache.insert(0, Arc::clone(&block));
             // A single unusually long line can exceed the normal block size.
             // Reading it must not retain more than the shared cache reserve.
+            // Keep one block of a short history, as reading goes line by line.
             while self.cache.len() > self.cfg.cache_blocks
                 || self.bytes_cache > self.cache_reserve()
+                || self.cache.len() > 1 && self.bytes_cache > self.read_allowance()
             {
                 if let Some(old) = self.cache.pop() {
                     self.bytes_cache -= raw_bytes(&old);

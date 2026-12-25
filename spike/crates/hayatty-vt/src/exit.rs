@@ -32,6 +32,8 @@ impl Terminal {
             ..Style::default()
         };
         self.style_dirty = true;
+        // 解析を通らずに書くので、消す文字の数をここで足す。数え方は `Parser` の経路と同じ。
+        self.styles_seen.lost += notice.len();
         for c in notice.chars() {
             self.print_char(if c.is_control() { ' ' } else { c });
         }

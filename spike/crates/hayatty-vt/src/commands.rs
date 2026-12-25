@@ -248,6 +248,7 @@ impl Terminal {
                     && (style.bg, style.link, style.attrs & SHOWN) == (Color::DEFAULT, 0, 0)
             };
             if !cells.is_empty() && self.cells[cells.clone()].iter().all(blank) {
+                self.styles_seen.lost += cells.len();
                 self.cells[cells].fill(Cell::EMPTY);
                 let flags = self.meta[phys].flags & row_flag::DIRTY;
                 self.meta[phys] = RowMeta {

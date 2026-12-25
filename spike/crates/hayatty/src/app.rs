@@ -224,6 +224,13 @@ pub struct Tab {
     history_anchor: Option<TextPos>,
 }
 
+impl Drop for Tab {
+    fn drop(&mut self) {
+        // どの閉じ方でも通る。中身が空くのはこの後だが、返すのは 1 秒以上たってからなので間に合う。
+        crate::compression::tidy();
+    }
+}
+
 fn folder_name(dir: &std::path::Path) -> String {
     dir.file_name()
         .unwrap_or(dir.as_os_str())
@@ -477,9 +484,14 @@ impl Tab {
             self.image_click = None;
         }
         update.history_changed = installed || pushed != self.term.history().stats().pushed_rows;
+        if installed && self.term.history().is_settled() {
+            crate::compression::tidy();
+        }
         if update.received && (update.prompt || self.shell.is_none()) {
             self.term.trim();
-            self.trim_after = None;
+            // 残りの圧縮は急がない。続けて打つコマンドの間には出さず、止まるのを待つ。
+            let waiting = self.term.history().has_idle_blocks();
+            self.trim_after = waiting.then(|| Instant::now() + sync_output::HOLD);
         } else if update.received
             && (self.term.holds_spare_memory()
                 || (update.history_changed && self.term.history().stats().sealed_blocks > 0))

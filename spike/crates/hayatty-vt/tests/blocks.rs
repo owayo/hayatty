@@ -2,8 +2,10 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
+
 use common::{Rng, closed_history_lines, random_text};
-use hayatty_vt::history::BlockReader;
+use hayatty_vt::history::{BlockReader, CompressJob, Compressed, CompressionQueue, Refused};
 use hayatty_vt::{HistoryConfig, Terminal, ViewPos, ViewRows};
 
 /// 色つきの行、日本語の行、長い行を混ぜて出力する。
@@ -308,6 +310,203 @@ fn results_in_any_order_keep_every_remaining_line_readable() {
         assert!(rest.iter().eq(&lines[first..first + rest.len()]), "{seed}");
         t.history_mut().clear();
         assert_eq!(t.history().memory().packed, 0);
+    }
+}
+
+/// 圧縮の仕事をためておき、試験が決めた時に結果を渡すキュー。
+#[derive(Clone, Default)]
+struct Held(Arc<Mutex<HeldJobs>>);
+
+#[derive(Default)]
+struct HeldJobs {
+    waiting: Vec<CompressJob>,
+    done: Vec<Compressed>,
+    /// 待機中の履歴から、あと何個まで受け取るか。`None` なら、いつまでも受け取らない。
+    room: Option<usize>,
+}
+
+impl Held {
+    fn attach(t: &mut Terminal, room: Option<usize>) -> Self {
+        let queue = Held::default();
+        queue.0.lock().unwrap().room = room;
+        let reserve = t.history().config().budget_bytes / 16;
+        t.history_mut()
+            .set_compression_queue(Box::new(queue.clone()), reserve);
+        queue
+    }
+
+    /// 受け取った仕事を全部済ませ、結果を履歴に戻す。
+    fn finish(&self, t: &mut Terminal, room: usize) -> usize {
+        let mut jobs = self.0.lock().unwrap();
+        let waiting = std::mem::take(&mut jobs.waiting);
+        let count = waiting.len();
+        jobs.done.extend(waiting.into_iter().map(CompressJob::run));
+        jobs.room = Some(room);
+        drop(jobs);
+        assert_eq!(t.history_mut().install_ready(), count > 0);
+        count
+    }
+}
+
+impl CompressionQueue for Held {
+    fn submit(&mut self, job: CompressJob) -> Result<(), CompressJob> {
+        self.0.lock().unwrap().waiting.push(job);
+        Ok(())
+    }
+
+    fn submit_idle(&mut self, job: CompressJob) -> Result<(), Refused> {
+        let mut jobs = self.0.lock().unwrap();
+        match jobs.room {
+            None => return Err(Refused::Never(job)),
+            Some(0) => return Err(Refused::Busy(job)),
+            Some(room) => jobs.room = Some(room - 1),
+        }
+        jobs.waiting.push(job);
+        Ok(())
+    }
+
+    fn try_recv(&mut self) -> Option<Compressed> {
+        self.0.lock().unwrap().done.pop()
+    }
+}
+
+#[test]
+fn a_quiet_history_packs_every_closed_block_and_keeps_growing() {
+    let cfg = HistoryConfig {
+        block_bytes: 1024,
+        ..HistoryConfig::default()
+    };
+    let mut t = Terminal::new(60, 5, cfg);
+    let queue = Held::attach(&mut t, Some(1));
+    // 比べる相手は、圧縮しないで同じ出力を受け取る。
+    let mut plain = Terminal::new(
+        60,
+        5,
+        HistoryConfig {
+            max_pending: usize::MAX,
+            ..cfg
+        },
+    );
+    for round in 0..8 {
+        for t in [&mut t, &mut plain] {
+            feed_mixed(t, &mut Rng::new(round), 300);
+            // 前半だけが履歴に入った行を残して止まる。
+            t.feed("続きのある行 ".repeat(60).as_bytes());
+        }
+        assert!(t.history().open_line_id().is_some());
+        queue.finish(&mut t, 1);
+        // 出力が続く間は、直近の 2 個を圧縮しない。
+        assert_eq!(t.history().memory().raw_blocks, 2, "{round}");
+        t.trim();
+        assert!(t.history().has_idle_blocks() && !t.history().is_settled());
+
+        // 1 個ずつしか受け取らないキューでも、何度か呼べば全部が済む。
+        let inline = t.history().stats().compressed_inline;
+        let mut rounds = 0;
+        while t.history_mut().compress_idle() {
+            assert_eq!(queue.finish(&mut t, 1), 1);
+            rounds += 1;
+        }
+        queue.finish(&mut t, 0);
+        assert_eq!(rounds, 1, "{round}");
+        let m = t.history().memory();
+        assert_eq!((m.raw_blocks, m.raw), (0, 0));
+        assert!(t.history().is_settled() && !t.history().has_idle_blocks());
+        assert_eq!(t.history().stats().compressed_inline, inline);
+        // 記録の最後の塊も、要る分だけになっている。
+        assert!(m.packed - m.packed_data_bytes < 1024 / 8);
+
+        // 書き込み中のブロックは残っていて、行の続きも、その後の行も、同じように入る。
+        assert!(t.history().open_line_id().is_some());
+        assert_eq!(t.debug_dump(), plain.debug_dump(), "{round}");
+        for t in [&mut t, &mut plain] {
+            t.feed("続き\r\n".as_bytes());
+        }
+        assert_eq!(t.debug_dump(), plain.debug_dump(), "{round}");
+    }
+}
+
+#[test]
+fn a_refused_idle_block_can_still_be_packed_later() {
+    let cfg = HistoryConfig {
+        block_bytes: 1024,
+        ..HistoryConfig::default()
+    };
+    for (room, retry) in [(Some(0), true), (None, false)] {
+        let mut t = Terminal::new(60, 5, cfg);
+        let queue = Held::attach(&mut t, room);
+        feed_mixed(&mut t, &mut Rng::new(9), 400);
+        queue.finish(&mut t, 0);
+        queue.0.lock().unwrap().room = room;
+        let before = (t.debug_dump(), t.history().memory().raw_blocks);
+        t.trim();
+        for _ in 0..3 {
+            // 受け取られなかった仕事は、取り出す前の状態に戻る。
+            assert_eq!(t.history_mut().compress_idle(), retry);
+            assert_eq!(t.history().pending_bytes(), 0);
+            assert!(t.history().has_idle_blocks());
+        }
+        assert_eq!((t.debug_dump(), t.history().memory().raw_blocks), before);
+        // 出力が再開すれば、ふつうの順番で圧縮される。
+        let packed = t.history().stats().compressed_blocks;
+        feed_mixed(&mut t, &mut Rng::new(10), 400);
+        queue.finish(&mut t, 0);
+        assert!(t.history().stats().compressed_blocks > packed + 2);
+        assert_eq!(t.history().memory().raw_blocks, 2);
+    }
+    // 出す先が無ければ、何もしない。
+    let mut t = Terminal::new(60, 5, cfg);
+    feed_mixed(&mut t, &mut Rng::new(9), 400);
+    assert!(!t.history().has_idle_blocks() && !t.history_mut().compress_idle());
+    assert_eq!(t.history().memory().raw_blocks, 2);
+}
+
+#[test]
+fn packing_a_quiet_history_never_adds_to_the_shared_total() {
+    // 縮まない行、ふつうの行、同じ行、区切りの少ない長い行。
+    let line = |kind: usize, rng: &mut Rng| match kind {
+        0 => random_text(rng, 90, 100, false),
+        1 => format!(
+            "{:>6} 日本語のログ {:x}",
+            rng.below(1000),
+            rng.below(1 << 20)
+        ),
+        2 => "y".to_owned(),
+        _ => random_text(rng, 6000, 100, false),
+    };
+    for block_bytes in [2048, 64 * 1024] {
+        for kind in 0..4 {
+            for blocks in 1..=8 {
+                let cfg = HistoryConfig {
+                    block_bytes,
+                    ..HistoryConfig::default()
+                };
+                let mut rng = Rng::new(kind as u64);
+                let mut t = Terminal::new(100, 5, cfg);
+                let queue = Held::attach(&mut t, Some(usize::MAX));
+                while t.history().stats().sealed_blocks < blocks {
+                    t.feed(line(kind, &mut rng).as_bytes());
+                    t.feed(b"\r\n");
+                }
+                queue.finish(&mut t, usize::MAX);
+                t.trim();
+                let context = format!("{block_bytes} {kind} {blocks}");
+                let raw = t.history().shared_budget_bytes();
+                assert!(!t.history_mut().compress_idle(), "{context}");
+                assert!(t.history().shared_budget_bytes() <= raw, "{context}");
+                assert!(queue.finish(&mut t, 0) > 0, "{context}");
+                assert!(t.history().shared_budget_bytes() <= raw, "{context}");
+                assert!(t.history().total_bytes() <= raw, "{context}");
+
+                // 読み直しても、行ごとに展開し直さない。
+                let before = t.history().stats().unpacked;
+                for id in t.history().first_id()..t.history().next_id() {
+                    t.history_mut().line_text(id).unwrap();
+                }
+                let packed = t.history().memory().packed_blocks as u64;
+                assert_eq!(t.history().stats().unpacked - before, packed, "{context}");
+            }
+        }
     }
 }
 

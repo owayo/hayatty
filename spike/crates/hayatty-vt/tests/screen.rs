@@ -634,6 +634,97 @@ fn trimming_returns_the_styles_of_a_picture_that_left_the_screen() {
 }
 
 #[test]
+fn a_picture_that_stays_is_not_examined_every_time_output_stops() {
+    let (cols, rows) = (120, 40);
+    let mut t = Terminal::new(cols, rows, HistoryConfig::default());
+    t.feed(picture(cols, rows).as_bytes());
+    t.trim();
+    assert!(t.style_count() > 4000);
+    // Echoes, a spinner and line editing destroy too few cells to matter.
+    for part in [
+        "a",
+        "\x1b[Kb",
+        "\x1b[38;5;9m*\x1b[m\x1b[D",
+        "\x1b[2@",
+        "\x1b[2P",
+    ]
+    .repeat(20)
+    {
+        t.feed(part.as_bytes());
+        assert!(!t.holds_spare_memory(), "{part:?}");
+    }
+    let compactions = t.counters().style_compactions;
+    t.trim();
+    assert_eq!(t.counters().style_compactions, compactions);
+
+    // Every way to lose the picture makes another look worthwhile. None of them
+    // adds a style, and most take only a few bytes.
+    let plain = "x".repeat(cols * rows);
+    let each_row = |edit: &str| -> String {
+        let row = |r| format!("\x1b[{r}H\x1b[{cols}{edit}");
+        (1..=rows).map(row).collect()
+    };
+    let (insert, delete) = (each_row("@"), each_row("P"));
+    let (scroll, overwrite) = ("\r\n".repeat(rows), format!("\x1b[H{plain}"));
+    for (name, bytes) in [
+        ("erase", "\x1b[2J"),
+        ("erase below", "\x1b[H\x1b[J"),
+        ("reset", "\x1bc"),
+        ("scroll up", "\x1b[40S"),
+        ("scroll down", "\x1b[40T"),
+        ("delete lines", "\x1b[H\x1b[40M"),
+        ("line feeds", &scroll),
+        ("text", &overwrite),
+        ("repeat", "\x1b[Hx\x1b[4799b"),
+        ("insert characters", &insert),
+        ("delete characters", &delete),
+    ] {
+        let mut t = Terminal::new(cols, rows, HistoryConfig::default());
+        t.feed(picture(cols, rows).as_bytes());
+        t.trim();
+        assert!(!t.holds_spare_memory(), "{name}");
+        t.feed(bytes.as_bytes());
+        assert!(t.holds_spare_memory(), "{name}");
+        t.trim();
+        assert!(t.style_count() < 16, "{name}: {}", t.style_count());
+        assert!(!t.holds_spare_memory(), "{name}");
+    }
+
+    // Repeating a wide character overwrites two cells each. 40% of the picture stays.
+    let mut t = Terminal::new(cols, rows, HistoryConfig::default());
+    t.feed(picture(cols, rows).as_bytes());
+    t.trim();
+    t.feed("\x1b[H漢\x1b[1439b".as_bytes());
+    t.trim();
+    assert!(t.style_count() < 2000, "{}", t.style_count());
+
+    // If one does not fit at the right edge, it also clears the last cell.
+    let mut t = Terminal::new(3, 400, HistoryConfig::default());
+    t.feed(picture(3, 400).as_bytes());
+    t.trim();
+    let styles = t.style_count();
+    t.feed("\x1b[H漢\x1b[209b".as_bytes());
+    t.trim();
+    assert!(t.style_count() < styles / 2, "{}", t.style_count());
+
+    // The same holds for cells that go away with the screen they were on.
+    let mut t = Terminal::new(cols, rows, HistoryConfig::default());
+    t.feed(format!("\x1b[?1049h{}", picture(cols, rows)).as_bytes());
+    t.trim();
+    assert!(!t.holds_spare_memory());
+    t.feed(b"\x1b[?1049l");
+    t.trim();
+    assert!(t.style_count() < 16, "{}", t.style_count());
+    let mut t = Terminal::new(cols, rows, HistoryConfig::default());
+    t.feed(picture(cols, rows).as_bytes());
+    t.trim();
+    t.resize(20, 5);
+    assert!(t.holds_spare_memory());
+    t.trim();
+    assert!(t.style_count() < 200, "{}", t.style_count());
+}
+
+#[test]
 fn trimming_returns_the_alternate_screen_only_while_it_is_hidden() {
     let mut t = Terminal::new(120, 40, HistoryConfig::default());
     t.feed(b"primary");

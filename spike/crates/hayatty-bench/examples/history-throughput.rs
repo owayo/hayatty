@@ -1,5 +1,6 @@
 //! Compare the desktop queue with inline compression using the same synthetic input.
 #[path = "../../hayatty/src/compression.rs"]
+#[allow(dead_code)] // Nothing goes idle here.
 mod compression;
 
 use hayatty_bench::{
