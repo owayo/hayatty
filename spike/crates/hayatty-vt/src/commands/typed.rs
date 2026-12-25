@@ -9,6 +9,8 @@ use std::{iter, ops::Range};
 
 /// プロンプトや続きの印とみなす長さの上限（1 行の文字数）。長くすると、照らし合わせる回数も増える。
 const PROMPT_MAX_CHARS: usize = 64;
+/// 展開したコマンドを探す行数の上限。
+const EXPANDED_MAX_ROWS: usize = 64;
 /// 描き直したプロンプトとみなす行数の上限。
 const PROMPT_MAX_ROWS: usize = 3;
 /// プロンプトの末尾によく使う記号。空白を空けて続く文字は、打ったものとみなす。
@@ -27,8 +29,7 @@ pub(super) fn read(
     cols: usize,
     right: Range<usize>,
 ) -> Option<String> {
-    let hidden = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
-    if command.trim().is_empty() || command.contains(hidden) {
+    if !is_visible(command) {
         return None;
     }
     let (mut lines, mut rows) = (command.split('\n'), screen.split('\n'));
@@ -44,6 +45,35 @@ pub(super) fn read(
         typed += &read_continuation(line, rows.next()?, cols)?;
     }
     Some(typed)
+}
+
+/// `screen` の 2 行目から下で、`command` だけが書かれている所を上から探し、何行目かを返す。
+///
+/// zsh は、`!!` などを展開すると、展開したコマンドを行頭からもう一度書いて実行する。右側のプロンプトも
+/// 続きの印も付かないので、行の全体が、空白の数まで同じ所だけを選ぶ。行末の空白は見えないので比べない。
+pub(super) fn expanded(command: &str, screen: &str, cols: usize) -> Option<usize> {
+    if !is_visible(command) {
+        return None;
+    }
+    let same = |line, row| {
+        read_line(line, row, 0, cols, false)
+            .is_some_and(|(typed, rest)| typed == line && rest.trim_start().is_empty())
+    };
+    // 最後の改行の後は、これから出力を書く行である。
+    let screen = screen.strip_suffix('\n').unwrap_or(screen);
+    let rows: Vec<_> = screen.split('\n').collect();
+    (1..rows.len()).take(EXPANDED_MAX_ROWS).find(|&first| {
+        let mut rows = rows[first..].iter();
+        command
+            .split('\n')
+            .all(|line| rows.next().is_some_and(|row| same(line, row)))
+    })
+}
+
+/// 画面の文字と照らし合わせられるか。
+fn is_visible(command: &str) -> bool {
+    let hidden = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
+    !command.trim().is_empty() && !command.contains(hidden)
 }
 
 /// 描き直したプロンプトの始まりからの `screen` で、打った `command` の始まりとみなせる所を、確からしい
@@ -257,6 +287,50 @@ mod tests {
         );
         // 折り返しが無ければ、打った空白である。
         assert_eq!(read(&row(" ", 17), &row(" ", 17)), Some(row(" ", 17)));
+    }
+
+    #[test]
+    fn an_expanded_command_fills_whole_rows_below_what_was_typed() {
+        for (command, screen, row) in [
+            ("echo a", "!!             1 I\necho a", Some(1)),
+            ("echo  a ", "echo  !$       1 I\necho  a \n+ hook", Some(1)),
+            // 打った行が続くか、ほかのフックが先に何かを書いた。
+            (
+                "a\n\tb",
+                "a              1 I\n> \t!!\na\n        b",
+                Some(2),
+            ),
+            ("a\na\nb", "a\na\n!!\na\na\nb", Some(3)),
+            // 改行で終わるコマンドは、その改行も見えているときだけ選ぶ。
+            ("a", "!!\na\n", Some(1)),
+            ("a\n", "!!\na\n", None),
+            ("a\n", "!!\n\na\n\n", Some(2)),
+            // 右端で折り返した。
+            (
+                "echo aaaaaaaaaaaaaa日",
+                "!!\necho aaaaaaaaaaaaaa日",
+                Some(1),
+            ),
+            // 打った行と、一部だけが同じ行は選ばない。
+            ("echo a", "echo a", None),
+            ("echo a", "!!\n$ echo a", None),
+            ("echo a", "!!\necho a         1 I", None),
+            ("echo a", "!!\necho ab", None),
+            ("echo a", "!!\necho  a", None),
+            ("echo  a", "!!\necho a", None),
+            ("a\nb", "!!\na\n> b", None),
+            ("a\nb", "!!\na", None),
+            ("", "!!\n", None),
+            ("a\x1b[m", "!!\na\x1b[m", None),
+        ] {
+            assert_eq!(super::expanded(command, screen, 20), row, "{screen:?}");
+        }
+        let rows = "\n".repeat(super::EXPANDED_MAX_ROWS);
+        assert_eq!(
+            super::expanded("a", &format!("{rows}a"), 20),
+            Some(rows.len())
+        );
+        assert_eq!(super::expanded("a", &format!("\n{rows}a"), 20), None);
     }
 
     #[test]

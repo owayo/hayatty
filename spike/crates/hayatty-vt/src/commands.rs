@@ -179,7 +179,12 @@ impl Terminal {
         let (column, right) = (c.column, c.right.clone());
         let marked = self.typed_command(&command, block.input, at, column, right);
         (block.input, block.command) = if redrawn.is_none() {
-            marked.unwrap_or((block.input, None))
+            marked.unwrap_or_else(|| {
+                let screen =
+                    self.extract_text_bounded(block.input, at, SCREEN_MAX_BYTES, usize::MAX);
+                let expanded = screen.and_then(|s| typed::expanded(&command, &s, self.cols));
+                (block.input, expanded.map(|_| command.into()))
+            })
         } else {
             // 見つからなければ、打った文字の一部をコマンドとして残さないように、空にする。
             let partial = cleared || block.prompt < self.hist.first_pos();
@@ -273,6 +278,8 @@ impl Terminal {
         marked: Option<Typed>,
         partial: bool,
     ) -> Option<Typed> {
+        // 履歴を消した後は、残っている所から数える。
+        let prompt = prompt.max(self.hist.first_pos());
         let screen = self.extract_text_bounded(prompt, at, SCREEN_MAX_BYTES, usize::MAX)?;
         let mut starts = typed::starts(command, &screen).take(FIND_MAX_TRIES);
         let found = starts.find_map(|(row, bytes)| {
@@ -280,12 +287,15 @@ impl Terminal {
             let (input, column) = self.text_pos_after(row, bytes)?;
             self.typed_command(command, input, at, column, 0..0)
         });
-        // `!!` の展開などで画面と違えば、描き直していないときと同じように、画面のまま取り出す。画面か
-        // 履歴を消した後は、残っているのが途中からかもしれない。
+        // 打った文字と合わなければ、描き直していないときと同じように、展開したコマンドを探すか、画面の
+        // まま取り出す。画面か履歴を消した後は、残っているのが途中からかもしれない。
         found.or(marked).or_else(|| {
-            let (row, bytes) = typed::typing(&screen).filter(|_| !partial)?;
+            let expanded = typed::expanded(command, &screen, self.cols);
+            let typing = typed::typing(&screen).filter(|_| !partial);
+            let (row, bytes) = typing.or(expanded.map(|row| (row, 0)))?;
             let row = self.text_line_after(prompt, row);
-            Some((self.text_pos_after(row, bytes)?.0, None))
+            let input = self.text_pos_after(row, bytes)?.0;
+            Some((input, expanded.map(|_| command.into())))
         })
     }
 
@@ -539,6 +549,20 @@ mod tests {
     }
 
     #[test]
+    fn an_expanded_command_is_found_after_erasing_the_history() {
+        // 描き直したプロンプトの 1 行目は、履歴へ移ってから消える。
+        for erase in ["", "\x1b[3J"] {
+            let mut t = Terminal::new(16, 3, Default::default());
+            t.feed(b"\x1b]133;A\x07~/x\r\n$ \x1b]133;B\x07\x1b[A\r\x1b[J~/x\r\n$ !!\r\nls\r\n");
+            t.feed(erase.as_bytes());
+            t.feed(b"\x1b]133;C;cmdline_url=ls\x07");
+            let block = &t.commands()[0];
+            assert_eq!(block.command.as_deref(), Some("ls"));
+            assert_eq!((block.input.line, block.input.cell), (2, 0), "{erase:?}");
+        }
+    }
+
+    #[test]
     fn a_command_that_ended_where_the_history_was_cut_is_forgotten() {
         let mut t = Terminal::new(10, 3, Default::default());
         let output = "x".repeat(10);
@@ -718,14 +742,21 @@ mod tests {
             ("❯ ls", "ls", "ls"),
             ("[12:34] $ ls   12:34", "ls", "ls"),
             ("→ a\r\nfor> b", "a\nb", "a\nb"),
+            // zsh が展開したコマンドは、打った行の下にある。
+            ("❯ sudo !!   12:34\r\nsudo ls", "sudo ls", "sudo ls"),
+            ("~/x $ !!\r\nls\r\nhook: ls", "ls", "ls"),
             // 画面と違えば、プロンプトの末尾だと言い切れる記号の後ろから、画面のまま取り出す。
-            ("❯ sudo !!\r\nsudo ls", "sudo ls", "sudo !!\nsudo ls"),
+            (
+                "❯ sudo !!\r\nhook: sudo ls",
+                "sudo ls",
+                "sudo !!\nhook: sudo ls",
+            ),
             ("$ # rm x", "rm x", "# rm x"),
             ("❯ sudo rm x", "rm x", "sudo rm x"),
             ("❯ echo a", "rm x", "echo a"),
             ("❯ a\r\nfor> c", "a\nb", "a\nfor> c"),
             // 言い切れなければ、一部だけを残さずに、空にする。
-            ("~/x $ !!\r\nls", "ls", ""),
+            ("~/x $ !!\r\nhook: ls", "ls", ""),
             ("~/x $ # rm x", "rm x", ""),
             ("→ sudo rm x", "rm x", ""),
             ("→ a\r\nfor> c", "a\nb", ""),
@@ -752,10 +783,16 @@ mod tests {
         assert_eq!((b.prompt, b.input), (at(0, 0), at(0, 2)));
         assert_eq!(copied(&mut t, &b)[1], "ls");
         // 描き直していなければ、`133;B` の位置から取り出す。
-        let mut t = Terminal::new(40, 12, Default::default());
-        t.feed("\x1b]133;A\x07\r\x1b[J→ \x1b]133;B\x07\x1b[Jsudo !!\r\nsudo ls".as_bytes());
-        let b = run(&mut t, "sudo ls", "");
-        assert_eq!(copied(&mut t, &b)[1], "sudo !!\nsudo ls");
+        for (shown, command) in [
+            ("sudo !!   12:34\r\nsudo ls", "sudo ls"),
+            ("sudo !!\r\nhook: sudo ls", "sudo !!\nhook: sudo ls"),
+        ] {
+            let mut t = Terminal::new(40, 12, Default::default());
+            t.feed(format!("\x1b]133;A\x07\r\x1b[J→ \x1b]133;B\x07\x1b[J{shown}").as_bytes());
+            let b = run(&mut t, "sudo ls", "");
+            assert_eq!(b.input, at(0, 2));
+            assert_eq!(copied(&mut t, &b)[1], command);
+        }
     }
 
     #[test]
