@@ -21,6 +21,7 @@ use crate::clusters::{Cluster, Clusters};
 use crate::convert::{self, StyleRun};
 use crate::row::{RowExtra, RowMeta, row_flag, row_take_len};
 use crate::style::{Style, StyleMap, StyleTable};
+use crate::term::TextPos;
 use crate::wrap::{self, RowSeg, Wrap};
 
 mod packed;
@@ -716,7 +717,15 @@ impl ViewRows {
         &self.spans[r.span_start as usize..r.span_end as usize]
     }
 
-    fn push(&mut self, view: &LineView<'_>, row: u32, seg: RowSeg, cursor: &mut SpanCursor<'_>) {
+    /// `first` は、`view` の文字が始まる桁。
+    fn push(
+        &mut self,
+        view: &LineView<'_>,
+        first: u32,
+        row: u32,
+        seg: RowSeg,
+        cursor: &mut SpanCursor<'_>,
+    ) {
         let text_start = self.text.len() as u32;
         view.clusters
             .range(seg.byte_start, seg.byte_end)
@@ -732,7 +741,7 @@ impl ViewRows {
             text_end: self.text.len() as u32,
             span_start,
             span_end: self.spans.len() as u32,
-            cell_start: seg.cell_start,
+            cell_start: first + seg.cell_start,
             cells: seg.cells,
             pad: seg.pad,
             wraps: seg.wraps,
@@ -991,6 +1000,11 @@ pub struct History {
     open_span_start: u32,
     /// 次に始める論理行に「続き」の印を付けるか。
     pending_cont: bool,
+    /// 続きが画面に残っている間に先頭を捨てた行と、残った文字が始まる桁。
+    ///
+    /// 番号も桁も振り直さない。どこかで覚えている位置は、そのまま同じ文字を指す。覚えるのは最後の
+    /// 1 行だけでよい。先頭を捨てるときには、それより前の行が全部なくなる。
+    cut: TextPos,
     /// 画面で区切らなかった行を、履歴で区切るセル数。ふつうは届かない。
     ///
     /// カーソルを動かして長い行どうしをつなげたときや、幅を変えた後に書き足したときは、
@@ -1033,6 +1047,10 @@ impl History {
             open_covered: 0,
             open_span_start: 0,
             pending_cont: false,
+            cut: TextPos {
+                line: u64::MAX,
+                cell: 0,
+            },
             hard_cells: MAX_LINE_CELLS,
             cache: Vec::new(),
             spare: Vec::new(),
@@ -1096,12 +1114,50 @@ impl History {
         self.next_id() - self.first_id()
     }
 
+    /// 論理行の、残っている最初の文字の桁。先頭を捨てた行でなければ 0 である。
+    #[inline]
+    pub fn first_cell(&self, id: u64) -> u32 {
+        if id == self.cut.line {
+            self.cut.cell
+        } else {
+            0
+        }
+    }
+
+    /// 残った文字の先頭から数えた、`pos` の桁。捨てた文字を指していたら 0 を返す。
+    pub fn cell_in_text(&self, pos: TextPos) -> u32 {
+        pos.cell.saturating_sub(self.first_cell(pos.line))
+    }
+
+    /// 残っている最初の位置。これより前の位置が指していた文字は、もう無い。
+    pub fn first_pos(&self) -> TextPos {
+        let line = self.first_id();
+        TextPos {
+            line,
+            cell: self.first_cell(line),
+        }
+    }
+
+    /// 次に始まる論理行が、先頭を捨てた行の残りか。残りは全部、画面にある。
+    pub(crate) fn next_line_is_cut(&self) -> bool {
+        !self.open && self.next_id() == self.cut.line
+    }
+
+    /// 画面の先頭の行より前にある、同じ論理行のセル数。捨てた分も数える。
+    pub(crate) fn cells_before_screen(&self) -> u32 {
+        if self.open {
+            self.open_cells
+        } else {
+            self.first_cell(self.next_id())
+        }
+    }
+
     /// 開いた行（続きが画面に残っている論理行）の番号。
     pub fn open_line_id(&self) -> Option<u64> {
         self.open.then(|| self.next_id() - 1)
     }
 
-    /// 開いた行のうち、履歴へ移し終えたセルの数。
+    /// 開いた行のうち、履歴へ移し終えたセルの数。捨てた分も数える。
     pub fn open_cells(&self) -> u32 {
         if self.open { self.open_cells } else { 0 }
     }
@@ -1193,6 +1249,7 @@ impl History {
             flags |= line_flag::CONT;
             self.pending_cont = false;
         }
+        let cell = self.first_cell(self.next_id());
         self.open_span_start = self.active.spans.len() as u32;
         self.active.lines.push(LineEntry {
             text_end: self.active.text.len() as u32,
@@ -1201,8 +1258,8 @@ impl History {
             flags,
         });
         self.open = true;
-        self.open_cells = 0;
-        self.open_covered = 0;
+        self.open_cells = cell;
+        self.open_covered = cell;
     }
 
     #[inline]
@@ -1236,6 +1293,11 @@ impl History {
     /// 新しい論理行になる。開いた行があったら真を返す。画面の行の番号が 1 つずつ増える。
     pub(crate) fn end_open_line(&mut self) -> bool {
         self.pending_cont = false;
+        if self.next_line_is_cut() {
+            // 履歴には何も残っていない。番号だけを使い終える。
+            self.active.first_id += 1;
+            return true;
+        }
         let open = self.open;
         if open {
             self.close_line();
@@ -2023,11 +2085,20 @@ impl History {
     }
 
     /// 履歴を全部捨てる。通し番号は続きから振る。
+    ///
+    /// 続きが画面に残っている行は、番号も桁も変えずに、残った文字の所から続ける。
     pub fn clear(&mut self) {
         while !self.slots.is_empty() {
             self.evict_front();
         }
-        let next = self.next_id();
+        let mut next = self.next_id();
+        if self.open {
+            next -= 1;
+            self.cut = TextPos {
+                line: next,
+                cell: self.open_cells,
+            };
+        }
         self.active = BlockData::with_capacity(next, 0, 0, 0);
         self.active_map.clear();
         self.invalidate_style_ids();
@@ -2213,6 +2284,7 @@ impl History {
         out: &mut ViewRows,
     ) -> ViewPos {
         let limit = out.rows.len().saturating_add(max_rows);
+        let cut = self.cut;
         let mut pos = from;
         if pos.line < self.first_id() {
             // 捨てられた行を指していたら、残っている最も古い行へ寄せる。
@@ -2224,9 +2296,9 @@ impl History {
         while out.rows.len() < limit {
             let filled = match self.locate(pos.line) {
                 None => break,
-                Some(Loc::Active(_)) => emit_rows(&self.active, &mut pos, width, limit, out),
+                Some(Loc::Active(_)) => emit_rows(&self.active, cut, &mut pos, width, limit, out),
                 Some(Loc::Slot(si, _)) => match self.fetch(si) {
-                    Some(block) => emit_rows(&block, &mut pos, width, limit, out),
+                    Some(block) => emit_rows(&block, cut, &mut pos, width, limit, out),
                     None => break,
                 },
             };
@@ -2368,6 +2440,7 @@ impl History {
 /// `out` の行数が `limit` に達したら真を返す。`pos` は、次に読む位置へ進める。
 fn emit_rows(
     block: &BlockData,
+    cut: TextPos,
     pos: &mut ViewPos,
     width: u16,
     limit: usize,
@@ -2376,12 +2449,13 @@ fn emit_rows(
     let mut index = (pos.line - block.first_id) as usize;
     while index < block.lines.len() {
         let view = block.line(index);
+        let first = if view.id == cut.line { cut.cell } else { 0 };
         let mut cursor = SpanCursor::new(&view);
         for (row, seg) in
             (0u32..).zip(Wrap::new(view.text, view.is_ascii(), width).with_clusters(view.clusters))
         {
             if row >= pos.row {
-                out.push(&view, row, seg, &mut cursor);
+                out.push(&view, first, row, seg, &mut cursor);
                 if out.rows.len() >= limit {
                     *pos = if seg.wraps {
                         ViewPos {

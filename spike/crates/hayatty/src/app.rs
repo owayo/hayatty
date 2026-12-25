@@ -511,7 +511,7 @@ impl Tab {
             && let Some(top) = self.history_anchor
             && (self.term.alternate_screen()
                 || self.term.history().line_count() == 0
-                || top.line < self.term.history().first_id()
+                || top < self.term.history().first_pos()
                 || (!self.history.rows.is_empty()
                     && self.history.rows.len() < self.term.rows()
                     && pushed != self.term.history().stats().pushed_rows))
@@ -578,13 +578,7 @@ impl Tab {
             self.latest();
             return;
         }
-        let first = self.term.history().first_id();
-        if anchor.line < first {
-            *anchor = TextPos {
-                line: first,
-                cell: 0,
-            };
-        }
+        *anchor = (*anchor).max(self.term.history().first_pos());
         if visible {
             self.scroll(0);
         } else if !self.history.rows.is_empty() {
@@ -618,13 +612,14 @@ impl Tab {
         };
         if delta == 0 || self.history.rows.is_empty() {
             // 幅の変更後も元の先頭セルを含む行から読み始める。
-            start.row = if cell == 0 {
+            let first = hist.first_cell(start.line);
+            start.row = if cell <= first {
                 0
             } else {
                 hist.with_line(start.line, |l| {
                     Wrap::new(l.text, l.is_ascii(), width)
                         .with_clusters(l.clusters)
-                        .take_while(|seg| seg.cell_start <= cell)
+                        .take_while(|seg| first + seg.cell_start <= cell)
                         .count()
                         .saturating_sub(1) as u32
                 })
@@ -700,8 +695,17 @@ impl Tab {
             if line == end.line && end.cell == 0 {
                 break;
             }
-            let from = if line == start.line { start.cell } else { 0 };
-            let to = if line == end.line { end.cell } else { u32::MAX };
+            let hist = self.term.history();
+            let from = if line == start.line {
+                hist.cell_in_text(start)
+            } else {
+                0
+            };
+            let to = if line == end.line {
+                hist.cell_in_text(end)
+            } else {
+                u32::MAX
+            };
             let n = self.term.with_logical_line(line, |text, ascii, clusters| {
                 Wrap::new(text, ascii, cols)
                     .with_clusters(clusters)
@@ -973,6 +977,8 @@ impl Workspace {
 
 struct PinnedOutput {
     prompt: TextPos,
+    // 履歴が消えると、残った分だけが出力になる。
+    output: TextPos,
     end: Option<TextPos>,
     // 短い出力も判定結果を残し、次の通知で高さを計算し直さない。
     name: Option<String>,
@@ -2275,15 +2281,15 @@ impl App {
             self.pinned = None;
             return;
         };
+        let output = block.output.max(tab.term.history().first_pos());
         if self
             .pinned
             .as_ref()
-            .is_some_and(|p| p.prompt == block.prompt && p.end == block.end)
+            .is_some_and(|p| (p.prompt, p.output, p.end) == (block.prompt, output, block.end))
         {
             return;
         }
         let (prompt, start) = (block.prompt, block.input);
-        let output = block.output;
         let finished = block.end;
         let end = block.output.min(TextPos {
             line: start.line,
@@ -2294,22 +2300,28 @@ impl App {
         {
             self.pinned = Some(PinnedOutput {
                 prompt,
+                output,
                 end: finished,
                 name: None,
             });
             return;
         }
-        let text = self.tab_mut().term.extract_text(start, end);
-        let name = text
-            .split_whitespace()
-            .next()
-            .filter(|s| !s.contains('='))
-            .unwrap_or(tr!("表示中の出力", "Visible output"))
-            .chars()
-            .take(48)
-            .collect();
+        // 出力の先頭が履歴から消えただけなら、名前は読み直さない。
+        let known = self.pinned.take();
+        let known = known.filter(|p| (p.prompt, p.end) == (prompt, finished));
+        let name = known.and_then(|p| p.name).unwrap_or_else(|| {
+            let text = self.tab_mut().term.extract_text(start, end);
+            text.split_whitespace()
+                .next()
+                .filter(|s| !s.contains('='))
+                .unwrap_or(tr!("表示中の出力", "Visible output"))
+                .chars()
+                .take(48)
+                .collect()
+        });
         self.pinned = Some(PinnedOutput {
             prompt,
+            output,
             end: finished,
             name: Some(name),
         });

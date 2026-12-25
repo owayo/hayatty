@@ -144,6 +144,32 @@ fn follows_new_output_after_a_miss_and_forgets_erased_history() {
 }
 
 #[test]
+fn starts_over_when_the_start_of_the_first_line_is_erased() {
+    // Only the start of the line matched, and the scan has not finished the line.
+    let text = "HIT".to_owned() + &"x".repeat(1037) + "BAD" + &"x".repeat(957);
+    let mut a = fixture(80, 12, &text);
+    a.toggle_history_search();
+    a.write("HIT");
+    step(&mut a, false);
+    assert!(a.search.as_ref().unwrap().matcher.partial());
+    a.tab_mut().term.history_mut().clear();
+    settle(&mut a);
+    assert!(a.search_range().is_none());
+
+    // Without the letter before it, the mark at the start of the screen matches.
+    let text = "x".repeat(79) + "ｶﾞz" + &"\r\n".repeat(11);
+    let mut a = fixture(80, 12, &text);
+    a.toggle_history_search();
+    a.write("ﾞz");
+    settle(&mut a);
+    assert!(a.search_range().is_none());
+    a.tab_mut().term.history_mut().clear();
+    a.search_tick(false);
+    settle(&mut a);
+    assert_eq!(a.copy(), "ﾞz");
+}
+
+#[test]
 fn editing_or_switching_tabs_cancels_a_partial_scan() {
     let mut a = fixture(20, 2, &format!("old\r\n{}new", "row\r\n".repeat(5000)));
     a.toggle_history_search();
@@ -678,14 +704,20 @@ fn first_match(
     let deadline = Instant::now() + Duration::from_secs(3600);
     parts.into_iter().find_map(|(line, starts)| {
         matcher.reset_line();
+        // The text can start in the middle of the line.
+        let first = full.history().first_cell(line);
+        let within = starts.start.saturating_sub(first)..starts.end.saturating_sub(first);
         let found = full.with_logical_line(line, |text, ascii, clusters| {
-            matcher.line(text, ascii, clusters, starts.clone(), previous, deadline)
+            matcher.line(text, ascii, clusters, within, previous, deadline)
         });
         let Some(Poll::Ready(found)) = found else {
             panic!("line {line} is missing or takes too long");
         };
-        let found =
-            found.map(|(start, end)| (TextPos { line, cell: start }, TextPos { line, cell: end }));
+        let pos = |cell| TextPos {
+            line,
+            cell: first + cell,
+        };
+        let found = found.map(|(start, end)| (pos(start), pos(end)));
         if previous || found.is_none() {
             // It ends after the others.
             return match_across_lines(search, full, line, &starts, previous).or(found);
@@ -709,8 +741,8 @@ fn match_across_lines(
     let (mut text, mut ends) = (String::new(), Vec::new());
     let mut next = line;
     while next == line || full.line_continues_previous(next) {
+        let mut cell = full.history().first_cell(next);
         full.with_logical_line(next, |part, _, clusters| {
-            let mut cell = 0;
             for (unit, width) in clusters.cells(part) {
                 text += unit;
                 let start = TextPos { line: next, cell };
@@ -830,11 +862,12 @@ fn compare_with_full_searches(seed: u64, seen: &mut Seen) {
                 let term = &a.tab().term;
                 assert_eq!(term.end_line_id(), full.end_line_id(), "{context}");
                 assert!(term.first_screen_line_id() >= visible, "{context}");
-                let oldest = term.history().first_id();
+                let kept = term.history().first_pos();
+                let oldest = kept.line;
                 expected = done.then(|| match hit {
                     // Only a match on the screen can change.
-                    Some((p, end)) if p.line >= oldest && end.line < visible => hit,
-                    Some((p, _)) if p.line >= oldest => {
+                    Some((p, end)) if p >= kept && end.line < visible => hit,
+                    Some((p, _)) if p >= kept => {
                         let cell = p.cell + 1;
                         full_search(&a, &mut full, true, Some(TextPos { cell, ..p }))
                     }

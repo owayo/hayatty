@@ -182,7 +182,8 @@ impl Terminal {
             marked.unwrap_or((block.input, None))
         } else {
             // 見つからなければ、打った文字の一部をコマンドとして残さないように、空にする。
-            self.find_command(&command, block.prompt, at, marked, cleared)
+            let partial = cleared || block.prompt < self.hist.first_pos();
+            self.find_command(&command, block.prompt, at, marked, partial)
                 .unwrap_or((at, None))
         };
         Some(block)
@@ -270,7 +271,7 @@ impl Terminal {
         prompt: TextPos,
         at: TextPos,
         marked: Option<Typed>,
-        cleared: bool,
+        partial: bool,
     ) -> Option<Typed> {
         let screen = self.extract_text_bounded(prompt, at, SCREEN_MAX_BYTES, usize::MAX)?;
         let mut starts = typed::starts(command, &screen).take(FIND_MAX_TRIES);
@@ -279,10 +280,10 @@ impl Terminal {
             let (input, column) = self.text_pos_after(row, bytes)?;
             self.typed_command(command, input, at, column, 0..0)
         });
-        // `!!` の展開などで画面と違えば、描き直していないときと同じように、画面のまま取り出す。画面を
-        // 消した後は、見えているのが途中の行からかもしれない。
+        // `!!` の展開などで画面と違えば、描き直していないときと同じように、画面のまま取り出す。画面か
+        // 履歴を消した後は、残っているのが途中からかもしれない。
         found.or(marked).or_else(|| {
-            let (row, bytes) = typed::typing(&screen).filter(|_| !cleared)?;
+            let (row, bytes) = typed::typing(&screen).filter(|_| !partial)?;
             let row = self.text_line_after(prompt, row);
             Some((self.text_pos_after(row, bytes)?.0, None))
         })
@@ -309,8 +310,9 @@ impl Terminal {
     fn text_pos_after(&mut self, start: TextPos, mut bytes: usize) -> Option<(TextPos, usize)> {
         let (mut pos, mut passed) = (start, 0);
         loop {
+            let first = self.hist.first_cell(pos.line);
             let cell = self.with_logical_line(pos.line, |text, _, clusters| {
-                let mut cell = 0;
+                let mut cell = first;
                 for (unit, width) in clusters.cells(text) {
                     if cell >= pos.cell {
                         if bytes == 0 {
@@ -376,12 +378,12 @@ impl Terminal {
             self.forget_blank_rows(self.row + usize::from(self.next_col() > 0));
         }
         let at = self.cursor_position();
-        let first = self.history().first_id();
+        let first = self.history().first_pos();
         let c = &mut self.commands;
         while c
             .blocks
             .front()
-            .is_some_and(|b| b.end.is_some_and(|end| end.line < first))
+            .is_some_and(|b| b.end.is_some_and(|end| end <= first))
         {
             c.blocks.pop_front();
         }
@@ -516,6 +518,51 @@ mod tests {
         let b = t.commands()[0].clone();
         assert_eq!(b.status, Some(5));
         assert_eq!(t.extract_text(b.output, b.end.unwrap()).trim_end(), "a=b");
+    }
+
+    #[test]
+    fn a_part_of_a_command_is_not_taken_for_another_one_after_erasing_the_history() {
+        // 描き直したプロンプトは折り返して、`$ ls` だけが画面に残る。
+        for erase in [false, true] {
+            let mut t = Terminal::new(16, 2, Default::default());
+            t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07\r\x1b[J$ echo 12345678 $ ls\r\n");
+            assert_eq!(t.row_text(0), "$ ls");
+            if erase {
+                t.feed(b"\x1b[3J");
+            }
+            t.feed(b"\x1b]133;C;cmdline_url=echo%2012345678%20%24%20ls\x07");
+            let block = t.commands()[0].clone();
+            let copied = t.extract_text(block.input, block.output);
+            let expected = ["echo 12345678 $ ls\n", ""][usize::from(erase)];
+            assert_eq!(copied, expected);
+        }
+    }
+
+    #[test]
+    fn a_command_that_ended_where_the_history_was_cut_is_forgotten() {
+        let mut t = Terminal::new(10, 3, Default::default());
+        let output = "x".repeat(10);
+        t.feed(format!("\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07{output}").as_bytes());
+        // 改行を挟まずに続いた文字だけが、画面に残る。
+        t.feed(b"\x1b]133;D;0\x07Z\r\n\r\n\x1b[3J");
+        assert_eq!(t.row_text(0), "Z");
+        t.feed(b"\x1b]133;A\x07");
+        assert!(t.commands().is_empty());
+    }
+
+    #[test]
+    fn typed_text_is_counted_from_what_is_left_of_a_line() {
+        let mut t = Terminal::new(10, 3, Default::default());
+        t.feed("あいう abc".repeat(6).as_bytes());
+        let start = t.text_pos_of(0, 0);
+        assert!(start.cell > 0);
+        let found =
+            |t: &mut Terminal| [0, 3, 9, 10, 13, 22].map(|bytes| t.text_pos_after(start, bytes));
+        let expected = found(&mut t);
+        assert!(expected.iter().flatten().count() > 3);
+        t.feed(b"\x1b[3J");
+        assert_eq!(t.history().line_count(), 0);
+        assert_eq!(found(&mut t), expected);
     }
 
     #[test]

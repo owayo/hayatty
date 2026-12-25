@@ -14,7 +14,7 @@ impl Terminal {
         max_bytes: usize,
         max_rows: usize,
     ) -> Option<String> {
-        if top > bottom || top.line < self.hist.first_id() || columns.is_empty() {
+        if top > bottom || top < self.hist.first_pos() || columns.is_empty() {
             return None;
         }
         let mut output = String::new();
@@ -44,13 +44,15 @@ impl Terminal {
             // has a history prefix and separate, already laid out screen rows.
             let width = self.cols as u16;
             let end = self.hist.next_id().min(bottom.line.saturating_add(1));
+            let first = self.hist.first_pos();
             self.hist.try_for_each_line(top.line..end, |line| {
+                let first = if line.id == first.line { first.cell } else { 0 };
                 let rows =
                     wrap::Wrap::new(line.text, line.is_ascii(), width).with_clusters(line.clusters);
                 for row in rows {
                     let pos = TextPos {
                         line: line.id,
-                        cell: row.cell_start,
+                        cell: first + row.cell_start,
                     };
                     if pos > bottom || pos >= screen {
                         break;
