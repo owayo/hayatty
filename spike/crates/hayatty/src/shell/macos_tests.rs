@@ -2,13 +2,19 @@ use super::*;
 use std::{
     fs::{OpenOptions, remove_file},
     io::Write,
-    os::unix::fs::OpenOptionsExt,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::fs::OpenOptionsExt,
+    },
     path::Path,
     process::Command,
+    ptr,
     time::{Duration, Instant},
 };
 
 const LIMIT: Duration = Duration::from_secs(3);
+// On a busy machine, a new script can take many seconds to start.
+const START_LIMIT: Duration = Duration::from_secs(30);
 
 #[test]
 fn new_shell_uses_hayatty_colors_even_when_the_launcher_disables_them() {
@@ -76,7 +82,7 @@ fn open(command: &Path) -> (Shell, Vec<i32>) {
     let shell = Shell::open(launch, 80, 24, Arc::new(|| {}));
     let mut text = Vec::new();
     let ids = loop {
-        match shell.recv_output(LIMIT).unwrap() {
+        match shell.recv_output(START_LIMIT).unwrap() {
             Output::Data(data) => text.extend_from_slice(data.as_slice()),
             Output::End(reason) => panic!("No process IDs: {reason}"),
             Output::Directory(_) => panic!("unexpected inherited directory"),
@@ -98,6 +104,36 @@ fn assert_exited(shell: &Shell, expected: &str) {
             Output::Directory(_) => panic!("unexpected inherited directory"),
         }
     }
+}
+
+/// Make a shell exit. Return whether its tab learned of that without a hangup, which takes
+/// 100 ms. The time until the shell is gone does not count, because it depends on the machine.
+fn exits_without_hangup(shell: &Shell, pid: i32, exit: impl FnOnce()) -> bool {
+    let mut event = libc::kevent {
+        ident: pid as usize,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: ptr::null_mut(),
+    };
+    let limit = libc::timespec {
+        tv_sec: LIMIT.as_secs() as libc::time_t,
+        tv_nsec: 0,
+    };
+    // SAFETY: the new descriptor gets one owner.
+    let queue = unsafe { OwnedFd::from_raw_fd(libc::kqueue()) };
+    let fd = queue.as_raw_fd();
+    // SAFETY: one initialized change, and no room for events.
+    let watched = unsafe { libc::kevent(fd, &event, 1, ptr::null_mut(), 0, ptr::null()) };
+    assert_eq!(watched, 0);
+    exit();
+    // SAFETY: no changes, and room for one event.
+    let ended = unsafe { libc::kevent(fd, ptr::null(), 0, &mut event, 1, &limit) };
+    assert_eq!(ended, 1, "the shell still runs");
+    let start = Instant::now();
+    assert_exited(shell, "Exit 0");
+    start.elapsed() < Duration::from_millis(50)
 }
 
 fn exists(pid: i32) -> bool {
@@ -226,11 +262,7 @@ exec /usr/bin/env -i HOME=/var/empty TERM=dumb PS1='ready> ' /bin/$shell",
             };
             text.extend_from_slice(data.as_slice());
         }
-        let start = Instant::now();
-        enter("exit");
-        assert_exited(&shell, "Exit 0");
-        // A hangup sleeps for 100 ms. Anything quicker did not signal the shell.
-        let quick = start.elapsed() < Duration::from_millis(100);
+        let quick = exits_without_hangup(&shell, ids[0], || enter("exit"));
         assert_gone(&ids);
         quick
     };
@@ -292,12 +324,10 @@ fn input_left_over_at_exit_does_not_delay_or_fail_it() {
     let quick = (0..20)
         .filter(|_| {
             let (shell, ids) = open(&command);
-            let start = Instant::now();
             // Nothing reads all of this, so the shell exits with some still to write.
             let bytes = PtyBytes::Owned(vec![b'a'; 256 * 1024]);
-            shell.send(Input::Write(bytes)).unwrap();
-            assert_exited(&shell, "Exit 0");
-            let quick = start.elapsed() < Duration::from_millis(100);
+            let paste = || shell.send(Input::Write(bytes)).unwrap();
+            let quick = exits_without_hangup(&shell, ids[0], paste);
             assert_gone(&ids);
             quick
         })
