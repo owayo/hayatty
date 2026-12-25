@@ -38,6 +38,8 @@ pub use mouse::{MouseButton, MouseModifiers};
 pub(crate) use path_drop::{DroppedPaths, FileDropTarget};
 #[cfg(target_os = "macos")]
 pub(crate) use repaint::PointerDamage;
+#[cfg(windows)]
+pub(crate) use repaint::join;
 pub(crate) use repaint::{OutputDamage, marks, runs};
 #[cfg(any(windows, test))]
 pub(crate) use row_grid::RowGrid;
@@ -1022,6 +1024,9 @@ pub struct App {
     // 描くときに復号する。端末が画像を持たなければ空のまま。
     pub(crate) images: std::cell::RefCell<crate::images::Cache>,
     pub(crate) chrome_dirty: bool,
+    // タイトルバーとステータスバーだけに出る変更。
+    pub(crate) title_dirty: bool,
+    pub(crate) status_dirty: bool,
     pub(crate) reading_dirty: bool,
     pub(crate) headers: repaint::Headers,
     /// What the last paint highlighted under the pointer.
@@ -1131,6 +1136,8 @@ impl App {
             presentation: Presentation::default(),
             images: Default::default(),
             chrome_dirty: true,
+            title_dirty: false,
+            status_dirty: false,
             reading_dirty: false,
             headers: repaint::Headers::default(),
             pointed: repaint::Pointed::default(),
@@ -1820,8 +1827,9 @@ impl App {
         let title = foreground.title_changed && tab.title_repaint(!self.presentation.hidden, true);
         let status = foreground.progress_changed || foreground.share_changed;
         let header = foreground.bell_changed || status || title || notice;
-        self.chrome_dirty |=
-            foreground.bell_changed || notice || foreground.directory_changed || (sender && title);
+        self.chrome_dirty |= foreground.bell_changed || notice || foreground.directory_changed;
+        // 通知を出したタブの名前は、ステータスバーにも出る。
+        self.status_dirty |= sender && title;
         if title || status {
             self.chrome_dirty |= !self.headers.mark(ws.active.saturating_sub(ws.first));
         }
@@ -1897,9 +1905,10 @@ impl App {
                         .is_some_and(|n| n.source == (space, t.id));
                 let title = background.title_changed
                     && t.title_repaint(!self.presentation.hidden && (visible || sender), false);
-                let changed =
-                    background.repaint || background.bell_changed || notice || (title && sender);
+                let changed = background.repaint || background.bell_changed || notice;
                 self.chrome_dirty |= changed;
+                let named = title && sender;
+                self.status_dirty |= named;
                 let header =
                     visible && (title || background.progress_changed || background.share_changed);
                 if header {
@@ -1907,7 +1916,7 @@ impl App {
                 }
                 // MCP の画面には、ほかのワークスペースの共有も並ぶ。
                 let listed = background.share_changed && self.mcp_panel.is_some();
-                repaint |= changed || header || listed;
+                repaint |= changed || named || header || listed;
                 history_changed |= background.history_changed;
                 images_grew |= background.images_grew;
                 more |= background.full_batch;
@@ -1931,7 +1940,10 @@ impl App {
             repaint |= self.clear_expired_drag();
         }
         let git_changed = self.refresh_git(foreground.prompt);
-        self.chrome_dirty |= git_changed || (!cfg!(windows) && foreground.prompt);
+        // リポジトリの名前と差分の行数は、上下のバーだけに出る。
+        self.title_dirty |= git_changed;
+        self.status_dirty |= git_changed;
+        self.chrome_dirty |= !cfg!(windows) && foreground.prompt;
         repaint |= git_changed;
         if self.presentation.held() && self.selection.is_some() {
             repaint |= self.release_frame();
@@ -2155,6 +2167,7 @@ impl App {
         self.write_terminal(PtyBytes::Owned(bytes));
         PasteResult::Done
     }
+    /// 画面のどこかが変わったら true を返す。
     pub fn wheel(&mut self, sidebar: bool, lines: f64) -> bool {
         if !lines.is_finite() || lines == 0.0 {
             return false;
@@ -2166,60 +2179,67 @@ impl App {
         let total = self.wheel_remainder + lines;
         self.wheel_remainder = total.fract();
         let step = total.trunc() as i32;
-        if step == 0 {
-            return false;
-        }
-        self.scroll(sidebar, step);
-        true
+        step != 0 && self.scroll(sidebar, step)
     }
-    pub fn scroll(&mut self, sidebar: bool, lines: i32) {
+    /// 画面のどこかが変わったら true を返す。動く先が無くても、端末の選択とリンクの強調、
+    /// 出力の保留は解く。
+    pub fn scroll(&mut self, sidebar: bool, lines: i32) -> bool {
+        let mut changed = self.hovered_link().is_some();
         self.links = Default::default();
+        let up = -(lines as isize);
         if let Some(panel) = &mut self.mcp_panel {
-            panel.scroll(lines);
-            return;
+            return panel.scroll(lines);
         }
         if let Some(edit) = &mut self.rename {
-            if let Some(p) = &mut edit.picker {
-                p.scroll(lines);
+            let moved = edit.picker.as_mut().is_some_and(|p| p.scroll(lines));
+            if moved {
                 self.hover = Target::None;
             }
-            return;
+            return moved;
         }
         if let Some(menu) = &mut self.font.menu {
-            menu.first = menu
+            let first = menu
                 .first
-                .saturating_add_signed(-(lines as isize))
+                .saturating_add_signed(up)
                 .min(menu.results.len().saturating_sub(FONT_ROWS));
-            menu.active = menu.active.clamp(menu.first, menu.first + FONT_ROWS - 1);
+            if first == menu.first {
+                return false;
+            }
+            menu.first = first;
+            menu.active = menu.active.clamp(first, first + FONT_ROWS - 1);
             self.hover = Target::None;
-            return;
+            return true;
         }
         if self.settings || self.menu.is_some() {
-            return;
+            return false;
+        }
+        if sidebar && self.sidebar {
+            let first = self
+                .first
+                .saturating_add_signed(up)
+                .min(self.spaces.len().saturating_sub(self.visible()));
+            return std::mem::replace(&mut self.first, first) != first || changed;
+        }
+        self.stop_mouse();
+        let drag = self.drag_pointer();
+        if drag.is_none() {
+            changed |= self.selection.take().is_some();
         }
         let visible = self.filter_rows();
-        if sidebar && self.sidebar {
-            self.first = self
-                .first
-                .saturating_add_signed(-(lines as isize))
-                .min(self.spaces.len().saturating_sub(self.visible()));
-        } else {
-            self.stop_mouse();
-            let drag = self.drag_pointer();
-            if drag.is_none() {
-                self.selection = None;
-            }
-            if let Some(f) = &mut self.tab_mut().filter {
-                f.scroll_by(lines, visible);
-            } else {
-                self.release_frame();
-                self.tab_mut().scroll(lines);
-                if let Some((x, y)) = drag {
-                    self.move_drag(x, y);
-                }
-                self.refresh_pinned();
-            }
+        if let Some(f) = &mut self.tab_mut().filter {
+            let before = f.visible_key(visible);
+            f.scroll_by(lines, visible);
+            return changed || before != f.visible_key(visible);
         }
+        changed |= self.release_frame();
+        let top = self.tab().history_anchor;
+        self.tab_mut().scroll(lines);
+        changed |= top != self.tab().history_anchor;
+        if let Some((x, y)) = drag {
+            changed |= self.move_drag(x, y);
+        }
+        self.refresh_pinned();
+        changed
     }
 
     // 先頭行がコマンド出力の途中なら、そのコマンドだけをタイトルバーに固定する。
@@ -2275,11 +2295,6 @@ impl App {
             end: finished,
             name: Some(name),
         });
-    }
-    #[cfg(windows)]
-    pub(crate) fn pinned_prompt(&self) -> Option<TextPos> {
-        self.pinned_name()?;
-        Some(self.pinned.as_ref()?.prompt)
     }
     pub fn pinned_name(&self) -> Option<&str> {
         let name = self.pinned.as_ref()?.name.as_deref()?;
@@ -3396,15 +3411,16 @@ impl App {
             return false;
         }
         let page = self.filter_rows() as i32;
-        match key {
-            'A' => self.scroll(false, 1),
-            'B' => self.scroll(false, -1),
-            'H' => self.scroll(false, i32::MAX),
-            'F' => self.scroll(false, -i32::MAX),
-            'P' => self.scroll(false, page),
-            'N' => self.scroll(false, -page),
-            _ => {}
-        }
+        let lines = match key {
+            'A' => 1,
+            'B' => -1,
+            'H' => i32::MAX,
+            'F' => -i32::MAX,
+            'P' => page,
+            'N' => -page,
+            _ => return true,
+        };
+        self.scroll(false, lines);
         true
     }
 }
@@ -4371,6 +4387,67 @@ pub(crate) mod tests {
         assert!(!a.wheel(false, 0.5));
         assert!(a.wheel(false, -2.0));
         assert!(a.tab().history.rows.is_empty());
+    }
+    #[test]
+    fn a_wheel_reports_only_visible_changes() {
+        let mut a = app();
+        a.tab_mut().term.feed(&b"word\r\n".repeat(40));
+        // 最新の行より下にも、履歴の先頭より上にも動かない。
+        assert!(!a.wheel(false, -1.));
+        assert!(a.wheel(false, 500.));
+        assert!(!a.wheel(false, 1.));
+        assert!(a.wheel(false, -500.));
+        // 動かなくても、選択は解く。
+        a.click_count(a.left() + PAD + 1, TOP + 1, 2);
+        a.finish_selection();
+        assert!(a.wheel(false, -1.) && a.selection.is_none());
+        assert!(!a.wheel(false, -1.));
+        a.tab_mut().term.feed(b"\x1b[?1049h");
+        assert!(!a.wheel(false, 1.) && !a.wheel(false, -1.));
+        a.tab_mut().term.feed(b"\x1b[?1049l");
+
+        // 絞り込みの結果。
+        let mut output = String::from("\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07");
+        (0..60).for_each(|n| output += &format!("{n}\r\n"));
+        a.tab_mut().term.feed(output.as_bytes());
+        a.toggle_filter();
+        assert!(a.filtering() && !a.wheel(false, 1.));
+        assert!(a.wheel(false, -1.) && a.wheel(false, -500.));
+        assert!(!a.wheel(false, -1.));
+        a.toggle_filter();
+
+        // 全部見えているサイドバーと、1 つだけ隠れているサイドバー。
+        assert!(!a.wheel(true, -1.));
+        while a.spaces.len() <= a.visible() {
+            a.spaces.push(app().spaces.remove(0));
+        }
+        assert!(!a.wheel(true, 1.) && a.wheel(true, -1.));
+        assert!(!a.wheel(true, -1.));
+
+        // 設定には動くものが無い。書体の一覧は、動いたときだけ強調を消す。
+        a.open_settings();
+        assert!(!a.wheel(false, -1.) && !a.wheel(true, 1.));
+        a.font.menu = Some(Box::new(preferences::FontMenu {
+            target: FontTarget::Latin,
+            list: vec!["Mono".into(); 30],
+            query: String::new(),
+            results: (0..30).collect(),
+            first: 0,
+            active: 0,
+        }));
+        a.hover = Target::Family(2);
+        assert!(!a.wheel(false, 1.) && a.hover == Target::Family(2));
+        assert!(a.wheel(false, -1.) && a.hover == Target::None);
+        assert!(a.wheel(false, -500.) && !a.wheel(false, -1.));
+        a.font.menu = None;
+        a.open_settings();
+
+        // 名前の変更には動くものが無く、絵文字の一覧は動く。
+        assert!(a.begin_rename(Target::Workspace(0)));
+        assert!(!a.wheel(false, -1.));
+        a.rename.as_mut().unwrap().picker = Some(Box::new(crate::emoji::Picker::new("")));
+        assert!(!a.wheel(false, 1.) && a.wheel(false, -1.));
+        assert!(a.wheel(false, -500.) && !a.wheel(false, -1.));
     }
     #[test]
     fn scrolling_back_in_a_wrapped_line_loads_only_the_display_pass() {

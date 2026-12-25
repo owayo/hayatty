@@ -255,8 +255,8 @@ impl App {
                     return self.mcp_action(button);
                 }
             }
-            OverlayKey::Scroll(lines) => panel.scroll(lines),
-            OverlayKey::Page(pages) => panel.scroll(pages * panel.preview_lines() as i32),
+            OverlayKey::Scroll(lines) => _ = panel.scroll(lines),
+            OverlayKey::Page(pages) => _ = panel.scroll(pages * panel.preview_lines() as i32),
             OverlayKey::Home => panel.offset = 0,
             OverlayKey::End => {
                 panel.offset = panel.preview.len().saturating_sub(panel.preview_lines())
@@ -736,11 +736,13 @@ impl Panel {
         }
     }
 
-    pub fn scroll(&mut self, lines: i32) {
-        self.offset = self
+    /// 表示する行が変わったら true を返す。
+    pub fn scroll(&mut self, lines: i32) -> bool {
+        let offset = self
             .offset
             .saturating_add_signed(-(lines as isize))
             .min(self.preview.len().saturating_sub(self.preview_lines()));
+        std::mem::replace(&mut self.offset, offset) != offset
     }
 }
 
@@ -790,6 +792,18 @@ mod tests {
         let panel = a.mcp_panel.as_ref().unwrap();
         assert_eq!(panel.selection.as_deref(), Some("12\n34"));
         assert!(!panel.live);
+    }
+
+    #[test]
+    fn a_wheel_reports_whether_the_preview_moved() {
+        let mut a = crate::app::tests::app();
+        a.tab_mut().term.feed(&b"line\r\n".repeat(20));
+        a.selection = Some(crate::app::Selection::Drag((0, 0), (18, 4)));
+        a.open_mcp();
+        assert!(!a.wheel(false, 1.));
+        assert!(a.wheel(false, -1.) && a.wheel(false, -500.));
+        assert!(!a.wheel(false, -1.));
+        assert!(a.wheel(false, 1.));
     }
 
     #[test]

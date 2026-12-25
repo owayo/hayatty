@@ -299,7 +299,7 @@ Windows で `HAYATTY_MEASURE_TERMINALS=1` を設定して `make measure-ui` を�
 
 Windows で `HAYATTY_MEASURE_DRAG=1` を設定して `make measure-ui` を実行すると、試験用ウィンドウに 2 秒間で 250 回のマウス移動を送り、文字を選択します。自動コピーは無効です。`HAYATTY_MEASURE_ROWS=1` を併用すると 2510 × 1370 を指定できます。実際の大きさと倍率は `drag.window_px` と `drag.dpi` で確認します。`drag.ui_cpu_ms` は UI スレッドの CPU 時間、`drag.full_paints` は押下直後を含む全面描画回数です。試験中はウィンドウを前面に保ち、ポインターを動かさないでください。試験後は両方の変数を削除してください。
 
-Windows で `HAYATTY_MEASURE_WHEEL=1` を設定して `make measure-ui` を実行すると、合成ログ 2,100 行の履歴をホイールで上下に 30 段ずつ移動します。1 段ごとに 3 行の移動を確かめ、送信から描画終了までの時間を測ります。`wheel.up` と `wheel.down` の `step_ms`、`full_paints`、`rows` を比べてください。30 回の p99 は最も遅い 1 回です。`HAYATTY_MEASURE_ROWS=1` を併用した場合は `wheel.client_px` で実際の描画領域を確認し、計測後は両方の変数を削除してください。
+Windows で `HAYATTY_MEASURE_WHEEL=1` を設定して `make measure-ui` を実行すると、合成ログ 2,100 行の履歴をホイールで上下に 30 段ずつ移動します。1 段ごとに 3 行の移動を確かめ、送信から描画終了までの時間を測ります。`wheel.up` と `wheel.down` の `step_ms`、`full_paints`、`rows` を比べてください。30 回の p99 は最も遅い 1 回です。その後、動く先のないホイールを 8 ms ごとに 1 段ずつ、下へ 125 段回します。最新の行を表示しているときの結果が `wheel.latest`、マウスを使わない全画面のアプリの上で回したときの結果が `wheel.alternate` です。画面は変わらないので、`events.paints`（描画の回数）と `full_paints`（ウィンドウ全体を描いた回数）はどちらも 0 回が目標です。`process_cpu_percent` は 1 コアを 100% とした CPU 使用率です。`HAYATTY_MEASURE_ROWS=1` を併用した場合は `wheel.client_px` で実際の描画領域を確認し、計測後は両方の変数を削除してください。
 
 Windows で `HAYATTY_MEASURE_COMMANDS=1` を設定して `make measure-ui` を実行すると、合成シェルで 1.2 秒ずつ間隔を空けて Enter を 7 回送ります。成功と失敗を交互に返し、OSC 133 の次のプロンプトを描き終えるまでの時間を `commands.enter_to_paint_ms` に、全面描画の合計を `commands.full_paints` に記録します。`commands.samples` には各回の値と終了コードが残ります。`HAYATTY_MEASURE_ROWS=1` を併用すると大きい画面で比較できます。計測後は両方の変数を削除してください。
 

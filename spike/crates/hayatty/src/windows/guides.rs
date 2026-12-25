@@ -1,4 +1,4 @@
-//! スクロールで移す画素と、移動後の行に必要なコマンドの印を比べる。
+//! 描いてある画素と、いま必要なコマンドの印を比べる。
 use super::{App, Slide};
 use crate::app::marks;
 
@@ -10,7 +10,7 @@ pub(super) struct Guides {
 impl Guides {
     pub(super) fn presented(&mut self, app: &App) {
         let tab = app.tab();
-        if !tab.shows_command_guides() || !tab.history.rows.is_empty() {
+        if !tab.shows_command_guides() {
             self.rows = Vec::new();
             return;
         }
@@ -21,27 +21,26 @@ impl Guides {
         self.rows.extend(marks(app));
     }
 
+    /// 印が変わった行を、上から順に返す。履歴への移動や折り返しの変化は、文字の変わらない行と
+    /// コマンドの対応も変えるので、画素を移さなくても全部の行を比べる。
     pub(super) fn changed_rows(
         &self,
         app: &App,
         slide: Option<&Slide>,
     ) -> impl Iterator<Item = usize> {
-        slide
-            .filter(|_| !self.rows.is_empty() || app.tab().shows_command_guides())
+        (!self.rows.is_empty() || app.tab().shows_command_guides())
+            .then(|| marks(app))
             .into_iter()
-            .flat_map(move |slide| {
-                marks(app).enumerate().filter_map(move |(row, mark)| {
-                    // 履歴への移動や折り返しの変化は、固定行とコマンドの対応も変える。
-                    let source = if slide.target.contains(&row) {
-                        row.saturating_add_signed(-slide.shift)
-                    } else if slide.area.contains(&row) {
-                        // 空いた行は印の有無にかかわらず描き直す。
-                        return None;
-                    } else {
-                        row
-                    };
-                    (self.rows.get(source).copied().unwrap_or_default() != mark).then_some(row)
-                })
+            .flatten()
+            .enumerate()
+            .filter_map(move |(row, mark)| {
+                let source = match slide {
+                    Some(s) if s.target.contains(&row) => row.saturating_add_signed(-s.shift),
+                    // 空いた行は印の有無にかかわらず描き直す。
+                    Some(s) if s.area.contains(&row) => return None,
+                    _ => row,
+                };
+                (self.rows.get(source).copied().unwrap_or_default() != mark).then_some(row)
             })
     }
 }
@@ -142,19 +141,50 @@ mod tests {
     }
 
     #[test]
-    fn hidden_commands_need_no_storage_and_stationary_rows_need_no_comparison() {
+    fn hidden_commands_need_neither_storage_nor_comparison() {
         let mut a = app();
         let mut guides = Guides::default();
-        guides.presented(&a);
-        assert_eq!(guides.rows.capacity(), 0);
+        let hidden = |a: &App, guides: &mut Guides| {
+            guides.presented(a);
+            assert_eq!(guides.rows.capacity(), 0);
+            BLOCK_LOOKUPS.set(0);
+            assert_eq!(guides.changed_rows(a, None).next(), None);
+            assert_eq!(BLOCK_LOOKUPS.get(), 0);
+        };
+        hidden(&a, &mut guides);
         a.tab_mut().term.feed(RUN);
         guides.presented(&a);
         assert_eq!(guides.rows.len(), a.tab().term.rows());
-        BLOCK_LOOKUPS.set(0);
         assert_eq!(guides.changed_rows(&a, None).next(), None);
-        assert_eq!(BLOCK_LOOKUPS.get(), 0);
         a.tab_mut().term.feed(b"\x1b[?1049h");
+        hidden(&a, &mut guides);
+    }
+
+    #[test]
+    fn marks_change_without_a_scroll() {
+        let mut a = app();
+        let t = &mut a.tab_mut().term;
+        t.feed(b"one\r\ntwo\r\nthree\r\n");
+        t.feed(RUN);
+        t.feed(b"out\r\n");
+        let mut guides = Guides::default();
         guides.presented(&a);
-        assert_eq!(guides.rows.capacity(), 0);
+        // 1 行目が折り返すと、文字の変わらない下のコマンドの先頭も 1 行下へ移る。
+        let wrapped = format!("\x1b7\x1b[H{}\x1b8", "x".repeat(a.tab().term.cols() + 5));
+        a.tab_mut().term.feed(wrapped.as_bytes());
+        assert!(guides.changed_rows(&a, None).eq([3, 4]));
+        guides.presented(&a);
+        // 選んだコマンドの背景は、履歴の中でも変わる。
+        for back in [0, 2] {
+            a.tab_mut().term.feed(&b"out\r\n".repeat(20));
+            a.scroll(false, back);
+            assert_eq!(a.tab().history.rows.len(), back as usize);
+            for selected in [Some(a.tab().term.commands()[0].prompt), None] {
+                guides.presented(&a);
+                assert_eq!(guides.changed_rows(&a, None).next(), None);
+                a.tab_mut().selected = selected;
+                assert!(guides.changed_rows(&a, None).eq(0..a.tab().term.rows()));
+            }
+        }
     }
 }

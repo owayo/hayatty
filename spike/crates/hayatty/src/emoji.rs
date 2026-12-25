@@ -182,13 +182,19 @@ impl Picker {
             self.first = self.index / COLS * COLS + COLS - PAGE;
         }
     }
-    pub fn scroll(&mut self, lines: i32) {
+    /// 表示する行が変わったら true を返す。
+    pub fn scroll(&mut self, lines: i32) -> bool {
         let last_row = self.values.len().saturating_sub(PAGE).div_ceil(COLS);
-        self.first = (self.first / COLS)
+        let first = (self.first / COLS)
             .saturating_add_signed(-(lines as isize))
             .min(last_row)
             * COLS;
-        self.index = self.index.clamp(self.first, self.first + PAGE - 1);
+        if first == self.first {
+            return false;
+        }
+        self.first = first;
+        self.index = self.index.clamp(first, first + PAGE - 1);
+        true
     }
     pub fn page(&mut self, previous: bool) {
         if previous && self.first > 0 {
@@ -519,12 +525,12 @@ mod tests {
     #[test]
     fn scroll_tracks_rows_and_keeps_the_selection_visible() {
         let mut p = Picker::without("", Vec::new());
-        p.scroll(-1);
+        assert!(!p.scroll(1) && p.scroll(-1));
         assert_eq!(p.current(), Some(p.values[COLS]));
         assert_eq!(p.hit(WIDTH, HEIGHT, 41, TOP + 20), Some(Item::Glyph(COLS)));
         p.step(0, -1);
         assert_eq!(p.start(), 0);
-        p.scroll(-1000);
+        assert!(p.scroll(-1000) && !p.scroll(-1));
         assert!(p.start() + PAGE >= p.values.len());
         assert!(p.current().is_some());
         p.input("rocket");

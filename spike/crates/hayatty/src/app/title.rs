@@ -67,7 +67,8 @@ impl App {
                 } else if force || now >= r.next {
                     r.pending = false;
                     r.next = now + if j == ws.active { HOLD } else { HOLD * 2 };
-                    self.chrome_dirty |= sender || !self.headers.mark(j.saturating_sub(ws.first));
+                    self.status_dirty |= sender;
+                    self.chrome_dirty |= visible && !self.headers.mark(j - ws.first);
                     changed = true;
                 }
             }
@@ -125,13 +126,16 @@ mod tests {
         assert!(a.drain_output(None));
         for title in [b"A", b"B"] {
             a.chrome_dirty = false;
+            a.status_dirty = false;
             tx.send(Output::from_bytes(
                 &[b"\x1b]2;".as_slice(), title, b"\x07"].concat(),
             ))
             .unwrap();
             let repaint = a.drain_output(None);
             assert!(repaint || a.flush_titles(Instant::now(), true));
-            assert!(a.chrome_dirty);
+            // 見えるのは、ステータスバーの通知だけ。
+            assert!(a.status_dirty && !a.chrome_dirty);
+            assert!(a.headers.ranges().next().is_none());
         }
     }
 

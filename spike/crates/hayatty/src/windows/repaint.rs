@@ -37,7 +37,8 @@ struct Pending {
 #[derive(Default)]
 struct History {
     top: Option<TextPos>,
-    pinned: Option<TextPos>,
+    // タイトルバーに固定した出力の名前。履歴を消すと、同じ出力でも名前が変わる。
+    pinned: Option<String>,
     positions: Vec<TextPos>,
     count: usize,
 }
@@ -52,13 +53,15 @@ impl History {
 
     fn bars(&self, app: &App) -> Bars {
         Bars {
-            title: self.pinned != app.pinned_prompt(),
+            title: self.pinned.as_deref() != app.pinned_name(),
             status: self.top.is_some() != Self::top(app).is_some(),
         }
     }
 
     fn presented(&mut self, app: &App) {
-        self.pinned = app.pinned_prompt();
+        if self.pinned.as_deref() != app.pinned_name() {
+            self.pinned = app.pinned_name().map(String::from);
+        }
         self.top = Self::top(app);
         self.count = app.tab().history.rows.len();
         if self.top.is_none() {
@@ -308,7 +311,8 @@ impl Band {
 struct Commands {
     first: Option<TextPos>,
     last: Option<(TextPos, Option<TextPos>, Option<i32>)>,
-    actions: bool,
+    /// ステータスバーに操作を出していれば、選んだコマンドが対象かどうか。
+    actions: Option<bool>,
 }
 
 impl Commands {
@@ -317,7 +321,7 @@ impl Commands {
         Self {
             first,
             last,
-            actions: app.block().is_some(),
+            actions: app.block().map(|_| app.tab().selected.is_some()),
         }
     }
 
@@ -325,7 +329,7 @@ impl Commands {
         let tab = app.tab();
         let rows = tab.term.rows();
         let after = Self::current(app);
-        if self == &after || tab.term.alternate_screen() {
+        if (self.first, self.last) == (after.first, after.last) || tab.term.alternate_screen() {
             return rows;
         }
         if app.holding_frame() {
@@ -362,11 +366,12 @@ impl Commands {
     }
 }
 
-fn join(a: &Range<usize>, b: &Range<usize>) -> Range<usize> {
-    if a.is_empty() {
-        b.clone()
-    } else {
-        a.start.min(b.start)..a.end.max(b.end)
+/// 昇順に並んだ `rows` に含まれるかを、上の行から順に答える。
+fn among(rows: impl Iterator<Item = usize>) -> impl FnMut(usize) -> bool {
+    let mut rows = rows.peekable();
+    move |row| {
+        while rows.next_if(|&next| next < row).is_some() {}
+        rows.peek() == Some(&row)
     }
 }
 
@@ -427,10 +432,6 @@ pub(super) struct Repaint {
 }
 
 impl Repaint {
-    pub(super) fn reading(&self) -> bool {
-        self.history.top.is_some()
-    }
-
     fn band(&self, app: &App, dpi: f32) -> Option<Band> {
         let mut rows = self.damage.rows(app, dpi)?;
         // A drag can change either end before WM_PAINT. The update region
@@ -443,6 +444,10 @@ impl Repaint {
             || !app.tab().history.rows.is_empty()
         {
             rows = 0..app.tab().term.rows();
+        } else {
+            for row in self.guides.changed_rows(app, None) {
+                rows = join(&rows, &(row..row + 1));
+            }
         }
         if let Some(cell) = &self.cursor {
             rows = join(&rows, &cell.rows);
@@ -500,11 +505,13 @@ impl Repaint {
                     slide.shift as i32 * app.font.line_height(),
                 );
             }
+            let mut marked = among(self.guides.changed_rows(app, Some(&slide)));
             runs(
                 band.rows.clone(),
-                |row| !slide.target.contains(&row) || row == slide.target.start,
+                |row| !slide.target.contains(&row) || row == slide.target.start || marked(row),
                 &mut visit,
             );
+            drop(marked);
             return Some(slide);
         }
         let current = Highlight::new(app);
@@ -513,10 +520,12 @@ impl Repaint {
                 visit(band.rows.clone());
                 return None;
             }
+            let mut marked = among(self.guides.changed_rows(app, None));
             runs(
                 band.rows.clone(),
                 |row| {
-                    Highlight::changed(self.highlight, current, row, None)
+                    marked(row)
+                        || Highlight::changed(self.highlight, current, row, None)
                         || pointer.row_changed(row, row)
                         // 出力の描画を待つ間に変わった、カーソルの点灯と消灯も含める。
                         || self.cursor.as_ref().is_some_and(|cell| cell.rows.contains(&row))
@@ -546,11 +555,10 @@ impl Repaint {
         } else {
             None
         };
-        // ドラッグで変わる行だけを描けるように、選択中は動いたカーソルの行に絞る。
-        let selecting = self.highlight.is_some() || current.is_some() || app.selection.is_some();
-        let cursor = slide.is_some() || !selecting || self.damage.cursor_moved(app);
+        // 同じ所に同じ形で残るカーソルは描き直さない。画素を移すと、前のカーソルも一緒に動く。
+        let cursor = slide.is_some() || self.damage.cursor_moved(app);
         let moved = slide.as_ref().map(|s| (&s.target, s.shift));
-        let mut marks = self.guides.changed_rows(app, slide.as_ref()).peekable();
+        let mut marked = among(self.guides.changed_rows(app, slide.as_ref()));
         let source = |row: usize| match &slide {
             Some(s) if s.target.contains(&row) => row.saturating_add_signed(-s.shift),
             _ => row,
@@ -558,9 +566,8 @@ impl Repaint {
         runs(
             band.rows.clone(),
             |r| {
-                while marks.next_if(|&row| row < r).is_some() {}
                 r >= guides
-                    || marks.peek() == Some(&r)
+                    || marked(r)
                     || (cursor && (r == old_cursor || r == app.display_cursor().0.0))
                     || self.cursor.as_ref().is_some_and(|cell| cell.rows.contains(&r))
                     || app.display_dirty(r)
@@ -578,19 +585,25 @@ impl Repaint {
             },
             &mut visit,
         );
-        drop(marks);
+        drop(marked);
         slide
     }
 
     fn bars(&self, app: &App) -> Bars {
         let mut bars = self.history.bars(app);
-        bars.status |= self.commands.actions != app.block().is_some();
+        bars.status |= self.commands.actions != Commands::current(app).actions;
         let pointer = app.pointer_damage();
         bars.title |= pointer.title;
         bars.status |= pointer.status;
         bars
     }
 
+    /// `invalidate` で無効にした範囲が、描かれるのを待っている。
+    pub(super) fn scheduled(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// 前回の描画から変わった所だけを無効にする。何も変わっていなければ false を返す。
     pub(super) fn invalidate(
         &mut self,
         hwnd: HWND,
@@ -1193,9 +1206,7 @@ mod tests {
                     .band(&a, dpi)
                     .unwrap_or_else(|| panic!("full {text:?}"));
                 let w = band.rect.right as usize;
-                let mut bars = repaint.history.bars(&a);
-                bars.status |= repaint.commands.actions != a.block().is_some();
-                apply_strips(&a, dpi, &mut screen, w, bars);
+                apply_strips(&a, dpi, &mut screen, w, repaint.bars(&a));
                 let mut parts = Vec::new();
                 let slide = repaint.changes(&a, &band, None, |_| true, |rows| parts.push(rows));
                 apply_updates(
@@ -2103,9 +2114,9 @@ mod tests {
                     0 => a.tab_mut().term.feed(b"\x1b[4;7HX"),
                     1 => a.tab_mut().term.feed(b"\x1b[20;1H\r\nnext"),
                     2 => a.tab_mut().term.feed(b"\x1b[2;1H\x1b[M"),
-                    3 | 4 => a.scroll(false, 3),
-                    5 => a.scroll(false, -2),
-                    6 => a.scroll(false, i32::MIN),
+                    3 | 4 => drop(a.scroll(false, 3)),
+                    5 => drop(a.scroll(false, -2)),
+                    6 => drop(a.scroll(false, i32::MIN)),
                     _ => a.tab_mut().term.feed(b"\x1b_Ga=d,d=I,i=1,q=2\x1b\\"),
                 }
                 let Some(slid) = follow(&mut a, dpi, &mut repaint, &mut screen, step) else {
@@ -2582,8 +2593,9 @@ mod tests {
         a.tab_mut().term.feed(b"\x1b[4;1H");
         assert_eq!(repaint.band(&a, 1.0).unwrap().rows, 0..4);
         repaint.presented(&mut a, 1.0);
+        // 元の所に戻ったカーソルは数えない。
         a.tab_mut().term.feed(b"\x1b[2;1HX\x1b[4;1H");
-        assert_eq!(repaint.band(&a, 1.0).unwrap().rows, 1..4);
+        assert_eq!(repaint.band(&a, 1.0).unwrap().rows, 1..2);
         a.tab_mut().term.feed(&b"\r\n".repeat(22));
         assert_eq!(repaint.band(&a, 1.0).unwrap().rows, 0..20);
         assert!(repaint.band(&a, 1.25).is_none());
@@ -2599,7 +2611,7 @@ mod tests {
         a.handle_wake();
         assert_eq!(repaint.band(&a, 1.0).unwrap().rows, 0..20);
         repaint.presented(&mut a, 1.0);
-        assert_eq!(repaint.band(&a, 1.0).unwrap().rows, 19..20);
+        assert!(repaint.band(&a, 1.0).unwrap().rows.is_empty());
         tx.send(Output::from_bytes(b"\x1b[5;1Hmore\x1b[20;1H\x1b[?2026l"))
             .unwrap();
         a.handle_wake();
@@ -3008,6 +3020,217 @@ mod tests {
         repaint.changes(a, &band, None, |_| true, |rows| count += rows.len());
         update_headers(a, dpi, repaint, screen, label);
         Some(count)
+    }
+
+    /// 倍率と、サイドバーの有無。
+    const LAYOUTS: [(f32, bool); 6] = [
+        (1., true),
+        (1., false),
+        (1.25, true),
+        (1.5, false),
+        (1.75, true),
+        (2., false),
+    ];
+
+    /// 変わった所だけを描いた画面を持ち、描くたびに全面を描いた画面と比べる。
+    struct Follower {
+        dpi: f32,
+        repaint: Repaint,
+        screen: Vec<u32>,
+    }
+
+    impl Follower {
+        fn new(a: &mut App, dpi: f32) -> Self {
+            let mut repaint = Repaint::default();
+            let screen = pixels(a, dpi, None);
+            repaint.presented(a, dpi);
+            Self {
+                dpi,
+                repaint,
+                screen,
+            }
+        }
+
+        /// 描いた行の数と、描いたバー。全面を描いたら None。
+        fn update(&mut self, a: &mut App, label: &str) -> Option<(usize, Vec<&'static str>)> {
+            let label = format!("{}, {label}", self.dpi);
+            let Bars { title, status } = self.repaint.bars(a);
+            let rows = update_window(a, self.dpi, &mut self.repaint, &mut self.screen, &label)?;
+            let bars = [("title", title), ("status", status)].into_iter();
+            Some((rows, bars.filter(|b| b.1).map(|b| b.0).collect()))
+        }
+    }
+
+    #[test]
+    fn the_cursor_row_is_painted_only_when_the_cursor_looks_different() {
+        /// 操作の名前、描く行の数、操作。
+        type Step = (&'static str, usize, fn(&mut App));
+        fn feed(a: &mut App, text: &str) {
+            a.tab_mut().term.feed(text.as_bytes());
+        }
+        fn on_link(a: &App) -> (i32, i32) {
+            let (cell, line) = (a.font.cell_width(), a.font.line_height());
+            (a.left() + PAD + 8 * cell + 1, TOP + line + 1)
+        }
+        // カーソルは、リンクのある 2 行目に置いてから始める。
+        let steps: [Step; 23] = [
+            ("nothing", 0, |_| {}),
+            ("a round trip", 0, |a| feed(a, "\x1b[9;1H\x1b[2;9H")),
+            ("losing the focus", 1, |a| a.set_focused(false)),
+            ("the focus", 1, |a| a.set_focused(true)),
+            ("a block", 1, |a| feed(a, "\x1b[2 q")),
+            ("the same block", 0, |a| feed(a, "\x1b[2 q")),
+            ("an underline", 1, |a| feed(a, "\x1b[4 q")),
+            ("blinking", 1, |a| feed(a, "\x1b[?12h")),
+            ("a steady block", 1, |a| feed(a, "\x1b[2 q")),
+            ("text elsewhere", 1, |a| feed(a, "\x1b7\x1b[5;1Htext\x1b8")),
+            ("a link below", 1, |a| {
+                let (x, y) = on_link(a);
+                assert!(a.update_hover(Target::Screen, x, y));
+            }),
+            ("a wheel over the link", 1, |a| assert!(a.wheel(false, -1.))),
+            ("the same wheel", 0, |a| assert!(!a.wheel(false, -1.))),
+            ("a selection", 1, |a| {
+                let (x, y) = on_link(a);
+                a.click_count(x, y, 2);
+                a.finish_selection();
+                assert!(a.range().is_some());
+            }),
+            ("the end of the selection", 1, |a| {
+                assert!(a.wheel(false, -1.))
+            }),
+            ("hiding", 1, |a| feed(a, "\x1b[?25l")),
+            ("moving while hidden", 0, |a| feed(a, "\x1b[7;1H")),
+            ("the focus while hidden", 0, |a| a.set_focused(false)),
+            ("showing", 1, |a| feed(a, "\x1b[?25h")),
+            ("moving", 2, |a| feed(a, "\x1b[2;9H")),
+            ("reading the history", 20, |a| assert!(a.wheel(false, 3.))),
+            ("the focus while reading", 0, |a| a.set_focused(true)),
+            ("the latest row", 20, |a| assert!(a.wheel(false, -3.))),
+        ];
+        for (dpi, sidebar) in LAYOUTS {
+            let mut a = app();
+            a.sidebar = sidebar;
+            let _tx = connect_output(a.tab_mut());
+            feed(&mut a, &"line\r\n".repeat(30));
+            feed(
+                &mut a,
+                "\x1b[2;1Hsee https://example.invalid/a 日本\x1b[2;9H",
+            );
+            let mut window = Follower::new(&mut a, dpi);
+            for (label, rows, change) in steps {
+                change(&mut a);
+                let painted = window.update(&mut a, label).map(|(rows, _)| rows);
+                assert_eq!(painted, Some(rows), "{dpi}, {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn choosing_a_command_repaints_only_its_rows_and_the_status_bar() {
+        for (dpi, sidebar) in LAYOUTS {
+            let mut a = app();
+            a.sidebar = sidebar;
+            let _tx = connect_output(a.tab_mut());
+            // 4 行のコマンドを 9 個。画面には 5 個目の最後の行から見える。
+            for n in 0..9 {
+                let run = format!(
+                    "\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07one\r\n日本語\r\ntwo\r\n\x1b]133;D;{}\x07",
+                    n % 2
+                );
+                a.tab_mut().term.feed(run.as_bytes());
+            }
+            let mut window = Follower::new(&mut a, dpi);
+            let click = |a: &mut App, row: i32| {
+                let (x, y) = (a.left() + PAD + 2, TOP + row * a.font.line_height() + 2);
+                a.click(x, y);
+                a.finish_selection();
+            };
+            let mut expect = |a: &mut App, label: &str, rows: usize, bars: &[&str]| {
+                let painted = window.update(a, label).unwrap();
+                assert_eq!((painted.0, &*painted.1), (rows, bars), "{dpi}, {label}");
+            };
+            click(&mut a, 16);
+            expect(&mut a, "a command", 4, &["status"]);
+            click(&mut a, 12);
+            expect(&mut a, "another command", 8, &[]);
+            a.write("x");
+            expect(&mut a, "typing", 4, &["status"]);
+            // 履歴の中でも、位置が同じなら選んだコマンドの行だけを描く。
+            a.scroll(false, 6);
+            expect(&mut a, "reading the history", 20, &["status"]);
+            click(&mut a, 10);
+            expect(&mut a, "a command in the history", 4, &["status"]);
+            click(&mut a, 11);
+            expect(&mut a, "the same command", 0, &[]);
+            // 選んだまま動かすときは、空いた行と先頭の行だけを描く。
+            a.scroll(false, 2);
+            expect(&mut a, "scrolling", 3, &[]);
+            // 選んですぐ動かせば、移した画素に残る前の背景も描き直す。
+            click(&mut a, 5);
+            a.scroll(false, 1);
+            expect(&mut a, "another command and scrolling", 10, &[]);
+        }
+    }
+
+    #[test]
+    fn a_new_name_for_the_pinned_output_repaints_the_title() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        let send = |a: &mut App, text: &str| {
+            tx.send(Output::from_bytes(text.as_bytes())).unwrap();
+            assert!(a.handle_wake());
+        };
+        let start = "\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07";
+        send(&mut a, &(start.to_owned() + &"line\r\n".repeat(20)));
+        assert_eq!(a.pinned_name(), Some("run"));
+        let mut window = Follower::new(&mut a, 1.);
+        // コマンドの先頭が見えるまで戻ってから履歴を消すと、同じ出力の名前を読み直す。
+        a.scroll(false, 3);
+        assert_eq!(a.pinned_name(), None);
+        send(&mut a, "\x1b[3J");
+        assert!(a.pinned_name().is_some_and(|name| name != "run"));
+        let (_, bars) = window.update(&mut a, "renamed").unwrap();
+        assert_eq!(bars, ["title"]);
+        send(&mut a, "x");
+        assert_eq!(window.update(&mut a, "output"), Some((1, vec![])));
+    }
+
+    #[test]
+    fn git_and_notice_bars_match_full_paint_at_every_scale() {
+        for (dpi, sidebar) in LAYOUTS {
+            let mut a = app();
+            a.sidebar = sidebar;
+            let _tx = connect_output(a.tab_mut());
+            let sender = connect_output(&mut a.spaces[0].tabs[0]);
+            a.tab_mut().term.feed(b"text");
+            a.changes.value = Some(crate::changes::Repository {
+                name: "repo".into(),
+                host: None,
+                branch: "main".into(),
+                changes: Some(crate::changes::Changes {
+                    added: 12,
+                    removed: 3,
+                }),
+            });
+            let mut window = Follower::new(&mut a, dpi);
+            // Git の管理外のフォルダへ移ると、上下のバーの表示が消える。
+            a.tab_mut().dir = "elsewhere".into();
+            assert!(a.handle_wake());
+            let painted = window.update(&mut a, "git");
+            assert_eq!(painted, Some((0, vec!["title", "status"])), "{dpi}");
+            // 新しい通知はサイドバーにも出る。その後の名前は、見出しとステータスバーに出る。
+            for (output, painted) in [
+                ("\x1b]9;Done\x07", None),
+                ("\x1b]2;build\x07", Some((0, vec!["status"]))),
+            ] {
+                sender.send(Output::from_bytes(output.as_bytes())).unwrap();
+                assert!(a.handle_wake());
+                let renamed = painted.is_some();
+                assert_eq!(a.dirty_headers().next().is_some(), renamed, "{dpi}");
+                assert_eq!(window.update(&mut a, output), painted, "{dpi}, {output:?}");
+            }
+        }
     }
 
     #[test]
