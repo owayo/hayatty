@@ -3031,14 +3031,19 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 });
             }
             WM_CHAR => {
+                // 日本語入力の確定は、1 文字ずつの WM_CHAR に分かれて届く。入力のたびに画面を
+                // 組み直すアプリのために、まとめて 1 回で送る。
+                let mut words = vec![w as u16];
+                while let Some(next) = following_char(hwnd, words[words.len() - 1]) {
+                    words.push(next);
+                }
                 #[cfg(feature = "measure-ui")]
-                if w == b'x' as usize {
+                for _ in words.iter().filter(|&&word| word == u16::from(b'x')) {
                     crate::measure::key();
                 }
                 if state(|s| {
-                    let mut buf = [0; 8];
-                    let bytes = char_input(&mut s.surrogate, w as u16, &mut buf);
-                    let repaint = !bytes.is_empty() && s.app.write(bytes);
+                    let text = char_input(&mut s.surrogate, &words);
+                    let repaint = !text.is_empty() && s.app.write(text);
                     if !repaint {
                         s.sync_cursor(hwnd, false);
                     }
@@ -3138,24 +3143,36 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     }
 }
 
-// WM_CHAR は UTF-16 を 1 単位ずつ渡す。分割されたペアと、対応する下位
-// サロゲートが来なかった場合の置換文字を、同じバッファに収める。
-fn char_input<'a>(pending: &mut Option<u16>, next: u16, buf: &'a mut [u8; 8]) -> &'a [u8] {
-    let prev = pending.take();
-    let current = if (0xd800..=0xdbff).contains(&next) {
-        *pending = Some(next);
-        None
-    } else {
-        Some(next)
-    };
-    let mut used = 0;
-    for c in char::decode_utf16(prev.into_iter().chain(current)) {
-        used += c
-            .unwrap_or(char::REPLACEMENT_CHARACTER)
-            .encode_utf8(&mut buf[used..])
-            .len();
+/// 続けて投稿されている文字があれば取り出す。順番が変わるので、先に別のキーが来ているときと、
+/// Enter のような制御文字の前後では取り出さない。ほかのスレッドから送られたメッセージが
+/// この中で処理されるので、State を借りたまま呼ばない。
+fn following_char(hwnd: HWND, word: u16) -> Option<u16> {
+    let text = |word: u16| !matches!(word, 0..=0x1f | 0x7f);
+    let mut msg = MSG::default();
+    // SAFETY: msg はこのスレッドの MSG。
+    unsafe {
+        (text(word)
+            && PeekMessageW(&mut msg, hwnd, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) != 0
+            && msg.message == WM_CHAR
+            && text(msg.wParam as u16)
+            && PeekMessageW(&mut msg, hwnd, WM_CHAR, WM_CHAR, PM_REMOVE) != 0)
+            .then_some(msg.wParam as u16)
     }
-    &buf[..used]
+}
+
+// WM_CHAR は UTF-16 を 1 単位ずつ渡す。末尾の上位サロゲートは次の文字まで持ち越し、対応する
+// 下位サロゲートが来なければ置換文字にする。
+fn char_input(pending: &mut Option<u16>, mut words: &[u16]) -> String {
+    let prev = pending.take();
+    if let Some((&last, rest)) = words.split_last()
+        && (0xd800..=0xdbff).contains(&last)
+    {
+        *pending = Some(last);
+        words = rest;
+    }
+    char::decode_utf16(prev.into_iter().chain(words.iter().copied()))
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
 }
 
 fn next_message(hwnd: HWND, msg: &mut MSG) -> bool {
@@ -3725,7 +3742,6 @@ mod tests {
     #[test]
     fn char_input_combines_surrogates_and_preserves_text_after_invalid_pairs() {
         let mut pending = None;
-        let mut buf = [0; 8];
         for (word, text) in [
             (0x61, "a"),
             (0x65e5, "日"),
@@ -3738,8 +3754,14 @@ mod tests {
             (0xd83d, "�"),
             (0xde00, "😀"),
         ] {
-            assert_eq!(char_input(&mut pending, word, &mut buf), text.as_bytes());
+            assert_eq!(char_input(&mut pending, &[word]), text);
         }
+        let words: Vec<u16> = "日本😀".encode_utf16().collect();
+        assert_eq!(char_input(&mut pending, &words[..3]), "日本");
+        assert_eq!(char_input(&mut pending, &words[3..]), "😀");
+        assert_eq!(char_input(&mut pending, &[0xd800, 0x672c, 0xd83d]), "�本");
+        assert_eq!(char_input(&mut pending, &[0xde00, 0x61]), "😀a");
+        assert!(pending.is_none());
     }
 
     #[test]
@@ -4045,6 +4067,35 @@ mod tests {
             .unwrap();
         std::fs::remove_dir_all(root).unwrap();
         assert!(output.status.success(), "{output:?}");
+    }
+
+    #[test]
+    fn queued_text_is_sent_at_once_without_passing_other_keys() {
+        Pump::run(|p| {
+            use crate::shell::{Input, Shell};
+            let (input, keys) = std::sync::mpsc::channel();
+            let (_running, output) = std::sync::mpsc::channel();
+            with_app(|a| a.tab_mut().shell = Some(Shell::mock(input, output)));
+            // SAFETY: どのメッセージもポインタを含まない。
+            let post = |msg, w| unsafe { assert_ne!(PostMessageW(p.hwnd, msg, w, 0), 0) };
+            for text in ["日本😀語", "\r", "ab", "", "後"] {
+                if text.is_empty() {
+                    post(WM_KEYDOWN, usize::from(VK_SHIFT));
+                }
+                for word in text.encode_utf16() {
+                    post(WM_CHAR, usize::from(word));
+                }
+            }
+            let mut sent = Vec::new();
+            while sent.len() < 4 {
+                p.step();
+                sent.extend(keys.try_iter().map(|input| match input {
+                    Input::Write(bytes) => String::from_utf8(bytes.as_slice().to_vec()).unwrap(),
+                    _ => panic!("not text"),
+                }));
+            }
+            assert_eq!(sent, ["日本😀語", "\r", "ab", "後"]);
+        });
     }
 
     #[test]
