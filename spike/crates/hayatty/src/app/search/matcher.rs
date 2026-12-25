@@ -18,6 +18,45 @@ fn fold(text: &str, kana: bool) -> impl Iterator<Item = char> + '_ {
         .map(move |ch| fold_kana(ch, kana))
 }
 
+/// The folded form of a character that its neighbours cannot change, as a scalar and how often
+/// it repeats. `None` for combining marks, characters that join with one, and rare ones.
+fn fold_alone(ch: char, kana: bool) -> Option<(char, usize)> {
+    Some(match ch {
+        _ if ch.is_ascii() => (ch.to_ascii_lowercase(), 1),
+        // Kana letters and iteration marks, excluding combining and
+        // compatibility characters such as ゟ and ヿ.
+        'ぁ'..='ゖ' | 'ゝ'..='ゞ' | 'ァ'..='ヾ' => (fold_kana(ch, kana), 1),
+        // Full-width ASCII.
+        '！'..='～' => {
+            let ascii = (ch as u32 - '！' as u32) as u8 + b'!';
+            (char::from(ascii.to_ascii_lowercase()), 1)
+        }
+        '\u{3000}' => (' ', 1),
+        '…' => ('.', 3),
+        // Kanji, CJK punctuation and Hangul syllables.
+        '\u{4e00}'..='\u{9fff}'
+        | '\u{3001}'..='\u{3029}'
+        | '\u{3400}'..='\u{4dbf}'
+        | '\u{ac00}'..='\u{d7a3}'
+        // Dashes, quotes and bullets.
+        | '–'..='—'
+        | '‘'..='’'
+        | '“'..='”'
+        | '•'
+        // Arrows, technical symbols, rules, blocks, shapes, dingbats and braille.
+        | '\u{2190}'..='\u{21ff}'
+        | '\u{2300}'..='\u{2328}'
+        | '\u{232b}'..='\u{23ff}'
+        | '\u{2500}'..='\u{28ff}'
+        // Emoji with their joiner and selector, and icons in the private use area.
+        | '\u{1f300}'..='\u{1faff}'
+        | '\u{200d}'
+        | '\u{fe0f}'
+        | '\u{e000}'..='\u{f8ff}' => (ch, 1),
+        _ => return None,
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Matcher {
     kana: bool,
@@ -90,15 +129,9 @@ impl Matcher {
         if ascii {
             return first.is_ascii() && text.bytes().any(|b| push(b.to_ascii_lowercase() as char));
         }
-        text.chars().any(|ch| match ch {
-            c if c.is_ascii() => push(c.to_ascii_lowercase()),
-            // Kana letters and iteration marks, excluding combining and
-            // compatibility characters such as ゟ and ヿ.
-            'ぁ'..='ゖ' | 'ゝ'..='ゞ' | 'ァ'..='ヾ' => push(fold_kana(ch, self.kana)),
-            '、' | '。' | '「' | '」' | '\u{2500}'..='\u{257f}' | '\u{4e00}'..='\u{9fff}' => {
-                push(ch)
-            }
-            _ => true,
+        text.chars().any(|ch| match fold_alone(ch, self.kana) {
+            Some((ch, count)) => (0..count).any(|_| push(ch)),
+            None => true,
         })
     }
 
@@ -215,12 +248,41 @@ mod tests {
         let matcher = Matcher::new("qz", true);
         assert!(!matcher.may_match("12:00:00 [情報] 処理が完了しました。", false));
         assert!(!matcher.may_match("  └ 履歴を読み込みました", false));
+        assert!(!matcher.may_match("⏺ 編集しました（３ 件）… ⎿ ✓ → ⚠\u{fe0f} 👩‍💻", false));
         assert!(!matcher.may_match("queue", true));
         assert!(matcher.may_match("abcQZ", true));
         assert!(matcher.may_match("あQzあ", false));
-        for text in ["Ｑｚ", "ｶﾞ", "a\u{301}", "👩‍💻", "ﬃ", "ゟ", "ヿ"] {
+        for text in ["Ｑｚ", "ｶﾞ", "a\u{301}", "か\u{3099}", "ﬃ", "ゟ", "ヿ", "①"] {
             assert!(matcher.may_match(text, false), "{text}");
         }
+        assert!(Matcher::new("...", true).may_match("待機中…", false));
+    }
+
+    #[test]
+    fn characters_folded_alone_never_join_their_neighbours() {
+        use unicode_normalization::char::{canonical_combining_class, decompose_canonical};
+        let mut alone = 0;
+        for ch in char::MIN..=char::MAX {
+            // Every canonical composition ends with the last character of a decomposition.
+            let (mut parts, mut last) = (0, ch);
+            decompose_canonical(ch, |part| (parts, last) = (parts + 1, part));
+            if parts > 1 {
+                assert_eq!(fold_alone(last, true), None, "{last:?} joins into {ch:?}");
+            }
+            for kana in [false, true] {
+                let Some((folded, count)) = fold_alone(ch, kana) else {
+                    continue;
+                };
+                assert_eq!(canonical_combining_class(ch), 0, "{ch:?}");
+                let expected = std::iter::repeat_n(folded, count);
+                assert!(
+                    fold(ch.encode_utf8(&mut [0; 4]), kana).eq(expected),
+                    "{ch:?}"
+                );
+                alone += 1;
+            }
+        }
+        assert!(alone > 90_000, "{alone}");
     }
 
     fn find(
@@ -269,6 +331,8 @@ mod tests {
             "👩‍💻👩‍💻",
             "ゟヿ",
             "「かな・カナ」、カー。",
+            "⏺ ＡＢＣ（ａｂｃ）…　→ ✓",
+            "⚠\u{fe0f}👩‍💻\u{e0b0}각",
             &wrapped,
             &long,
         ] {
@@ -285,6 +349,12 @@ mod tests {
                 "カナ",
                 "abc",
                 "q",
+                "(a",
+                "...",
+                ".. ",
+                "→",
+                "\u{fe0f}👩",
+                "각",
             ] {
                 for kana in [false, true] {
                     for previous in [false, true] {
