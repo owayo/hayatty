@@ -221,13 +221,6 @@ impl Tab {
         muted: u32,
     ) -> TabUpdate {
         let before = ReadingView::new(self);
-        let filtered = filter_rows.and_then(|rows| {
-            let f = self.filter.as_ref()?;
-            let running = before
-                .command
-                .is_some_and(|(prompt, end, _)| prompt == f.block && end.is_none());
-            (running || f.pending).then(|| (rows, f.visible_key(rows)))
-        });
         let history = self.history.rows.len();
         let mixed = filter_rows.is_none() && history < self.term.rows();
         let scrolled = self.term.scroll_generation();
@@ -236,29 +229,33 @@ impl Tab {
             self.term.clear_dirty_rows();
         }
         let mut update = self.update(Some(screen), OutputBudget::EVENTS, budget, None, muted);
-        if update.repaint || !update.received {
-            return update;
-        }
-        update.repaint = update.prompt || before != ReadingView::new(self);
-        if !update.repaint {
-            if let Some((rows, key)) = filtered {
-                update.repaint = self
-                    .filter
-                    .as_ref()
-                    .is_none_or(|f| f.visible_key(rows) != key);
-            } else if mixed {
-                // 端末の先頭から履歴へ移った分だけ表示中の履歴行が増えれば、
-                // 残りの行の表示位置は変わらない。移る直前の書き換えも見落とさない。
-                let now = self.history.rows.len();
-                let moved = self.term.scroll_generation().wrapping_sub(scrolled);
-                update.repaint = now.checked_sub(history) != Some(moved as usize)
-                    || self.term.changed_scroll()
-                    || cursor != self.visible_cursor()
-                    || (0..self.term.rows().saturating_sub(now))
-                        .any(|r| self.term.row_meta(r).is_dirty());
-            }
+        // 圧縮の結果だけが届いた回も、古い行が消えて表示位置が動いていないかを比べる。
+        update.repaint |= filter_rows.is_some_and(|rows| self.refresh_shown_filter(rows))
+            || update.prompt
+            || before != ReadingView::new(self);
+        if mixed && !update.repaint {
+            // 端末の先頭から履歴へ移った分だけ表示中の履歴行が増えれば、
+            // 残りの行の表示位置は変わらない。移る直前の書き換えも見落とさない。
+            let now = self.history.rows.len();
+            let moved = self.term.scroll_generation().wrapping_sub(scrolled);
+            update.repaint = now.checked_sub(history) != Some(moved as usize)
+                || self.term.changed_scroll()
+                || cursor != self.visible_cursor()
+                || (0..self.term.rows().saturating_sub(now))
+                    .any(|r| self.term.row_meta(r).is_dirty());
         }
         update
+    }
+
+    /// 前面に見えているフィルタを追いつかせる。件数か、見えている行が変わったら真を返す。
+    pub(super) fn refresh_shown_filter(&mut self, rows: usize) -> bool {
+        let key = |tab: &Self| tab.filter.as_ref().map(|f| f.visible_key(rows));
+        if self.term.alternate_screen() || self.filter.as_ref().is_none_or(|f| !f.pending) {
+            return false;
+        }
+        let before = key(self);
+        self.refresh_filter();
+        key(self) != before
     }
 
     fn visible_cursor(&self) -> Option<(usize, usize)> {
@@ -281,7 +278,8 @@ struct ReadingView {
 impl ReadingView {
     fn new(tab: &Tab) -> Self {
         Self {
-            top: tab.history_anchor,
+            // フィルタの下に隠れている間は、履歴の表示位置が動いても見た目は変わらない。
+            top: tab.history_anchor.filter(|_| tab.filter.is_none()),
             alternate: tab.term.alternate_screen(),
             palette: tab.term.palette().generation(),
             images: version(tab.term.images()),
@@ -556,6 +554,210 @@ mod tests {
         tx.send(Output::from_bytes(lines.as_bytes())).unwrap();
         assert!(a.handle_wake());
         assert!(a.tab().history.rows[0].line > top);
+    }
+
+    /// 表示している行の文字。
+    fn page(a: &App) -> Vec<String> {
+        let tab = a.tab();
+        let row = |row: usize| match row.checked_sub(tab.history.rows.len()) {
+            Some(live) => tab.term.row_text(live),
+            None => tab.history.row_text(row).to_owned(),
+        };
+        (0..tab.term.rows()).map(row).collect()
+    }
+
+    #[test]
+    fn a_full_history_repaints_the_page_only_when_it_loses_a_visible_row() {
+        use crate::app::scrollback::limited::{first_id, lines, terminal};
+        // 履歴の下に最新の行が見えているページ、履歴だけのページ、最古の行に近いページ。
+        for back in [3, 20, 600] {
+            let mut a = app();
+            let (term, compressor) = terminal(72, 20);
+            a.tab_mut().term = term;
+            let tx = connect_output(a.tab_mut());
+            let mut sent = 3000;
+            a.tab_mut().term.feed(lines(0..sent).as_bytes());
+            let mut wake = |a: &mut App, count: u64| {
+                let (first, shown) = (first_id(a), page(a));
+                if count > 0 {
+                    tx.send(Output::from_bytes(lines(sent..sent + count).as_bytes()))
+                        .unwrap();
+                    sent += count;
+                }
+                let repaint = a.handle_wake();
+                if !a.tab().history.rows.is_empty() {
+                    assert_eq!(repaint, page(a) != shown, "back {back}, sent {sent}");
+                }
+                (first_id(a) > first, repaint)
+            };
+            compressor.hold(true);
+            wake(&mut a, 60);
+            assert!(first_id(&a) > 0);
+            a.scroll(false, back);
+            // 何も届かず、圧縮の結果だけで古い行が消える。
+            compressor.hold(false);
+            assert_eq!(wake(&mut a, 0), (true, false));
+            while a.tab().history.rows.len() < 20 {
+                assert!(!wake(&mut a, 1).1);
+            }
+            // 圧縮の結果が、出力と一緒に届いた回と、結果だけが届いた回。
+            let mut quiet = [0; 2];
+            let mut moved = 0;
+            for step in 0.. {
+                compressor.hold(true);
+                moved += usize::from(wake(&mut a, 60).1);
+                compressor.hold(false);
+                let (evicted, repaint) = wake(&mut a, [30, 0][step % 2]);
+                quiet[step % 2] += usize::from(evicted && !repaint);
+                moved += usize::from(repaint);
+                if moved >= 3 {
+                    break;
+                }
+            }
+            assert!(quiet.iter().all(|&n| n >= 3), "{quiet:?}");
+            assert_eq!(a.tab().history.rows[0].line, first_id(&a));
+        }
+    }
+
+    /// 上限に達した履歴を持つアプリ。最後の関数は、圧縮の結果だけが届く通知を、古い行が消えるまで
+    /// 繰り返し、描き直しを求めたかを返す。
+    fn full() -> (
+        App,
+        std::sync::mpsc::Sender<Output>,
+        impl FnMut(&mut App) -> bool,
+    ) {
+        use crate::app::scrollback::limited::{first_id, lines, terminal};
+        let mut a = app();
+        let (term, compressor) = terminal(72, 20);
+        a.tab_mut().term = term;
+        let tx = connect_output(a.tab_mut());
+        let mut sent = 3000;
+        a.tab_mut().term.feed(lines(0..sent).as_bytes());
+        a.sync_output();
+        let evict = move |a: &mut App| {
+            let first = first_id(a);
+            loop {
+                compressor.hold(true);
+                a.tab_mut().term.feed(lines(sent..sent + 60).as_bytes());
+                sent += 60;
+                compressor.hold(false);
+                let repaint = a.handle_wake();
+                if repaint || first_id(a) > first {
+                    return repaint;
+                }
+            }
+        };
+        (a, tx, evict)
+    }
+
+    #[test]
+    fn evictions_leave_a_held_frame_alone() {
+        let (mut a, tx, mut evict) = full();
+        let mut quiet = 0;
+        for _ in 0..50 {
+            if !a.holding_frame() {
+                tx.send(Output::from_bytes(b"\x1b[?2026h")).unwrap();
+                a.handle_wake();
+            }
+            let repaint = evict(&mut a);
+            // 期限が過ぎて保留が終わった回は、その描画と区別できない。
+            if a.holding_frame() {
+                assert!(!repaint);
+                quiet += 1;
+            }
+        }
+        assert!(quiet > 0);
+    }
+
+    #[test]
+    fn an_open_search_repaints_when_its_hit_leaves_a_full_history() {
+        let (mut a, tx, mut evict) = full();
+        tx.send(Output::from_bytes(b"needle\r\n")).unwrap();
+        a.handle_wake();
+        for _ in 0..3 {
+            evict(&mut a);
+        }
+        a.toggle_history_search();
+        a.write("needle");
+        while a.search_hit().is_none() {
+            a.handle_wake();
+        }
+        // 見つけた行より下のページを読む。
+        a.scroll(false, -50);
+        assert!(a.search_hit().unwrap().0.line < a.tab().history.rows[0].line);
+        let mut quiet = 0;
+        while !evict(&mut a) {
+            assert!(a.search_hit().is_some());
+            quiet += 1;
+        }
+        assert!(quiet >= 3 && a.search_hit().is_none());
+    }
+
+    #[test]
+    fn losing_the_target_of_a_selection_or_a_link_repaints() {
+        use crate::app::{PAD, Selection, TOP, scrollback::limited::first_id};
+        let (mut a, tx, mut evict) = full();
+        a.scroll(false, 40);
+        let line = first_id(&a);
+        a.selection = Some(Selection::Anchored {
+            anchor: TextPos { line, cell: 0 },
+            end: a.tab().pos((3, 5)),
+            pointer: (0, 0),
+        });
+        let shown = page(&a);
+        assert!(evict(&mut a));
+        assert!(a.selection.is_none());
+        assert_eq!(page(&a), shown);
+        assert!(!evict(&mut a));
+        a.scroll(false, -i32::MAX);
+
+        tx.send(Output::from_bytes(b"https://example.com/\r\n"))
+            .unwrap();
+        a.handle_wake();
+        evict(&mut a);
+        while !page(&a)[0].starts_with("https") {
+            a.scroll(false, 1);
+        }
+        let (x, y) = (a.left() + PAD + 5 * a.font.cell_width(), TOP + 1);
+        a.update_hover(Target::Screen, x, y);
+        assert!(a.hovered_link().is_some());
+        let mut quiet = 0;
+        while !evict(&mut a) {
+            assert!(a.hovered_link().is_some());
+            quiet += 1;
+        }
+        assert!(quiet >= 3 && a.hovered_link().is_none());
+    }
+
+    #[test]
+    fn a_page_under_an_open_filter_moves_without_a_repaint() {
+        use crate::app::scrollback::limited::first_id;
+        let (mut a, tx, mut evict) = full();
+        tx.send(Output::from_bytes(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07one\r\n\x1b]133;D;0\x07",
+        ))
+        .unwrap();
+        a.handle_wake();
+        a.scroll(false, i32::MAX);
+        a.toggle_filter();
+        for shared in [false, true, false, true] {
+            let first = first_id(&a);
+            let repaint = if shared {
+                let tabs = a.spaces.iter().flat_map(|w| &w.tabs);
+                let used = tabs.map(|t| t.term.history().shared_budget_bytes());
+                a.scrollback.total = used.sum::<usize>() - 1;
+                a.enforce_scrollback()
+            } else {
+                a.scrollback.total = usize::MAX;
+                evict(&mut a)
+            };
+            assert!(!repaint, "{shared}");
+            assert!(first_id(&a) > first);
+            assert_eq!(a.tab().history_anchor.unwrap().line, first_id(&a));
+        }
+        assert_eq!(a.copy(), "one");
+        a.toggle_filter();
+        assert_eq!(a.tab().history.rows[0].line, first_id(&a));
     }
 
     #[test]

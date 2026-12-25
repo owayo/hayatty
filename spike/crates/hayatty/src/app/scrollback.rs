@@ -4,7 +4,7 @@ impl App {
     /// Check once per output batch, never for each row. No index or allocation
     /// is needed in the common case where the total is within budget.
     pub(super) fn enforce_scrollback(&mut self) -> bool {
-        let mut repaint = false;
+        let mut discarded = false;
         loop {
             let mut total = 0;
             let mut reserve = 0;
@@ -28,35 +28,338 @@ impl App {
                 break;
             }
             let Some((i, j)) = largest else { break };
-            let active = i == self.current && j == self.spaces[i].active;
-            let tab = &mut self.spaces[i].tabs[j];
-            tab.term.history_mut().discard_oldest_block();
-            let first = tab.term.history().first_id();
-            if tab
-                .history_anchor
-                .is_some_and(|anchor| anchor.line < first || tab.term.history().line_count() == 0)
-            {
-                tab.refresh_history(active && !self.presentation.hidden);
-                if active {
-                    self.selection = None;
-                    self.selecting = false;
-                    repaint = true;
+            let history = self.spaces[i].tabs[j].term.history_mut();
+            history.discard_oldest_block();
+            discarded = true;
+        }
+        discarded && self.follow_discarded_rows()
+    }
+
+    /// Bring the pages and filters up to date once, after every block has gone.
+    /// Report whether the front tab now shows different rows.
+    fn follow_discarded_rows(&mut self) -> bool {
+        let front = (self.current, self.workspace().active);
+        let filter_rows = self.filter_rows();
+        let (mut moved, mut repaint) = (false, false);
+        for (i, space) in self.spaces.iter_mut().enumerate() {
+            for (j, tab) in space.tabs.iter_mut().enumerate() {
+                let active = (i, j) == front;
+                let visible = active && !self.presentation.hidden;
+                let history = tab.term.history();
+                let (first, empty) = (history.first_id(), history.line_count() == 0);
+                if tab
+                    .history_anchor
+                    .is_some_and(|anchor| anchor.line < first || empty)
+                {
+                    tab.refresh_history(visible);
+                    moved |= active;
+                    // An open filter covers the page.
+                    repaint |= active && tab.filter.is_none();
                 }
-            }
-            if let Some(filter) = &mut tab.filter {
-                filter.pending = true;
-                if active {
-                    tab.refresh_filter();
-                    repaint = true;
+                if let Some(filter) = &mut tab.filter {
+                    filter.pending |= filter.expired(&tab.term);
+                    repaint |= visible && tab.refresh_shown_filter(filter_rows);
                 }
             }
         }
-        if repaint {
+        if moved {
+            self.selection = None;
+            self.selecting = false;
             self.pinned = None;
             self.refresh_pinned();
-            self.chrome_dirty = true;
+            self.refresh_link();
         }
+        self.chrome_dirty |= repaint;
         repaint
+    }
+}
+
+/// 上限に達した履歴を作る。圧縮の結果が届く時を試験が決めるので、古い行がいつ消えるかも決まる。
+#[cfg(test)]
+pub(super) mod limited {
+    use crate::app::App;
+    use hayatty_vt::{
+        HistoryConfig, Terminal,
+        history::{CompressJob, Compressed, CompressionQueue},
+    };
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+    };
+
+    #[derive(Default)]
+    struct State {
+        jobs: VecDeque<CompressJob>,
+        held: bool,
+    }
+
+    #[derive(Clone, Default)]
+    pub struct Compressor(Arc<Mutex<State>>);
+
+    impl Compressor {
+        /// 真の間は、圧縮の結果を渡さない。
+        pub fn hold(&self, held: bool) {
+            self.0.lock().unwrap().held = held;
+        }
+    }
+
+    impl CompressionQueue for Compressor {
+        fn submit(&mut self, job: CompressJob) -> Result<(), CompressJob> {
+            self.0.lock().unwrap().jobs.push_back(job);
+            Ok(())
+        }
+
+        fn try_recv(&mut self) -> Option<Compressed> {
+            let mut state = self.0.lock().unwrap();
+            let job = if state.held {
+                None
+            } else {
+                state.jobs.pop_front()
+            };
+            job.map(CompressJob::run)
+        }
+    }
+
+    pub fn terminal(cols: usize, rows: usize) -> (Terminal, Compressor) {
+        let config = HistoryConfig {
+            budget_bytes: 64 << 10,
+            block_bytes: 2048,
+            keep_raw: 0,
+            ..Default::default()
+        };
+        let mut term = Terminal::new(cols, rows, config);
+        let compressor = Compressor::default();
+        term.history_mut()
+            .set_compression_queue(Box::new(compressor.clone()), config.budget_bytes / 16);
+        (term, compressor)
+    }
+
+    /// 番号の付いた、縮みにくい行。
+    pub fn lines(numbers: std::ops::Range<u64>) -> String {
+        numbers
+            .map(|n| format!("{n:06} {:016x}\r\n", n.wrapping_mul(0xabcdef987654321)))
+            .collect()
+    }
+
+    pub fn first_id(a: &App) -> u64 {
+        a.tab().term.history().first_id()
+    }
+}
+
+/// 終了したコマンドの絞り込みを、履歴の上限と一緒に確かめる。
+#[cfg(test)]
+mod filter_tests {
+    use super::limited::{first_id, lines, terminal};
+    use crate::{
+        app::{
+            App,
+            tests::{app, connect_output},
+        },
+        blocks::Filter,
+        shell::Output,
+    };
+    use hayatty_vt::{CommandBlock, HistoryConfig, Terminal};
+    use std::ops::Range;
+
+    const QUERY: &str = "a";
+
+    fn run(name: &str, numbers: Range<u64>) -> String {
+        format!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07{name}\r\n\x1b]133;C\x07{}",
+            lines(numbers)
+        )
+    }
+
+    /// 前のコマンドの出力の後に 400 行を出して終わったコマンドを絞り込み、次のコマンドを始める。
+    /// `after` は、絞り込みを開く前に次のコマンドが出した行の数。
+    fn filtered(after: u64) -> (App, CommandBlock) {
+        let mut a = app();
+        let t = &mut a.tab_mut().term;
+        *t = terminal(72, 20).0;
+        for output in [run("old", 0..2000), run("log", 2000..2400)] {
+            t.feed(output.as_bytes());
+            t.feed(b"\x1b]133;D;0\x07");
+        }
+        let block = t.commands().back().unwrap().clone();
+        t.feed(run("next", 5000..5000 + after).as_bytes());
+        a.tab_mut().selected = Some(block.prompt);
+        a.toggle_filter();
+        a.write(QUERY);
+        a.scroll(false, -40);
+        (a, block)
+    }
+
+    fn filter(a: &App) -> &Filter {
+        a.spaces[0].tabs[1].filter.as_ref().unwrap()
+    }
+
+    fn unpacked(a: &App) -> u64 {
+        a.spaces[0].tabs[1].term.history().stats().unpacked
+    }
+
+    /// 合計の上限を、いまの使用量より `bytes` だけ小さくする。
+    fn shrink(a: &mut App, bytes: usize) -> bool {
+        let tabs = a.spaces.iter().flat_map(|w| &w.tabs);
+        let used = tabs.map(|t| t.term.history().shared_budget_bytes());
+        a.scrollback.total = used.sum::<usize>() - bytes;
+        a.enforce_scrollback()
+    }
+
+    /// 残っている行を、最初から絞り込んだ結果と比べる。
+    fn assert_like_new(a: &mut App, block: &CommandBlock) {
+        let tab = &mut a.spaces[0].tabs[1];
+        let cols = tab.term.cols();
+        let mut new = Filter::new(&mut tab.term, block, false, cols);
+        new.query = QUERY.into();
+        new.apply(cols);
+        let f = tab.filter.as_ref().unwrap();
+        assert_eq!((f.total, f.matched()), (new.total, new.matched()));
+        assert_eq!(f.row_count(), new.row_count());
+        assert_eq!(f.result(), new.result());
+    }
+
+    #[test]
+    fn a_finished_filter_changes_only_when_its_own_lines_leave() {
+        // 出力の末尾が画面に残っているうちに開く場合と、全部が履歴に移ってから開く場合。
+        for after in [5, 100] {
+            // 全タブの合計の上限と、1 タブの上限。まとまった出力では、取り込む途中でも行が消える。
+            for output in [0, 30, 150] {
+                let shared = output == 0;
+                let (mut a, block) = filtered(after);
+                let tx = connect_output(a.tab_mut());
+                tx.send(Output::from_bytes(b"\r")).unwrap();
+                a.handle_wake();
+                let mut sent = 6000;
+                let (mut before, mut partial) = (0, 0);
+                let rows = a.filter_rows();
+                loop {
+                    let first = first_id(&a);
+                    let (key, count) = (filter(&a).visible_key(rows), unpacked(&a));
+                    let repaint = if shared {
+                        shrink(&mut a, 1)
+                    } else {
+                        tx.send(Output::from_bytes(lines(sent..sent + output).as_bytes()))
+                            .unwrap();
+                        sent += output;
+                        a.handle_wake()
+                    };
+                    if filter(&a).total == 0 || shared && first_id(&a) == first {
+                        break;
+                    }
+                    let context = format!("after {after}, output {output}, first {first}");
+                    let changed = filter(&a).visible_key(rows) != key;
+                    assert_eq!(repaint, changed, "{context}");
+                    assert!(!filter(&a).pending, "{context}");
+                    if first_id(&a) <= block.output.line {
+                        assert!(!changed, "{context}");
+                        assert_eq!(unpacked(&a), count, "{context}");
+                        before += usize::from(first_id(&a) > first);
+                    } else {
+                        assert_eq!(changed, first_id(&a) > first, "{context}");
+                        // 画面に残っていた末尾だけは、履歴に移った後に 1 回読む。
+                        let tail = if after == 5 && partial == 0 { 3 } else { 0 };
+                        assert!(unpacked(&a) - count <= tail, "{context}");
+                        partial += usize::from(changed);
+                        assert_like_new(&mut a, &block);
+                    }
+                }
+                assert!(before >= 2 && partial >= 2, "{before} {partial}");
+                assert_like_new(&mut a, &block);
+            }
+        }
+    }
+
+    #[test]
+    fn a_background_filter_waits_for_its_own_lines_to_leave() {
+        let (mut a, block) = filtered(100);
+        a.select_tab(0);
+        let mut before = 0;
+        while a.spaces[0].tabs[1].term.history().first_id() <= block.output.line {
+            assert!(!filter(&a).pending);
+            assert!(!shrink(&mut a, 1));
+            before += 1;
+        }
+        assert!(before >= 3);
+        assert!(filter(&a).pending);
+        let (total, count) = (filter(&a).total, unpacked(&a));
+        a.spaces[0].tabs[1].refresh_filter();
+        assert!(!filter(&a).pending && filter(&a).total < total);
+        assert_eq!(unpacked(&a), count);
+        assert_like_new(&mut a, &block);
+    }
+
+    #[test]
+    fn erasing_the_history_empties_a_finished_filter_at_once() {
+        let (mut a, _) = filtered(100);
+        let tx = connect_output(a.tab_mut());
+        tx.send(Output::from_bytes(b"\x1b[3J")).unwrap();
+        assert!(a.handle_wake());
+        assert_eq!((filter(&a).total, a.copy().as_str()), (0, ""));
+        tx.send(Output::from_bytes(b"next\r\n")).unwrap();
+        assert!(!a.handle_wake());
+    }
+
+    #[test]
+    fn a_filter_behind_the_alternate_screen_catches_up_on_return() {
+        let (mut a, block) = filtered(100);
+        let tx = connect_output(a.tab_mut());
+        tx.send(Output::from_bytes(b"\x1b[?1049h")).unwrap();
+        a.handle_wake();
+        let result = filter(&a).result();
+        while first_id(&a) <= block.output.line {
+            assert!(!shrink(&mut a, 1));
+        }
+        assert!(filter(&a).pending);
+        assert_eq!(filter(&a).result(), result);
+        a.scrollback.total = usize::MAX;
+        tx.send(Output::from_bytes(b"\x1b[?1049l")).unwrap();
+        assert!(a.handle_wake());
+        assert!(!filter(&a).pending);
+        assert_ne!(filter(&a).result(), result);
+        assert_like_new(&mut a, &block);
+    }
+
+    #[test]
+    fn several_evictions_refresh_the_page_and_the_filter_once() {
+        let config = HistoryConfig {
+            block_bytes: 2048,
+            keep_raw: 0,
+            cache_blocks: 0,
+            ..Default::default()
+        };
+        for filtering in [false, true] {
+            let mut a = app();
+            let t = &mut a.tab_mut().term;
+            *t = Terminal::new(72, 20, config);
+            t.feed(run("log", 0..2000).as_bytes());
+            // ブロックを閉じた直後は、最後の履歴行を読むのにも展開が要る。
+            let sealed = t.history().stats().sealed_blocks;
+            let mut sent = 2000;
+            while t.history().stats().sealed_blocks == sealed {
+                t.feed(lines(sent..sent + 1).as_bytes());
+                sent += 1;
+            }
+            if filtering {
+                a.toggle_filter();
+            } else {
+                a.scroll(false, i32::MAX);
+            }
+            let once = |a: &mut App, bytes: usize| {
+                let before = *a.tab().term.history().stats();
+                assert!(shrink(a, bytes));
+                let after = a.tab().term.history().stats();
+                (
+                    after.evicted_blocks - before.evicted_blocks,
+                    after.unpacked - before.unpacked,
+                )
+            };
+            let (blocks, reads) = once(&mut a, 1);
+            assert_eq!(blocks, 1);
+            assert!(reads > 0);
+            let (blocks, several) = once(&mut a, 10_000);
+            assert!(blocks >= 5, "{blocks}");
+            assert!(several <= reads + 1, "{several} {reads}");
+        }
     }
 }
 
