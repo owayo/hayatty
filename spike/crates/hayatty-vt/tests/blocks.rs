@@ -3,6 +3,7 @@
 mod common;
 
 use common::{Rng, random_text};
+use hayatty_vt::history::BlockReader;
 use hayatty_vt::{HistoryConfig, Terminal, ViewPos, ViewRows};
 
 /// 色つきの行、日本語の行、長い行を混ぜて出力する。
@@ -76,6 +77,62 @@ fn compressed_blocks_decompress_to_the_same_content() {
         assert_eq!(t.debug_dump(), before);
         assert!(t.history().stats().unpacked > 0);
     }
+}
+
+#[test]
+fn a_block_reader_unpacks_each_block_once_and_leaves_the_cache_alone() {
+    let cfg = HistoryConfig {
+        block_bytes: 512,
+        cache_blocks: 2,
+        ..HistoryConfig::default()
+    };
+    let mut t = Terminal::new(24, 4, cfg);
+    let lines: Vec<_> = (0..400)
+        .map(|i| match i % 3 {
+            0 => format!("{i} e\u{301} 結合文字と、折り返す長さの行"),
+            1 => String::new(),
+            _ => format!("{i} short"),
+        })
+        .collect();
+    t.feed(lines.join("\r\n").as_bytes());
+    let end = t.first_screen_line_id();
+    // スクロールで先頭のブロックを読んでおく。
+    t.history_mut().line_text(0).unwrap();
+    let memory = t.history().memory();
+    assert!(memory.packed_blocks > 4 && memory.raw_blocks > 0);
+    assert!(memory.cache > 0);
+
+    let read = |t: &mut Terminal, reader: &mut BlockReader, id: u64| {
+        t.history_mut().with_block(id, reader, |block| {
+            let line = block.line((id - block.first_id) as usize);
+            assert_eq!(line.id, id);
+            line.text.to_owned()
+        })
+    };
+    let newest_first: Vec<_> = (0..end).rev().collect();
+    let oldest_first: Vec<_> = (0..end).collect();
+    for ids in [newest_first, oldest_first] {
+        // 1 行ごとに借り直しても、展開はブロックごとに 1 回で済む。
+        let mut reader = BlockReader::default();
+        let before = t.history().stats().unpacked;
+        for id in ids {
+            let text = read(&mut t, &mut reader, id);
+            assert_eq!(text.as_deref(), Some(&*lines[id as usize]), "id={id}");
+        }
+        let unpacked = t.history().stats().unpacked - before;
+        assert_eq!(unpacked, memory.packed_blocks as u64 - 1);
+        assert_eq!(t.history().memory().cache, memory.cache);
+    }
+
+    // 読み手が持っているブロックでも、履歴から捨てた行と、まだ無い行は読めない。
+    let mut reader = BlockReader::default();
+    assert!(read(&mut t, &mut reader, 100).is_some());
+    while t.history().first_id() <= 100 {
+        t.history_mut().discard_oldest_block();
+    }
+    assert_eq!(read(&mut t, &mut reader, 100), None);
+    let next = t.history().next_id();
+    assert_eq!(read(&mut t, &mut reader, next), None);
 }
 
 #[test]

@@ -1,12 +1,15 @@
-//! One active search per window. Only retain the current result and a resumable
-//! scan. A queued output wake continues the scan on the terminal's owning thread.
+//! One active search per window. Only retain the current result, a resumable
+//! scan and one range of lines without a match. A queued output wake continues
+//! the scan on the terminal's owning thread.
 mod matcher;
 #[cfg(test)]
 mod tests;
 mod toolbar;
 
 use super::{App, KeyModifiers, Point, Tab, Target, Terminal, TerminalKey, TextPos};
+use hayatty_vt::{clusters::Clusters, history::BlockReader};
 use matcher::Matcher;
+use std::ops::{ControlFlow, Range};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
@@ -25,30 +28,64 @@ pub enum SearchAction {
 struct Scan {
     first: u64,
     last: u64,
+    // Lines before this were already complete when the scan started.
+    closed: u64,
     line: u64,
     previous: bool,
     origin: Option<TextPos>,
     wrapped: bool,
 }
 
+// Why a scan does not go on to the next line.
+enum Stop {
+    Match(Hit),
+    End,
+    Deadline,
+}
+
+// Reading the clock takes longer than ruling out a short line.
+struct Clock {
+    deadline: Instant,
+    unread: usize,
+}
+
+impl Clock {
+    fn expired_after(&mut self, bytes: usize) -> bool {
+        // An empty line takes time as well.
+        self.unread += bytes + 16;
+        if self.unread < 2048 {
+            return false;
+        }
+        self.unread = 0;
+        Instant::now() >= self.deadline
+    }
+}
+
+fn longer(a: Range<u64>, b: Range<u64>) -> Range<u64> {
+    let len = |r: &Range<u64>| r.end.saturating_sub(r.start);
+    if len(&b) > len(&a) { b } else { a }
+}
+
 impl Scan {
-    fn new(term: &Terminal, first: u64, previous: bool, origin: Option<TextPos>) -> Self {
+    fn new(term: &Terminal, previous: bool, origin: Option<TextPos>, missed: &Range<u64>) -> Self {
+        let first = term.history().first_id();
         let last = term.end_line_id() - 1;
-        let first = first.min(last);
-        let origin = origin.filter(|p| (first..=last).contains(&p.line));
-        Self {
+        let mut scan = Self {
             first,
             last,
-            line: origin.map_or(if previous { last } else { first }, |p| p.line),
+            closed: term.first_screen_line_id(),
+            line: first,
             previous,
-            origin,
+            origin: origin.filter(|p| (first..=last).contains(&p.line)),
             wrapped: false,
-        }
+        };
+        scan.line = scan.origin.map_or_else(|| scan.entry(missed), |p| p.line);
+        scan
     }
 
     // Visit the starting line in two parts. After wrapping, include the
     // original hit so a single match remains selected in both directions.
-    fn starts(&self) -> std::ops::Range<u32> {
+    fn starts(&self) -> Range<u32> {
         if let Some(p) = self.origin.filter(|p| p.line == self.line) {
             let split = p.cell.saturating_add(u32::from(!self.previous));
             if self.previous != self.wrapped {
@@ -59,21 +96,102 @@ impl Scan {
         0..u32::MAX
     }
 
-    fn advance(&mut self) -> bool {
+    // The end of the history where the scan comes in, past any lines ruled out.
+    fn entry(&self, missed: &Range<u64>) -> u64 {
+        if self.previous {
+            self.last
+        } else if missed.contains(&self.first) {
+            missed.end
+        } else {
+            self.first
+        }
+    }
+
+    fn advance(&mut self, missed: &Range<u64>) -> bool {
         if self.wrapped && self.origin.is_some_and(|p| self.line == p.line) {
             return false;
         }
-        if self.previous && self.line > self.first {
-            self.line -= 1;
-        } else if !self.previous && self.line < self.last {
-            self.line += 1;
+        // Step over the lines ruled out next to this one.
+        let mut line = self.line;
+        if self.previous && missed.contains(&line.wrapping_sub(1)) {
+            line = missed.start;
+        } else if !self.previous && missed.contains(&(line + 1)) {
+            line = missed.end - 1;
+        }
+        if self.previous && line > self.first {
+            self.line = line - 1;
+        } else if !self.previous && line < self.last {
+            self.line = line + 1;
         } else if !self.wrapped && self.origin.is_some() {
             self.wrapped = true;
-            self.line = if self.previous { self.last } else { self.first };
+            self.line = self.entry(missed);
         } else {
             return false;
         }
         true
+    }
+
+    // Complete lines which the scan covers before or after it wraps. Leave out
+    // the starting line, as each side only checks a part of it.
+    fn leg(&self, wrapped: bool) -> Range<u64> {
+        match self.origin {
+            Some(p) if self.previous == wrapped => (p.line + 1).max(self.first)..self.closed,
+            Some(p) => self.first..p.line.min(self.closed),
+            None => self.first..self.closed,
+        }
+    }
+
+    // The longest run of complete lines which the scan has ruled out so far.
+    fn ruled_out(&self) -> Range<u64> {
+        let leg = self.leg(self.wrapped);
+        let passed = if self.previous {
+            leg.start.max(self.line + 1)..leg.end
+        } else {
+            leg.start..leg.end.min(self.line)
+        };
+        if self.wrapped {
+            longer(self.leg(false), passed)
+        } else {
+            passed
+        }
+    }
+
+    // Check one line and move on to the next.
+    fn visit(
+        &mut self,
+        (text, ascii, clusters): (&str, bool, Clusters<'_>),
+        matcher: &mut Matcher,
+        missed: &Range<u64>,
+        clock: &mut Clock,
+    ) -> ControlFlow<Stop> {
+        #[cfg(test)]
+        tests::LINES_READ.set(tests::LINES_READ.get() + u64::from(!matcher.partial()));
+        let found = matcher.line(
+            text,
+            ascii,
+            clusters,
+            self.starts(),
+            self.previous,
+            clock.deadline,
+        );
+        let Poll::Ready(found) = found else {
+            return ControlFlow::Break(Stop::Deadline);
+        };
+        matcher.reset_line();
+        if let Some((start, end)) = found {
+            let pos = |cell| TextPos {
+                line: self.line,
+                cell,
+            };
+            return ControlFlow::Break(Stop::Match((pos(start), pos(end))));
+        }
+        if !self.advance(missed) {
+            return ControlFlow::Break(Stop::End);
+        }
+        if clock.expired_after(text.len()) {
+            return ControlFlow::Break(Stop::Deadline);
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -86,10 +204,13 @@ pub(super) struct HistorySearch {
     scan: Option<Scan>,
     hit: Option<Hit>,
     screen: u64,
-    // Each whole history line in missed_from..screen failed to match.
-    // The live screen (including a partially scrolled line) is always mutable.
-    missed_from: u64,
-    dirty: Option<u64>,
+    // Each history line in this range failed to match. Output never changes a
+    // complete line. The live screen (including a partially scrolled line) is
+    // always mutable, so leave it out.
+    missed: Range<u64>,
+    // Output arrived during the scan.
+    dirty: bool,
+    reader: BlockReader,
 }
 
 impl HistorySearch {
@@ -97,28 +218,54 @@ impl HistorySearch {
         self.scan.is_some()
     }
 
-    fn restart(&mut self, term: &Terminal, previous: bool, origin: Option<TextPos>) {
-        self.screen = term.first_screen_line_id();
-        self.missed_from = self.screen;
-        self.dirty = None;
-        self.hit = None;
+    fn stop(&mut self) {
+        if let Some(scan) = self.scan.take() {
+            // An unfinished scan can leave a gap between its lines and the
+            // range it was heading for. Keep the one that saves more reading.
+            self.missed = longer(self.missed.clone(), scan.ruled_out());
+        }
         self.matcher.reset_line();
-        self.scan = (!self.query.is_empty())
-            .then(|| Scan::new(term, term.history().first_id(), previous, origin));
+        self.dirty = false;
+    }
+
+    fn forget(&mut self) {
+        self.scan = None;
+        self.missed = 0..0;
+    }
+
+    fn restart(&mut self, term: &Terminal, previous: bool, origin: Option<TextPos>) {
+        self.stop();
+        self.screen = term.first_screen_line_id();
+        self.hit = None;
+        self.scan =
+            (!self.query.is_empty()).then(|| Scan::new(term, previous, origin, &self.missed));
+    }
+
+    // Every line has been checked without a match.
+    fn finish(&mut self, term: &Terminal) {
+        if let Some(scan) = self.scan.take() {
+            self.missed = scan.first..scan.closed;
+        }
+        if self.dirty {
+            self.restart(term, true, None);
+        }
     }
 
     fn update(&mut self, term: &Terminal, received: bool) {
         let screen = term.first_screen_line_id();
         let first = term.history().first_id();
+        // Lines dropped from the history no longer count for its length.
+        self.missed.start = self.missed.start.max(first);
         if !received
             && self.hit.is_none_or(|(pos, _)| pos.line >= first)
             && self.scan.as_ref().is_none_or(|s| s.first >= first)
         {
             return;
         }
-        let changed = self.screen.min(screen).max(first);
+        // Lines from here on may differ from what has been checked.
+        let changed = self.screen.min(screen);
         self.screen = screen;
-        self.missed_from = screen;
+        self.missed.end = self.missed.end.min(changed);
         if let Some((start, _)) = self.hit {
             if start.line < first {
                 self.restart(term, true, None);
@@ -137,82 +284,70 @@ impl HistorySearch {
         } else if let Some(scan) = &mut self.scan {
             // Finish the snapshot even while output is streaming. Only the
             // former screen and appended lines need a second pass on a miss.
-            self.dirty = Some(self.dirty.map_or(changed, |id| id.min(changed)));
+            self.dirty = true;
+            scan.first = scan.first.max(first);
+            scan.closed = scan.closed.min(changed);
             if scan.last < first {
                 self.restart(term, true, None);
-                return;
-            }
-            if scan.line >= changed && self.matcher.partial() {
+            } else if scan.line < first {
+                self.matcher.reset_line();
+                scan.line = first;
+            } else if scan.line >= changed && self.matcher.partial() {
                 // Do not let repeated writes to a long live line prevent
                 // the rest of the history from being visited.
                 self.matcher.reset_line();
-                if !scan.advance() {
-                    self.scan = self
-                        .dirty
-                        .take()
-                        .map(|id| Scan::new(term, id.max(first), true, None));
-                    return;
+                if !scan.advance(&self.missed) {
+                    self.finish(term);
                 }
             }
-            scan.first = scan.first.max(first);
-            if scan.line < first {
-                self.matcher.reset_line();
-                scan.line = first;
-            }
-        } else if !self.query.is_empty() {
-            self.scan = Some(Scan::new(term, changed, true, None));
+        } else {
+            self.restart(term, true, None);
         }
     }
 
-    fn step(&mut self, term: &mut Terminal) {
-        let deadline = Instant::now() + Duration::from_millis(1);
-        for _ in 0..2048 {
-            let Some(scan) = &mut self.scan else { return };
-            let id = scan.line;
-            let result = term.with_logical_line(id, |text, ascii, clusters| {
-                self.matcher.line(
-                    text,
-                    ascii,
-                    clusters,
-                    scan.starts(),
-                    scan.previous,
-                    deadline,
-                )
-            });
-            let Poll::Ready(found) = result.unwrap_or(Poll::Ready(None)) else {
-                return;
+    fn step(&mut self, term: &mut Terminal, deadline: Instant) {
+        let screen = term.first_screen_line_id();
+        let mut clock = Clock {
+            deadline,
+            unread: 0,
+        };
+        while let Some(scan) = &mut self.scan {
+            let (matcher, missed) = (&mut self.matcher, &self.missed);
+            let read = if scan.line < screen {
+                let history = term.history_mut();
+                history.with_block(scan.line, &mut self.reader, |block| {
+                    let first = block.first_id;
+                    let lines = first..screen.min(first + block.lines.len() as u64);
+                    while lines.contains(&scan.line) {
+                        let line = block.line((scan.line - first) as usize);
+                        let line = (line.text, line.is_ascii(), line.clusters);
+                        scan.visit(line, matcher, missed, &mut clock)?;
+                    }
+                    ControlFlow::Continue(())
+                })
+            } else {
+                term.with_logical_line(scan.line, |text, ascii, clusters| {
+                    scan.visit((text, ascii, clusters), matcher, missed, &mut clock)
+                })
             };
-            self.matcher.reset_line();
-            if let Some((start, end)) = found {
-                self.hit = Some((
-                    TextPos {
-                        line: id,
-                        cell: start,
-                    },
-                    TextPos {
-                        line: id,
-                        cell: end,
-                    },
-                ));
-                self.scan = None;
-                self.dirty = None;
-                return;
-            }
-            if scan.previous && scan.origin.is_none() {
-                if id == self.screen {
-                    // An extended query has just rechecked the live screen.
-                    // Advance past the contiguous suffix its prefix ruled out.
-                    scan.line = self.missed_from;
-                } else if id + 1 == self.missed_from && result.is_some() {
-                    self.missed_from = id;
+            let stop = match read {
+                Some(flow) => flow.break_value(),
+                // The screen has lost this line since the scan started.
+                None => {
+                    matcher.reset_line();
+                    (!scan.advance(missed)).then_some(Stop::End)
                 }
+            };
+            match stop {
+                Some(Stop::Match(hit)) => {
+                    self.stop();
+                    self.hit = Some(hit);
+                }
+                Some(Stop::End) => self.finish(term),
+                Some(Stop::Deadline) => return,
+                None => {}
             }
-            if !scan.advance() {
-                self.scan = self
-                    .dirty
-                    .take()
-                    .map(|line| Scan::new(term, line.max(term.history().first_id()), true, None));
-            }
+            // Unpacking a block takes longer than reading the clock.
             if Instant::now() >= deadline {
                 return;
             }
@@ -291,6 +426,10 @@ impl App {
     }
 
     pub(super) fn search_tick(&mut self, changed: bool) -> bool {
+        self.search_until(changed, Instant::now() + Duration::from_millis(1))
+    }
+
+    fn search_until(&mut self, changed: bool, deadline: Instant) -> bool {
         if self.presentation.hidden || !self.searching() {
             return false;
         }
@@ -303,7 +442,7 @@ impl App {
         let tab = self.tab_mut();
         search.update(&tab.term, changed);
         if search.pending() {
-            search.step(&mut tab.term);
+            search.step(&mut tab.term, deadline);
             if search.pending() {
                 (self.wake)();
             } else if let Some((pos, _)) = search.hit {
@@ -336,6 +475,7 @@ impl App {
         match action {
             SearchAction::Kana => {
                 search.kana = !search.kana;
+                search.forget();
                 search.matcher = Matcher::new(&search.query, search.kana);
                 search.restart(&self.tab().term, true, None);
             }
@@ -370,18 +510,13 @@ impl App {
             }
         }
         if old != search.query.len() {
-            let term = &self.tab().term;
             let matcher = Matcher::new(&search.query, search.kana);
             // Appending a combining mark can change the last folded scalar.
-            let reuse = old < search.query.len()
-                && matcher.extends(&search.matcher)
-                && search.screen == term.first_screen_line_id();
-            let missed_from = search.missed_from;
-            search.matcher = matcher;
-            search.restart(term, true, None);
-            if reuse {
-                search.missed_from = missed_from.max(term.history().first_id());
+            if old > search.query.len() || !matcher.extends(&search.matcher) {
+                search.forget();
             }
+            search.matcher = matcher;
+            search.restart(&self.tab().term, true, None);
             if search.pending() {
                 (self.wake)();
             }

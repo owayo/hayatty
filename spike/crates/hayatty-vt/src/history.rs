@@ -915,6 +915,13 @@ pub struct OpenLine {
     pub out_width: u16,
 }
 
+/// [`History::with_block`] で最後に展開したブロックと、その入れ物。
+///
+/// 同じブロックを続けて借りる間は、展開し直さない。ブロックは行の番号で見分けるので、
+/// 別の履歴には使い回さない。
+#[derive(Default)]
+pub struct BlockReader(BlockDecoder);
+
 enum Loc {
     Active(usize),
     Slot(usize, usize),
@@ -2004,6 +2011,34 @@ impl History {
             }
         }
         Some(())
+    }
+
+    /// `id` の論理行を含むブロックを借りる。中の行は、どちらの向きにも続けて読める。
+    ///
+    /// 書き込み中のブロックには、続きが画面に残っている行も入っている。
+    /// スクロールに備えたキャッシュは変えない。
+    pub fn with_block<R>(
+        &mut self,
+        id: u64,
+        reader: &mut BlockReader,
+        f: impl FnOnce(&BlockData) -> R,
+    ) -> Option<R> {
+        let slot = match self.locate(id)? {
+            Loc::Active(_) => return Some(f(&self.active)),
+            Loc::Slot(index, _) => &self.slots[index],
+        };
+        let held = &reader.0.block;
+        if held.first_id == slot.first_id && !held.lines.is_empty() {
+            return Some(f(held));
+        }
+        let read = slot
+            .read_for_scan(&self.cache, &mut self.stats, &mut reader.0)
+            .map(f);
+        if read.is_none() {
+            // 途中まで展開した中身を、次に使わない。
+            *reader = BlockReader::default();
+        }
+        read
     }
 
     /// 論理行の文字列を写して返す。
