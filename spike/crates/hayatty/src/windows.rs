@@ -2559,6 +2559,23 @@ unsafe fn dropped_paths(files: HDROP) -> Option<DroppedPaths> {
     })
 }
 
+/// 最大化していても、元に戻したときの大きさを保存する。
+fn save_window_size(hwnd: HWND) {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: 大きさを入れた構造体に書き込ませるだけである。
+    if unsafe { GetWindowPlacement(hwnd, &mut placement) } != 0 {
+        let r = placement.rcNormalPosition;
+        let dpi = scale(hwnd);
+        crate::session::save_size(
+            ((r.right - r.left) as f32 / dpi).round() as i32,
+            ((r.bottom - r.top) as f32 / dpi).round() as i32,
+        );
+    }
+}
+
 // SAFETY: called by Windows on the event-loop thread. Message-specific structures
 // are valid until this procedure returns.
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -2676,19 +2693,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
                 return 0;
             }
-            WM_DESTROY => {
-                let mut placement = WINDOWPLACEMENT {
-                    length: size_of::<WINDOWPLACEMENT>() as u32,
-                    ..Default::default()
-                };
-                if GetWindowPlacement(hwnd, &mut placement) != 0 {
-                    let r = placement.rcNormalPosition;
-                    let dpi = scale(hwnd);
-                    crate::session::save_size(
-                        ((r.right - r.left) as f32 / dpi).round() as i32,
-                        ((r.bottom - r.top) as f32 / dpi).round() as i32,
-                    );
+            // サインアウト、再起動、アプリの更新では、戻った後にいつ終わらされるか分からない。
+            // WM_DESTROY もメッセージループの後の保存も届かないので、ここで保存する。
+            WM_ENDSESSION => {
+                if w != 0 {
+                    save_window_size(hwnd);
+                    // 終わる途中なので、失敗しても知らせない。
+                    with_app(|app| crate::session::save(app));
                 }
+                return 0;
+            }
+            WM_DESTROY => {
+                save_window_size(hwnd);
                 PostQuitMessage(0);
                 return 0;
             }
@@ -3991,6 +4007,44 @@ mod tests {
             unsafe { DestroyWindow(self.hwnd) };
             STATE.with(|s| s.borrow_mut().take());
         }
+    }
+
+    // 保存先は環境変数で決まるので、設定フォルダを変えた子プロセスで試す。
+    #[test]
+    fn layout_is_saved_when_windows_ends_the_session() {
+        const CHILD: &str = "HAYATTY_TEST_END_SESSION";
+        const FILES: [&str; 2] = ["window-size.json", "workspaces.json"];
+        if std::env::var_os(CHILD).is_some() {
+            Pump::run(|p| {
+                let dir = crate::preferences::settings_dir().unwrap();
+                let saved = || FILES.map(|name| dir.join(name).exists());
+                // SAFETY: どちらもポインタを含まない。
+                let send = |msg, ending| unsafe { procedure(p.hwnd, msg, ending, 0) };
+                assert_eq!(send(WM_QUERYENDSESSION, 0), 1);
+                // ほかのアプリが断ると、終わらないことが 0 で届く。
+                send(WM_ENDSESSION, 0);
+                assert_eq!(saved(), [false; 2]);
+                send(WM_ENDSESSION, 1);
+                assert_eq!(saved(), [true; 2]);
+            });
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("hayatty-end-session-{}", std::process::id()));
+        let dir = root.join("hayatty");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), "restore-workspaces = true\n").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", &root)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(output.status.success(), "{output:?}");
     }
 
     #[test]
