@@ -1,5 +1,6 @@
 //! ConPTY delivers small writes one by one. Queue every read immediately, but
 //! let one timer shared by all tabs wake the UI for the tail of a burst.
+//! On macOS a read already collects a burst. Only tabs in the background wait there.
 use std::time::{Duration, Instant};
 
 const DELAY: Duration = Duration::from_micros(400);
@@ -18,6 +19,7 @@ pub(super) struct Wakes {
 
 impl Wakes {
     /// The next read may echo this input.
+    #[cfg(any(windows, test))]
     pub(super) fn typed(&mut self) {
         self.echo = true;
     }

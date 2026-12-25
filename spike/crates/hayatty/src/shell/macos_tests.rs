@@ -4,6 +4,7 @@ use std::{
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::Path,
+    process::Command,
     time::{Duration, Instant},
 };
 
@@ -11,7 +12,7 @@ const LIMIT: Duration = Duration::from_secs(3);
 
 #[test]
 fn new_shell_uses_hayatty_colors_even_when_the_launcher_disables_them() {
-    let mut cmd = std::process::Command::new("/usr/bin/env");
+    let mut cmd = Command::new("/usr/bin/env");
     cmd.env_clear().envs([
         ("TERM", "dumb"),
         ("TERM_PROGRAM", "other"),
@@ -112,9 +113,71 @@ fn assert_gone(ids: &[i32]) {
     }
 }
 
+// Answers every line with that line.
+const ECHO: &str = "stty -echo; echo $$; while read -r line; do echo \"<$line>\"; done";
+
+/// Type a line and return the time until the answer to it.
+fn ask(shell: &Shell, line: &str) -> Duration {
+    ask_while(shell, line, || {})
+}
+
+fn ask_while(shell: &Shell, line: &str, meanwhile: impl Fn()) -> Duration {
+    let start = Instant::now();
+    let input = PtyBytes::Owned(format!("{line}\n").into());
+    shell.send(Input::Write(input)).unwrap();
+    let (mut bytes, answer) = (Vec::new(), format!("<{line}>\r\n"));
+    while !bytes.ends_with(answer.as_bytes()) {
+        assert!(start.elapsed() < LIMIT, "no answer to {line}");
+        meanwhile();
+        match shell.recv_output(Duration::from_micros(100)) {
+            Ok(Output::Data(data)) => bytes.extend_from_slice(data.as_slice()),
+            Ok(_) => panic!(),
+            Err(_) => {}
+        }
+    }
+    start.elapsed()
+}
+
+/// Run the calling test again in a process of its own, because other tests start threads
+/// and shells at the same time. Return whether this is that process.
+fn alone(test: &str) -> bool {
+    const CHILD: &str = "HAYATTY_TEST_ALONE";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("shell::macos_tests::{test}")])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+fn threads() -> usize {
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    let size = size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // SAFETY: info is writable for all of its size. All zeros are valid, too.
+    let info = unsafe {
+        let pid = std::process::id() as libc::c_int;
+        let to = info.as_mut_ptr().cast();
+        assert_eq!(
+            libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, to, size),
+            size
+        );
+        info.assume_init()
+    };
+    info.pti_threadnum as usize
+}
+
 fn wait_full(shell: &Shell) {
     let start = Instant::now();
-    while !shell.ready.as_ref().unwrap().full() {
+    while !shell.ready.as_ref().unwrap().stopped() {
         assert!(start.elapsed() < LIMIT);
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -201,11 +264,12 @@ fn output_right_before_exit_is_complete() {
 
 #[test]
 fn a_shell_that_outlives_its_terminal_is_killed() {
-    // Unlike bash and zsh, dash does not open /dev/tty and so can close the PTY.
+    // Unlike bash and zsh, dash does not open /dev/tty and so can close the PTY. It must not
+    // get to its end if the signal reaches its child first.
     let command = script(
         "#!/bin/dash
 trap '' HUP; sleep 12 </dev/null >/dev/null 2>&1 &
-echo $$ $!; exec </dev/null >/dev/null 2>&1; wait",
+echo $$ $!; exec </dev/null >/dev/null 2>&1; wait; exec sleep 12",
     );
     for close in [false, true] {
         let (shell, ids) = open(&command);
@@ -409,4 +473,148 @@ fn all_data_precedes_exit_across_multiple_pauses() {
     assert!(bytes[..size].iter().all(|b| *b == 0));
     assert_eq!(&bytes[size..], b"done");
     assert_gone(&ids);
+}
+
+#[test]
+fn twenty_shells_need_no_more_threads_than_one() {
+    if !alone("twenty_shells_need_no_more_threads_than_one") {
+        return;
+    }
+    let command = script(&format!("#!/bin/sh\n{ECHO}"));
+    let before = threads();
+    let settled = || {
+        let start = Instant::now();
+        // The helpers end when no shell is left to start.
+        while threads() > before + 1 {
+            assert!(start.elapsed() < LIMIT, "{} threads", threads());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        threads()
+    };
+    let mut shells = vec![open(&command).0];
+    assert_eq!(settled(), before + 1);
+    let launch = || Launch {
+        command: command.clone(),
+        dir: std::env::temp_dir(),
+        ..Launch::shell()
+    };
+    shells.extend((1..20).map(|_| Shell::open(launch(), 80, 24, Arc::new(|| {}))));
+    let mut most = 0;
+    for turn in 0..3 {
+        for (n, shell) in shells.iter().enumerate() {
+            ask(shell, &format!("{turn} {n}"));
+            most = most.max(threads());
+        }
+    }
+    assert!(most <= 8, "{most} threads");
+    assert_eq!(settled(), before + 1);
+    remove_file(command).unwrap();
+}
+
+#[test]
+fn output_that_nobody_takes_does_not_stop_other_tabs() {
+    let (shell, _) = start(ECHO);
+    let (full, _) = start("echo $$; exec yes");
+    let floods = [(); 4].map(|_| start("echo $$; exec yes").0);
+    for flood in &floods {
+        flood.set_foreground(false);
+    }
+    wait_full(&full);
+    // These never stop, because their output is taken as it arrives.
+    let take = || {
+        for flood in &floods {
+            while flood.try_output().is_some() {}
+        }
+    };
+    let answers = (0..100).map(|n| ask_while(&shell, &n.to_string(), take));
+    let quickest = answers.min().unwrap();
+    // Leave room for a slow machine.
+    assert!(quickest < Duration::from_millis(20), "{quickest:?}");
+    assert!(full.ready.as_ref().unwrap().stopped());
+}
+
+#[test]
+fn a_paste_that_nobody_reads_does_not_stop_other_tabs() {
+    let (shell, _) = start(ECHO);
+    let (blocked, ids) = start("stty raw -echo; echo $$; exec sleep 12");
+    for n in 0..50 {
+        blocked
+            .send(Input::Write(PtyBytes::Owned(vec![b'a'; 64 * 1024])))
+            .unwrap();
+        ask(&shell, &n.to_string());
+    }
+    drop(blocked);
+    assert_gone(&ids);
+    ask(&shell, "after");
+}
+
+#[test]
+fn tabs_that_ignore_hangups_end_together_and_delay_nobody() {
+    let (shell, _) = start(ECHO);
+    let command = script("#!/bin/sh\ntrap '' HUP; echo $$; sleep 12");
+    let end_together = |_| {
+        let (tabs, ids): (Vec<_>, Vec<_>) = (0..8).map(|_| open(&command)).unzip();
+        let ids = ids.concat();
+        let start = Instant::now();
+        drop(tabs);
+        let mut answers = 0;
+        while ids.iter().all(|&pid| exists(pid)) {
+            ask(&shell, &answers.to_string());
+            answers += 1;
+            assert!(start.elapsed() < LIMIT);
+        }
+        // They had their time to exit.
+        assert!(start.elapsed() >= Duration::from_millis(100));
+        assert_gone(&ids);
+        // One after the other would take 800 ms.
+        answers > 10 && start.elapsed() < Duration::from_millis(300)
+    };
+    // Leave room for a slow machine.
+    let together = (0..5).any(end_together);
+    remove_file(command).unwrap();
+    assert!(together);
+}
+
+#[test]
+fn leaving_the_app_ends_shells_that_were_just_closed_or_still_start() {
+    if !alone("leaving_the_app_ends_shells_that_were_just_closed_or_still_start") {
+        return;
+    }
+    let command = script("#!/bin/sh\ntrap '' HUP; echo $$; sleep 12");
+    drop(open(&command).0);
+    for _ in 0..8 {
+        let launch = Launch {
+            command: command.clone(),
+            dir: std::env::temp_dir(),
+            ..Launch::shell()
+        };
+        drop(Shell::open(launch, 80, 24, Arc::new(|| {})));
+    }
+    let start = Instant::now();
+    wait_for_shutdown();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    // SAFETY: this only asks for a child that has not been reaped. None is left.
+    let left = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+    let err = io::Error::last_os_error().raw_os_error();
+    assert_eq!((left, err), (-1, Some(libc::ECHILD)));
+    remove_file(command).unwrap();
+}
+
+#[test]
+fn a_shell_that_cannot_be_started_says_why() {
+    let launch = Launch {
+        command: "/var/empty/shell".into(),
+        dir: std::env::temp_dir(),
+        ..Launch::shell()
+    };
+    let shell = Shell::open(launch, 80, 24, Arc::new(|| {}));
+    // Input for it goes nowhere.
+    let _ = shell.send(Input::Write(PtyBytes::copy(b"x")));
+    let reason = loop {
+        // The terminal can echo the input first.
+        if let Output::End(reason) = shell.recv_output(LIMIT).unwrap() {
+            break reason;
+        }
+    };
+    assert!(reason.contains("No such file"), "{reason}");
 }

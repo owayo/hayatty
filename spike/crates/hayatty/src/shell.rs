@@ -54,14 +54,14 @@ mod directory;
 mod log;
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests;
+mod mailbox;
+mod output_wake;
 #[cfg(target_os = "macos")]
 mod pty;
+#[cfg(windows)]
+use console::{self as terminal, Console};
 #[cfg(target_os = "macos")]
-use pty::InputEvent;
-#[cfg(windows)]
-mod mailbox;
-#[cfg(windows)]
-mod output_wake;
+use pty::{self as terminal, Console};
 
 // 1 キーの入力やエコーはキューの要素に直接収める。
 // 貼り付けや端末の応答で既に確保した Vec はそのまま渡す。
@@ -88,7 +88,6 @@ impl PtyBytes {
             Self::Owned(data) => data,
         }
     }
-    #[cfg(windows)]
     fn append(&mut self, more: &[u8]) {
         match self {
             Self::Owned(data) => data.extend_from_slice(more),
@@ -401,6 +400,22 @@ impl Launch {
             log_args: None,
         })
     }
+
+    /// Start a program instead of the shell, in its own folder as `batch` does.
+    #[cfg(all(target_os = "macos", feature = "measure-ui"))]
+    pub fn program(path: PathBuf) -> io::Result<Self> {
+        let command = std::path::absolute(path)?;
+        let dir = command.parent().ok_or(io::ErrorKind::NotFound)?.into();
+        Ok(Self {
+            name: command
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            command,
+            ..Self::directory(dir)?
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -462,36 +477,20 @@ enum Destination {
 pub struct Shell {
     input: Destination,
     motion: Cell<Option<Motion>>,
-    /// The console that delivers the output instead of the queue.
-    #[cfg(windows)]
-    ready: Option<console::Console>,
-    #[cfg(target_os = "macos")]
-    ready: Option<InputEvent>,
+    /// The terminal that delivers the output instead of the queue. Dropping it closes the
+    /// terminal.
+    ready: Option<Console>,
     output: Receiver<Output>,
 }
 impl Shell {
     pub fn try_output(&self) -> Option<Output> {
-        #[cfg(windows)]
-        if let Some(console) = &self.ready {
-            return console.take();
+        match &self.ready {
+            Some(console) => console.take(),
+            None => self.output.try_recv().ok(),
         }
-        let event = self.output.try_recv().ok();
-        #[cfg(target_os = "macos")]
-        let event = event.or_else(|| {
-            if self.ready.as_ref()?.retry_after_empty() {
-                self.output.try_recv().ok()
-            } else {
-                None
-            }
-        });
-        let event = event?;
-        #[cfg(target_os = "macos")]
-        self.consumed(&event);
-        Some(event)
     }
 
     /// Output of the selected tab is shown at once. Other tabs share fewer wakes.
-    #[cfg(windows)]
     pub fn set_foreground(&self, foreground: bool) {
         if let Some(ready) = &self.ready {
             ready.set_foreground(foreground);
@@ -503,20 +502,9 @@ impl Shell {
         &self,
         timeout: std::time::Duration,
     ) -> Result<Output, mpsc::RecvTimeoutError> {
-        #[cfg(windows)]
-        if let Some(console) = &self.ready {
-            return console.wait(timeout).ok_or(mpsc::RecvTimeoutError::Timeout);
-        }
-        let event = self.output.recv_timeout(timeout)?;
-        #[cfg(target_os = "macos")]
-        self.consumed(&event);
-        Ok(event)
-    }
-
-    #[cfg(target_os = "macos")]
-    fn consumed(&self, event: &Output) {
-        if let (Some(ready), Output::Data(bytes)) = (&self.ready, event) {
-            ready.consumed(bytes.as_slice().len());
+        match &self.ready {
+            Some(console) => console.wait(timeout).ok_or(mpsc::RecvTimeoutError::Timeout),
+            None => self.output.recv_timeout(timeout),
         }
     }
 
@@ -584,11 +572,6 @@ impl Shell {
             return Err(io::ErrorKind::Unsupported.into());
         };
         input.send(command).map_err(|_| io::ErrorKind::BrokenPipe)?;
-        #[cfg(target_os = "macos")]
-        if let Some(ready) = &self.ready {
-            ready.signal()?;
-        }
-        #[cfg(windows)]
         if let Some(ready) = &self.ready {
             ready.notify();
         }
@@ -612,50 +595,19 @@ impl Shell {
                 ready: None,
             };
         }
-        #[cfg(windows)]
-        let (ready, output) = {
-            let console = console::open(launch, cols, rows, commands, wake);
-            (Some(console), mpsc::channel().1)
-        };
-        #[cfg(target_os = "macos")]
-        let (ready, output) = {
-            let (tx, output) = mpsc::sync_channel(OUTPUT_SLOTS);
-            let sink = Sink { output: tx, wake };
-            let event = InputEvent::new();
-            let ready = event.as_ref().ok().cloned();
-            let worker = Worker::start();
-            std::thread::spawn(move || {
-                let _worker = worker;
-                #[cfg(feature = "measure-ui")]
-                if !crate::measure::pipeline::wait_for_window() {
-                    return;
-                }
-                let result = event
-                    .and_then(|event| run_pty(launch, cols, rows, commands, sink.clone(), event));
-                if let Err(err) = result {
-                    sink.send(Output::End(err.to_string()));
-                }
-            });
-            (ready, output)
-        };
         Self {
             input: Destination::Pty(input),
             motion: Cell::new(None),
-            output,
-            ready,
+            output: mpsc::channel().1,
+            ready: Some(terminal::open(launch, cols, rows, commands, wake)),
         }
     }
 }
 
 impl Drop for Shell {
     fn drop(&mut self) {
+        // 端末の子プロセスの後始末は、Console を捨てるときに頼む。
         self.cancel_log();
-        // タブを閉じたら、読み書きをしているスレッドに子プロセスの後始末を頼む。
-        // Windows では Console を捨てるときに頼む。
-        #[cfg(target_os = "macos")]
-        if let Some(ready) = &self.ready {
-            ready.close();
-        }
     }
 }
 
@@ -730,111 +682,6 @@ fn set_terminal_environment(cmd: &mut std::process::Command) {
         .env("COLORTERM", "truecolor")
         .env_remove("NO_COLOR")
         .env_remove("FORCE_COLOR");
-}
-
-#[cfg(target_os = "macos")]
-fn run_pty(
-    launch: Launch,
-    cols: u16,
-    rows: u16,
-    commands: Receiver<Input>,
-    sink: Sink,
-    ready: InputEvent,
-) -> io::Result<()> {
-    use std::{
-        fs::File,
-        os::{
-            fd::{AsRawFd, FromRawFd},
-            unix::process::CommandExt,
-        },
-        process::Command,
-    };
-    let size = |ws_col, ws_row| libc::winsize {
-        ws_col,
-        ws_row,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let (mut master, mut slave) = (-1, -1);
-    // SAFETY: openpty initializes two distinct descriptors on success. Both become owned Files.
-    if unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut size(cols, rows),
-        )
-    } == -1
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
-    for fd in [&master, &slave] {
-        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    let mut cmd = Command::new(&launch.command);
-    cmd.arg("-l");
-    #[cfg(feature = "measure-ui")]
-    if crate::measure::pipeline::active() {
-        // Synthetic files already contain CRLF. Disable output translation.
-        let mut attr = std::mem::MaybeUninit::uninit();
-        // SAFETY: the slave is open, and tcgetattr initializes attr on success.
-        unsafe {
-            if libc::tcgetattr(slave.as_raw_fd(), attr.as_mut_ptr()) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut attr = attr.assume_init();
-            attr.c_oflag &= !libc::OPOST;
-            if libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &attr) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        cmd = Command::new("/bin/cat");
-        cmd.arg("input.log");
-    }
-    let _startup = if std::path::Path::new(cmd.get_program())
-        .file_name()
-        .is_some_and(|s| s == "zsh")
-    {
-        Some(ZshStartup::prepare(&mut cmd)?)
-    } else {
-        None
-    };
-    set_terminal_environment(&mut cmd);
-    let inherited = launch.reported_dir.as_deref().and_then(directory::open);
-    let used_report = inherited.is_some();
-    cmd.current_dir(&launch.dir)
-        .stdin(slave.try_clone()?)
-        .stdout(slave.try_clone()?)
-        .stderr(slave);
-    // SAFETY: fd 0 is the slave. The closure owns the checked directory until exec.
-    // All operations after fork are async-signal-safe.
-    unsafe {
-        cmd.pre_exec(move || {
-            if let Some(dir) = &inherited
-                && libc::fchdir(dir.as_raw_fd()) == -1
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY.into(), 0) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let child = cmd.spawn()?;
-    drop(cmd);
-    if used_report && let Some(path) = launch.reported_dir {
-        sink.send(Output::Directory(path));
-    }
-    let status = ready.serve(master, child, commands, &sink)?;
-    #[cfg(feature = "measure-ui")]
-    crate::measure::pipeline::reader_finished();
-    sink.send(Output::End(pty::exit_reason(status)));
-    Ok(())
 }
 
 #[cfg(all(test, windows))]
