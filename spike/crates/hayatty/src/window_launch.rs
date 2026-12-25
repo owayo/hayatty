@@ -3,13 +3,13 @@ use dispatch2::DispatchQueue;
 use std::{
     cell::RefCell,
     ffi::{CString, OsString},
-    fs::{self, DirBuilder, File},
+    fs::{self, DirBuilder, File, OpenOptions},
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, ErrorKind, Read, Write},
     net::Shutdown,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
-        fs::{DirBuilderExt, FileTypeExt, MetadataExt},
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
@@ -32,25 +32,64 @@ fn runtime_directory() -> io::Result<PathBuf> {
     std::env::current_exe()?.canonicalize()?.hash(&mut hash);
     let config = crate::preferences::settings_dir()?;
     config.canonicalize().unwrap_or(config).hash(&mut hash);
-    // SAFETY: geteuid takes no arguments and has no preconditions.
-    let uid = unsafe { libc::geteuid() };
     // Keep sun_path short even when the application or config lives deep in a directory tree.
-    let dir = PathBuf::from(format!("/tmp/hayatty-{uid}-{:016x}", hash.finish()));
-    match DirBuilder::new().mode(0o700).create(&dir) {
-        Ok(()) => {}
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
-        Err(err) => return Err(err),
-    }
-    let meta = fs::symlink_metadata(&dir)?;
-    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+    let name = format!("/tmp/hayatty-{}-{:016x}", user(), hash.finish());
+    Ok(name.into())
+}
+
+fn user() -> libc::uid_t {
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+/// Lock the folder at this path. `None` means that there is none any more.
+fn lock(runtime: &Path) -> io::Result<Option<File>> {
+    let folder = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(runtime);
+    let folder = match folder {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        folder => folder?,
+    };
+    let meta = folder.metadata()?;
+    if meta.uid() != user() || meta.mode() & 0o077 != 0 {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
             "invalid window socket directory",
         ));
     }
-    Ok(dir)
+    folder.lock()?;
+    // Whoever had the lock before may have removed the folder.
+    let id = |meta: fs::Metadata| (meta.dev(), meta.ino());
+    match fs::symlink_metadata(runtime) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        current => Ok((id(current?) == id(meta)).then_some(folder)),
+    }
 }
 
+/// Lock the folder, and create it before if there is none.
+fn create_and_lock(runtime: &Path) -> io::Result<File> {
+    loop {
+        match DirBuilder::new().mode(0o700).create(runtime) {
+            Err(err) if err.kind() != ErrorKind::AlreadyExists => return Err(err),
+            _ => {}
+        }
+        if let Some(folder) = lock(runtime)? {
+            return Ok(folder);
+        }
+    }
+}
+
+/// Remove the folder unless other windows use it.
+fn remove_unused(runtime: &Path) {
+    // A window that starts now waits for the lock, and then creates the folder again.
+    if let Ok(Some(_folder)) = lock(runtime) {
+        let _ = fs::remove_dir(runtime);
+    }
+}
+
+/// Connect to the window that was used last. Remove what windows left that no longer run.
 fn connect_recent(runtime: &Path) -> io::Result<Option<UnixStream>> {
     let mut sockets = Vec::new();
     for entry in fs::read_dir(runtime)? {
@@ -65,9 +104,10 @@ fn connect_recent(runtime: &Path) -> io::Result<Option<UnixStream>> {
         }
     }
     sockets.sort_unstable();
+    let mut recent = None;
     for (_, path) in sockets.into_iter().rev() {
         match UnixStream::connect(&path) {
-            Ok(socket) => return Ok(Some(socket)),
+            Ok(socket) => _ = recent.get_or_insert(socket),
             Err(err)
                 if matches!(
                     err.kind(),
@@ -76,10 +116,11 @@ fn connect_recent(runtime: &Path) -> io::Result<Option<UnixStream>> {
             {
                 let _ = fs::remove_file(path);
             }
-            Err(err) => return Err(err),
+            Err(err) if recent.is_none() => return Err(err),
+            Err(_) => {}
         }
     }
-    Ok(None)
+    Ok(recent)
 }
 
 pub struct WindowEndpoint(PathBuf);
@@ -88,6 +129,9 @@ impl Drop for WindowEndpoint {
     fn drop(&mut self) {
         ENDPOINT.with_borrow_mut(|slot| *slot = None);
         let _ = fs::remove_file(&self.0);
+        if let Some(runtime) = self.0.parent() {
+            remove_unused(runtime);
+        }
     }
 }
 
@@ -97,11 +141,19 @@ pub fn register_or_forward(
     single: bool,
     open: fn(PathBuf) -> bool,
 ) -> io::Result<Option<WindowEndpoint>> {
-    let runtime = runtime_directory()?;
+    register(&runtime_directory()?, dir, single, open)
+}
+
+fn register(
+    runtime: &Path,
+    dir: &Path,
+    single: bool,
+    open: fn(PathBuf) -> bool,
+) -> io::Result<Option<WindowEndpoint>> {
     // Serialize discovery and bind so simultaneous launches cannot both elect a first window.
-    let startup = File::open(&runtime)?;
-    startup.lock()?;
-    if single && let Some(mut socket) = connect_recent(&runtime)? {
+    let startup = create_and_lock(runtime)?;
+    let recent = connect_recent(runtime);
+    if single && let Some(mut socket) = recent? {
         drop(startup);
         socket.set_write_timeout(Some(Duration::from_secs(5)))?;
         socket.set_read_timeout(Some(Duration::from_secs(15)))?;
@@ -123,6 +175,8 @@ pub fn register_or_forward(
         fs::remove_file(&path)?;
     }
     let listener = UnixListener::bind(&path)?;
+    // The endpoint takes the lock when it is dropped.
+    drop(startup);
     let endpoint = WindowEndpoint(path);
     let address = CString::new(endpoint.0.as_os_str().as_bytes())?;
     std::thread::Builder::new()
@@ -164,29 +218,117 @@ fn receive(mut socket: UnixStream, open: fn(PathBuf) -> bool) -> io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::atomic::{AtomicBool, Ordering::Relaxed},
+    };
 
-    #[test]
-    fn forwards_to_a_live_window_after_an_unclean_exit() {
-        let runtime =
-            std::env::temp_dir().join(format!("hayatty-router-test-{}", std::process::id()));
-        fs::create_dir(&runtime).unwrap();
-        let live_path = runtime.join("1");
-        let stale_path = runtime.join("2");
-        let live = UnixListener::bind(&live_path).unwrap();
-        drop(UnixListener::bind(&stale_path).unwrap());
+    fn new_path() -> PathBuf {
+        let id = getrandom::u64().unwrap();
+        std::env::temp_dir().join(format!("hayatty-router-test-{id:016x}"))
+    }
+
+    /// Leave a socket like a window that was killed.
+    fn leave_socket(path: &Path) {
+        drop(UnixListener::bind(path).unwrap());
         // Other tests fork shells. A child can briefly hold the socket until exec closes it.
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while UnixStream::connect(&stale_path).is_ok() {
+        while UnixStream::connect(path).is_ok() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn names(runtime: &Path) -> Vec<OsString> {
+        let mut names: Vec<_> = fs::read_dir(runtime)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn forwards_to_a_live_window_after_an_unclean_exit() {
+        let runtime = new_path();
+        fs::create_dir(&runtime).unwrap();
+        leave_socket(&runtime.join("1"));
+        let live = UnixListener::bind(runtime.join("2")).unwrap();
+        leave_socket(&runtime.join("3"));
         let mut client = connect_recent(&runtime).unwrap().unwrap();
+        assert_eq!(names(&runtime), ["2"]);
         client.write_all(b"x").unwrap();
         let mut payload = [0];
         live.accept().unwrap().0.read_exact(&mut payload).unwrap();
         assert_eq!(payload, *b"x");
-        fs::remove_file(live_path).unwrap();
+        fs::remove_file(runtime.join("2")).unwrap();
         assert!(connect_recent(&runtime).unwrap().is_none());
+        fs::remove_dir(runtime).unwrap();
+    }
+
+    #[test]
+    fn the_last_window_leaves_nothing_behind() {
+        let runtime = new_path();
+        // Only this window is real. All windows of one process would have the same name.
+        let window = || {
+            let window = register(&runtime, Path::new("/"), false, |_| false);
+            window.unwrap().unwrap()
+        };
+        let own = std::process::id().to_string();
+        drop(window());
+        assert!(!runtime.exists());
+
+        let first = window();
+        assert_eq!(names(&runtime), [own.as_str()]);
+        let other = UnixListener::bind(runtime.join("other")).unwrap();
+        leave_socket(&runtime.join("killed"));
+        drop(first);
+        assert_eq!(names(&runtime), ["killed", "other"]);
+
+        let second = window();
+        assert_eq!(names(&runtime), [own.as_str(), "other"]);
+        drop(other);
+        fs::remove_file(runtime.join("other")).unwrap();
+        drop(second);
+        assert!(!runtime.exists());
+    }
+
+    #[test]
+    fn windows_take_turns_even_if_the_last_one_removes_the_folder() {
+        let runtime = new_path();
+        let busy = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for name in ["1", "2", "3", "4"] {
+                let (runtime, busy) = (&runtime, &busy);
+                scope.spawn(move || {
+                    let path = runtime.join(name);
+                    for _ in 0..200 {
+                        let startup = create_and_lock(runtime).unwrap();
+                        assert!(!busy.swap(true, Relaxed));
+                        File::create_new(&path).unwrap();
+                        busy.store(false, Relaxed);
+                        drop(startup);
+                        fs::remove_file(&path).unwrap();
+                        remove_unused(runtime);
+                    }
+                });
+            }
+        });
+        assert!(!runtime.exists());
+    }
+
+    #[test]
+    fn a_folder_that_others_can_change_is_not_used() {
+        let runtime = new_path();
+        fs::create_dir(&runtime).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(create_and_lock(&runtime).is_err());
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(create_and_lock(&runtime).is_ok());
+        let link = new_path();
+        std::os::unix::fs::symlink(&runtime, &link).unwrap();
+        assert!(create_and_lock(&link).is_err());
+        fs::remove_file(link).unwrap();
         fs::remove_dir(runtime).unwrap();
     }
 }
