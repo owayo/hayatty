@@ -80,8 +80,14 @@ fn open(command: &Path) -> (Shell, Vec<i32>) {
         ..Launch::shell()
     };
     let shell = Shell::open(launch, 80, 24, Arc::new(|| {}));
+    let ids = reported_ids(&shell);
+    (shell, ids)
+}
+
+/// Wait until a new shell runs and has reported its process IDs.
+fn reported_ids(shell: &Shell) -> Vec<i32> {
     let mut text = Vec::new();
-    let ids = loop {
+    loop {
         match shell.recv_output(START_LIMIT).unwrap() {
             Output::Data(data) => text.extend_from_slice(data.as_slice()),
             Output::End(reason) => panic!("No process IDs: {reason}"),
@@ -90,10 +96,9 @@ fn open(command: &Path) -> (Shell, Vec<i32>) {
         // Rarely, sh first warns that a new job is already in its own process group.
         let mut lines = text.split_inclusive(|b| *b == b'\n');
         if let Some(ids) = lines.find_map(process_ids) {
-            break ids;
+            return ids;
         }
-    };
-    (shell, ids)
+    }
 }
 
 fn assert_exited(shell: &Shell, expected: &str) {
@@ -565,6 +570,10 @@ fn twenty_shells_need_no_more_threads_than_one() {
     };
     shells.extend((1..20).map(|_| Shell::open(launch(), 80, 24, Arc::new(|| {}))));
     let mut most = 0;
+    for shell in &shells[1..] {
+        reported_ids(shell);
+        most = most.max(threads());
+    }
     for turn in 0..3 {
         for (n, shell) in shells.iter().enumerate() {
             ask(shell, &format!("{turn} {n}"));
