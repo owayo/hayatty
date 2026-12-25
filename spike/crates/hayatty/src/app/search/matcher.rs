@@ -12,7 +12,7 @@ fn fold_kana(ch: char, kana: bool) -> char {
     }
 }
 
-fn fold(text: &str, kana: bool) -> impl Iterator<Item = char> + '_ {
+pub(super) fn fold(text: &str, kana: bool) -> impl Iterator<Item = char> + '_ {
     text.nfkc()
         .flat_map(char::to_lowercase)
         .map(move |ch| fold_kana(ch, kana))
@@ -93,6 +93,15 @@ impl Matcher {
             fallback,
             ..Self::default()
         }
+    }
+
+    pub fn pattern(&self) -> &[char] {
+        &self.pattern
+    }
+
+    /// The characters which are compared with the pattern.
+    pub fn folded<'t>(&self, text: &'t str) -> impl Iterator<Item = char> + 't {
+        fold(text, self.kana)
     }
 
     pub fn reset_line(&mut self) {

@@ -43,8 +43,19 @@ fn lines_read(a: &mut App, act: impl FnOnce(&mut App)) -> u64 {
     LINES_READ.get()
 }
 
+fn settled_line(a: &mut App) -> u64 {
+    let reach = a.search.as_ref().unwrap().matcher.pattern().len();
+    Blocks::default().settled(&mut a.tab_mut().term, reach)
+}
+
 fn visible_lines(a: &App) -> u64 {
     a.tab().term.end_line_id() - a.tab().term.first_screen_line_id()
+}
+
+// The lines on the screen, and the ones which go on there.
+fn open_lines(a: &mut App) -> u64 {
+    let settled = settled_line(a);
+    a.tab().term.end_line_id() - settled
 }
 
 #[test]
@@ -538,6 +549,60 @@ fn a_scan_looks_at_the_clock_often_and_unpacks_each_block_once() {
     }
 }
 
+#[test]
+fn finds_text_with_a_voiced_mark_after_each_of_several_splits() {
+    let limit = MAX_LINE_CELLS as usize;
+    let mut a = fixture(64, 5, &"x".repeat(limit - 9));
+    let term = &mut a.tab_mut().term;
+    term.feed("ｶﾞabｶﾞcdｶﾞz".as_bytes());
+    // Writing the last cell again splits the line there, if it is long enough by then.
+    for (cols, row) in [(70, 3), (89, 2)] {
+        term.resize(cols, 5);
+        term.feed(format!("\x1b[{row};{cols}Hｶﾞ").as_bytes());
+    }
+    let lines: Vec<_> = (0..term.end_line_id())
+        .map(|line| term.logical_line_text(line).unwrap())
+        .collect();
+    let ends: Vec<_> = lines
+        .iter()
+        .map(|line| line.trim_start_matches('x'))
+        .collect();
+    assert_eq!(ends, ["ｶ", "ﾞabｶ", "ﾞcdｶ", "ﾞz"]);
+    a.toggle_history_search();
+    a.write("ガabガcdガz");
+    settle(&mut a);
+    assert_eq!(a.copy(), "ｶﾞabｶﾞcdｶﾞz");
+}
+
+#[test]
+fn a_scan_of_a_line_that_was_split_unpacks_each_block_once() {
+    // A single line, which goes on to the screen.
+    let filler = "長い行の途中 and more ".repeat(100_000);
+    let mut a = fixture(200, 50, &format!("needle {filler}needle"));
+    a.toggle_history_search();
+    a.write("needle");
+    settle(&mut a);
+    let blocks = a.tab().term.history().memory().packed_blocks as u64;
+    assert!(blocks > 10);
+    for action in [SearchAction::Previous, SearchAction::Next] {
+        let hit = a.search.as_ref().unwrap().hit;
+        // Showing a result reads the blocks around it. Only count those of the scan.
+        a.tab_mut().latest();
+        let before = a.tab().term.history().stats().unpacked;
+        let search = a.search.as_mut().unwrap();
+        (search.blocks, search.missed) = Default::default();
+        a.search_action(action);
+        while a.search.as_ref().unwrap().pending() {
+            assert_eq!(a.tab().term.history().memory().cache, 0);
+            step(&mut a, false);
+        }
+        assert_ne!(a.search.as_ref().unwrap().hit, hit);
+        let read = a.tab().term.history().stats().unpacked - before;
+        // The first split is found after the next block has gone.
+        assert!(read <= blocks + 1, "{action:?}: {read}, {blocks}");
+    }
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -588,12 +653,12 @@ impl Rng {
             24 => format!("\x1b[1;{row}r\x1b[{row}H\n{}\x1b[r{end}", self.text(cols)),
             25 | 26 => self.pick(&["\x07", "\x1b]0;title\x07", "\x1b[31m"]).into(),
             27 => format!("\x1b[?1049h{}\x1b[?1049l", self.text(cols * rows * 2)),
-            // Long enough to be stored under two numbers. The match can end up
-            // on either side or be cut in half.
+            // Long enough to be stored under two numbers. A match can end up
+            // on either side or go across.
             28 => {
-                let before = MAX_LINE_CELLS as usize - 3 * cols + self.below(4 * cols);
-                let after = self.below(cols * rows * 2);
-                format!("{}ab{}", "-".repeat(before), "-".repeat(after))
+                let before = MAX_LINE_CELLS as usize - 3 * cols + self.below(2 * cols);
+                let (around, after) = (self.text(4 * cols), self.below(cols * rows * 2));
+                format!("{}{around}{}", "-".repeat(before), "-".repeat(after))
             }
             29 => "\x1b[3J".into(),
             _ => self.pick(&["\x1bc", "\r\n", "\r\n"]).into(),
@@ -614,13 +679,64 @@ fn first_match(
     parts.into_iter().find_map(|(line, starts)| {
         matcher.reset_line();
         let found = full.with_logical_line(line, |text, ascii, clusters| {
-            matcher.line(text, ascii, clusters, starts, previous, deadline)
+            matcher.line(text, ascii, clusters, starts.clone(), previous, deadline)
         });
         let Some(Poll::Ready(found)) = found else {
             panic!("line {line} is missing or takes too long");
         };
-        found.map(|(start, end)| (TextPos { line, cell: start }, TextPos { line, cell: end }))
+        let found =
+            found.map(|(start, end)| (TextPos { line, cell: start }, TextPos { line, cell: end }));
+        if previous || found.is_none() {
+            // It ends after the others.
+            return match_across_lines(search, full, line, &starts, previous).or(found);
+        }
+        found
     })
+}
+
+// A match which starts in `line` and ends in one that continues it. Compare the whole text of the
+// logical line at every position, without the matcher.
+fn match_across_lines(
+    search: &HistorySearch,
+    full: &mut Terminal,
+    line: u64,
+    starts: &Range<u32>,
+    previous: bool,
+) -> Option<Hit> {
+    if !full.line_continues_previous(line + 1) {
+        return None;
+    }
+    let (mut text, mut ends) = (String::new(), Vec::new());
+    let mut next = line;
+    while next == line || full.line_continues_previous(next) {
+        full.with_logical_line(next, |part, _, clusters| {
+            let mut cell = 0;
+            for (unit, width) in clusters.cells(part) {
+                text += unit;
+                let start = TextPos { line: next, cell };
+                cell += u32::from(width);
+                ends.resize(text.len(), (start, TextPos { line: next, cell }));
+            }
+        });
+        next += 1;
+    }
+    let mut chars = Vec::new();
+    for (index, grapheme) in text.grapheme_indices(true) {
+        let (start, end) = (ends[index].0, ends[index + grapheme.len() - 1].1);
+        chars.extend(matcher::fold(grapheme, search.kana).map(|ch| (ch, start, end)));
+    }
+    let pattern: Vec<_> = matcher::fold(&search.query, search.kana).collect();
+    let mut hits = (0..chars.len()).filter_map(|at| {
+        let found = chars.get(at..at + pattern.len())?;
+        let (start, end) = (found.first()?.1, found.last()?.2);
+        let across = start.line == line && end.line > line && starts.contains(&start.cell);
+        (across && found.iter().zip(&pattern).all(|(a, b)| a.0 == *b)).then_some((start, end))
+    });
+    if previous {
+        hits.next_back()
+    } else {
+        hits.next()
+    }
 }
 
 // The same search without a shortcut, once around from `origin`.
@@ -635,7 +751,8 @@ fn full_search(
     let mut parts: Vec<_> = (first..term.end_line_id())
         .map(|line| (line, 0..u32::MAX))
         .collect();
-    if let Some(p) = origin {
+    // The line can be gone from the screen or the history.
+    if let Some(p) = origin.filter(|p| (first..term.end_line_id()).contains(&p.line)) {
         let at = (p.line - first) as usize;
         let split = p.cell + u32::from(!previous);
         parts[at].1 = 0..split;
@@ -659,6 +776,8 @@ struct Seen {
     split: usize,
     // The match on the screen was overwritten.
     lost: usize,
+    // The match goes across the split of a long line.
+    across: usize,
 }
 
 fn compare_with_full_searches(seed: u64, seen: &mut Seen) {
@@ -681,17 +800,18 @@ fn compare_with_full_searches(seed: u64, seen: &mut Seen) {
     let mut a = app();
     a.tab_mut().term = Terminal::new(cols, rows, config);
     a.toggle_history_search();
-    // The result to expect. Unknown if output arrived in the middle of a scan.
+    // The result to expect. Unknown if output arrived or lines were dropped during a scan.
     let mut expected = Some(None);
     for turn in 0..120 {
         let context = format!("seed {seed}, turn {turn}");
         let search = a.search.as_ref().unwrap();
-        let (settled, hit) = (!search.pending(), search.hit);
-        let missing = settled && hit.is_none() && !search.query.is_empty();
+        let (done, hit) = (!search.pending(), search.hit);
+        let missing = done && hit.is_none() && !search.query.is_empty();
         let old = Matcher::new(&search.query, search.kana);
+        let screen = settled_line(&mut a);
         let term = &a.tab().term;
-        let (first, screen) = (term.history().first_id(), term.first_screen_line_id());
-        let live = hit.is_some_and(|(p, _)| p.line >= screen);
+        let (first, visible) = (term.history().first_id(), term.first_screen_line_id());
+        let live = hit.is_some_and(|(_, p)| p.line >= visible);
         // The number of lines to read if no line of the history can match.
         let mut cost = None;
         let mut received = false;
@@ -709,11 +829,11 @@ fn compare_with_full_searches(seed: u64, seen: &mut Seen) {
                 }
                 let term = &a.tab().term;
                 assert_eq!(term.end_line_id(), full.end_line_id(), "{context}");
-                assert!(term.first_screen_line_id() >= screen, "{context}");
+                assert!(term.first_screen_line_id() >= visible, "{context}");
                 let oldest = term.history().first_id();
-                expected = settled.then(|| match hit {
+                expected = done.then(|| match hit {
                     // Only a match on the screen can change.
-                    Some((p, _)) if (oldest..screen).contains(&p.line) => hit,
+                    Some((p, end)) if p.line >= oldest && end.line < visible => hit,
                     Some((p, _)) if p.line >= oldest => {
                         let cell = p.cell + 1;
                         full_search(&a, &mut full, true, Some(TextPos { cell, ..p }))
@@ -733,9 +853,9 @@ fn compare_with_full_searches(seed: u64, seen: &mut Seen) {
                 expected = Some(full_search(&a, &mut full, true, None));
                 let search = a.search.as_ref().unwrap();
                 if search.matcher.extends(&old) {
-                    cost = missing.then(|| visible_lines(&a));
                     seen.resumed += usize::from(missing);
-                    seen.interrupted += usize::from(!settled && !search.missed.is_empty());
+                    seen.interrupted += usize::from(!done && !search.missed.is_empty());
+                    cost = missing.then(|| open_lines(&mut a));
                 }
             }
             12 => {
@@ -760,22 +880,47 @@ fn compare_with_full_searches(seed: u64, seen: &mut Seen) {
                 });
                 let origin = hit.map(|(p, _)| p);
                 expected = Some(full_search(&a, &mut full, previous, origin));
-                cost = missing.then(|| visible_lines(&a));
+                cost = missing.then(|| open_lines(&mut a));
             }
-            _ => {}
+            // Look for what stands on both sides of a split.
+            _ => {
+                let mut lines = (first + 1..term.end_line_id()).rev();
+                if let Some(line) = lines.find(|&line| full.line_continues_previous(line)) {
+                    let (left, right) = (1 + rng.below(3), 1 + rng.below(3));
+                    let near = full.with_logical_line(line - 1, |text, _, _| {
+                        let skipped = text.graphemes(true).count().saturating_sub(left);
+                        text.graphemes(true).skip(skipped).collect::<String>()
+                    });
+                    let far = full.with_logical_line(line, |text, _, _| {
+                        text.graphemes(true).take(right).collect::<String>()
+                    });
+                    a.toggle_history_search();
+                    a.toggle_history_search();
+                    a.write(&(near.unwrap() + &far.unwrap()));
+                    expected = Some(full_search(&a, &mut full, true, None));
+                }
+            }
         }
         // Leave half of the scans unfinished.
         let steps = rng.pick(&[0, 1, 3, 1_000_000, 1_000_000, 1_000_000]);
+        let oldest = a.tab().term.history().first_id();
         for _ in 0..steps {
-            if !a.search.as_ref().unwrap().pending() {
+            // Compressing the last lines can drop the first ones, and a match with them. The next
+            // wake notices that.
+            let search = a.search.as_ref().unwrap();
+            let first = a.tab().term.history().first_id();
+            if !search.pending() && search.hit.is_none_or(|(p, _)| p.line >= first) {
                 break;
             }
             step(&mut a, false);
         }
 
+        let screen = settled_line(&mut a);
         let search = a.search.as_ref().unwrap();
-        let term = &a.tab().term;
-        let (first, screen) = (term.history().first_id(), term.first_screen_line_id());
+        let first = a.tab().term.history().first_id();
+        if first != oldest {
+            expected = None;
+        }
         let running = search.scan.as_ref().map_or(0..0, Scan::ruled_out);
         for range in [search.missed.clone(), running] {
             assert!(range.is_empty() || range.end <= screen, "{context}");
@@ -786,7 +931,7 @@ fn compare_with_full_searches(seed: u64, seen: &mut Seen) {
                 "{context}"
             );
         }
-        if search.pending() {
+        if search.pending() || search.hit.is_some_and(|(p, _)| p.line < first) {
             assert!(steps < 1_000_000, "{context}: the search does not stop");
             continue;
         }
@@ -799,6 +944,7 @@ fn compare_with_full_searches(seed: u64, seen: &mut Seen) {
         assert_eq!(search.hit, expect, "{context}: {:?}", search.query);
         expected = Some(search.hit);
         seen.lost += usize::from(received && live && search.hit != hit);
+        seen.across += usize::from(search.hit.is_some_and(|(a, b)| a.line != b.line));
         if search.hit.is_none() && !search.query.is_empty() {
             // Only the lines which can still change are left to check.
             let missed = search.missed.start.max(first)..search.missed.end;
@@ -823,12 +969,151 @@ fn resumed_searches_agree_with_full_ones_while_the_terminal_changes() {
         split,
         lost,
         interrupted,
+        across,
     } = seen;
     assert!(resumed.min(interrupted) > 100, "{resumed} {interrupted}");
     assert!(
-        dropped.min(split).min(lost) > 10,
-        "{dropped} {split} {lost}"
+        dropped.min(split).min(lost).min(across) > 10,
+        "{dropped} {split} {lost} {across}"
     );
+}
+
+// The first cell which a line of 80 columns stores under the next number.
+const SPLIT: usize = MAX_LINE_CELLS as usize / 80 * 80;
+
+// Go through the matches in the first line in both directions.
+fn check_matches(a: &mut App, query: &str, width: usize, starts: &[usize], context: &str) {
+    let pos = |cell: usize, line: bool| TextPos {
+        line: line.into(),
+        cell: (cell - if line { SPLIT } else { 0 }) as u32,
+    };
+    // A match can end where the first part does, but it cannot start there.
+    let hits: Vec<_> = starts
+        .iter()
+        .map(|&at| (pos(at, at >= SPLIT), pos(at + width, at + width > SPLIT)))
+        .collect();
+    a.toggle_history_search();
+    a.write(query);
+    settle(a);
+    let last = hits.len() - 1;
+    assert_eq!(a.search_hit(), Some(hits[last]), "{context}");
+    let forward = (0..=last).map(|n| (SearchAction::Next, n));
+    let back = (0..last).rev().chain([last]);
+    for (action, n) in forward.chain(back.map(|n| (SearchAction::Previous, n))) {
+        a.search_action(action);
+        settle(a);
+        assert_eq!(a.search_hit(), Some(hits[n]), "{context}, {action:?} {n}");
+        assert_eq!(a.copy(), query, "{context}, {action:?} {n}");
+    }
+    a.toggle_history_search();
+}
+
+#[test]
+fn matches_across_the_split_of_a_long_line_are_found_in_order() {
+    // On the screen, partly in the history, and all in the history.
+    for newlines in [0, 3, 10, 40] {
+        let end = "\r\n".repeat(newlines);
+        for (query, step) in [("needle", 1), ("日本語", 2)] {
+            for before in (0..=6).step_by(step) {
+                let starts = [6, SPLIT - 90, SPLIT - before, SPLIT + 60, SPLIT + 200];
+                let mut text = String::new();
+                let mut at = 0;
+                for start in starts {
+                    text += &("-".repeat(start - at) + query);
+                    at = start + 6;
+                }
+                let mut a = fixture(80, 12, &(text + &end));
+                assert!(a.tab_mut().term.line_continues_previous(1));
+                let context = format!("{query}, {before} cells before, {newlines} newlines");
+                check_matches(&mut a, query, 6, &starts, &context);
+            }
+        }
+        // Matches can overlap.
+        let text = format!("{}aaaaaaa{}", "-".repeat(SPLIT - 3), "-".repeat(100));
+        let mut a = fixture(80, 12, &(text + &end));
+        let starts: Vec<_> = (SPLIT - 3..SPLIT + 2).collect();
+        check_matches(&mut a, "aaa", 3, &starts, &format!("{newlines} newlines"));
+    }
+}
+
+#[test]
+fn a_match_across_a_split_follows_changes_on_the_screen() {
+    // The history ends with the first part of the line. The rest is the first row on the screen.
+    let line = "-".repeat(SPLIT - 3) + "needle";
+    let mut a = fixture(80, 5, &(line + &"\r\n".repeat(4)));
+    let (screen, across) = (a.tab().term.first_screen_line_id(), Some((0, 1)));
+    assert!(screen == 1 && a.tab_mut().term.line_continues_previous(screen));
+    a.toggle_history_search();
+    a.write("needle");
+    for (bytes, hit) in [
+        (&b""[..], across),
+        (b"\x1b[Hx", None),
+        (b"\x1b[Hd", across),
+        // A new row on top ends the line, so what follows is no longer a part of it.
+        (b"\x1b[H\x1b[L", None),
+        (b"\x1b[Hdle", None),
+    ] {
+        output(&mut a, bytes);
+        settle(&mut a);
+        let found = a.search_hit().map(|(start, end)| (start.line, end.line));
+        assert_eq!(found, hit, "{bytes:?}");
+    }
+}
+
+#[test]
+fn a_match_goes_across_two_splits_and_follows_the_last_part() {
+    // A wider screen keeps the first split. Another row in front of it gets a split of its own.
+    let mut a = fixture(80, 5, &("-".repeat(SPLIT - 4) + "needle"));
+    a.tab_mut().term.resize(82, 5);
+    a.tab_mut().term.feed(b"\x1b[3;82Hee\x1b[4S");
+    let term = &mut a.tab_mut().term;
+    assert_eq!(term.first_screen_line_id(), 2);
+    let parts = [1, 2].map(|line| term.logical_line_text(line).unwrap());
+    assert_eq!(parts, ["ed", "le"]);
+    a.toggle_history_search();
+    a.write("needle");
+    settle(&mut a);
+    let across = Some((0, 2));
+    for (bytes, hit) in [(&b""[..], across), (b"\x1b[Hx", None), (b"\x1b[Hl", across)] {
+        output(&mut a, bytes);
+        settle(&mut a);
+        let found = a.search_hit().map(|(start, end)| (start.line, end.line));
+        assert_eq!(found, hit, "{bytes:?}");
+    }
+}
+
+#[test]
+fn output_does_not_move_a_match_in_a_line_which_goes_on_on_the_screen() {
+    // The match does not go across, so nothing on the screen can change it.
+    let line = "needle".to_owned() + &"x".repeat(SPLIT - 5);
+    let mut a = fixture(80, 5, &format!("NEEDLE\r\n{line}{}", "\r\n".repeat(4)));
+    assert!(a.tab_mut().term.line_continues_previous(2));
+    a.toggle_history_search();
+    a.write("needle");
+    settle(&mut a);
+    let hit = a.search_hit();
+    assert!(hit.is_some_and(|(start, _)| start.line == 1));
+    for _ in 0..3 {
+        a.tab_mut().term.feed(b"\x1b[31m");
+        // The time is up before the end of the long line.
+        step(&mut a, true);
+        assert_eq!(a.search_hit(), hit);
+    }
+}
+
+#[test]
+fn a_voiced_mark_on_the_other_side_of_a_split_belongs_to_its_letter() {
+    for newlines in [0, 40] {
+        let text = "-".repeat(SPLIT - 1) + "ｶﾞ-" + &"\r\n".repeat(newlines);
+        let mut a = fixture(80, 12, &text);
+        for query in ["ガ", "-ガ", "ガ-"] {
+            a.toggle_history_search();
+            a.write(query);
+            settle(&mut a);
+            assert_eq!(a.copy(), query.replace('ガ', "ｶﾞ"), "{newlines} newlines");
+            a.toggle_history_search();
+        }
+    }
 }
 
 #[test]

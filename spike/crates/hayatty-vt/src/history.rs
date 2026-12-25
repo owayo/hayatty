@@ -114,6 +114,8 @@ pub mod line_flag {
     pub const ASCII: u16 = 1 << 0;
     /// 長すぎて区切った行の続き。前の行との間に改行は無い。
     pub const CONT: u16 = 1 << 1;
+    /// 長すぎて、この行の後で区切った。画面で続きを消していなければ、次の行に `CONT` がある。
+    pub const SPLIT: u16 = 1 << 2;
 }
 
 /// ブロックの中の、論理行 1 つの索引（12 バイト）。開始位置は、前の行の終了位置である。
@@ -234,6 +236,12 @@ impl LineView<'_> {
     #[inline]
     pub fn continues_previous(&self) -> bool {
         self.flags & line_flag::CONT != 0
+    }
+
+    /// 長すぎて、この行の後で区切ったか。続きがあるかは、次の行の [`Self::continues_previous`] で確かめる。
+    #[inline]
+    pub fn is_split(&self) -> bool {
+        self.flags & line_flag::SPLIT != 0
     }
 
     /// スタイルの区間を、番号ではなくスタイルそのものにして返す。
@@ -942,6 +950,16 @@ pub struct OpenLine {
 #[derive(Default)]
 pub struct BlockReader(BlockDecoder);
 
+impl BlockReader {
+    /// 持っているブロックに、`id` の論理行が入っているか。
+    pub fn holds(&self, id: u64) -> bool {
+        let BlockData {
+            first_id, lines, ..
+        } = &self.0.block;
+        (*first_id..first_id + lines.len() as u64).contains(&id)
+    }
+}
+
 enum Loc {
     Active(usize),
     Slot(usize, usize),
@@ -1119,8 +1137,7 @@ impl History {
         if self.open && total > MAX_LINE_CELLS && total > self.hard_cells {
             // 長すぎる行は、ここで区切って「続き」の印でつなぐ。
             self.paths.forced_splits += 1;
-            self.close_line();
-            self.pending_cont = true;
+            self.split_line();
         }
         if !self.open {
             let width = if meta.out_width == 0 {
@@ -1163,8 +1180,7 @@ impl History {
 
         if meta.is_split() {
             // 画面で決めた区切りを、そのまま引き継ぐ。
-            self.close_line();
-            self.pending_cont = true;
+            self.split_line();
         } else if !wrapped {
             self.close_line();
         }
@@ -1195,6 +1211,15 @@ impl History {
         if self.active.used_bytes() >= self.cfg.block_bytes {
             self.seal_active();
         }
+    }
+
+    /// 開いた行をここで区切り、次に来る行を続きにする。
+    fn split_line(&mut self) {
+        if let Some(entry) = self.active.lines.last_mut() {
+            entry.flags |= line_flag::SPLIT;
+        }
+        self.close_line();
+        self.pending_cont = true;
     }
 
     /// 画面のセルの数を伝える。画面の行が全部つながっても、履歴の側では区切らないようにする。
