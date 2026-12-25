@@ -369,6 +369,14 @@ tell application id "dev.owayo.hayatty"
 end tell
 ```
 
+## macOS 27 で `netstat` と `arp` が何も表示しないとき
+
+macOS 27 では、Hayatty の中で `netstat -an` を実行しても、TCP と UDP の接続が表示されません。`arp -an` も何も表示しません。どちらもエラーを出さず、終了コードは 0 です。
+
+macOS 27 は、Apple が発行した証明書で署名していないアプリから起動したコマンドに、これらの情報を渡しません。Hayatty はアドホック署名なので、この制限を受けます。設定では変えられません。
+
+自分のプロセスの TCP の接続は、`lsof -nP -iTCP` で一覧できます。
+
 ## Windows のエクスプローラーから開く
 
 シェルは、Hayatty に同梱した ConPTY で動きます。大量のログを OS 標準より速く処理し、アプリからの配色の問い合わせや画像もそのまま受け取れます。「Windows 連携」で「同梱版の ConPTY を使う」をオフにすると、次に開くシェルから OS 標準に切り替わります。
