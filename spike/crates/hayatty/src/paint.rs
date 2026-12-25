@@ -1810,27 +1810,20 @@ pub(crate) fn image_click(app: &App, col: usize, row: usize) -> Option<crate::im
 /// 1 行にある画像のセルを、左から順に渡す。
 fn image_cells(app: &App, row: usize, mut visit: impl FnMut(usize, Placeholder)) {
     let tab = app.tab();
-    let mut left: Option<(usize, Placeholder)> = None;
-    let mut read = |col: usize, text: &str, style: &Style| {
-        // 番号を省いたセルは、すぐ左のセルから補う。
-        let before = left.filter(|(at, _)| at + 1 == col).map(|(_, place)| place);
-        left = Placeholder::read(text, style, before).map(|place| (col, place));
-        if let Some((col, place)) = left {
-            visit(col, place);
-        }
-    };
     if let Some(row) = row.checked_sub(tab.history.rows.len()) {
-        let styles = app.display_styles();
         let (cells, used, extra) = app.display_row(row);
-        for (col, cell) in cells[..used.min(cells.len())].iter().enumerate() {
-            if cell.is_cluster() || cell.codepoint() == u32::from(Placeholder::CHAR) {
-                let style = styles.get(cell.style() as usize).copied();
-                let mut buf = [0; 4];
-                let text = cell_text(*cell, extra, &mut buf);
-                read(col, text, &style.unwrap_or_default());
-            }
-        }
+        let cells = &cells[..used.min(cells.len())];
+        Placeholder::in_cells(cells, extra, app.display_styles(), visit);
     } else if tab.history.row_text(row).contains(Placeholder::CHAR) {
+        let mut left: Option<(usize, Placeholder)> = None;
+        let mut read = |col: usize, text: &str, style: &Style| {
+            // 番号を省いたセルは、すぐ左のセルから補う。
+            let before = left.filter(|(at, _)| at + 1 == col).map(|(_, place)| place);
+            left = Placeholder::read(text, style, before).map(|place| (col, place));
+            if let Some((col, place)) = left {
+                visit(col, place);
+            }
+        };
         let mut col = 0;
         let mut units = tab.history.row_cells(row);
         for span in tab.history.row_spans(row) {

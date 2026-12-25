@@ -863,12 +863,14 @@ impl Terminal {
     pub fn holds_spare_memory(&self) -> bool {
         self.styles.allocated_bytes() > SPARE_STYLE_BYTES
             || (self.off.is_some() && !self.alternate_screen())
+            || self.holds_erased_images()
     }
 
     /// 履歴と画面が使わなくなった確保を返す。出力が止まって落ち着いたときに呼ぶ。
     /// 処理量は画面の大きさに比例する。
     pub fn trim(&mut self) {
         self.hist.trim();
+        self.discard_erased_images();
         self.spare_extra = None;
         if !self.alternate_screen() {
             // 主画面の大きさを変えたときと同じく、代替画面の内容は残さない。
@@ -1894,6 +1896,7 @@ impl Terminal {
                 // 代替画面には履歴がない。保持中の主画面の履歴には触れない。
                 if !self.alternate_screen() {
                     self.hist.clear();
+                    self.history_erased();
                 }
                 return;
             }

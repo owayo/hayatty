@@ -385,6 +385,77 @@ fn erasing_and_resizing_keep_images_but_leaving_the_screen_drops_them() {
 }
 
 #[test]
+fn erased_images_shrink_to_a_few_recent_ones_once_output_settles() {
+    const ERASE: &str = "\x1b[H\x1b[2J\x1b[3J";
+    let data = png(4, 4, MIB);
+    let show = |id: u32| format!("\x1b[38;5;{id}m\u{10eeee}\u{305}\u{305}\x1b[m\r\n");
+    let setup = || {
+        let mut t = term();
+        for id in 1..=7 {
+            send(&mut t, &format!("a=T,U=1,q=2,f=100,i={id}"), &data);
+            t.feed(show(id).as_bytes());
+        }
+        t
+    };
+    let left = |t: &Terminal| -> Vec<u32> { (1..=9).filter(|&id| has(t, id)).collect() };
+    let all: Vec<u32> = (1..=7).collect();
+
+    // 履歴に残っている間は捨てない。
+    let mut t = setup();
+    assert!(t.history().line_count() > 0);
+    t.trim();
+    assert_eq!(left(&t), all);
+
+    // 送り直さずに置き直した画像と、消した後に届いた画像は残す。ほかは新しい順に 4 MiB まで。
+    t.feed(ERASE.as_bytes());
+    assert_eq!(left(&t), all);
+    assert!(t.holds_spare_memory());
+    t.feed(show(1).as_bytes());
+    send(&mut t, "a=T,U=1,q=2,f=100,i=8", &data);
+    let version = t.images().unwrap().version();
+    t.trim();
+    assert_eq!(left(&t), [1, 4, 5, 6, 7, 8]);
+    assert_eq!(t.image_bytes(), 6 * MIB);
+    assert_ne!(t.images().unwrap().version(), version);
+    // 1 回消すごとに 1 回だけ調べる。
+    assert!(!t.holds_spare_memory());
+    let version = t.images().unwrap().version();
+    t.trim();
+    assert_eq!(t.images().unwrap().version(), version);
+
+    // 枠のない画像は、後で置くために先に届いたもの。
+    let mut t = setup();
+    send(&mut t, "a=t,q=2,f=100,i=9", &data);
+    t.feed(ERASE.as_bytes());
+    t.trim();
+    assert_eq!(t.image_bytes(), 5 * MIB);
+    t.feed(b"\x1b_Ga=p,U=1,q=2,i=9\x1b\\");
+    assert_eq!(left(&t), [4, 5, 6, 7, 9]);
+
+    // 消した後の出力が流れたら、履歴の行が指しているかもしれないので捨てない。
+    let mut t = setup();
+    t.feed(format!("{ERASE}{}", show(1).repeat(20)).as_bytes());
+    t.trim();
+    assert_eq!(left(&t), all);
+
+    // 代替画面を使っている間は調べずに、戻ってから減らす。
+    let mut t = setup();
+    t.feed(format!("{ERASE}\x1b[?1049h").as_bytes());
+    assert!(!t.holds_spare_memory());
+    t.trim();
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(left(&t), all);
+    t.trim();
+    assert_eq!(left(&t), [4, 5, 6, 7]);
+
+    // 代替画面での消去は、主画面の履歴に触れない。
+    let mut t = setup();
+    t.feed(format!("\x1b[?1049h{ERASE}\x1b[?1049l").as_bytes());
+    t.trim();
+    assert_eq!(left(&t), all);
+}
+
+#[test]
 fn limits_drop_the_oldest_images_and_stop_a_transfer_early() {
     let mut t = term();
     for id in 1..=5 {
