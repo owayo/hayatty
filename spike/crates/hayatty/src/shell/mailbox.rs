@@ -1,4 +1,4 @@
-//! Output of a console on its way to the tab. The I/O thread adds to it and the UI takes
+//! Output of a terminal on its way to the tab. The I/O thread adds to it and the UI takes
 //! from it. Its size is limited in bytes, so a tab that prints without a pause holds
 //! little memory and never delays the UI for long.
 use super::{Output, PtyBytes};
@@ -12,8 +12,18 @@ use std::{
 
 /// The longest piece. The UI looks for input after each one.
 const PIECE: usize = 16 * 1024;
+/// The same for the selected tab.
+#[cfg(windows)]
+const SELECTED: usize = PIECE;
+#[cfg(target_os = "macos")]
+const SELECTED: usize = super::pty::BATCH;
+/// Reads up to this size join the last piece.
+const SHORT: usize = 8 * 1024;
 /// Stop reading when this much is waiting. Go on when half of it is left.
+#[cfg(windows)]
 const FOREGROUND: usize = 256 * 1024;
+#[cfg(target_os = "macos")]
+const FOREGROUND: usize = super::pty::LIMIT;
 const BACKGROUND: usize = 128 * 1024;
 
 #[derive(Default)]
@@ -22,6 +32,9 @@ struct Queue {
     bytes: usize,
     /// Reading has stopped.
     full: bool,
+    /// The UI knows that something is here. It takes events until none is left.
+    #[cfg(target_os = "macos")]
+    notified: bool,
 }
 
 pub(super) struct Mailbox {
@@ -65,13 +78,14 @@ impl Mailbox {
     /// Add a read. Return whether reading must stop.
     pub(super) fn push(&self, bytes: &[u8]) -> bool {
         let mut full = false;
-        for piece in bytes.chunks(PIECE) {
+        let longest = if self.foreground() { SELECTED } else { PIECE };
+        for piece in bytes.chunks(longest) {
             // Copy long pieces before taking the lock. Short ones join the last piece.
-            let long = (piece.len() > PIECE / 2).then(|| PtyBytes::copy(piece));
+            let long = (piece.len() > SHORT).then(|| PtyBytes::copy(piece));
             let mut queue = self.lock();
             match (long, queue.events.back_mut()) {
                 (None, Some(Output::Data(last)))
-                    if last.as_slice().len() + piece.len() <= PIECE =>
+                    if last.as_slice().len() + piece.len() <= longest =>
                 {
                     last.append(piece);
                 }
@@ -93,10 +107,29 @@ impl Mailbox {
         self.announce();
     }
 
+    /// How many more bytes fit.
+    #[cfg(target_os = "macos")]
+    pub(super) fn room(&self) -> usize {
+        self.limit().saturating_sub(self.lock().bytes)
+    }
+
+    /// Whether the UI has to be told that something is here.
+    #[cfg(target_os = "macos")]
+    pub(super) fn claim(&self) -> bool {
+        let mut queue = self.lock();
+        !queue.events.is_empty() && !std::mem::replace(&mut queue.notified, true)
+    }
+
     /// The next event, and whether reading can go on.
     pub(super) fn take(&self) -> Option<(Output, bool)> {
         let mut queue = self.lock();
-        let event = queue.events.pop_front()?;
+        let event = queue.events.pop_front();
+        #[cfg(target_os = "macos")]
+        if event.is_none() {
+            // Under the same lock as `claim`, so an event that arrives now is announced.
+            queue.notified = false;
+        }
+        let event = event?;
         if let Output::Data(bytes) = &event {
             queue.bytes -= bytes.as_slice().len();
         }
@@ -136,27 +169,29 @@ mod tests {
 
     #[test]
     fn small_reads_join_and_long_reads_are_split() {
-        let mailbox = Mailbox::new(true);
-        for part in [b"1234567890".as_slice(), b"abc", b"defgh"] {
-            assert!(!mailbox.push(part));
-        }
-        assert_eq!(data(mailbox.take()), (b"1234567890abcdefgh".into(), false));
-        assert!(mailbox.take().is_none());
+        for (foreground, longest) in [(true, SELECTED), (false, PIECE)] {
+            let mailbox = Mailbox::new(foreground);
+            for part in [b"1234567890".as_slice(), b"abc", b"defgh"] {
+                assert!(!mailbox.push(part));
+            }
+            assert_eq!(data(mailbox.take()), (b"1234567890abcdefgh".into(), false));
+            assert!(mailbox.take().is_none());
 
-        let long: Vec<u8> = (0..PIECE * 2 + 100).map(|n| n as u8).collect();
-        mailbox.push(b"before");
-        mailbox.push(&long);
-        mailbox.push(b"after");
-        let mut raw = Vec::new();
-        let mut pieces = 0;
-        while let Some((Output::Data(piece), _)) = mailbox.take() {
-            assert!(piece.as_slice().len() <= PIECE);
-            raw.extend_from_slice(piece.as_slice());
-            pieces += 1;
+            let long: Vec<u8> = (0..longest * 2 + 100).map(|n| n as u8).collect();
+            mailbox.push(b"before");
+            mailbox.push(&long);
+            mailbox.push(b"after");
+            let mut raw = Vec::new();
+            let mut pieces = 0;
+            while let Some((Output::Data(piece), _)) = mailbox.take() {
+                assert!(piece.as_slice().len() <= longest);
+                raw.extend_from_slice(piece.as_slice());
+                pieces += 1;
+            }
+            assert_eq!(raw, [b"before".as_slice(), &long, b"after"].concat());
+            assert_eq!(pieces, 4);
+            assert_eq!(mailbox.lock().bytes, 0);
         }
-        assert_eq!(raw, [b"before".as_slice(), &long, b"after"].concat());
-        assert_eq!(pieces, 4);
-        assert_eq!(mailbox.lock().bytes, 0);
     }
 
     #[test]
@@ -205,6 +240,6 @@ mod tests {
         let left = std::iter::from_fn(|| mailbox.take().map(|(_, resume)| resume))
             .position(|resume| resume)
             .unwrap();
-        assert_eq!(FOREGROUND - (left + 1) * PIECE, BACKGROUND / 2);
+        assert_eq!(FOREGROUND - (left + 1) * SELECTED, BACKGROUND / 2);
     }
 }

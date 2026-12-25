@@ -136,11 +136,7 @@ impl Frame {
 
 // A paint of another tab's header, or of the window frame, is not an echo.
 fn tracking() -> bool {
-    #[cfg(windows)]
-    if super::terminals::active() {
-        return true;
-    }
-    active()
+    super::terminals::active() || active()
 }
 
 pub fn rows_painted(app: &App, rows: &Range<usize>) {

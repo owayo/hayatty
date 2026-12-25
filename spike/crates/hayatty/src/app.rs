@@ -356,7 +356,6 @@ impl Tab {
         muted: u32,
     ) -> TabUpdate {
         let active = display.is_some();
-        #[cfg(windows)]
         if let Some(shell) = &self.shell {
             shell.set_foreground(active);
         }
@@ -1057,7 +1056,7 @@ impl App {
         app.new_space(launch);
         #[cfg(feature = "measure-ui")]
         crate::measure::headers::setup(&mut app);
-        #[cfg(all(windows, feature = "measure-ui"))]
+        #[cfg(feature = "measure-ui")]
         crate::measure::terminals::setup(&mut app);
         app
     }
@@ -1438,7 +1437,6 @@ impl App {
         self.spaces[self.current].active = i;
         self.sync_tab_size(self.current, i);
         let ws = &mut self.spaces[self.current];
-        #[cfg(windows)]
         if let Some(shell) = &ws.tabs[i].shell {
             shell.set_foreground(true);
         }

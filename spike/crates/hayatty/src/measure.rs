@@ -23,7 +23,6 @@ pub mod drag;
 mod echo_frames;
 pub mod headers;
 pub mod pipeline;
-#[cfg(windows)]
 pub mod terminals;
 mod updates;
 // `make compare-ghostty-resources` plays the same clip.
@@ -138,14 +137,8 @@ fn run_trial(child: &mut Command, root: &Path) -> io::Result<Value> {
 }
 
 fn launch(root: &Path, report: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    let terminals = terminals::enabled()
-        .then(|| terminals::suite(root))
-        .transpose()?;
-    #[cfg(not(windows))]
-    let terminals = None;
-    let mut data = if let Some(report) = terminals {
-        report
+    let mut data = if terminals::enabled() {
+        terminals::suite(root)?
     } else if headers::enabled() {
         headers::suite(root)?
     } else {
@@ -208,7 +201,6 @@ struct Samples {
     wheel: wheel::Trial,
     #[cfg(windows)]
     commands: commands::Timing,
-    #[cfg(windows)]
     terminals: terminals::Trial,
     counts: Counts,
     prompt_received: bool,
@@ -236,11 +228,7 @@ pub fn active() -> bool {
 
 /// Whether a synthetic worker stands in for the shell.
 pub fn synthetic() -> bool {
-    #[cfg(windows)]
-    if terminals::active() {
-        return false;
-    }
-    active() && !pipeline::active()
+    active() && !pipeline::active() && !terminals::active()
 }
 
 pub fn trial() -> ExitCode {
@@ -260,12 +248,10 @@ pub fn trial() -> ExitCode {
     {
         return ExitCode::FAILURE;
     }
-    let launch = Launch::directory("repo".into());
-    #[cfg(windows)]
     let launch = if terminals::enabled() {
         terminals::launch()
     } else {
-        launch
+        Launch::directory("repo".into())
     };
     let Ok(launch) = launch else {
         return ExitCode::FAILURE;
@@ -449,21 +435,15 @@ pub fn key() {
 
 // Include any time spent waiting behind the output or paint of a background tab.
 fn timed_from_post() -> bool {
-    #[cfg(windows)]
-    if terminals::enabled() {
-        return true;
-    }
-    headers::enabled()
+    terminals::enabled() || headers::enabled()
 }
 
 pub fn received(bytes: &[u8], foreground: bool) {
     if active() && !pipeline::active() {
         let mut s = samples();
-        #[cfg(windows)]
         if terminals::enabled() {
             return terminals::received(&mut s, bytes, foreground);
         }
-        let _ = foreground;
         if headers::enabled() && bytes.starts_with(b"\x1b]") {
             s.counts.header_updates += 1;
         }
@@ -650,7 +630,6 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
         return commands::session(post);
     }
     wait(|s| s.first_ns.is_some())?;
-    #[cfg(windows)]
     if terminals::enabled() {
         return terminals::session(post);
     }
@@ -756,11 +735,12 @@ pub fn offscreen(app: &mut App) {
         return;
     }
     #[cfg(windows)]
-    if drag::requested() || terminals::enabled() {
+    if drag::requested() {
         return;
     }
     if !active()
         || pipeline::active()
+        || terminals::enabled()
         || headers::enabled()
         || echo_frames::enabled()
         || video::enabled()
