@@ -46,6 +46,7 @@ struct Frame {
     cells: Vec<Cell>,
     rows: Vec<Row>,
     styles: Vec<Style>,
+    style_generation: u64,
     palette: Palette,
     // 表だけを写す。画像のデータは端末と共有する。
     images: Option<Arc<Images>>,
@@ -98,6 +99,7 @@ impl Frame {
             cells,
             rows,
             styles: styles.to_vec(),
+            style_generation: t.style_generation(),
             palette: t.palette().clone(),
             images: t.images().cloned(),
         }))
@@ -283,7 +285,6 @@ impl App {
     }
 
     /// The number of the displayed row in the grid, which it keeps while scrolling.
-    #[cfg(windows)]
     pub(crate) fn display_row_id(&self, row: usize) -> u16 {
         match &self.presentation.frame {
             Some(frame) => frame.rows[row].id,
@@ -328,6 +329,14 @@ impl App {
         match &self.presentation.frame {
             Some(frame) => &frame.styles,
             None => self.tab().term.styles().entries(),
+        }
+    }
+
+    /// Tells whether two displayed rows use the same numbers for their styles.
+    pub(super) fn display_style_generation(&self) -> u64 {
+        match &self.presentation.frame {
+            Some(frame) => frame.style_generation,
+            None => self.tab().term.style_generation(),
         }
     }
 

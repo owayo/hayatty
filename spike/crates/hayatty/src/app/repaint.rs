@@ -1,6 +1,9 @@
 //! 直前の描画と比較して端末の行だけで更新できる範囲を求める。
+mod painted;
+
 use super::{App, OutputBudget, Presentation, Tab, TabUpdate, Target, TextPos, links::Link};
 use hayatty_vt::Images;
+use painted::PaintedRows;
 use std::{ops::Range, rc::Rc, sync::Arc};
 
 // 表示位置だけを記録する。並びや表示範囲の変更は全体を描き直す。
@@ -332,6 +335,8 @@ struct View {
     alternate: bool,
     palette_generation: u64,
     images: u64,
+    // 別の画像をクリックすると、等倍だった画像は枠に合わせた大きさに戻る。
+    enlarged: bool,
     running: bool,
     // Whether an open search field has a caret.
     search: Option<bool>,
@@ -374,6 +379,10 @@ impl View {
             alternate: tab.term.alternate_screen(),
             palette_generation: app.display_palette().generation(),
             images: version(app.display_images()),
+            enlarged: tab.image_click.as_ref().is_some_and(|click| {
+                app.display_images()
+                    .is_some_and(|images| click.enlarges(images))
+            }),
             running: tab.shell.is_some(),
             search: app.searching().then_some(app.focused),
             mouse: app.mouse_status(),
@@ -394,9 +403,17 @@ pub(crate) struct OutputDamage {
     pub(crate) cursor: usize,
     cursor_state: CursorState,
     pub(crate) scroll: Option<u64>,
+    painted: PaintedRows,
 }
 
 impl OutputDamage {
+    /// 本文が前回の描画から変わった。書き直しても同じに見える行は数えない。スクロールした後は、
+    /// 画素を移すか全部の行を描くので、比べずに変更の印だけで決める。
+    pub(crate) fn text_changed(&self, app: &App, row: usize) -> bool {
+        app.display_dirty(row)
+            && (self.scroll != Some(app.display_scroll()) || !self.painted.matches(app, row))
+    }
+
     /// カーソルの位置か見た目が、前回の描画から変わった。
     pub(crate) fn cursor_moved(&self, app: &App) -> bool {
         self.cursor_state != cursor_state(app)
@@ -424,14 +441,36 @@ impl OutputDamage {
             let (first, last) = (self.cursor.min(cursor), self.cursor.max(cursor));
             rows = join(&rows, &(first..last + 1));
         }
-        for row in (0..count).filter(|&row| app.display_dirty(row)) {
+        for row in (0..count).filter(|&row| self.text_changed(app, row)) {
             rows = join(&rows, &(row..row + 1));
         }
         Some(rows)
     }
 
+    /// 端末の全部の行を描き終えた。
+    #[cfg(test)]
     pub(crate) fn presented(&mut self, app: &mut App, dpi: f32) {
-        self.view = View::current(app, dpi);
+        let rows = app.tab().term.rows();
+        self.presented_rows(app, dpi, 0..rows);
+    }
+
+    /// `rows` を描き終え、ウィンドウの全体がいまの表示になった。
+    pub(crate) fn presented_rows(
+        &mut self,
+        app: &mut App,
+        dpi: f32,
+        rows: impl Iterator<Item = usize>,
+    ) {
+        let view = View::current(app, dpi);
+        // 履歴とフィルタの行は、端末の行と対応しない。見た目の条件が変われば、同じセルでも画素が違う。
+        let live = view.is_some() && app.tab().history.rows.is_empty();
+        if !live || view != self.view {
+            self.release();
+        }
+        if live {
+            self.painted.record(app, rows);
+        }
+        self.view = view;
         self.cursor = app.display_cursor().0.0;
         self.cursor_state = cursor_state(app);
         app.headers = Headers::default();
@@ -441,6 +480,11 @@ impl OutputDamage {
         app.title_dirty = false;
         app.status_dirty = false;
         app.clear_displayed_marks();
+    }
+
+    /// 描いた行の写しを手放す。次の更新では、変更の印が付いた行をすべて描く。
+    pub(crate) fn release(&mut self) {
+        self.painted = PaintedRows::default();
     }
 }
 
@@ -488,6 +532,64 @@ mod tests {
             assert_eq!(damage.rows(&a, 1.), Some(rows), "{i} {cursor:?}");
             damage.presented(&mut a, 1.);
         }
+    }
+
+    #[test]
+    fn rewriting_every_line_counts_only_the_rows_that_changed() {
+        use crate::app::tests::{agent_lines, rewrites};
+        let frame = |way: usize, mark| rewrites(0, &agent_lines(mark)).swap_remove(way);
+        for way in 0..rewrites(0, &[]).len() {
+            for alternate in [false, true] {
+                for synchronized in [false, true] {
+                    // 1 フレームが届く回数。
+                    for reads in 1..=3 {
+                        let mut a = app();
+                        let tx = connect_output(a.tab_mut());
+                        if alternate {
+                            a.tab_mut().term.feed(b"\x1b[?1049h");
+                        }
+                        a.tab_mut().term.feed(frame(way, ' ').1.as_bytes());
+                        let mut damage = OutputDamage::default();
+                        damage.presented(&mut a, 1.);
+                        for (step, mark) in ['|', '/', '/', '-'].into_iter().enumerate() {
+                            let (name, mut bytes) = frame(way, mark);
+                            if synchronized {
+                                bytes = format!("\x1b[?2026h{bytes}\x1b[?2026l");
+                            }
+                            let label = format!(
+                                "{name}, alternate {alternate}, synchronized {synchronized}, reads {reads}, step {step}"
+                            );
+                            for part in bytes.as_bytes().chunks(bytes.len().div_ceil(reads)) {
+                                tx.send(Output::from_bytes(part)).unwrap();
+                                a.handle_wake();
+                                if a.holding_frame() {
+                                    assert_eq!(damage.rows(&a, 1.), Some(0..0), "{label}");
+                                    damage.presented(&mut a, 1.);
+                                }
+                            }
+                            // 3 回目は、2 回目と同じ画面を書き直す。
+                            let changed = if step == 2 { 0..0 } else { 4..5 };
+                            assert_eq!(damage.rows(&a, 1.), Some(changed), "{label}");
+                            damage.presented(&mut a, 1.);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_prompt_redrawn_over_blank_rows_counts_nothing() {
+        let mut a = app();
+        let _tx = connect_output(a.tab_mut());
+        let mut damage = OutputDamage::default();
+        a.tab_mut().term.feed(b"\x1b[4;1H$ ls");
+        damage.presented(&mut a, 1.);
+        // zsh は、プロンプトの下を消してから書き直す。
+        a.tab_mut().term.feed(b"\r\x1b[J$ ls");
+        assert_eq!(damage.rows(&a, 1.), Some(0..0));
+        a.tab_mut().term.feed(b"\r\x1b[J$ cd");
+        assert_eq!(damage.rows(&a, 1.), Some(3..4));
     }
 
     #[test]
@@ -782,6 +884,82 @@ mod tests {
         assert!(!feed(b"newer"));
         assert!(feed(b"\x1b[?1049h"));
         assert!(a.tab().history.rows.is_empty());
+    }
+
+    #[test]
+    fn a_line_cut_from_the_history_repaints_the_marks_below_it() {
+        // 2 つ目は、カーソルを見えない所へ戻す。
+        for erase in ["\x1b[2J", "\x1b7\x1b[H\x1b[J\x1b8"] {
+            let mut a = app();
+            let tx = connect_output(a.tab_mut());
+            let (cols, rows) = (a.tab().term.cols(), a.tab().term.rows());
+            // 出力の 1 行目が履歴から画面へ続く。続きの文字を消した後、その次の行で終わる。
+            let run = "\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07";
+            let text = "x".repeat(cols + 5);
+            let end = "\x1b[H\x1b[2K\x1b[2;1H\x1b]133;D;0\x07";
+            let bytes = format!("{run}{text}\x1b[{rows};1H\n\n{end}");
+            a.tab_mut().term.feed(bytes.as_bytes());
+            assert_ne!(marks(&a).next(), Some(0));
+            a.scroll(false, 2);
+            assert_eq!(a.tab().history.rows.len(), 2);
+            let mut feed = |text: &str| {
+                tx.send(Output::from_bytes(text.as_bytes())).unwrap();
+                a.handle_wake()
+            };
+            // タイトルなど、ここまでの変化を先に反映する。カーソルは見えない所へ移す。
+            while feed(&format!("\x1b[{rows};1H")) {}
+            assert!(!feed("\x1b[m"));
+            // 続きだった行も、終わったコマンドの外に出る。文字はどこも変わらない。
+            assert!(feed(erase), "{erase:?}");
+            assert_eq!(marks(&a).skip(2).max(), Some(0), "{erase:?}");
+        }
+    }
+
+    #[test]
+    fn choosing_another_image_repaints_the_enlarged_one() {
+        use crate::app::{PAD, TOP};
+        use crate::images::tests::{placeholders, transmit};
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        a.tab_mut().term.feed(b"\x1b[?1000h");
+        let image = |id: u8, cols: usize, rows: usize| {
+            transmit(&format!("i={id},c={cols},r={rows},f=24,s=2,v=1"), &[id; 6])
+        };
+        let show = |cols, rows| {
+            let first = placeholders(1, cols, rows);
+            format!("\x1b[H\x1b[J{first}\x1b[12;1H{}", placeholders(2, 4, 2))
+        };
+        for id in [1, 2] {
+            a.tab_mut().term.feed(&image(id, 4, 2));
+        }
+        a.tab_mut().term.feed(show(4, 2).as_bytes());
+        let click = |a: &mut App, row: i32| {
+            let y = TOP + row * a.font.line_height() + 1;
+            let (x, left) = (a.left() + PAD + 1, crate::app::MouseButton::Left);
+            assert!(a.mouse_down(x, y, left, Default::default()));
+            assert!(a.mouse_up(x, y, left));
+        };
+        let receive = |a: &mut App, bytes: &[u8]| {
+            tx.send(Output::from_bytes(bytes)).unwrap();
+            a.handle_wake();
+        };
+        // クリックに応えて、アプリが 1 枚目の枠を広げる。
+        click(&mut a, 0);
+        receive(&mut a, &[image(1, 8, 4), show(8, 4).into_bytes()].concat());
+        let mut damage = OutputDamage::default();
+        damage.presented(&mut a, 1.);
+        receive(&mut a, show(8, 4).as_bytes());
+        assert_eq!(damage.rows(&a, 1.), Some(0..0));
+        // 同じ画像をもう一度クリックしても、等倍のままになる。
+        click(&mut a, 0);
+        assert_eq!(damage.rows(&a, 1.), Some(0..0));
+        // 別の画像をクリックすると、1 枚目は枠に合わせた大きさに戻る。文字は同じでも描き直す。
+        click(&mut a, 11);
+        receive(&mut a, show(8, 4).as_bytes());
+        assert_eq!(damage.rows(&a, 1.), None);
+        damage.presented(&mut a, 1.);
+        receive(&mut a, show(8, 4).as_bytes());
+        assert_eq!(damage.rows(&a, 1.), Some(0..0));
     }
 
     #[test]

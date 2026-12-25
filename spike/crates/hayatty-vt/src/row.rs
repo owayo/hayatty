@@ -107,7 +107,8 @@ impl RowMeta {
         if last.kind() == WidthKind::WrapPad {
             *last = Cell::blank(last.style());
         }
-        self.flags &= !(row_flag::WRAPPED | row_flag::WIDE_PAD);
+        // 下の行は、別の論理行になる。セルが同じでも、コマンドの印は動くことがある。
+        self.flags = self.flags & !(row_flag::WRAPPED | row_flag::WIDE_PAD) | row_flag::DIRTY;
     }
 
     /// 右端のセルを書き換えた直後に、この行と次の行のつながりを切る。

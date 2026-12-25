@@ -429,6 +429,9 @@ pub(super) struct Repaint {
     cursor: Option<Band>,
     /// カーソルの範囲だけの、点灯と消灯の絵。点滅が続く間だけ持つ。
     phases: [Option<Buffer>; 2],
+    /// ウィンドウ全体を描いた回数。写す範囲は更新範囲で切り取られるので、画素では分からない。
+    #[cfg(test)]
+    pub(super) full_paints: usize,
 }
 
 impl Repaint {
@@ -451,6 +454,11 @@ impl Repaint {
         }
         if let Some(cell) = &self.cursor {
             rows = join(&rows, &cell.rows);
+        }
+        // 無効にした行の文字は、描く前に元へ戻ることがある。更新範囲には残っているので、
+        // 帯から外すとウィンドウ全体を描き直すことになる。
+        if let Some(pending) = &self.pending {
+            rows = join(&rows, &pending.band.rows);
         }
         Some(Band::new(app, dpi, rows))
     }
@@ -570,7 +578,7 @@ impl Repaint {
                     || marked(r)
                     || (cursor && (r == old_cursor || r == app.display_cursor().0.0))
                     || self.cursor.as_ref().is_some_and(|cell| cell.rows.contains(&r))
-                    || app.display_dirty(r)
+                    || self.damage.text_changed(app, r)
                     // 画素と一緒に移った強調が、いまの強調と食い違う行を直す。
                     || Highlight::changed(self.highlight, current, r, moved)
                     // The pointer stays put when identical links scroll past it.
@@ -750,7 +758,15 @@ impl Repaint {
         }
     }
 
+    /// 端末の全部の行を描き終えた。
+    #[cfg(test)]
     fn presented(&mut self, app: &mut App, dpi: f32) {
+        let rows = app.tab().term.rows();
+        self.presented_rows(app, dpi, 0..rows);
+    }
+
+    /// `rows` を描き終え、ウィンドウの全体がいまの表示になった。
+    fn presented_rows(&mut self, app: &mut App, dpi: f32, rows: impl Iterator<Item = usize>) {
         let term = &app.tab().term;
         self.previous.clear();
         self.previous
@@ -760,7 +776,7 @@ impl Repaint {
         self.commands = Commands::current(app);
         self.guides.presented(app);
         app.reading_dirty = false;
-        self.damage.presented(app, dpi);
+        self.damage.presented_rows(app, dpi, rows);
     }
 
     fn copy(
@@ -813,6 +829,7 @@ impl Repaint {
         resources.marks = Vec::new();
         resources.cells.release();
         resources.tiles = Vec::new();
+        self.damage.release();
         self.history.positions = Vec::new();
         if let Some(emoji) = &mut resources.emoji {
             emoji.release_images();
@@ -839,6 +856,7 @@ impl Repaint {
                 crate::measure::wheel::painting(hwnd, app, dpi, band.is_none());
                 #[cfg(feature = "measure-ui")]
                 crate::measure::commands::presented(app, band.is_none());
+                let mut painted = Vec::new();
                 if let Some(Pending { band, bars, .. }) = band {
                     for strip in Band::strips(app, dpi, bars) {
                         self.copy(dst, resources, app, dpi, strip.rect, Some(&strip));
@@ -856,18 +874,25 @@ impl Repaint {
                             self.copy(dst, resources, app, dpi, strip.rect, Some(&strip));
                             #[cfg(feature = "measure-ui")]
                             crate::measure::headers::rows_painted(app, &strip.rows);
+                            painted.push(strip.rows);
                         },
                     );
                 } else {
                     let mut rect = RECT::default();
                     GetClientRect(hwnd, &mut rect);
                     self.copy(dst, resources, app, dpi, rect, None);
+                    painted.push(0..app.tab().term.rows());
+                    #[cfg(test)]
+                    {
+                        self.full_paints += 1;
+                    }
                 }
                 self.trim(Instant::now());
+                self.presented_rows(app, dpi, painted.into_iter().flatten());
+                // 記録した後に呼ぶ。予約できなければ、いま記録した分も残さない。
                 if SetTimer(hwnd, RELEASE, 1000, None) == 0 {
                     self.release(hwnd, resources);
                 }
-                self.presented(app, dpi);
             }
             EndPaint(hwnd, &ps);
         }
@@ -904,6 +929,7 @@ impl Repaint {
                 let strip = Band::new(app, dpi, rows.clone());
                 self.copy(dst, resources, app, dpi, strip.rect, Some(&strip));
             }
+            self.presented_rows(app, dpi, parts.iter().cloned().flatten());
         } else {
             let window = RECT {
                 left: 0,
@@ -912,9 +938,10 @@ impl Repaint {
                 bottom: app.height,
             };
             self.copy(dst, resources, app, dpi, window, None);
+            let rows = app.tab().term.rows();
+            self.presented_rows(app, dpi, 0..rows);
         }
         self.trim(Instant::now());
-        self.presented(app, dpi);
         band.map(|_| parts.iter().map(Range::len).sum())
     }
 }
@@ -1608,13 +1635,14 @@ mod tests {
         apply_strips(a, dpi, screen, w, repaint.bars(a));
         let mut parts = Vec::new();
         let slide = repaint.changes(a, &band, None, |_| true, |rows| parts.push(rows));
+        let painted = parts.clone();
         let mut resources = RenderResources::default();
         apply_updates(a, dpi, screen, &band, slide, parts, &mut resources);
         let expected = pixels(a, dpi, None);
         if let Some(i) = screen.iter().zip(expected).position(|(a, b)| *a != b) {
             panic!("{label}, ({},{})", i % w, i / w);
         }
-        repaint.presented(a, dpi);
+        repaint.presented_rows(a, dpi, painted.into_iter().flatten());
         assert!(a.headers.ranges().next().is_none());
         band.rows
     }
@@ -3358,8 +3386,262 @@ mod tests {
     }
 
     #[test]
+    fn a_rewritten_screen_paints_only_the_rows_that_changed() {
+        use crate::app::tests::{agent_lines, rewrites};
+        /// 名前と、強調を付ける操作。
+        type Mark = (&'static str, fn(&mut App));
+        fn cell(a: &App, row: i32, col: i32) -> (i32, i32) {
+            let (cw, lh) = (a.font.cell_width(), a.font.line_height());
+            (a.left() + PAD + col * cw + 1, TOP + row * lh + 1)
+        }
+        // 書き直しの間、ずっと見えている強調。変わる行は 6 行目、リンクは 7 行目にある。
+        let highlights: [Mark; 5] = [
+            ("no highlight", |_| {}),
+            ("a selection", |a| {
+                let ((x, y), (to_x, to_y)) = (cell(a, 2, 3), cell(a, 6, 9));
+                a.click(x, y);
+                a.drag(to_x, to_y);
+                a.finish_selection();
+                assert!(a.range().is_some());
+            }),
+            ("a link", |a| {
+                let (x, y) = cell(a, 6, 8);
+                a.update_hover(Target::Screen, x, y);
+                assert!(a.hovered_link().is_some());
+            }),
+            ("a chosen command", |a| {
+                let (x, y) = cell(a, 0, 1);
+                a.click(x, y);
+                a.finish_selection();
+            }),
+            ("a search", |a| {
+                // 代替画面では開かない。
+                a.toggle_history_search();
+                a.write("plain");
+                for _ in 0..3 {
+                    a.handle_wake();
+                }
+                let found = a.search_range().is_some();
+                assert_ne!(found, a.tab().term.alternate_screen());
+            }),
+        ];
+        let frame = |way: usize, mark| rewrites(1, &agent_lines(mark)).swap_remove(way);
+        let mut turn = 0;
+        for (dpi, sidebar) in LAYOUTS {
+            for (name, highlight) in highlights {
+                for way in 0..rewrites(1, &[]).len() {
+                    // 代替画面か、同期出力か、1 フレームが届く回数。
+                    let (alternate, synchronized, reads) = [
+                        (false, false, 1),
+                        (true, true, 1),
+                        (false, true, 2),
+                        (true, false, 2),
+                        (false, false, 2),
+                    ][turn % 5];
+                    turn += 1;
+                    let mut a = app();
+                    a.sidebar = sidebar;
+                    let tx = connect_output(a.tab_mut());
+                    let start = if alternate { "\x1b[?1049h" } else { "" };
+                    let command = "\x1b]133;A\x07$ \x1b]133;B\x07agent\r\n\x1b]133;C\x07";
+                    // 上へ消していく書き方は、カーソルが下にある状態から始める。
+                    let below = [0, way].map(|way| frame(way, ' ').1).concat();
+                    let first = [start, "\x1b[H", command, &below].concat();
+                    a.tab_mut().term.feed(first.as_bytes());
+                    highlight(&mut a);
+                    let mut window = Follower::new(&mut a, dpi);
+                    for mark in ['|', '/'] {
+                        let (way, mut bytes) = frame(way, mark);
+                        let linked = a.hovered_link().is_some();
+                        if synchronized {
+                            bytes = format!("\x1b[?2026h{bytes}\x1b[?2026l");
+                        }
+                        let label = format!(
+                            "{way}, {name}, alternate {alternate}, synchronized {synchronized}, reads {reads}, {mark}"
+                        );
+                        for part in bytes.as_bytes().chunks(bytes.len().div_ceil(reads)) {
+                            tx.send(Output::from_bytes(part)).unwrap();
+                            a.handle_wake();
+                            if a.holding_frame() {
+                                a.extend_held_frame();
+                                let painted = window.update(&mut a, &label);
+                                assert_eq!(painted, Some((0, vec![])), "{dpi}, {label}");
+                            }
+                        }
+                        // 検索は、出力の後に何回かに分けて探し直す。
+                        for _ in 0..3 {
+                            a.handle_wake();
+                        }
+                        // 受信の途中で文字が消えたリンクは、ポインターを動かすまで強調しない。
+                        let lost = linked && a.hovered_link().is_none();
+                        let expected = if lost {
+                            (2, vec!["status"])
+                        } else {
+                            (1, vec![])
+                        };
+                        let painted = window.update(&mut a, &label);
+                        assert_eq!(painted, Some(expected), "{dpi}, {label}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// 画面の書き直しに、選択、リンク、スクロール、コマンドの終わりを混ぜる。
+    #[test]
+    fn random_rewrites_match_full_paint_with_highlights_and_scrolls() {
+        use crate::app::tests::rewrites;
+        let mut count = 0;
+        for (seed, (dpi, sidebar)) in LAYOUTS.into_iter().enumerate() {
+            let mut state = (seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut next = |limit: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % limit as u64) as usize
+            };
+            let mut a = app();
+            a.sidebar = sidebar;
+            a.resize(640, 360);
+            let (cols, rows) = (a.tab().term.cols(), a.tab().term.rows());
+            let texts = [
+                "".into(),
+                "plain".into(),
+                "plain".into(),
+                "  日本語 😀".into(),
+                "\x1b[32m緑\x1b[m \x1b[7mrev\x1b[m".into(),
+                "e\u{301}か\u{3099} ⚠\u{fe0f}".into(),
+                "\x1b[44m 背景 \x1b[K\x1b[m".into(),
+                "https://example.invalid/a".into(),
+                "\x1b[3mfgj\x1b[m \x1b[38;2;200;100;50m█▓ ─┼\x1b[m".into(),
+                // 右端まで書く行と、次の行へ折り返す行。
+                "x".repeat(cols),
+                "y".repeat(cols + 3),
+            ];
+            let tx = connect_output(a.tab_mut());
+            let run = "\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07";
+            a.tab_mut().term.feed(run.as_bytes());
+            let mut lines = vec![texts[1].clone(); rows - 4];
+            let mut window = Follower::new(&mut a, dpi);
+            let mut log = Vec::new();
+            for step in 0..90 {
+                for _ in 0..next(3) {
+                    lines[next(rows - 4)] = texts[next(texts.len())].clone();
+                }
+                let at = |a: &App, row: usize, col: usize| {
+                    let (cw, lh) = (a.font.cell_width(), a.font.line_height());
+                    let x = a.left() + PAD + col as i32 * cw + 1;
+                    (x, TOP + row as i32 * lh + 1)
+                };
+                let (x, y) = at(&a, next(rows), next(30));
+                let action = next(12);
+                log.push(format!("action {action} at {x},{y}"));
+                match action {
+                    0 | 1 => drop(a.update_hover(Target::Screen, x, y)),
+                    2 => {
+                        a.click(x, y);
+                        let (x, y) = at(&a, next(rows), next(30));
+                        a.drag(x, y);
+                        a.finish_selection();
+                    }
+                    3 => {
+                        a.click(x, y);
+                        a.finish_selection();
+                    }
+                    4 => a.tab_mut().term.feed(b"\x1b7\x1b[99;1H\r\nlog\x1b8"),
+                    // 右端に同じ文字を書き直し、次の行とのつながりだけを切る。
+                    5 => {
+                        let last = a.tab().term.row_cells(1)[cols - 1].codepoint();
+                        let last = char::from_u32(last).filter(|&c| c > ' ').unwrap_or('x');
+                        let same = format!("\x1b7\x1b[2;{cols}H{last}\x1b8");
+                        a.tab_mut().term.feed(same.as_bytes());
+                    }
+                    6 => {
+                        a.tab_mut().term.feed(b"\x1b]133;D;1\x07");
+                        a.tab_mut().term.feed(run.as_bytes());
+                    }
+                    7 => window.repaint.damage.release(),
+                    _ => {}
+                }
+                let (way, mut bytes) = {
+                    let mut ways = rewrites(next(2), &lines);
+                    let way = next(ways.len());
+                    ways.swap_remove(way)
+                };
+                if next(2) == 0 {
+                    bytes = format!("\x1b[?2026h{bytes}\x1b[?2026l");
+                }
+                let reads = 1 + next(3);
+                log.push(format!("{way}, {reads} reads, {bytes:?}"));
+                for part in bytes.as_bytes().chunks(bytes.len().div_ceil(reads)) {
+                    tx.send(Output::from_bytes(part)).unwrap();
+                    a.handle_wake();
+                    a.extend_held_frame();
+                    // 続きが届くまで描かないこともある。
+                    if next(3) != 0 {
+                        let from = log.len().saturating_sub(6);
+                        let label = format!("step {step}\n{}", log[from..].join("\n"));
+                        let painted = window.update(&mut a, &label);
+                        count += usize::from(painted.is_some_and(|(painted, _)| painted < rows));
+                    }
+                }
+            }
+        }
+        assert!(count > 200, "{count}");
+    }
+
+    #[test]
+    fn rows_that_change_back_before_the_paint_stay_in_the_band() {
+        let mut a = app();
+        let mut repaint = Repaint::default();
+        let feed = |a: &mut App, text: &str| a.tab_mut().term.feed(text.as_bytes());
+        feed(&mut a, "\x1b[3;1Hone\r\ntwo\r\nthree\x1b[15;1H");
+        repaint.presented(&mut a, 1.);
+        // 消しただけの画面で、描画を頼んだ。
+        feed(&mut a, "\x1b[3;1H\x1b[J\x1b[15;1H");
+        let band = repaint.band(&a, 1.).unwrap();
+        assert_eq!(band.rows, 2..5);
+        repaint.pending = Some(Pending {
+            band,
+            bars: Bars::default(),
+            shifted: false,
+        });
+        // 描く前に元の文字へ戻り、別の行だけが変わる。
+        feed(&mut a, "\x1b[3;1Hone\r\ntwo\r\nthree\x1b[9;1Hnew\x1b[15;1H");
+        let band = repaint.band(&a, 1.).unwrap();
+        assert_eq!(band.rows, 2..9);
+        let mut parts = Vec::new();
+        repaint.changes(&a, &band, None, |_| true, |rows| parts.extend(rows));
+        assert_eq!(parts, [8]);
+    }
+
+    #[test]
+    fn a_wrap_cut_by_the_same_character_moves_the_marks_below() {
+        for (dpi, sidebar) in LAYOUTS {
+            let mut a = app();
+            a.sidebar = sidebar;
+            let tx = connect_output(a.tab_mut());
+            let cols = a.tab().term.cols();
+            let text = "x".repeat(cols + 5)
+                + "\r\nplain\r\n\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07out\r\n";
+            a.tab_mut().term.feed(text.as_bytes());
+            let mut window = Follower::new(&mut a, dpi);
+            // 右端の文字を同じ文字で書き直すと、次の行へ続く印だけが消える。
+            let before = a.tab().term.row_cells(0).to_vec();
+            let same = format!("\x1b7\x1b[1;{cols}Hx\x1b8");
+            tx.send(Output::from_bytes(same.as_bytes())).unwrap();
+            assert!(a.handle_wake());
+            assert_eq!(a.tab().term.row_cells(0), before);
+            assert!(!a.tab().term.row_meta(0).is_wrapped());
+            // 下の行の数え方が 1 行ずれ、コマンドの先頭の印が 4 行目から 3 行目へ移る。
+            let painted = window.update(&mut a, "cut");
+            assert_eq!(painted, Some((2, vec![])), "{dpi}");
+        }
+    }
+
+    #[test]
     fn random_synchronized_output_matches_full_paint_at_any_split() {
-        const PARTS: [&str; 24] = [
+        const PARTS: [&str; 28] = [
             "\x1b[?2026h",
             "\x1b[?2026h",
             "\x1b[?2026l",
@@ -3384,8 +3666,13 @@ mod tests {
             "\x1b]133;D;0\x07",
             "\x1b]133;D;1\x07",
             "\x1b[44m\x1b[2K\x1b[0m",
+            // 同じ内容の書き直し。
+            "\x1b[H\x1b[2J一行目\r\n\x1b[31m赤い行\x1b[0m\r\n\r\nlast\x1b[9;1H",
+            "\x1b[H\x1b[J一行目\r\n\x1b[32m緑の行\x1b[0m\r\n\r\nlast\x1b[9;1H",
+            "\x1b7\x1b[H\x1b[2K一行目\r\n\x1b[2K\x1b[31m赤い行\x1b[0m\x1b8",
+            "\x1b[H一行目\x1b[K\r\ne\u{301}か\u{3099}\x1b[K\x1b[9;1H",
         ];
-        for seed in 1..=6u64 {
+        for seed in 1..=8u64 {
             let dpi = if seed % 2 == 0 { 1. } else { 1.5 };
             let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
             let mut next = |limit: usize| {

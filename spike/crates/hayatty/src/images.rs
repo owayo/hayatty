@@ -4,7 +4,7 @@
 //! 描画側は 1 画素ずつ写すだけで済むようにする。小さな画像は描くときに復号する。大きな画像は
 //! 別のスレッドに任せ、できてから描き直す。
 use crate::shell::Wake;
-use hayatty_vt::{Image, ImageFormat, Placement, Terminal};
+use hayatty_vt::{Image, ImageFormat, Images, Placement, Terminal};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
@@ -124,6 +124,13 @@ impl ImageClick {
         self.placement == placement
             && place != self.thumbnail
             && matches!(self.state, PreviewState::Open(serial) if serial == image.serial())
+    }
+
+    /// `images` を表示すると、クリックした画像が等倍になる。
+    pub(crate) fn enlarges(&self, images: &Images) -> bool {
+        images
+            .find(self.image, self.placement)
+            .is_some_and(|(image, place)| self.native(image, self.placement, place))
     }
 }
 
@@ -307,7 +314,22 @@ impl Cache {
         }
     }
 
-    /// 全体を描き終えたら呼ぶ。見えなくなった画像の画素を減らす。
+    /// この回で描かなかった画素が、見えない画像に残してよい量を超えている。
+    pub fn crowded(&self) -> bool {
+        let rest = self.slots.iter().filter(|s| s.drawn != self.pass);
+        rest.map(Slot::bytes).sum::<usize>() > MAX_HIDDEN_BYTES
+    }
+
+    /// 描かなかった行に見えている画像を、この回で描いたものとして数える。
+    pub fn keep(&mut self, image: &Image, size: (u32, u32)) {
+        let serial = image.serial();
+        let shown = Key { serial, size };
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.key == shown) {
+            slot.drawn = self.pass;
+        }
+    }
+
+    /// 見えている画像をすべて描くか数え終えたら呼ぶ。見えなくなった画像の画素を減らす。
     pub fn trim(&mut self) {
         let pass = self.pass;
         self.drop_dead();
@@ -1164,6 +1186,44 @@ pub(crate) mod tests {
         drop(images);
         cache.trim_unseen();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn pixels_kept_for_other_rows_survive_a_partial_paint() {
+        let (wake, _woken) = wake();
+        let mut cache = Cache::default();
+        let images: Vec<_> = (0..7).map(|n| rgba(1, 1, &[n; 4])).collect();
+        // 1 枚 4 MiB。
+        let size = (1024, 1024);
+        let bitmap = render(&images[0], size).map(Arc::new).unwrap();
+        cache.begin();
+        cache.slots.extend(images.iter().map(|image| Slot {
+            key: Key {
+                serial: image.serial(),
+                size,
+            },
+            image: Arc::downgrade(image),
+            state: State::Ready(bitmap.clone()),
+            drawn: cache.pass,
+        }));
+        assert!(!cache.crowded());
+        // 1 枚だけを描いた。ほかの 6 枚は 24 MiB ある。
+        cache.begin();
+        assert!(cache.get(&images[6], size, &wake).is_some());
+        assert!(cache.crowded());
+        // ほかの行に見えている 1 枚を残し、見えない分を 16 MiB まで減らす。
+        cache.keep(&images[0], size);
+        assert!(cache.crowded());
+        cache.keep(&images[0], (1, 1));
+        cache.trim();
+        assert!(!cache.crowded());
+        assert_eq!(cache.slots.len(), 6);
+        assert!(
+            cache
+                .slots
+                .iter()
+                .any(|s| s.key.serial == images[0].serial())
+        );
     }
 
     #[test]

@@ -1710,7 +1710,7 @@ impl App {
     pub fn take_clipboard_write(&mut self) -> Option<String> {
         self.tab_mut().term.take_clipboard_write()
     }
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, feature = "measure-ui"))]
     pub(crate) fn holding_frame(&self) -> bool {
         self.presentation.held()
     }
@@ -3485,6 +3485,50 @@ pub(crate) mod tests {
         app.refresh_terminal_colors();
         app
     }
+
+    /// エージェントの画面。フレームごとに変わるのは、`mark` のある 5 行目だけ。
+    pub(crate) fn agent_lines(mark: char) -> Vec<String> {
+        [
+            "● \x1b[32msrc/main.rs\x1b[m を確認しています",
+            "  日本語 e\u{301} か\u{3099} ⚠\u{fe0f}",
+            "\x1b[44m 背景 \x1b[K\x1b[m",
+            "",
+            &format!("{mark} 考え中…"),
+            "see https://example.invalid/a",
+            "\x1b[3m斜体 fgj\x1b[m \x1b[4m下線\x1b[m",
+            "plain text",
+        ]
+        .map(String::from)
+        .into()
+    }
+
+    /// `top` 行目からの `lines` を、中身が同じ行も含めて全部書き直す。よくある書き方ごとに返す。
+    /// カーソルは、いつも最後の行の次の行頭に置く。
+    pub(crate) fn rewrites(top: usize, lines: &[String]) -> Vec<(&'static str, String)> {
+        let home = format!("\x1b[{};1H", top + 1);
+        let end = format!("\x1b[{};1H", top + lines.len() + 1);
+        let joined = lines.join("\r\n");
+        let each = |before: &str, after: &str| -> String {
+            let line = |line: &String| format!("{before}{line}{after}\r\n");
+            lines.iter().map(line).collect()
+        };
+        let mut all = vec![
+            ("everything below", format!("{home}\x1b[J{joined}{end}")),
+            ("each line", home.clone() + &each("\x1b[2K", "")),
+            // Ink の書き方。カーソルのある行から、上へ順に消す。
+            (
+                "upwards",
+                "\x1b[2K\x1b[1A".repeat(lines.len()) + "\x1b[2K\x1b[G" + &each("", ""),
+            ),
+            // 消さずに上から重ね、行の残りだけを消す。
+            ("over the old text", home + &each("", "\x1b[K")),
+        ];
+        if top == 0 {
+            all.push(("the whole screen", format!("\x1b[H\x1b[2J{joined}{end}")));
+        }
+        all
+    }
+
     #[test]
     fn temporary_colors_stay_in_one_tab_and_reset_to_the_new_theme() {
         let mut a = app();

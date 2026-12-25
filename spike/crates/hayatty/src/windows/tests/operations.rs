@@ -1,6 +1,9 @@
 //! 操作のメッセージを `procedure` に渡し、変わった所だけを無効にして描くことを確かめる。
 use super::{tests::Pump, *};
-use crate::{app::tests::connect_output, shell::Output};
+use crate::{
+    app::tests::{agent_lines, connect_output, rewrites},
+    shell::Output,
+};
 
 /// 点滅しないカーソル。画素を比べる間に消えない。
 const STEADY: &str = "\x1b[2 q";
@@ -72,6 +75,15 @@ impl Pump {
     fn feed(&mut self, text: &str) {
         self.print(text);
         while self.step().0 != DATA {}
+    }
+
+    /// 更新周期を待たずに、受けた出力をすぐ無効にさせる。
+    fn feed_now(&mut self, text: &str) {
+        state(|s| s.frames.reset(self.hwnd));
+        // 遅い機械で、1 秒後の解放が出力より先に届かないようにする。
+        // SAFETY: このスレッドのウィンドウのタイマーを止める。
+        unsafe { KillTimer(self.hwnd, repaint::RELEASE) };
+        self.feed(text);
     }
 
     /// 出力の中には、描画を頼まずに表示を変えるものがある。履歴へ移った行の強調の右端、保留中に
@@ -299,11 +311,7 @@ fn a_release_drops_the_highlight_of_an_expired_selection() {
 fn git_and_notice_changes_paint_only_their_bars() {
     Pump::run(|p| {
         let sender = with_app(|a| connect_output(&mut a.spaces[0].tabs[0])).unwrap();
-        let wake = |p: &mut Pump| {
-            // 更新周期を待たずに、すぐ無効にさせる。
-            state(|s| s.frames.reset(p.hwnd));
-            p.feed("");
-        };
+        let wake = |p: &mut Pump| p.feed_now("");
         p.show(STEADY);
         with_app(|a| {
             a.changes.value = Some(crate::changes::Repository {
@@ -395,6 +403,75 @@ fn an_operation_during_a_wait_paints_only_what_changed() {
 }
 
 #[test]
+fn a_rewritten_screen_paints_only_the_changed_row() {
+    Pump::run(|p| {
+        let frame = |way: usize, mark| rewrites(0, &agent_lines(mark)).swap_remove(way);
+        p.show(STEADY);
+        for way in 0..rewrites(0, &[]).len() {
+            p.show(&frame(way, ' ').1);
+            for (mark, rows) in [('|', vec![4]), ('/', vec![4]), ('/', vec![])] {
+                let (name, bytes) = frame(way, mark);
+                p.feed_now(&bytes);
+                assert_eq!(p.damage(), (rows, vec![]), "{name}, {mark}");
+                p.check(name);
+            }
+        }
+    });
+}
+
+#[test]
+fn a_rewrite_in_two_reads_never_repaints_the_window() {
+    Pump::run(|p| {
+        let frame = |way: usize, mark| rewrites(0, &agent_lines(mark)).swap_remove(way);
+        p.show(STEADY);
+        let full_paints = || state(|s| s.repaint.full_paints).unwrap();
+        for way in 0..rewrites(0, &[]).len() {
+            p.show(&frame(way, ' ').1);
+            let (name, bytes) = frame(way, '|');
+            let (first, last) = bytes.split_at(bytes.floor_char_boundary(bytes.len() / 2));
+            p.feed_now(first);
+            assert!(p.stale_rows().len() > 1, "{name}");
+            // ウィンドウを動かしている間などは、頼んだ描画より先に残りが届く。無効にした行の
+            // 多くは、元の文字に戻る。
+            p.print(last);
+            p.send(DATA, 0, 0);
+            let before = full_paints();
+            while p.step().0 != WM_PAINT {}
+            assert_eq!(full_paints(), before, "{name}");
+            p.check(name);
+        }
+    });
+}
+
+#[test]
+fn a_pause_or_minimizing_drops_the_copy_of_the_painted_text() {
+    Pump::run(|p| {
+        let frame = rewrites(0, &agent_lines(' ')).swap_remove(0).1;
+        p.show(&(STEADY.to_owned() + &frame));
+        let rewrite = |p: &mut Pump| {
+            p.feed_now(&frame);
+            p.damage()
+        };
+        assert_eq!(rewrite(p), NOTHING);
+        for minimized in [false, true] {
+            if minimized {
+                p.send(WM_SIZE, SIZE_MINIMIZED as WPARAM, 0);
+                with_app(|a| a.change_visibility(true));
+            } else {
+                // 最後の描画から 1 秒たった。
+                p.send(WM_TIMER, repaint::RELEASE, 0);
+            }
+            // 比べる相手が無いので、書いた行をすべて描く。4 行目は空のままで、印が付かない。
+            let written = (vec![0, 1, 2, 4, 5, 6, 7], vec![]);
+            assert_eq!(rewrite(p), written, "minimized {minimized}");
+            p.settle();
+            assert_eq!(rewrite(p), NOTHING, "minimized {minimized}");
+            p.check("painted again");
+        }
+    });
+}
+
+#[test]
 fn an_exposed_corner_does_not_hide_other_changes() {
     Pump::run(|p| {
         p.show(&(STEADY.to_owned() + &"log\r\n".repeat(40)));
@@ -433,7 +510,7 @@ fn output_that_changes_nothing_still_lights_the_cursor() {
 /// 操作と出力を無作為に混ぜても、変わった所だけを描いた画面は、全面を描いた画面と同じになる。
 #[test]
 fn mixed_operations_match_a_full_repaint() {
-    const OUTPUT: [&str; 32] = [
+    const OUTPUT: [&str; 37] = [
         "\r\n",
         "\r\nline\r\n",
         "x",
@@ -466,6 +543,13 @@ fn mixed_operations_match_a_full_repaint() {
         "\r\n\x1b]133;A\x07$ \x1b]133;B\x07",
         "ls\r\n\x1b]133;C\x07",
         "\x1b[7mrev\x1b[m \x1b[44m bg\x1b[K\x1b[m",
+        // 同じ内容の書き直し。
+        "\x1b[H\x1b[2J一行目\r\n\x1b[31m赤い行\x1b[m\r\n\r\nlast\x1b[19;1H",
+        "\x1b[H\x1b[J一行目\r\n\x1b[32m緑の行\x1b[m\r\n\r\nlast\x1b[19;1H",
+        "\x1b7\x1b[H\x1b[2K一行目\r\n\x1b[2K\x1b[31m赤い行\x1b[m\x1b8",
+        "\x1b[H一行目\x1b[K\r\ne\u{301}か\u{3099}\x1b[K\x1b[19;1H",
+        // 「折り返す行」の右端の文字。つながりだけが切れる。
+        "\x1b7\x1b[1;72Hg\x1b8",
     ];
     // 名前の変更は間引いて描くので、ここには入れない。
     const BACKGROUND: [&str; 5] = [
@@ -491,7 +575,7 @@ fn mixed_operations_match_a_full_repaint() {
             for step in 0..150 {
                 let at = Pump::cell(random(20), random(60));
                 let anywhere = (random(Pump::SIZE.0), random(Pump::SIZE.1));
-                let (action, choice) = (random(20), random(1000));
+                let (action, choice) = (random(21), random(1000));
                 log.push(format!("{step}: {action} {choice} {at:?} {anywhere:?}"));
                 match action {
                     0..5 => {
@@ -564,6 +648,7 @@ fn mixed_operations_match_a_full_repaint() {
                         // SAFETY: このスレッドのウィンドウの一部を無効にする。
                         unsafe { InvalidateRect(hwnd, &rect, 0) };
                     }
+                    19 => p.send(WM_TIMER, repaint::RELEASE, 0),
                     _ => {
                         state(|s| {
                             s.app.changes.value = Some(crate::changes::Repository {
