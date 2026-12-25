@@ -203,6 +203,9 @@ pub(super) struct HistorySearch {
     matcher: Matcher,
     scan: Option<Scan>,
     hit: Option<Hit>,
+    // The user asked for this result and has not seen it yet. A scan caused by
+    // output leaves the page where the user is reading.
+    reveal: bool,
     screen: u64,
     // Each history line in this range failed to match. Output never changes a
     // complete line. The live screen (including a partially scrolled line) is
@@ -445,7 +448,9 @@ impl App {
             search.step(&mut tab.term, deadline);
             if search.pending() {
                 (self.wake)();
-            } else if let Some((pos, _)) = search.hit {
+            } else if std::mem::take(&mut search.reveal)
+                && let Some((pos, _)) = search.hit
+            {
                 tab.reveal_match(pos);
                 self.release_frame();
                 self.refresh_pinned();
@@ -486,6 +491,7 @@ impl App {
             _ => {}
         }
         if search.pending() {
+            search.reveal = true;
             (self.wake)();
         }
         self.search = Some(search);
@@ -518,6 +524,7 @@ impl App {
             search.matcher = matcher;
             search.restart(&self.tab().term, true, None);
             if search.pending() {
+                search.reveal = true;
                 (self.wake)();
             }
         }
