@@ -86,12 +86,12 @@ impl Pump {
         self.feed(text);
     }
 
-    /// 出力の中には、描画を頼まずに表示を変えるものがある。履歴へ移った行の強調の右端、保留中に
-    /// 置き換わったコマンドの操作ボタン、検索が解いた保留の 3 つ。それを次の描画に入れる。
+    /// 出力の中には、描画を頼まずに表示を変えるものがある。保留中に置き換わったコマンドの操作ボタンと、
+    /// 検索が解いた保留の 2 つ。それを次の描画に入れる。
     fn catch_up(&self) {
         state(|s| {
             let a = &s.app;
-            if a.holding_frame() || a.searching() || !a.tab().history.rows.is_empty() {
+            if a.holding_frame() || a.searching() {
                 s.refresh(self.hwnd);
             }
         });
@@ -166,6 +166,45 @@ fn a_wheel_that_moves_nothing_paints_nothing() {
         assert_eq!(p.damage(), NOTHING);
         p.check("wheel");
     });
+}
+
+#[test]
+fn selected_rows_look_the_same_after_moving_to_the_history() {
+    let wide = "wide ".repeat(40);
+    // 短い行だけなら、行が履歴へ移っても描き直さない。空の行、折り返す行、全角文字の行も移す。
+    for (lines, quiet) in [
+        (vec!["log", "a longer line"], true),
+        (vec!["log", "", &wide, "日本語の行"], false),
+    ] {
+        let text: String = lines
+            .iter()
+            .cycle()
+            .take(60)
+            .fold(STEADY.into(), |text, line| text + line + "\r\n");
+        Pump::run(move |p| {
+            p.show(&text);
+            p.wheel(Pump::cell(5, 5), 1);
+            p.settle();
+            let history = with_app(|a| a.tab().history.rows.len()).unwrap() as i32;
+            assert!(history > 0);
+            for (from, to) in [
+                ((history - 1, 2), (history + 6, 3)),
+                ((history, 30), (history + 3, 60)),
+            ] {
+                let (from, to) = (Pump::cell(from.0, from.1), Pump::cell(to.0, to.1));
+                p.button(from, true);
+                p.send(WM_MOUSEMOVE, 1, Pump::pack(to));
+                p.button(to, false);
+                p.settle();
+                for n in 0..4 {
+                    assert!(with_app(|a| a.selection.is_some()).unwrap());
+                    p.feed_now("next\r\n");
+                    assert!(!quiet || p.damage() == NOTHING, "{n}");
+                    p.check(&format!("{quiet}, {n}"));
+                }
+            }
+        });
+    }
 }
 
 #[test]
