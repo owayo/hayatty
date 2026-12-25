@@ -830,3 +830,27 @@ fn resumed_searches_agree_with_full_ones_while_the_terminal_changes() {
         "{dropped} {split} {lost}"
     );
 }
+
+#[test]
+fn output_never_moves_the_page_being_read() {
+    let mut a = fixture(20, 4, &"old line\r\n".repeat(50));
+    a.tab_mut().term.feed(b"needle\r\n");
+    a.toggle_history_search();
+    a.write("needle");
+    settle(&mut a);
+    assert!(a.search_hit().is_some() && a.tab().history_anchor.is_none());
+    a.scroll(false, 10);
+    let page = a.tab().history_anchor;
+    assert!(page.is_some());
+    // The hit stays on the screen, moves into the history, or goes away.
+    for bytes in [
+        &b"more\r\n"[..],
+        b"\r\n\r\n\r\n\r\n",
+        b"needle\r\n",
+        b"\x1b[2J\x1b[H",
+    ] {
+        output(&mut a, bytes);
+        settle(&mut a);
+        assert_eq!(a.tab().history_anchor, page, "{bytes:?}");
+    }
+}
