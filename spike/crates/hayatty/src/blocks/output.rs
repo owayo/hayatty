@@ -30,9 +30,11 @@ impl Output {
             .back()
             .is_none_or(|b| b.text.len() + text.len() >= CHUNK && b.text.ends_with('\n'))
         {
+            // 2 個目からは区間の大きさで確保し、少しずつ伸ばしたときの余りを残さない。
+            let capacity = if self.chunks.is_empty() { 0 } else { CHUNK };
             self.chunks.push_back(Chunk {
                 start: self.end(),
-                text: String::new(),
+                text: String::with_capacity(capacity),
             });
         }
         self.chunks.back_mut().unwrap().text.push_str(text);
@@ -45,6 +47,12 @@ impl Output {
                 start: self.end(),
                 text,
             });
+        }
+    }
+
+    pub(super) fn trim_newline(&mut self) {
+        if self.chunks.back().is_some_and(|b| b.text.ends_with('\n')) {
+            self.truncate(self.end() - 1);
         }
     }
 

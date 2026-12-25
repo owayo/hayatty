@@ -65,8 +65,9 @@ pub fn with_prompt(term: &mut Terminal, block: &CommandBlock, part: Part, shell:
 
 // 画面上の行は CR やカーソル移動で書き換わる。履歴に確定した部分だけ再利用する。
 struct FilterPrefix {
-    first: TextPos,
     next: TextPos,
+    // 終了したコマンドの出力を最後まで含む。もう変わらないので、読み直さない。
+    complete: bool,
     bytes: usize,
     breaks: usize,
     width_bound: usize,
@@ -192,6 +193,8 @@ pub struct Filter {
     pub query: String,
     pub case: bool,
     pub exclude: bool,
+    // 読み出した範囲の先頭。履歴がここより先まで消えたら、その分を取り除く。
+    first: TextPos,
     offset: usize,
     anchor: Option<usize>,
     pub total: usize,
@@ -214,6 +217,7 @@ impl Filter {
             query: String::new(),
             case,
             exclude: false,
+            first: b.output,
             offset: 0,
             anchor: None,
             total: 0,
@@ -229,6 +233,17 @@ impl Filter {
         f.refresh(term, b, cols);
         f
     }
+    /// 読み出した行が、履歴から消えたか。それより前の行だけが消えても、結果は変わらない。
+    pub fn expired(&self, term: &Terminal) -> bool {
+        self.total > 0 && self.first.line < term.history().first_id()
+    }
+
+    /// コマンドの記録が無くなったので、いまの結果を残し、この先は更新しない。
+    pub fn detach(&mut self) {
+        self.pending = false;
+        self.first.line = u64::MAX;
+    }
+
     pub fn refresh(&mut self, term: &mut Terminal, b: &CommandBlock, cols: usize) {
         self.pending = false;
         let first = b.output.max(TextPos {
@@ -239,10 +254,11 @@ impl Filter {
         let screen = term.first_screen_line_id();
         let mut start = first;
         if let Some(p) = self.prefix.take()
-            && p.first <= first
-            && first < p.next
+            && self.first <= first
+            && first.line < p.next.line
             && p.next.line <= screen
             && p.next <= end
+            && p.complete == (p.next == end)
         {
             start = p.next;
             self.output.truncate(p.bytes);
@@ -251,44 +267,55 @@ impl Filter {
             self.width_bound = p.width_bound;
             self.total = p.total;
             self.anchor = self.anchor.filter(|&byte| byte < p.bytes);
-            if first > p.first {
-                self.prune(first.line - p.first.line, first.line, cols);
+            if first > self.first {
+                self.prune(first.line - self.first.line, first.line, cols);
             }
-            self.remember(first, start);
+            self.remember(start, p.complete);
         } else {
             self.output = Output::default();
             self.splits.clear();
             self.clear_matches();
         }
+        self.first = first;
 
-        // 最後の履歴行から読み直すと、出力末尾の改行を除いても境界が変わらない。
-        // 長さの上限で分割された行の途中には境界を置かない。
-        let next = TextPos {
-            line: screen.saturating_sub(1),
-            cell: 0,
+        // 終了したコマンドの出力がすべて履歴に移ったら、最後まで控える。それまでは最後の履歴行から
+        // 読み直す。出力末尾の改行を除いても、この境界は変わらない。
+        let complete = end.line < screen;
+        let next = if complete {
+            end
+        } else {
+            TextPos {
+                line: screen.saturating_sub(1),
+                cell: 0,
+            }
         };
-        if b.end.is_none()
-            && next > start
-            && screen <= end.line
+        // 長さの上限で分割された行の途中には境界を置かない。
+        if next > start
             && !term.alternate_screen()
-            && term
-                .history_mut()
-                .with_line(next.line, |l| !l.continues_previous())
-                == Some(true)
+            && (complete
+                || term
+                    .history_mut()
+                    .with_line(next.line, |l| !l.continues_previous())
+                    == Some(true))
         {
             let from = self.output.end();
             self.append_history(term, start, next);
+            if complete {
+                self.output.trim_newline();
+            }
             self.index(from..self.output.end(), cols);
-            self.remember(first, next);
+            self.remember(next, complete);
             start = next;
         }
-        let from = self.output.end();
-        let mut tail = term.extract_text(start, end);
-        if tail.ends_with('\n') {
-            tail.pop();
+        if start < end {
+            let from = self.output.end();
+            let mut tail = term.extract_text(start, end);
+            if tail.ends_with('\n') {
+                tail.pop();
+            }
+            self.output.append_tail(tail);
+            self.index(from..self.output.end(), cols);
         }
-        self.output.append_tail(tail);
-        self.index(from..self.output.end(), cols);
         self.offset = self.offset.min(self.row_count().saturating_sub(1));
     }
     // 履歴は長い論理行を複数の番号に分けて格納する。絞り込みでは改行を
@@ -354,10 +381,10 @@ impl Filter {
         }
         self.offset = remaining.map_or(0, |r| r + (self.row_count() - retained_rows));
     }
-    fn remember(&mut self, first: TextPos, next: TextPos) {
+    fn remember(&mut self, next: TextPos, complete: bool) {
         self.prefix = Some(FilterPrefix {
-            first,
             next,
+            complete,
             bytes: self.output.end(),
             breaks: self.breaks.len(),
             width_bound: self.width_bound,
@@ -756,8 +783,115 @@ mod tests {
             (all.total, all.matched(), all.row_count())
         );
         assert_eq!(f.result(), all.result());
+        assert_eq!(positions(f), positions(&all));
         all.offset = f.offset;
         assert!(f.visible_rows(usize::MAX).eq(all.visible_rows(usize::MAX)));
+    }
+
+    /// 一致した行の範囲と、折り返しの続きが始まる行と位置。残っている出力の先頭から数える。
+    fn positions(f: &Filter) -> (Vec<Range<usize>>, Vec<(isize, usize)>) {
+        let head = f.output.head;
+        let lines = f.lines.iter().map(|l| l.start - head..l.end - head);
+        let breaks = f.breaks.iter().map(|b| (b.row - f.row_base, b.byte - head));
+        (lines.collect(), breaks.collect())
+    }
+
+    #[test]
+    fn a_finished_filter_drops_expired_lines_without_reading_the_history() {
+        let mut state = 393_u32;
+        let mut random = |n: u32| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 16) % n
+        };
+        let config = hayatty_vt::HistoryConfig {
+            block_bytes: 512,
+            keep_raw: 0,
+            cache_blocks: 0,
+            ..Default::default()
+        };
+        let (mut pruned, mut split) = (0, 0);
+        for round in 0..80 {
+            let mut t = Terminal::new([12, 31, 80][round % 3], 5, config);
+            t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
+            let running = t.commands()[0].clone();
+            let mut width = [9, 20, 80][random(3) as usize];
+            // 実行中に開いたフィルタと、終わってから開いたフィルタ。
+            let mut f = (round % 2 == 0).then(|| Filter::new(&mut t, &running, false, width));
+            for i in 0..250 {
+                let line = match random(12) {
+                    0 | 1 => String::new(),
+                    2 => "0123456789 abcdef ".repeat(random(8) as usize),
+                    3 | 4 => format!("{i} 日本語の ERROR 行"),
+                    5 => "漢字e\u{301}".repeat(random(20) as usize),
+                    // 長さの上限で、履歴の複数の行に分かれる。
+                    6 if random(40) == 0 => format!("ERROR {}", "あ".repeat(20_000)),
+                    7 => "  ".into(),
+                    _ => format!("{i} ok"),
+                };
+                t.feed(line.as_bytes());
+                // 最後は、改行で終わる場合と終わらない場合、空の行の途中で終わる場合。
+                let end = ["\r\n", "", "\r\n\x1b[4C"][if i < 249 { 0 } else { random(3) as usize }];
+                t.feed(end.as_bytes());
+                if i % 50 == 0
+                    && let Some(f) = &mut f
+                {
+                    f.refresh(&mut t, &running, width);
+                }
+            }
+            t.feed(b"\x1b]133;D;0\x07");
+            t.feed("other\r\n".repeat(random(12) as usize).as_bytes());
+            let b = t.commands()[0].clone();
+            let mut f = match f {
+                Some(mut f) => {
+                    f.refresh(&mut t, &b, width);
+                    f
+                }
+                None => Filter::new(&mut t, &b, false, width),
+            };
+            while f.total > 0 {
+                match random(7) {
+                    0 => {
+                        f.query = ["", "error", "日本語", "o", "4 ", "漢字e\u{301}漢"]
+                            [random(6) as usize]
+                            .into();
+                        f.case = random(2) == 0;
+                        f.exclude = random(3) == 0;
+                        f.apply(width);
+                    }
+                    1 => f.extend_query(["r", " ", "行"][random(3) as usize], width),
+                    2 => {
+                        width = [9, 20, 80][random(3) as usize];
+                        f.reflow(width, 4);
+                    }
+                    // 終わった後の出力が、画面に残っている末尾を書き換える。
+                    3 => t.feed(b"\x1b[1;1Hnew\x1b[5;1H"),
+                    4 => t.resize([12, 31, 80][random(3) as usize], 5),
+                    _ => t.feed("next\r\n".repeat(random(9) as usize).as_bytes()),
+                }
+                f.scroll_by(-(random(60) as i32), 4);
+                f.refresh(&mut t, &b, width);
+                let settled = b.end.unwrap().line < t.first_screen_line_id();
+                let top = f.visible_ranges().next().map(|r| r.start);
+                for _ in 0..=random(3) {
+                    t.history_mut().discard_oldest_block();
+                }
+                let unpacked = t.history().stats().unpacked;
+                f.refresh(&mut t, &b, width);
+                if settled && b.end.unwrap().line > t.history().first_id() {
+                    assert_eq!(t.history().stats().unpacked, unpacked, "round {round}");
+                    pruned += 1;
+                    let first = t.history().first_id();
+                    split += usize::from(t.line_continues_previous(first));
+                    // 読んでいた行が残っていれば、表示位置は動かない。
+                    if let Some(top) = top.filter(|&top| top >= f.output.head) {
+                        assert_eq!(f.visible_ranges().next().unwrap().start, top);
+                    }
+                }
+                assert_like_fresh(&mut t, &b, &f, width);
+            }
+            assert!(f.result().is_empty() && f.row_count() == 0);
+        }
+        assert!(pruned >= 200 && split >= 5, "{pruned} {split}");
     }
 
     #[test]

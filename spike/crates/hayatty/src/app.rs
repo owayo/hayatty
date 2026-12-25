@@ -361,13 +361,8 @@ impl Tab {
         let had_bell = self.term.has_bell();
         let progress = self.progress();
         let images = self.term.image_bytes();
-        let previous_first = self.term.history().first_id();
         let installed = self.term.history_mut().install_ready();
-        let evicted = installed && self.term.history().first_id() != previous_first;
-        let mut update = TabUpdate {
-            repaint: active && evicted,
-            ..TabUpdate::default()
-        };
+        let mut update = TabUpdate::default();
         let streaming = self.filter.as_ref().is_some_and(|f| {
             self.term
                 .commands()
@@ -517,13 +512,9 @@ impl Tab {
                 self.share = Some(share);
             }
         }
-        if (received > 0 || evicted)
-            && let Some(f) = &mut self.filter
-        {
-            f.pending |= streaming || evicted;
-            if f.pending && display.is_some_and(|screen| !screen.hidden) {
-                self.refresh_filter();
-            }
+        // 前面のフィルタは、見えている行を前後で比べるため、呼び出し側が追いつかせる。
+        if let Some(f) = &mut self.filter {
+            f.pending |= (received > 0 && streaming) || f.expired(&self.term);
         }
         update
     }
@@ -545,7 +536,7 @@ impl Tab {
             let cols = self.term.cols();
             f.refresh(&mut self.term, &b, cols);
         } else {
-            f.pending = false;
+            f.detach();
         }
     }
 
