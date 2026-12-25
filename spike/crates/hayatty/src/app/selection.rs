@@ -21,11 +21,11 @@ pub(crate) enum Selection {
         end: TextPos,
         pointer: (i32, i32),
     },
-    // Only the highlight is clipped to the viewport. Copy and MCP use the
-    // original endpoints even when a single word fills more than one screen.
+    // A word, a line or a link. It can fill more than one screen.
     Span {
-        visible: (Point, Point),
-        text: (TextPos, TextPos),
+        start: TextPos,
+        end: TextPos,
+        alternate: bool,
     },
 }
 
@@ -55,11 +55,15 @@ impl App {
                     (last, usize::from(a.max(b))),
                 )
             }
+            // Only the highlight is clipped to the viewport. Copy and MCP use the endpoints.
             Selection::Anchored { anchor, end, .. } => (
                 self.tab().visible_point(anchor.min(end)),
                 self.tab().visible_point(anchor.max(end)),
             ),
-            Selection::Span { visible, .. } => visible,
+            Selection::Span { start, end, .. } => (
+                self.tab().visible_point(start),
+                self.tab().visible_point(end),
+            ),
         })
     }
 
@@ -82,7 +86,7 @@ impl App {
                 columns: (a, b),
                 ..
             } => (a != b).then_some((anchor.min(end), anchor.max(end))),
-            Selection::Span { text, .. } => Some(text),
+            Selection::Span { start, end, .. } => Some((start, end)),
             Selection::Anchored { anchor, end, .. } => {
                 (anchor != end).then_some((anchor.min(end), anchor.max(end)))
             }
@@ -139,6 +143,11 @@ impl App {
                 alternate,
                 ..
             }) => (anchor, end, alternate),
+            Some(Selection::Span {
+                start,
+                end,
+                alternate,
+            }) => (start, end, alternate),
             _ => return false,
         };
         let term = &self.tab().term;
@@ -249,21 +258,19 @@ impl App {
             return None;
         }
         let cell = self.pointer_cell(x, y)?;
-        if clicks == 2
+        let (start, end) = if clicks == 2
             && let Some(link) = self.link_at(x, y)
         {
             let end = (link.end.0, link.end.1 + 1);
-            return Some(Selection::Span {
-                visible: (link.start, end),
-                text: (self.tab().pos(link.start), self.tab().pos(end)),
-            });
-        }
-        let at = self.tab().pos(cell);
-        let tab = self.tab_mut();
-        let (start, end) = tab.select_unit(at, clicks >= 3)?;
+            (self.tab().pos(link.start), self.tab().pos(end))
+        } else {
+            let at = self.tab().pos(cell);
+            self.tab_mut().select_unit(at, clicks >= 3)?
+        };
         Some(Selection::Span {
-            visible: (tab.visible_point(start), tab.visible_point(end)),
-            text: (start, end),
+            start,
+            end,
+            alternate: self.tab().term.alternate_screen(),
         })
     }
 }
@@ -516,6 +523,65 @@ mod tests {
         assert_eq!(a.copy(), expected);
         a.tab_mut().term.history_mut().clear();
         assert!(a.clear_expired_drag());
+        assert!(a.selection.is_none());
+    }
+
+    #[test]
+    fn a_clicked_line_follows_its_rows_and_ends_with_them() {
+        use crate::app::tests::{connect_output, grid};
+        use crate::shell::Output;
+        let send = |a: &mut App, tx: &std::sync::mpsc::Sender<Output>, bytes: &[u8]| {
+            tx.send(Output::from_bytes(bytes)).unwrap();
+            a.handle_wake();
+        };
+        // The line takes up three rows, from the second one.
+        let line = "x".repeat(100);
+        let setup = || {
+            let mut a = app();
+            grid(&mut a, 40, 10);
+            let tx = connect_output(a.tab_mut());
+            send(
+                &mut a,
+                &tx,
+                format!("top\r\n{line}\r\n\n\n\n\n\n").as_bytes(),
+            );
+            assert!(click(&mut a, 2, 5, 3));
+            a.finish_selection();
+            assert_eq!(a.range(), Some(((1, 0), (3, 20))));
+            (a, tx)
+        };
+        let (mut a, tx) = setup();
+        send(&mut a, &tx, b"\r\n\n");
+        // The first of the rows is above the screen now.
+        assert_eq!(a.range(), Some(((0, 0), (1, 20))));
+        assert_eq!(a.copy(), line);
+        // The start of the text is gone, so do not copy the rest.
+        send(&mut a, &tx, b"\x1b[3J");
+        assert!(a.selection.is_none());
+
+        // The page stays where the user is reading, and so does the selection.
+        let (mut a, tx) = setup();
+        send(&mut a, &tx, b"\r\n\n\n\n");
+        a.scroll(false, 3);
+        assert!(click(&mut a, 0, 5, 3));
+        a.finish_selection();
+        let selected = a.range();
+        assert_eq!(selected, Some(((0, 0), (2, 20))));
+        send(&mut a, &tx, b"\r\n\n\n");
+        assert_eq!((a.range(), a.copy()), (selected, line.clone()));
+
+        // The other screen has text of its own.
+        let (mut a, tx) = setup();
+        send(&mut a, &tx, b"\x1b[?1049h\x1b[2;1Hword");
+        assert!(a.selection.is_none());
+        assert!(click(&mut a, 1, 1, 2));
+        a.finish_selection();
+        send(&mut a, &tx, b"\x1b[2;1HWORD");
+        assert_eq!(
+            (a.range(), a.copy()),
+            (Some(((1, 0), (1, 4))), "WORD".into())
+        );
+        send(&mut a, &tx, b"\x1b[?1049l");
         assert!(a.selection.is_none());
     }
 
