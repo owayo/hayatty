@@ -55,9 +55,11 @@ mod log;
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests;
 mod mailbox;
+#[cfg(windows)]
 mod output_wake;
 #[cfg(target_os = "macos")]
 mod pty;
+mod query;
 #[cfg(windows)]
 use console::{self as terminal, Console};
 #[cfg(target_os = "macos")]
@@ -117,6 +119,9 @@ impl Motion {
 
 pub enum Input {
     Write(PtyBytes),
+    /// An answer to a query, which the user did not type.
+    #[cfg(windows)]
+    Reply(Box<[u8]>),
     #[cfg(windows)]
     Paste(Box<[u8]>),
     /// クリップボードの画像を読ませるキー。Claude Code に送るものと、ほかのアプリに送るもの。
@@ -490,6 +495,27 @@ impl Shell {
         }
     }
 
+    /// Whether the last [`Self::try_output`] left something behind. `None` if only another try
+    /// can tell.
+    pub fn has_more(&self) -> Option<bool> {
+        #[cfg(windows)]
+        if let Some(console) = &self.ready {
+            return Some(console.has_more());
+        }
+        // On macOS, new output wakes the UI only after a try has found nothing (ADR-81).
+        None
+    }
+
+    /// Whether the last [`Self::try_output`] may contain the answer to the last input. All of it
+    /// can have arrived before that input was written.
+    pub fn may_answer(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(console) = &self.ready {
+            return console.may_answer();
+        }
+        true
+    }
+
     /// Output of the selected tab is shown at once. Other tabs share fewer wakes.
     pub fn set_foreground(&self, foreground: bool) {
         if let Some(ready) = &self.ready {
@@ -537,11 +563,10 @@ impl Shell {
         // Keep synthetic shells and user input (including pasted escape
         // sequences) byte-for-byte intact.
         #[cfg(windows)]
-        let bytes = if self.is_conpty() {
-            console::reply(bytes)
-        } else {
-            bytes
-        };
+        if self.is_conpty() {
+            let _ = self.send(Input::Reply(console::reply(bytes).into_boxed_slice()));
+            return;
+        }
         let _ = self.send(Input::Write(PtyBytes::Owned(bytes)));
     }
 
@@ -571,6 +596,16 @@ impl Shell {
             // Automation must not report that it sent input to a read-only log.
             return Err(io::ErrorKind::Unsupported.into());
         };
+        // Before the I/O thread can write it.
+        #[cfg(windows)]
+        if let Some(console) = &self.ready
+            && matches!(
+                command,
+                Input::Write(_) | Input::Paste(_) | Input::PasteImage(_)
+            )
+        {
+            console.sent();
+        }
         input.send(command).map_err(|_| io::ErrorKind::BrokenPipe)?;
         if let Some(ready) = &self.ready {
             ready.notify();
@@ -686,6 +721,23 @@ fn set_terminal_environment(cmd: &mut std::process::Command) {
 
 #[cfg(all(test, windows))]
 impl Shell {
+    /// A console without a process. The function adds what the I/O thread would.
+    pub fn mock_console() -> (Self, impl Fn(Output)) {
+        let (console, add) = console::Console::mock();
+        let shell = Self {
+            input: Destination::Pty(mpsc::channel().0),
+            motion: Cell::new(None),
+            ready: Some(console),
+            output: mpsc::channel().1,
+        };
+        (shell, add)
+    }
+
+    /// The I/O thread writes one input to the mock console.
+    pub fn mock_writing(&self) {
+        self.ready.as_ref().unwrap().writing();
+    }
+
     /// Run a command in a console of its own, on the I/O thread that tabs use.
     fn command(
         backend: &hayatty_pty::Backend,

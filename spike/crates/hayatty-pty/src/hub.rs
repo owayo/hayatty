@@ -4,6 +4,7 @@
 //!
 //! - 出力は、0 バイトの読み取りを出して届くのを待ち、届いたら共有のバッファで読む。待っている端末は
 //!   バッファを持たない。受け取る側がいっぱいなら、次を読まない。表示中の端末を先に読む
+//! - 知らせるのを待たせる端末は、その時刻まで読むのも休める。小さな書き込みはパイプにたまり、1 回で読める
 //! - 入力は、端末ごとに 1 つずつ重ね合わせで書く。入力を読まないアプリへの大きな貼り付けも、ほかの
 //!   端末を止めない。大きさの変更も、待つことになるなら後に回す
 //! - 止まり得る処理（起動と [`Action::Ask`]）は、仕事がある間だけ動く補助のスレッドに渡す
@@ -32,6 +33,7 @@ use windows_sys::Win32::System::IO::{
     CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetQueuedCompletionStatusEx,
     OVERLAPPED, OVERLAPPED_ENTRY, PostQueuedCompletionStatus,
 };
+use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE,
     RegisterWaitForSingleObject, SetWaitableTimer, TIMER_ALL_ACCESS, UnregisterWaitEx,
@@ -86,10 +88,14 @@ pub trait Client: Send + 'static {
     /// 書くときは `data` に足して [`Action::Write`] を返す。
     fn next(&mut self, data: &mut Vec<u8>) -> Action;
 
+    /// [`Action::Write`] の分を、これから書く。`unread` は、もう届いていて、まだ
+    /// [`Client::output`] に渡していないバイト数。その分は、この入力への返事ではない。
+    fn writing(&mut self, _unread: usize) {}
+
     /// [`Action::Ask`] か [`Handle::answer`] の答え。続けて [`Client::next`] が呼ばれる。
     fn answer(&mut self, yes: bool);
 
-    /// [`Flow::flush`] で頼んだ時間が過ぎた。
+    /// [`Flow::flush`] で頼んだ時刻になった。
     fn flush(&mut self);
 
     /// 先に読む端末か。表示中の端末だけが真を返す。
@@ -108,8 +114,18 @@ pub trait Client: Send + 'static {
 pub struct Flow {
     /// いっぱいになった。[`Handle::resume`] まで次を読まない。
     pub pause: bool,
-    /// この時間の後に [`Client::flush`] を呼ぶ。全部の端末で 1 つのタイマーを使い、早い期限にまとめる。
-    pub flush: Option<Duration>,
+    /// 後で [`Client::flush`] を呼ぶ。`None` なら、前に頼んだ分も取り消す。
+    pub flush: Option<Flush>,
+}
+
+/// [`Client::flush`] を呼ぶ時刻と、それまでの読み方。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Flush {
+    /// この時刻に呼ぶ。先に読む端末と、ほかの端末で別々に、早い時刻にまとめる。すでに頼んであれば、
+    /// 延ばさない。
+    pub at: Instant,
+    /// それまで次を読まない。出力はパイプに 64 KiB までたまり、あふれる間は書き手が待つ。
+    pub rest: bool,
 }
 
 /// 入力の側で次にすること。
@@ -185,6 +201,7 @@ enum Message {
     Opened(Box<io::Result<Connection>>),
     Notify,
     Resume,
+    Flush,
     Answer(bool),
     Exited,
     /// 別のスレッドで疑似コンソールを閉じ終えた。
@@ -324,6 +341,11 @@ impl Handle {
     /// 受け取る側に空きができた。
     pub fn resume(&self) {
         self.shared.post(self.id, Message::Resume);
+    }
+
+    /// 頼んである [`Client::flush`] を、時刻を待たずに呼ぶ。表示中の端末になったときに使う。
+    pub fn flush(&self) {
+        self.shared.post(self.id, Message::Flush);
     }
 
     /// 利用者の返事など、補助のスレッドの外で決まった答えを渡す。
@@ -485,6 +507,7 @@ struct Timer {
     // 待機を先に解除してから、タイマーを閉じる。
     _waiter: Waiter,
     handle: OwnedHandle,
+    /// 次に鳴る時刻。
     due: Option<Instant>,
 }
 
@@ -506,18 +529,80 @@ impl Timer {
         })
     }
 
-    /// `delay` の後に知らせる。もっと早い期限があれば、そちらに任せる。
-    fn arm(&mut self, delay: Duration) -> bool {
-        let at = Instant::now() + delay;
+    /// `at` に知らせる。もっと早く鳴るなら、そのときに合わせ直す。
+    fn arm(&mut self, at: Instant) -> bool {
         if self.due.is_some_and(|due| due <= at) {
             return true;
         }
-        let due = -(delay.as_nanos() as i64 / 100);
+        let left = at.saturating_duration_since(Instant::now());
+        let due = -(left.as_nanos().div_ceil(100).max(1) as i64);
         // SAFETY: 相対時刻の 1 回だけのタイマーで、呼び戻す処理は渡さない。
         let ok = unsafe { SetWaitableTimer(self.handle.as_raw(), &due, 0, None, null(), 0) } != 0;
         self.due = ok.then_some(at);
         ok
     }
+}
+
+/// [`Client::flush`] を呼ぶ時刻。タイマーは 1 つだけ使い、早いほうに合わせる。
+struct Alarm {
+    timer: Option<Timer>,
+    /// 先に読む端末と、ほかの端末の時刻。1 つにまとめると、表示中の端末へ短い間隔で知らせるたびに、
+    /// ほかの端末も起きる。
+    due: [Option<Instant>; 2],
+}
+
+impl Alarm {
+    /// `group` の端末を `at` に知らせる。もっと早い時刻があれば、そちらにまとめる。タイマーを
+    /// 使えなければ偽。
+    fn set(&mut self, group: usize, at: Instant) -> bool {
+        let at = self.due[group].map_or(at, |due| due.min(at));
+        let armed = self.timer.as_mut().is_some_and(|timer| timer.arm(at));
+        if armed {
+            self.due[group] = Some(at);
+        }
+        armed
+    }
+
+    fn next(&self) -> Option<Instant> {
+        self.due.into_iter().flatten().min()
+    }
+
+    /// タイマーが鳴った。
+    fn rang(&mut self) {
+        if let Some(timer) = &mut self.timer {
+            timer.due = None;
+        }
+    }
+
+    /// 時刻になった組を取り出し、残りにタイマーを合わせ直す。
+    fn take_due(&mut self) -> [bool; 2] {
+        if self.next().is_none() {
+            return [false; 2];
+        }
+        let now = Instant::now();
+        let due = self
+            .due
+            .each_mut()
+            .map(|due| due.take_if(|at| *at <= now).is_some());
+        if due.contains(&true) {
+            // 鳴ったことがまだ届いていなくても、次に鳴らせるようにする。
+            self.rang();
+        }
+        if let (Some(at), Some(timer)) = (self.next(), &mut self.timer) {
+            // 合わせられなければ、完了ポートの時間切れで気付く。
+            timer.arm(at);
+        }
+        due
+    }
+}
+
+/// [`Client::flush`] を頼まれてから、呼ぶまでの段階。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flushing {
+    /// [`Alarm::due`] のこの組の時刻を待っている。
+    At(usize),
+    /// 時刻になった。[`Worker::due`] の順番が来たら読み、知らせる。
+    Now,
 }
 
 struct Slot {
@@ -545,8 +630,10 @@ struct Slot {
     reading: bool,
     writing: bool,
     paused: bool,
+    /// 知らせるまで、次を読まずに休んでいる。[`Slot::flushing`] の間だけ立つ。
+    resting: bool,
     asking: bool,
-    flushing: bool,
+    flushing: Option<Flushing>,
     /// 子が終わったか、続けられなくなった。
     ended: bool,
     code: Option<u32>,
@@ -597,8 +684,9 @@ impl Slot {
             reading: false,
             writing: false,
             paused: false,
+            resting: false,
             asking: false,
-            flushing: false,
+            flushing: None,
             ended: false,
             code: None,
             failure: None,
@@ -620,6 +708,33 @@ impl Slot {
     /// 出力を受け取る相手がいるか。
     fn listening(&self) -> bool {
         !self.closing && self.failure.is_none()
+    }
+
+    /// もう届いているのに、まだ読んでいない出力のバイト数。
+    fn unread(&self) -> usize {
+        let mut bytes = 0;
+        if let Some(output) = &self.output {
+            // SAFETY: 開いている読み取り側から、たまっている量だけを受け取る。中身は取り出さない。
+            // 失敗したら 0 のままになる。
+            unsafe {
+                PeekNamedPipe(
+                    output.as_raw(),
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    &mut bytes,
+                    null_mut(),
+                )
+            };
+        }
+        bytes as usize
+    }
+
+    /// 頼まれていれば、いま知らせる。
+    fn flush(&mut self) {
+        if self.flushing.take().is_some() && self.listening() {
+            self.call(|client| client.flush());
+        }
     }
 
     /// 次の出力を待つ。もう届いていれば `None`。
@@ -802,7 +917,10 @@ struct Worker {
     slots: HashMap<usize, Slot>,
     /// 出力が届いている端末。
     turns: VecDeque<usize>,
-    timer: Option<Timer>,
+    alarm: Alarm,
+    /// 知らせる時刻になった端末と、そのうち読み終えたもの。同じ端末は、知らせるまで入れ直さない。
+    due: VecDeque<usize>,
+    due_read: Vec<usize>,
     buffer: Vec<u8>,
     event: OwnedHandle,
     /// 一度使った `conpty.dll`。解放は、ほかのスレッドが DLL を読み込み終えるまで戻らないことが
@@ -814,10 +932,15 @@ struct Worker {
 impl Worker {
     fn new(shared: Arc<Shared>, event: OwnedHandle) -> Self {
         Self {
-            timer: Timer::new(&shared),
+            alarm: Alarm {
+                timer: Timer::new(&shared),
+                due: [None; 2],
+            },
             shared,
             slots: HashMap::new(),
             turns: VecDeque::new(),
+            due: VecDeque::new(),
+            due_read: Vec::new(),
             buffer: vec![0; READ_BYTES],
             event,
             library: None,
@@ -829,7 +952,7 @@ impl Worker {
         let mut entries = [OVERLAPPED_ENTRY::default(); 64];
         let mut messages = Vec::new();
         while !self.stopping || !self.slots.is_empty() {
-            let timeout = if self.turns.is_empty() {
+            let timeout = if self.turns.is_empty() && self.due.is_empty() {
                 self.timeout()
             } else {
                 0
@@ -856,22 +979,25 @@ impl Worker {
             for entry in entries {
                 match entry.lpCompletionKey {
                     WAKE => {}
-                    TICK => self.tick(),
+                    TICK => self.alarm.rang(),
                     key if key % 2 == 0 => self.read_done(key / 2),
                     key => self.write_done(key / 2),
                 }
             }
             self.read_next();
+            self.flush_due();
             self.expire();
         }
     }
 
     fn timeout(&self) -> u32 {
         let retry = |slot: &Slot| slot.size.map(|(_, _, at)| at);
+        // 知らせる時刻も含める。タイマーが鳴ったことが届かなければ、休んでいる端末を読む者がいなくなる。
         let next = self
             .slots
             .values()
             .flat_map(|slot| slot.deadline.into_iter().chain(retry(slot)))
+            .chain(self.alarm.next())
             .min();
         next.map_or(INFINITE, |at| {
             let left = at.saturating_duration_since(Instant::now());
@@ -900,9 +1026,11 @@ impl Worker {
             Message::Resume => {
                 if let Some(slot) = self.slots.get_mut(&id) {
                     slot.paused = false;
+                    slot.resting = false;
                     self.enqueue(id);
                 }
             }
+            Message::Flush => self.flush(id),
             Message::Answer(yes) => {
                 if let Some(slot) = self.slots.get_mut(&id)
                     && slot.listening()
@@ -935,6 +1063,7 @@ impl Worker {
         {
             slot.closing = true;
             slot.paused = false;
+            slot.resting = false;
             // 起動している途中なら、できた後で閉じる。
             if !slot.opening {
                 slot.shut();
@@ -1005,6 +1134,15 @@ impl Worker {
         }
     }
 
+    /// 休むのをやめて、読む順番に並べる。
+    fn rouse(&mut self, id: usize) {
+        if let Some(slot) = self.slots.get_mut(&id)
+            && std::mem::take(&mut slot.resting)
+        {
+            self.enqueue(id);
+        }
+    }
+
     /// 表示中の端末を先に読む。ほかの端末は 1 回だけ読み、打鍵が届いていないかを見に戻る。
     fn read_next(&mut self) {
         let urgent = |id: &usize| self.slots.get(id).is_some_and(|s| s.client.urgent());
@@ -1030,7 +1168,7 @@ impl Worker {
                 slot.output = None;
                 return self.settle(id);
             }
-            if slot.reading || slot.paused || slot.output.is_none() {
+            if slot.reading || slot.paused || slot.resting || slot.output.is_none() {
                 return;
             }
             if !slot.ready {
@@ -1051,15 +1189,23 @@ impl Worker {
                     let bytes = &self.buffer[..n];
                     let flow = slot.call(|client| client.output(bytes));
                     slot.paused = flow.pause;
-                    if let Some(delay) = flow.flush {
-                        if self.timer.as_mut().is_some_and(|timer| timer.arm(delay)) {
-                            slot.flushing = true;
-                        } else {
-                            // タイマーを使えなければ、まとめずに渡す。
+                    slot.resize();
+                    let group = usize::from(!slot.client.urgent());
+                    match flow.flush {
+                        None => slot.flushing = None,
+                        // 頼まれるまでもなく、この後すぐに知らせる。
+                        Some(_) if slot.flushing == Some(Flushing::Now) => {}
+                        Some(Flush { at, rest }) if self.alarm.set(group, at) => {
+                            slot.flushing = Some(Flushing::At(group));
+                            // 終わりかけの端末と、大きさの変更を伝えられずにいる端末は、休まずに読む。
+                            slot.resting = rest && !slot.ended && slot.size.is_none();
+                        }
+                        // タイマーを使えなければ、まとめずに渡す。
+                        Some(_) => {
+                            slot.flushing = None;
                             slot.call(|client| client.flush());
                         }
                     }
-                    slot.resize();
                 }
                 _ => {}
             }
@@ -1070,6 +1216,8 @@ impl Worker {
     fn read_ended(&mut self, id: usize, err: Option<io::Error>) {
         if let Some(slot) = self.slots.get_mut(&id) {
             slot.output = None;
+            // 子の終了が届くまで間が空くことがある。それまでの出力は、先に知らせる。
+            slot.flush();
             if let Some(err) = err {
                 slot.fail(err);
             } else if !slot.ended && !slot.closing {
@@ -1125,13 +1273,18 @@ impl Worker {
         let Some(slot) = self.slots.get_mut(&id) else {
             return;
         };
+        let mut stirred = false;
         while !(slot.opening || slot.closing || slot.writing || slot.asking || slot.ended) {
             let mut data = std::mem::take(&mut slot.data);
             let action = slot.call(|client| client.next(&mut data));
             slot.data = data;
+            stirred |= matches!(action, Action::Write | Action::Resize(..));
             match action {
-                Action::Wait => return,
+                Action::Wait => break,
                 Action::Write => {
+                    // すぐに届く返事を数に入れないように、書く前に調べる。
+                    let unread = slot.unread();
+                    slot.call(|client| client.writing(unread));
                     slot.send();
                 }
                 Action::Resize(cols, rows) => {
@@ -1150,6 +1303,11 @@ impl Worker {
                     }
                 }
             }
+        }
+        // 入力には返事が来る。大きさの変更は、出力を読むまで読まれないことがある。異常終了したら、
+        // 出力の終わりまで読む。
+        if stirred || slot.ended {
+            self.rouse(id);
         }
     }
 
@@ -1170,18 +1328,77 @@ impl Worker {
         } else {
             slot.close_console();
         }
+        self.rouse(id);
         self.settle(id);
     }
 
-    fn tick(&mut self) {
-        if let Some(timer) = &mut self.timer {
-            timer.due = None;
-        }
-        for slot in self.slots.values_mut().filter(|slot| slot.flushing) {
-            slot.flushing = false;
-            if slot.listening() {
-                slot.call(|client| client.flush());
+    /// 時刻になった端末を読み、知らせる。
+    fn flush_due(&mut self) {
+        let groups = self.alarm.take_due();
+        if groups.contains(&true) {
+            for slot in self.slots.values_mut() {
+                if let Some(Flushing::At(group)) = slot.flushing
+                    && groups[group]
+                {
+                    slot.flushing = Some(Flushing::Now);
+                    if slot.client.urgent() {
+                        self.due.push_front(slot.id);
+                    } else {
+                        self.due.push_back(slot.id);
+                    }
+                }
             }
+        }
+        while let Some(id) = self.due.pop_front() {
+            self.read_rested(id);
+            let Some(slot) = self.slots.get(&id) else {
+                continue;
+            };
+            if slot.client.urgent() {
+                self.tell(id);
+                continue;
+            }
+            // 読んだ中身によっては、もう知らせてある。
+            if slot.flushing == Some(Flushing::Now) {
+                self.due_read.push(id);
+            }
+            // ほかの端末は、1 回の周回で 1 個ずつ読む。続けて読むと、その間に届いた打鍵を待たせる。
+            break;
+        }
+        if self.due.is_empty() {
+            // 知らせるのは、全部を読んでからにする。1 つずつ知らせると、受け取る側が何度も起きる。
+            while let Some(id) = self.due_read.pop() {
+                self.tell(id);
+            }
+        }
+    }
+
+    /// 頼まれていれば、時刻を待たずに知らせる。
+    fn flush(&mut self, id: usize) {
+        if let Some(slot) = self.slots.get_mut(&id)
+            && slot.flushing.is_some()
+        {
+            slot.flushing = Some(Flushing::Now);
+            self.read_rested(id);
+            self.tell(id);
+        }
+    }
+
+    /// 休んでいる間に届いた分を 1 回だけ読む。その後は、いつもどおりに次を待つ。
+    fn read_rested(&mut self, id: usize) {
+        if let Some(slot) = self.slots.get_mut(&id)
+            && std::mem::take(&mut slot.resting)
+        {
+            self.read(id, 1);
+        }
+    }
+
+    /// 時刻になった端末に知らせる。先に知らせた端末には、何もしない。
+    fn tell(&mut self, id: usize) {
+        if let Some(slot) = self.slots.get_mut(&id)
+            && slot.flushing == Some(Flushing::Now)
+        {
+            slot.flush();
         }
     }
 
@@ -1378,6 +1595,437 @@ mod tests {
         worker.read_next();
         assert_eq!(*lock(&order), [2, 2, 2, 2, 1, 2, 2, 2, 2, 3]);
         assert_eq!(worker.turns, [1, 2, 3]);
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Seen {
+        Output(usize, &'static [u8]),
+        Flushed(usize),
+        /// 入力を書く。値は、まだ読んでいない出力のバイト数。
+        Writing(usize, usize),
+    }
+
+    /// 出力を受け取るたびに、後で知らせるように頼む。`PARTS` の最後だけは、すぐに知らせたことにする。
+    /// 時刻は、試験の間には来ない。
+    struct Sleeper {
+        id: usize,
+        urgent: bool,
+        rest: bool,
+        /// 知らせるまでの時間。
+        wait: Arc<Mutex<Duration>>,
+        /// 次に 1 回だけ返す指示。
+        action: Arc<Mutex<Option<Action>>>,
+        seen: Arc<Mutex<Vec<Seen>>>,
+    }
+
+    const PARTS: [&[u8]; 4] = [b"first", b"second", b"third", b"urgent"];
+
+    impl Client for Sleeper {
+        fn started(&mut self, _: u32) {}
+        fn output(&mut self, bytes: &[u8]) -> Flow {
+            let part = PARTS.into_iter().find(|part| *part == bytes).unwrap();
+            lock(&self.seen).push(Seen::Output(self.id, part));
+            if part == PARTS[3] {
+                return Flow::default();
+            }
+            Flow {
+                pause: false,
+                flush: Some(Flush {
+                    at: Instant::now() + *lock(&self.wait),
+                    rest: self.rest,
+                }),
+            }
+        }
+        fn next(&mut self, _: &mut Vec<u8>) -> Action {
+            lock(&self.action).take().unwrap_or_default()
+        }
+        fn writing(&mut self, unread: usize) {
+            lock(&self.seen).push(Seen::Writing(self.id, unread));
+        }
+        fn answer(&mut self, _: bool) {
+            panic!("試験のための異常終了");
+        }
+        fn flush(&mut self) {
+            lock(&self.seen).push(Seen::Flushed(self.id));
+        }
+        fn urgent(&self) -> bool {
+            self.urgent
+        }
+        fn end(self: Box<Self>, _: io::Result<Option<u32>>) {}
+    }
+
+    /// 入出力のスレッドの処理を、1 つずつ動かす。端末の番号は 1 から始まる。
+    struct Bench {
+        worker: Worker,
+        writers: Vec<OwnedHandle>,
+        wait: Arc<Mutex<Duration>>,
+        action: Arc<Mutex<Option<Action>>>,
+        seen: Arc<Mutex<Vec<Seen>>>,
+    }
+
+    impl Bench {
+        /// `urgent` の数だけ端末を作り、最初の出力を 1 回ずつ読ませる。
+        fn new(urgent: &[bool], rest: bool) -> Self {
+            // SAFETY: 名前の無いイベントである。
+            let event =
+                unsafe { OwnedHandle::from_raw(CreateEventW(null(), 1, 0, null())) }.unwrap();
+            let mut bench = Self {
+                worker: Worker::new(shared(), event),
+                writers: Vec::new(),
+                wait: Arc::new(Mutex::new(LIMIT)),
+                action: Arc::default(),
+                seen: Arc::default(),
+            };
+            for (id, &urgent) in (1..).zip(urgent) {
+                let (output, writer) = overlapped_pipe(true, READ_BYTES as u32).unwrap();
+                bench.writers.push(writer);
+                let client = Sleeper {
+                    id,
+                    urgent,
+                    rest,
+                    wait: bench.wait.clone(),
+                    action: bench.action.clone(),
+                    seen: bench.seen.clone(),
+                };
+                let mut slot = Slot::new(id, &bench.worker.shared, Box::new(client));
+                slot.opening = false;
+                slot.output = Some(output);
+                bench.worker.slots.insert(id, slot);
+                bench.write(id, PARTS[0]);
+                bench.worker.enqueue(id);
+                bench.worker.read_next();
+                assert_eq!(bench.seen(), [Seen::Output(id, PARTS[0])]);
+            }
+            *lock(&bench.worker.shared.active) = urgent.len();
+            bench
+        }
+
+        fn write(&self, id: usize, bytes: &[u8]) {
+            write_all(&self.writers[id - 1], bytes).unwrap();
+        }
+
+        /// 出したままの読み取りが終わるのを待ち、入出力のスレッドに伝える。
+        fn finish_read(&mut self, id: usize) {
+            let slot = self.slot(id);
+            assert!(slot.reading);
+            let output = slot.output.as_ref().unwrap().as_raw();
+            // SAFETY: 出したままの読み取りの結果を待つ。
+            unsafe { GetOverlappedResult(output, &*slot.read, &mut 0, 1) };
+            self.worker.read_done(id);
+            self.worker.read_next();
+        }
+
+        fn seen(&self) -> Vec<Seen> {
+            std::mem::take(&mut lock(&self.seen))
+        }
+
+        fn slot(&mut self, id: usize) -> &mut Slot {
+            self.worker.slots.get_mut(&id).unwrap()
+        }
+
+        /// [`Alarm::due`] の組の時刻が来たことにする。タイマーが鳴ったことは届いていない。
+        fn pass(&mut self, group: usize) {
+            self.pass_one(group);
+            while !self.worker.due.is_empty() {
+                self.worker.flush_due();
+            }
+        }
+
+        /// 時刻が来た後の、1 回の周回だけを動かす。
+        fn pass_one(&mut self, group: usize) {
+            assert!(self.worker.alarm.due[group].is_some());
+            self.worker.alarm.due[group] = Some(Instant::now());
+            self.worker.flush_due();
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            for slot in self.worker.slots.values().filter(|slot| slot.reading) {
+                let output = slot.output.as_ref().unwrap().as_raw();
+                // SAFETY: 出したままの読み取りを取り消し、OS が使い終えるのを待つ。
+                unsafe {
+                    CancelIoEx(output, &*slot.read);
+                    GetOverlappedResult(output, &*slot.read, &mut 0, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn output_that_ends_during_a_rest_is_told_at_the_deadline() {
+        // 休んでいる間に届いた分がある場合と、無い場合。
+        for more in [true, false] {
+            let mut bench = Bench::new(&[false], true);
+            if more {
+                bench.write(1, PARTS[1]);
+            }
+            bench.worker.enqueue(1);
+            bench.worker.read_next();
+            bench.worker.flush_due();
+            assert_eq!(bench.seen(), []);
+            bench.pass(1);
+            let mut expected = vec![Seen::Flushed(1)];
+            if more {
+                expected.insert(0, Seen::Output(1, PARTS[1]));
+            }
+            assert_eq!(bench.seen(), expected);
+            // 続けて届いた分を理由に延ばさず、次の出力を待っている。
+            assert_eq!(bench.worker.alarm.next(), None);
+            let slot = bench.slot(1);
+            assert!(slot.reading && !slot.resting && slot.flushing.is_none());
+        }
+    }
+
+    #[test]
+    fn a_rest_ends_early_when_something_else_happens() {
+        let notify = |action| (Some(action), Message::Notify);
+        for (name, (action, message)) in [
+            ("入力", notify(Action::Write)),
+            ("大きさの変更", notify(Action::Resize(80, 24))),
+            ("前面への切り替え", (None, Message::Flush)),
+            ("空き", (None, Message::Resume)),
+            ("子の終了", (None, Message::Exited)),
+            ("異常終了", (None, Message::Answer(true))),
+            ("閉じる", (None, Message::Close)),
+        ] {
+            let mut bench = Bench::new(&[false], true);
+            bench.write(1, PARTS[1]);
+            let ending = matches!(
+                message,
+                Message::Exited | Message::Answer(_) | Message::Close
+            );
+            let dropped = ending && !matches!(message, Message::Exited);
+            let flushed = matches!(message, Message::Flush);
+            let typed = matches!(action, Some(Action::Write));
+            *lock(&bench.action) = action;
+            bench.worker.handle(1, message);
+            bench.worker.read_next();
+            let mut expected = Vec::new();
+            if typed {
+                // 休んでいる間にたまった分は、入力への返事ではない。
+                expected.push(Seen::Writing(1, PARTS[1].len()));
+            }
+            if !dropped {
+                expected.push(Seen::Output(1, PARTS[1]));
+            }
+            if flushed {
+                expected.push(Seen::Flushed(1));
+            }
+            assert_eq!(bench.seen(), expected, "{name}");
+            // 終わりかけの端末は、もう休まない。
+            assert_eq!(bench.slot(1).reading, ending || flushed, "{name}");
+            assert_eq!(bench.slot(1).resting, !(ending || flushed), "{name}");
+        }
+        // 何も起きなければ、休んだままである。
+        let mut bench = Bench::new(&[false], true);
+        bench.write(1, PARTS[1]);
+        bench.worker.handle(1, Message::Notify);
+        bench.worker.read_next();
+        assert_eq!(bench.seen(), []);
+    }
+
+    #[test]
+    fn a_short_deadline_of_the_visible_console_leaves_the_others_resting() {
+        let mut bench = Bench::new(&[false, true, false], true);
+        let others = bench.worker.alarm.due[1].unwrap();
+        for id in 1..=3 {
+            bench.write(id, PARTS[1]);
+        }
+        bench.pass(0);
+        assert_eq!(bench.seen(), [Seen::Output(2, PARTS[1]), Seen::Flushed(2)]);
+        assert!(bench.slot(1).resting && bench.slot(3).resting);
+        assert_eq!(bench.worker.alarm.due, [None, Some(others)]);
+        assert_eq!(bench.worker.alarm.timer.as_ref().unwrap().due, Some(others));
+        // 同じ組は 1 回にまとめ、全部を読んでから知らせる。
+        bench.pass(1);
+        let seen = bench.seen();
+        let (read, told) = seen.split_at(2);
+        for id in [1, 3] {
+            assert!(read.contains(&Seen::Output(id, PARTS[1])), "{seen:?}");
+            assert!(told.contains(&Seen::Flushed(id)), "{seen:?}");
+        }
+        assert_eq!(seen.len(), 4);
+    }
+
+    #[test]
+    fn other_consoles_are_read_one_by_one_and_told_together() {
+        let mut bench = Bench::new(&[false, false, false, true], true);
+        for id in 1..=3 {
+            bench.write(id, PARTS[1]);
+        }
+        bench.pass_one(1);
+        assert_eq!(bench.seen().len(), 1);
+        // 次を読む前に、届いた打鍵を書く。
+        *lock(&bench.action) = Some(Action::Write);
+        bench.worker.handle(4, Message::Notify);
+        assert_eq!(bench.seen(), [Seen::Writing(4, 0)]);
+        // 表示中の端末の時刻が来たら、残りを待たずに知らせる。同じ周回で、2 個目も読む。
+        bench.pass_one(0);
+        let seen = bench.seen();
+        assert!(seen.len() == 2 && seen[0] == Seen::Flushed(4), "{seen:?}");
+        // まだ読んでいない端末が閉じられたら、読まずに、残りだけを知らせる。
+        let closed = bench.worker.due[0];
+        bench.worker.handle(closed, Message::Close);
+        bench.worker.flush_due();
+        let seen = bench.seen();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        for id in (1..=3).filter(|&id| id != closed) {
+            assert!(seen.contains(&Seen::Flushed(id)), "{seen:?}");
+        }
+        assert!(bench.worker.due.is_empty() && bench.worker.due_read.is_empty());
+    }
+
+    #[test]
+    fn everyone_who_waited_for_a_deadline_is_told() {
+        let mut bench = Bench::new(&[true, false, true, false], true);
+        // 表示中の端末の時刻を頼んだ後で、背面に移った。
+        bench.slot(2).flushing = Some(Flushing::At(0));
+        for id in 1..=4 {
+            bench.write(id, PARTS[1]);
+        }
+        bench.pass(0);
+        let seen = bench.seen();
+        assert_eq!(seen.len(), 6, "{seen:?}");
+        for id in 1..=3 {
+            assert!(seen.contains(&Seen::Output(id, PARTS[1])), "{seen:?}");
+            assert!(seen.contains(&Seen::Flushed(id)), "{seen:?}");
+            assert!(bench.slot(id).reading && !bench.slot(id).resting);
+        }
+        assert!(bench.slot(4).resting);
+    }
+
+    #[test]
+    fn a_console_told_while_it_was_read_is_not_told_again() {
+        let mut bench = Bench::new(&[false; 2], true);
+        for id in 1..=2 {
+            bench.write(id, PARTS[3]);
+        }
+        bench.pass_one(1);
+        assert!(bench.worker.due_read.is_empty());
+        let told = 3 - bench.worker.due[0];
+        // 続きが届いて新しい時刻を頼んでも、いまの組と一緒には知らせない。
+        bench.write(told, PARTS[1]);
+        bench.finish_read(told);
+        bench.worker.flush_due();
+        let seen = bench.seen();
+        assert!(!seen.contains(&Seen::Flushed(told)), "{seen:?}");
+        assert_eq!(bench.slot(told).flushing, Some(Flushing::At(1)));
+        assert!(bench.slot(told).resting && bench.worker.due.is_empty());
+        bench.pass(1);
+        assert_eq!(bench.seen(), [Seen::Flushed(told)]);
+    }
+
+    #[test]
+    fn a_deadline_that_passes_again_does_not_read_anyone_twice() {
+        let mut bench = Bench::new(&[false; 3], true);
+        for id in 1..=3 {
+            bench.write(id, PARTS[1]);
+        }
+        bench.pass_one(1);
+        // 読み終えた端末に続きが届いても、知らせるまでは、次の時刻を頼まない。
+        let first = bench.worker.due_read[0];
+        bench.write(first, PARTS[2]);
+        bench.finish_read(first);
+        assert_eq!(bench.worker.alarm.next(), None);
+        assert!(!bench.slot(first).resting);
+        // ほかの端末が頼んだ時刻が、残りを読んでいる間に来る。
+        assert!(bench.worker.alarm.set(1, Instant::now()));
+        bench.pass_one(1);
+        assert_eq!(
+            (bench.worker.due.len(), bench.worker.due_read.len()),
+            (1, 2)
+        );
+        bench.worker.flush_due();
+        let seen = bench.seen();
+        assert_eq!(seen.len(), 7, "{seen:?}");
+        assert!(
+            seen[4..]
+                .iter()
+                .all(|seen| matches!(seen, Seen::Flushed(_)))
+        );
+        for id in 1..=3 {
+            assert!(seen.contains(&Seen::Flushed(id)), "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn a_console_can_ask_for_an_earlier_deadline() {
+        let mut bench = Bench::new(&[false], false);
+        let first = bench.worker.alarm.due[1].unwrap();
+        // 遅い時刻は、すでに頼んである分にまとめる。
+        bench.write(1, PARTS[1]);
+        bench.finish_read(1);
+        assert_eq!(bench.worker.alarm.due[1], Some(first));
+        *lock(&bench.wait) = LIMIT / 2;
+        bench.write(1, PARTS[2]);
+        bench.finish_read(1);
+        let earlier = bench.worker.alarm.due[1].unwrap();
+        assert!(earlier < first);
+        assert_eq!(
+            bench.worker.alarm.timer.as_ref().unwrap().due,
+            Some(earlier)
+        );
+        // 時刻になって読んだ分では、次の時刻を頼まない。
+        bench.slot(1).resting = true;
+        bench.pass(1);
+        assert_eq!(bench.worker.alarm.next(), None);
+    }
+
+    #[test]
+    fn a_console_that_must_not_rest_is_read_until_the_deadline() {
+        let mut bench = Bench::new(&[false], false);
+        for part in &PARTS[1..3] {
+            bench.write(1, part);
+            bench.finish_read(1);
+            assert_eq!(bench.seen(), [Seen::Output(1, part)]);
+        }
+        bench.pass(1);
+        assert_eq!(bench.seen(), [Seen::Flushed(1)]);
+    }
+
+    #[test]
+    fn a_deadline_passes_without_the_timer() {
+        let mut bench = Bench::new(&[false], true);
+        // タイマーが鳴ったことが届かなくても、時間切れで起きる。
+        assert!(bench.worker.timeout() <= LIMIT.as_millis() as u32 + 1);
+        bench.pass(1);
+        assert_eq!(bench.worker.timeout(), INFINITE);
+        assert_eq!(bench.seen(), [Seen::Flushed(1)]);
+
+        // タイマーが無ければ、毎回すぐに知らせて、読み続ける。
+        bench.worker.alarm.timer = None;
+        bench.write(1, PARTS[1]);
+        bench.finish_read(1);
+        assert_eq!(bench.seen(), [Seen::Output(1, PARTS[1]), Seen::Flushed(1)]);
+        assert!(bench.slot(1).reading && !bench.slot(1).resting);
+        assert_eq!(bench.worker.alarm.next(), None);
+    }
+
+    #[test]
+    fn output_before_the_end_is_told_once_and_without_waiting_for_the_child() {
+        let mut bench = Bench::new(&[false], false);
+        bench.writers.clear();
+        bench.finish_read(1);
+        assert_eq!(bench.seen(), [Seen::Flushed(1)]);
+        // 休んでいる間に終わっていたら、時刻になってから気付く。
+        let mut bench = Bench::new(&[false], true);
+        bench.writers.clear();
+        bench.pass(1);
+        assert_eq!(bench.seen(), [Seen::Flushed(1)]);
+        assert!(bench.slot(1).output.is_none());
+    }
+
+    #[test]
+    fn a_resting_console_that_never_ends_is_given_up() {
+        let mut bench = Bench::new(&[false], true);
+        let slot = bench.slot(1);
+        assert!(slot.resting);
+        slot.closing = true;
+        slot.deadline = Some(Instant::now());
+        bench.worker.expire();
+        bench.worker.read_next();
+        assert!(bench.worker.slots.is_empty());
     }
 
     /// 届いたものを試験へ渡す。`pause` なら、出力を 1 回受け取るたびに止まる。

@@ -35,6 +35,25 @@ struct Queue {
     /// The UI knows that something is here. It takes events until none is left.
     #[cfg(target_os = "macos")]
     notified: bool,
+    /// Input of the user that the I/O thread has not started to write.
+    #[cfg(windows)]
+    unwritten: usize,
+    /// Bytes to take that had arrived, here or in the pipe, before the last such input was
+    /// written. They cannot be the answer.
+    #[cfg(windows)]
+    older: usize,
+}
+
+pub(super) struct Taken {
+    pub(super) event: Output,
+    /// It may contain the answer to the last input.
+    #[cfg(windows)]
+    pub(super) answer: bool,
+    /// Reading can go on.
+    pub(super) resume: bool,
+    /// Something is left, be it output or the end.
+    #[cfg(any(windows, test))]
+    pub(super) more: bool,
 }
 
 pub(super) struct Mailbox {
@@ -59,8 +78,36 @@ impl Mailbox {
         self.foreground.load(Relaxed)
     }
 
-    pub(super) fn set_foreground(&self, foreground: bool) {
-        self.foreground.store(foreground, Relaxed);
+    /// Return whether the tab has just been selected.
+    pub(super) fn set_foreground(&self, foreground: bool) -> bool {
+        // Only the UI changes it, and most drains leave it as it is.
+        let changed = self.foreground() != foreground;
+        if changed {
+            self.foreground.store(foreground, Relaxed);
+        }
+        changed && foreground
+    }
+
+    /// The user sends input. Every call is followed by one to [`Self::writing`] or
+    /// [`Self::dropped`].
+    #[cfg(windows)]
+    pub(super) fn sent(&self) {
+        self.lock().unwritten += 1;
+    }
+
+    /// The I/O thread is about to write the input. `unread` bytes of output are in the pipe.
+    #[cfg(windows)]
+    pub(super) fn writing(&self, unread: usize) {
+        let mut queue = self.lock();
+        queue.unwritten = queue.unwritten.saturating_sub(1);
+        queue.older = queue.bytes + unread;
+    }
+
+    /// The program will not get the input.
+    #[cfg(windows)]
+    pub(super) fn dropped(&self) {
+        let mut queue = self.lock();
+        queue.unwritten = queue.unwritten.saturating_sub(1);
     }
 
     fn lock(&self) -> MutexGuard<'_, Queue> {
@@ -120,8 +167,8 @@ impl Mailbox {
         !queue.events.is_empty() && !std::mem::replace(&mut queue.notified, true)
     }
 
-    /// The next event, and whether reading can go on.
-    pub(super) fn take(&self) -> Option<(Output, bool)> {
+    /// The next event.
+    pub(super) fn take(&self) -> Option<Taken> {
         let mut queue = self.lock();
         let event = queue.events.pop_front();
         #[cfg(target_os = "macos")]
@@ -130,12 +177,27 @@ impl Mailbox {
             queue.notified = false;
         }
         let event = event?;
-        if let Output::Data(bytes) = &event {
-            queue.bytes -= bytes.as_slice().len();
+        let len = match &event {
+            Output::Data(bytes) => bytes.as_slice().len(),
+            _ => 0,
+        };
+        queue.bytes -= len;
+        #[cfg(windows)]
+        let answer = queue.unwritten == 0 && queue.older < len;
+        #[cfg(windows)]
+        {
+            queue.older = queue.older.saturating_sub(len);
         }
         let resume = queue.full && queue.bytes <= self.limit() / 2;
         queue.full &= !resume;
-        Some((event, resume))
+        Some(Taken {
+            event,
+            #[cfg(windows)]
+            answer,
+            resume,
+            #[cfg(any(windows, test))]
+            more: !queue.events.is_empty(),
+        })
     }
 
     fn announce(&self) {
@@ -160,9 +222,15 @@ impl Mailbox {
 mod tests {
     use super::*;
 
-    fn data(event: Option<(Output, bool)>) -> (Vec<u8>, bool) {
-        match event {
-            Some((Output::Data(bytes), resume)) => (bytes.as_slice().to_vec(), resume),
+    /// The bytes, and whether something is left.
+    fn data(taken: Option<Taken>) -> (Vec<u8>, bool) {
+        match taken {
+            Some(Taken {
+                event: Output::Data(bytes),
+                resume: false,
+                more,
+                ..
+            }) => (bytes.as_slice().to_vec(), more),
             _ => panic!("output is missing"),
         }
     }
@@ -183,11 +251,18 @@ mod tests {
             mailbox.push(b"after");
             let mut raw = Vec::new();
             let mut pieces = 0;
-            while let Some((Output::Data(piece), _)) = mailbox.take() {
+            let mut more = true;
+            while more {
+                let taken = mailbox.take().unwrap();
+                let Output::Data(piece) = taken.event else {
+                    panic!("output is missing")
+                };
                 assert!(piece.as_slice().len() <= longest);
                 raw.extend_from_slice(piece.as_slice());
                 pieces += 1;
+                more = taken.more;
             }
+            assert!(mailbox.take().is_none());
             assert_eq!(raw, [b"before".as_slice(), &long, b"after"].concat());
             assert_eq!(pieces, 4);
             assert_eq!(mailbox.lock().bytes, 0);
@@ -200,9 +275,11 @@ mod tests {
         mailbox.push(b"first");
         mailbox.send(Output::End("Exit 0".into()));
         mailbox.push(b"second");
-        assert_eq!(data(mailbox.take()).0, b"first");
-        assert!(matches!(mailbox.take(), Some((Output::End(_), false))));
-        assert_eq!(data(mailbox.take()).0, b"second");
+        // The end counts as something that is left.
+        assert_eq!(data(mailbox.take()), (b"first".into(), true));
+        let end = mailbox.take().unwrap();
+        assert!(matches!(end.event, Output::End(_)) && !end.resume && end.more);
+        assert_eq!(data(mailbox.take()), (b"second".into(), false));
     }
 
     #[test]
@@ -216,8 +293,8 @@ mod tests {
             assert!(mailbox.push(&read));
             // The end still fits, and only one of the takes resumes reading.
             mailbox.send(Output::End("Exit 0".into()));
-            let resumed: Vec<_> = std::iter::from_fn(|| match mailbox.take() {
-                Some((Output::Data(_), resume)) => Some(resume),
+            let resumed: Vec<_> = std::iter::from_fn(|| match mailbox.take()? {
+                taken if matches!(taken.event, Output::Data(_)) => Some(taken.resume),
                 _ => None,
             })
             .collect();
@@ -237,9 +314,92 @@ mod tests {
         let mailbox = Mailbox::new(true);
         assert!(mailbox.push(&vec![b'x'; FOREGROUND]));
         mailbox.set_foreground(false);
-        let left = std::iter::from_fn(|| mailbox.take().map(|(_, resume)| resume))
+        let left = std::iter::from_fn(|| mailbox.take().map(|taken| taken.resume))
             .position(|resume| resume)
             .unwrap();
         assert_eq!(FOREGROUND - (left + 1) * SELECTED, BACKGROUND / 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn output_from_before_the_last_input_is_not_the_answer() {
+        let mailbox = Mailbox::new(true);
+        let answer = || mailbox.take().map(|taken| taken.answer);
+        mailbox.push(b"before any input");
+        assert_eq!(answer(), Some(true));
+        for _ in 0..2 {
+            mailbox.push(b"waiting");
+            mailbox.sent();
+            assert_eq!(answer(), Some(false));
+            mailbox.push(b"not written yet");
+            assert_eq!(answer(), Some(false));
+            // Some of it is here and some in the pipe. It is read in other pieces.
+            mailbox.push(b"here");
+            mailbox.writing(7);
+            assert_eq!(answer(), Some(false));
+            mailbox.push(b"pip");
+            assert_eq!(answer(), Some(false));
+            mailbox.push(b"edxy");
+            assert_eq!(answer(), Some(false));
+            mailbox.push(b"echo");
+            assert_eq!(answer(), Some(true));
+            // A piece can hold the end of the older output and the answer.
+            mailbox.push(b"old");
+            mailbox.sent();
+            mailbox.writing(2);
+            mailbox.push(b"erecho");
+            assert_eq!(answer(), Some(true));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_answer_is_behind_all_older_pieces() {
+        let mailbox = Mailbox::new(true);
+        for _ in 0..3 {
+            mailbox.push(&[b'x'; PIECE]);
+        }
+        mailbox.sent();
+        mailbox.writing(0);
+        mailbox.push(b"echo");
+        let answers = std::iter::from_fn(|| mailbox.take().map(|taken| taken.answer));
+        assert_eq!(answers.collect::<Vec<_>>(), [false, false, false, true]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_the_last_input_counts_even_if_an_earlier_one_was_written_or_dropped() {
+        let mailbox = Mailbox::new(true);
+        let answer = || {
+            mailbox.push(b"output");
+            mailbox.take().unwrap().answer
+        };
+        for drop_first in [true, false] {
+            for drop_last in [true, false] {
+                let end = |dropped| match dropped {
+                    true => mailbox.dropped(),
+                    false => mailbox.writing(0),
+                };
+                mailbox.sent();
+                mailbox.sent();
+                assert!(!answer());
+                end(drop_first);
+                assert!(!answer());
+                end(drop_last);
+                assert!(answer());
+            }
+        }
+        // Something was written that nobody had announced.
+        mailbox.writing(0);
+        assert!(answer());
+    }
+
+    #[test]
+    fn only_a_tab_that_has_just_been_selected_is_reported() {
+        let mailbox = Mailbox::new(true);
+        for (foreground, selected) in [(true, false), (false, false), (true, true), (true, false)] {
+            assert_eq!(mailbox.set_foreground(foreground), selected);
+            assert_eq!(mailbox.foreground(), foreground);
+        }
     }
 }

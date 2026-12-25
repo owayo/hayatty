@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::backends;
-use hayatty_pty::hub::{Action, Client, Connection, Flow, Handle, Hub};
+use hayatty_pty::hub::{Action, Client, Connection, Flow, Flush, Handle, Hub};
 use hayatty_pty::{Backend, EnvPlan, PseudoConsole, SessionOptions, command_line};
 
 const CHILD: &str = env!("CARGO_BIN_EXE_hayatty-ptychild");
@@ -32,11 +32,19 @@ enum Step {
     Ask(Box<dyn FnOnce() -> bool + Send>),
 }
 
+/// 出力を受け取るたびに返す指示。
+#[derive(Default)]
+struct Orders {
+    pause: bool,
+    /// 知らせるまでの時間と、それまで読むのを休むか。
+    flush: Option<(Duration, bool)>,
+}
+
 /// 届いたものをそのまま試験へ渡す。
 struct Probe {
     events: Sender<Event>,
     steps: Receiver<Step>,
-    flow: Arc<Mutex<Flow>>,
+    flow: Arc<Mutex<Orders>>,
 }
 
 impl Client for Probe {
@@ -48,7 +56,14 @@ impl Client for Probe {
     fn output(&mut self, bytes: &[u8]) -> Flow {
         assert!(!bytes.is_empty());
         let _ = self.events.send(Event::Output(bytes.to_vec()));
-        *self.flow.lock().unwrap()
+        let orders = self.flow.lock().unwrap();
+        Flow {
+            pause: orders.pause,
+            flush: orders.flush.map(|(wait, rest)| Flush {
+                at: Instant::now() + wait,
+                rest,
+            }),
+        }
     }
 
     fn next(&mut self, data: &mut Vec<u8>) -> Action {
@@ -83,7 +98,7 @@ struct Tab {
     handle: Handle,
     events: Receiver<Event>,
     steps: Sender<Step>,
-    flow: Arc<Mutex<Flow>>,
+    flow: Arc<Mutex<Orders>>,
     seen: Vec<u8>,
 }
 
@@ -99,19 +114,35 @@ impl Tab {
     }
 
     fn command(hub: &Hub, backend: &Backend, line: String, never_release: bool) -> Self {
-        let backend = backend.clone();
-        Self::start(hub, move || {
-            let env = EnvPlan::product();
-            let mut options = SessionOptions::new(&backend, &line, &env);
-            options.never_release = never_release;
-            Connection::open(&options)
-        })
+        Self::start(hub, connect(backend, line, never_release))
+    }
+
+    /// 最初の出力を受け取った後は、試験の間には来ない時刻まで、読むのを休む。
+    fn resting(hub: &Hub, backend: &Backend, args: &[&str], never_release: bool) -> Self {
+        let mut full = vec![CHILD, "NUL"];
+        full.extend(args);
+        let orders = Orders {
+            pause: false,
+            flush: Some((Duration::from_secs(3600), true)),
+        };
+        let open = connect(backend, command_line(&full), never_release);
+        let mut tab = Self::start_with(hub, orders, open);
+        while !matches!(tab.event(), Event::Output(_)) {}
+        tab
     }
 
     fn start(hub: &Hub, open: impl FnOnce() -> io::Result<Connection> + Send + 'static) -> Self {
+        Self::start_with(hub, Orders::default(), open)
+    }
+
+    fn start_with(
+        hub: &Hub,
+        orders: Orders,
+        open: impl FnOnce() -> io::Result<Connection> + Send + 'static,
+    ) -> Self {
         let (tx, events) = channel();
         let (steps, rx) = channel();
-        let flow = Arc::new(Mutex::new(Flow::default()));
+        let flow = Arc::new(Mutex::new(orders));
         let shared = flow.clone();
         let handle = hub.open(
             |_| {
@@ -179,6 +210,20 @@ impl Tab {
 
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.seen).into_owned()
+    }
+}
+
+fn connect(
+    backend: &Backend,
+    line: String,
+    never_release: bool,
+) -> impl FnOnce() -> io::Result<Connection> + Send + 'static {
+    let backend = backend.clone();
+    move || {
+        let env = EnvPlan::product();
+        let mut options = SessionOptions::new(&backend, &line, &env);
+        options.never_release = never_release;
+        Connection::open(&options)
     }
 }
 
@@ -450,15 +495,69 @@ fn input_waits_for_the_answer_and_keeps_its_order() {
 }
 
 #[test]
-fn deferred_notifications_share_one_timer() {
-    let hub = Hub::new().unwrap();
-    let mut tab = cmd(&hub, &Backend::Inbox);
-    tab.flow.lock().unwrap().flush = Some(Duration::from_millis(2));
-    tab.write(b"echo flush-%NUMBER_OF_PROCESSORS:~0,0%me\r");
-    tab.wait_for("flush-me");
-    let start = Instant::now();
-    while !matches!(tab.event(), Event::Flushed) {
-        assert!(start.elapsed() < Duration::from_secs(5));
+fn the_last_output_is_told_even_if_nothing_follows() {
+    for backend in backends() {
+        let hub = Hub::new().unwrap();
+        // 短い期限と長い期限の端末が、1 つのタイマーを使う。
+        let mut tabs = [(2, false), (2, true), (50, false), (50, true)].map(|(ms, rest)| {
+            let tab = cmd(&hub, &backend);
+            tab.flow.lock().unwrap().flush = Some((Duration::from_millis(ms), rest));
+            tab.write(b"echo last-%NUMBER_OF_PROCESSORS:~0,0%words\r");
+            tab
+        });
+        for tab in &mut tabs {
+            tab.wait_for("last-words");
+            while !matches!(tab.event(), Event::Flushed) {}
+        }
+    }
+}
+
+#[test]
+fn a_rest_ends_when_the_child_exits_or_the_console_is_closed() {
+    for backend in backends() {
+        for never_release in [false, true] {
+            let context = format!("{} {never_release}", backend.name());
+            let hub = Hub::new().unwrap();
+            let mut short = Tab::resting(&hub, &backend, &["lines", "200"], never_release);
+            assert_eq!(short.end(), Ok(Some(0)), "{context}");
+            assert!(short.contains("L000200:"), "{context}: {}", short.text());
+            let flood = Tab::resting(&hub, &backend, &["flood", "60000"], never_release);
+            flood.handle.close();
+            assert!(hub.wait_idle(Duration::from_secs(10)), "{context}");
+        }
+    }
+}
+
+#[test]
+fn a_rest_ends_for_input_a_new_size_or_the_front() {
+    let act = |name: &str, tab: &Tab| match name {
+        "入力" => tab.write(b"x"),
+        "大きさの変更" => tab.step(Step::Resize(100, 30)),
+        "前面への切り替え" => tab.handle.flush(),
+        "空き" => tab.handle.resume(),
+        _ => unreachable!(),
+    };
+    for backend in backends() {
+        let hub = Hub::new().unwrap();
+        let names = ["入力", "大きさの変更", "前面への切り替え", "空き"];
+        // パイプとコンソールに収まらない量なので、休んでいる間は書き終わらない。
+        let mut tabs = names.map(|name| {
+            let args = ["lines", "20000"];
+            (name, Tab::resting(&hub, &backend, &args, false))
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        for (name, tab) in &tabs {
+            // 休んだままである。
+            assert!(tab.events.try_recv().is_err(), "{name}");
+            tab.flow.lock().unwrap().flush = None;
+            act(name, tab);
+        }
+        for (name, tab) in &mut tabs {
+            let context = format!("{} {name}", backend.name());
+            assert_eq!(tab.end(), Ok(Some(0)), "{context}");
+            assert!(tab.contains("L020000:"), "{context}");
+        }
+        assert!(hub.wait_idle(LIMIT));
     }
 }
 
@@ -505,8 +604,10 @@ fn dropping_the_hub_ends_every_child() {
     let start = Instant::now();
     let pid = loop {
         let text = std::fs::read_to_string(&report).unwrap_or_default();
-        if let Some(pid) = text.lines().find_map(|l| l.strip_prefix("pid=")) {
-            break pid.parse().unwrap();
+        // 書いている途中の行は、まだ読まない。
+        let mut lines = text.split_inclusive('\n').filter(|l| l.ends_with('\n'));
+        if let Some(pid) = lines.find_map(|l| l.strip_prefix("pid=")) {
+            break pid.trim_end().parse().unwrap();
         }
         assert!(start.elapsed() < LIMIT);
         std::thread::sleep(Duration::from_millis(10));

@@ -1,123 +1,108 @@
-//! ConPTY delivers small writes one by one. Queue every read immediately, but
-//! let one timer shared by all tabs wake the UI for the tail of a burst.
-//! On macOS a read already collects a burst. Only tabs in the background wait there.
+//! ConPTY delivers small writes one by one. Queue every read immediately, but let one timer
+//! shared by all tabs wake the UI for the tail of a burst. Until then the pipe collects the
+//! output, so that nobody wakes up for each write.
+use super::query::{Prefix, Seen};
+use hayatty_pty::hub::Flush;
 use std::time::{Duration, Instant};
 
-const DELAY: Duration = Duration::from_micros(400);
-/// Only the header of a background tab is visible. Collect its output for a fraction of a
-/// frame, so that many busy tabs together wake the UI a few hundred times a second.
-const BACKGROUND: Duration = Duration::from_millis(4);
-const BATCH: u8 = 8;
+/// The shortest time between two wakes for the selected tab.
+const FOREGROUND: Duration = Duration::from_micros(400);
+/// Only the header of a background tab is visible. Collect its output for almost a frame at
+/// 60 Hz, so that many busy tabs together wake the UI about 60 times a second.
+const BACKGROUND: Duration = Duration::from_millis(16);
+/// A pipe would be half full after this program had printed for [`BACKGROUND`]. Read it more
+/// often, but still not once for each write.
+const BUSY: Duration = Duration::from_millis(4);
+/// Shells send an echo in several parts. They hide the cursor first, for example.
+const ECHO_READS: u8 = 8;
+/// Some programs answer a key much later or not at all.
+const ECHO_TIME: Duration = Duration::from_millis(34);
+/// Half of what a pipe holds. A program that prints this much while nobody reads would soon have
+/// to wait.
+const BULK: usize = 32 * 1024;
 
 #[derive(Default)]
 pub(super) struct Wakes {
+    /// When the UI was told about output.
     last: Option<Instant>,
-    remaining: u8,
-    echo: bool,
+    /// Reads left that may be part of an echo, and when they stop being one.
+    echo: Option<(u8, Instant)>,
+    /// What arrives while the tab waits, and during the shorter wait of a busy background tab.
+    volume: Volume,
+    busy: Volume,
     prefix: Prefix,
 }
 
 impl Wakes {
-    /// The next read may echo this input.
-    #[cfg(any(windows, test))]
-    pub(super) fn typed(&mut self) {
-        self.echo = true;
+    /// The next reads may echo this input.
+    pub(super) fn typed(&mut self, now: Instant) {
+        self.echo = Some((ECHO_READS, now + ECHO_TIME));
+    }
+
+    /// The UI is about to take everything that was read.
+    pub(super) fn woken(&mut self, now: Instant) {
+        self.last = Some(now);
     }
 
     /// How long this read can wait for more output. `None` wakes the UI at once.
-    pub(super) fn delay(
-        &mut self,
-        bytes: &[u8],
-        foreground: bool,
-        now: Instant,
-    ) -> Option<Duration> {
-        // Keep track of split sequences even when something else decides.
+    pub(super) fn delay(&mut self, bytes: &[u8], foreground: bool, now: Instant) -> Option<Flush> {
+        // Keep track of split sequences and the volume even when something else decides.
         let seen = self.prefix.scan(bytes);
-        let echo = std::mem::take(&mut self.echo);
-        if !foreground {
-            // A program is waiting for the answer to a query. Nothing else is urgent.
-            return (!seen.query).then_some(BACKGROUND);
+        let usual = if foreground { FOREGROUND } else { BACKGROUND };
+        let mut bulk = self.volume.add(bytes.len(), usual, now);
+        let busy = self.busy.add(bytes.len(), BUSY, now);
+        let at = if foreground {
+            let echo = self.echoes(now);
+            let next = self.last.map(|last| last + FOREGROUND);
+            next.filter(|&at| at > now && !echo)
+        } else if bulk {
+            bulk = busy;
+            Some(now + BUSY)
+        } else {
+            Some(now + BACKGROUND)
+        };
+        // A program is waiting for the answer to a query.
+        at.filter(|_| seen != Seen::Query).map(|at| Flush {
+            at,
+            // The next read may complete a query.
+            rest: !(bulk || seen == Seen::Unfinished),
+        })
+    }
+
+    /// Whether this read may be part of an echo.
+    fn echoes(&mut self, now: Instant) -> bool {
+        match &mut self.echo {
+            Some((left, end)) if *left > 0 && now < *end => {
+                *left -= 1;
+                true
+            }
+            _ => false,
         }
-        if self.remaining != 0
-            && !(echo || seen.query || seen.unfinished || bytes.len() <= 16)
-            && self.last.is_some_and(|t| now.duration_since(t) < DELAY)
-        {
-            self.remaining -= 1;
-            return Some(DELAY);
-        }
-        self.last = Some(now);
-        self.remaining = BATCH - 1;
-        None
     }
 }
 
-struct Seen {
-    /// A sequence that may ask for a reply has ended.
-    query: bool,
-    /// The read ended inside a sequence, or was too long to look at.
-    unfinished: bool,
+/// How much arrives in windows of a fixed length, no matter when the UI wakes.
+#[derive(Default)]
+struct Volume {
+    start: Option<Instant>,
+    bytes: usize,
+    /// The previous window was full.
+    flowing: bool,
 }
 
-// 応答が要り得る制御列の途中かだけを覚える。パラメーターの解釈は端末側に任せる。
-#[derive(Clone, Copy, Default)]
-enum Prefix {
-    #[default]
-    Text,
-    Escape,
-    Csi,
-    Private,
-    Unknown,
-}
-
-impl Prefix {
-    fn scan(&mut self, bytes: &[u8]) -> Seen {
-        use Prefix::*;
-        if bytes.len() > 1024 {
-            // 大きな読み取りは走査しない。続きは ESC 直後と CSI の途中の両方を考慮する。
-            *self = Unknown;
-            return Seen {
-                query: false,
-                unfinished: true,
-            };
+impl Volume {
+    /// Add a read. Return whether to go on reading without a rest.
+    fn add(&mut self, bytes: usize, window: Duration, now: Instant) -> bool {
+        let age = self
+            .start
+            .map_or(Duration::MAX, |start| now.duration_since(start));
+        if age >= window {
+            self.flowing = self.bytes >= BULK && age < 2 * window;
+            self.start = Some(now);
+            self.bytes = 0;
         }
-        let mut query = false;
-        let mut rest = bytes.iter().copied();
-        loop {
-            let next = if matches!(self, Text) {
-                rest.find(|b| matches!(b, 7 | 0x1b))
-            } else {
-                rest.next()
-            };
-            let Some(b) = next else { break };
-            *self = match (*self, b) {
-                (_, 0x1b) => Escape,
-                (_, 7) => {
-                    query = true;
-                    *self
-                }
-                (_, 0x18 | 0x1a) => Text,
-                (_, 0..=0x1f | 0x7f) => *self,
-                (Text, _) => Text,
-                (Escape | Unknown, b'[') => Csi,
-                (Escape | Unknown, b'Z' | b'\\') => {
-                    query = true;
-                    Text
-                }
-                (Escape, _) => Text,
-                (_, b'?') => Private,
-                (_, 0x20..=0x3f) => *self,
-                (prefix, _) => {
-                    // 通常の m は色や書式の指定。?4m などの問い合わせだけを急ぐ。
-                    query |= matches!(b, b'n' | b'c' | b't' | b'p' | b'u' | b'q')
-                        || (b == b'm' && matches!(prefix, Private | Unknown));
-                    Text
-                }
-            };
-        }
-        Seen {
-            query,
-            unfinished: !matches!(self, Text),
-        }
+        self.bytes += bytes;
+        self.flowing || self.bytes >= BULK
     }
 }
 
@@ -126,118 +111,137 @@ mod tests {
     use super::*;
 
     const LINE: &[u8] = b"\x1b[31mabc3c0123456789\x1b[m";
-    const QUERIES: [&[u8]; 13] = [
-        b"\x1b[5n",
-        b"\x1b[6n",
-        b"\x1b[?6n",
-        b"\x1b[18t",
-        b"\x1b[c",
-        b"\x1b[>0c",
-        b"\x1b[?4m",
-        b"\x1b[?2026$p",
-        b"\x1b[?u",
-        b"\x1b[>q",
-        b"\x1bZ",
-        b"\x1b]10;?\x07",
-        b"\x1bP$qm\x1b\\",
-    ];
-
-    /// Whether the read wakes the UI at once, in the middle of a batch.
-    fn urgent(wakes: &mut Wakes, bytes: &[u8]) -> bool {
-        let now = Instant::now();
-        wakes.last = Some(now);
-        wakes.remaining = BATCH;
-        wakes.delay(bytes, true, now).is_none()
-    }
 
     #[test]
-    fn colors_and_hexadecimal_text_are_not_queries() {
-        let mut wakes = Wakes::default();
-        for bytes in [
-            b"\x1b[32mnormal progress\x1b[m".as_slice(),
-            b"\x1b[32mnormal progress\x1b[0m",
-            b"3cd0f9c2bfc03878ad3c55cacf20941a23eaaff5",
-            b"c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
-            b"abcdef1234567890 4m 0n 1t 2q 3c 4p 5u",
-        ] {
-            assert!(!urgent(&mut wakes, bytes), "{bytes:?}");
-        }
-    }
-
-    #[test]
-    fn prioritize_short_echoes_queries_and_large_reads() {
-        assert!(urgent(&mut Wakes::default(), "入力".as_bytes()));
-        assert!(urgent(&mut Wakes::default(), &[b'x'; 1025]));
-        for query in QUERIES {
-            for cut in 0..query.len() {
-                for len in [0, 48, 1025] {
-                    let mut wakes = Wakes::default();
-                    let mut first = vec![b'x'; len];
-                    first.extend_from_slice(&query[..cut]);
-                    urgent(&mut wakes, &first);
-                    let rest = [&query[cut..], b"some long output after"].concat();
-                    assert!(urgent(&mut wakes, &rest), "{query:?} at {cut} after {len}");
-                }
-            }
+    fn a_read_that_ends_inside_a_sequence_waits_but_does_not_rest() {
+        for foreground in [true, false] {
             let mut wakes = Wakes::default();
-            for b in &query[..query.len() - 1] {
-                assert!(urgent(&mut wakes, std::slice::from_ref(b)));
-            }
-            let end = [&query[query.len() - 1..], b"some long output after"].concat();
-            assert!(urgent(&mut wakes, &end));
+            // Right after a wake, so that the selected tab waits, too.
+            let mut rests = |bytes: &[u8]| {
+                let now = Instant::now();
+                wakes.woken(now);
+                wakes.delay(bytes, foreground, now).map(|flush| flush.rest)
+            };
+            assert_eq!(rests(b"some long output first \x1b["), Some(false));
+            assert_eq!(rests(b"3c and a long line of text"), None);
+            assert_eq!(rests(b"3c and a long line of text"), Some(true));
+            assert_eq!(rests(b"\x1b[c first query, second \x1b[?"), None);
+            assert_eq!(rests(b"4"), Some(false));
+            assert_eq!(rests(b"m and a long line of text"), None);
+            assert_eq!(rests(b"m and a long line of text"), Some(true));
+            // Too long to look at. Medium output would never rest if it counted as unfinished.
+            assert_eq!(rests(&[b'x'; 1025]), Some(true));
+            assert_eq!(rests(b"31"), Some(false));
         }
     }
 
     #[test]
-    fn track_partial_queries_even_when_the_read_needs_an_immediate_wake() {
-        let mut wakes = Wakes::default();
-        assert!(urgent(&mut wakes, b"some long output first \x1b["));
-        assert!(urgent(&mut wakes, b"3c and a long line of text"));
-        assert!(!urgent(&mut wakes, b"3c and a long line of text"));
-        assert!(urgent(&mut wakes, b"\x1b[c first query, second \x1b[?"));
-        assert!(urgent(&mut wakes, b"4"));
-        assert!(urgent(&mut wakes, b"m and a long line of text"));
-        assert!(!urgent(&mut wakes, b"m and a long line of text"));
-    }
-
-    #[test]
-    fn batch_eight_reads_but_wake_for_queries_echoes_and_pauses() {
+    fn foreground_wakes_keep_their_distance_from_the_previous_one() {
+        const US: Duration = Duration::from_micros(1);
         let mut wakes = Wakes::default();
         let start = Instant::now();
-        let mut read = |bytes: &[u8], now| wakes.delay(bytes, true, now);
-        for n in 0..=8 {
-            let expected = (n != 0 && n != 8).then_some(DELAY);
-            assert_eq!(read(LINE, start), expected, "{n}");
+        // The first read, and the first after a pause, are shown at once.
+        assert_eq!(wakes.delay(b"x", true, start), None);
+        wakes.woken(start);
+        let flush = Some(Flush {
+            at: start + FOREGROUND,
+            rest: true,
+        });
+        for (bytes, us) in [(LINE, 0), (b"x", 1), (LINE, 28), (b"", 399)] {
+            assert_eq!(wakes.delay(bytes, true, start + us * US), flush, "{us}");
         }
-        assert_eq!(read(b"some long output first \x1b[?", start), None);
-        assert_eq!(read(b"4m some long output after", start), None);
-        assert_eq!(read(b"x", start), None);
-        assert_eq!(read(LINE, start), Some(DELAY));
-        // The first read after a pause is shown at once.
-        assert_eq!(read(LINE, start + DELAY), None);
-        assert_eq!(read(LINE, start + DELAY), Some(DELAY));
-        wakes.typed();
-        assert_eq!(wakes.delay(LINE, true, start + DELAY), None);
-        assert_eq!(wakes.delay(LINE, true, start + DELAY), Some(DELAY));
+        assert_eq!(wakes.delay(LINE, true, start + FOREGROUND), None);
+        // A wake at the deadline counts, too.
+        let late = start + 2 * FOREGROUND;
+        wakes.woken(late);
+        let flush = wakes.delay(LINE, true, late + 10 * US).unwrap();
+        assert_eq!(flush.at, late + FOREGROUND);
+    }
+
+    #[test]
+    fn an_echo_may_take_eight_reads_within_two_frames() {
+        let mut wakes = Wakes::default();
+        let now = Instant::now();
+        wakes.woken(now);
+        wakes.typed(now);
+        for _ in 0..ECHO_READS {
+            assert_eq!(wakes.delay(LINE, true, now), None);
+        }
+        assert!(wakes.delay(LINE, true, now).is_some());
+        // The next key starts anew. A program that does not answer ends the window in time.
+        wakes.typed(now);
+        let end = now + ECHO_TIME;
+        wakes.woken(end);
+        assert_eq!(wakes.delay(b"x", true, end - FOREGROUND), None);
+        assert!(wakes.delay(b"x", true, end).is_some());
+        // Nobody sees the echo of a background tab.
+        wakes.typed(now);
+        assert!(wakes.delay(b"x", false, now).is_some());
     }
 
     #[test]
     fn background_output_waits_together_unless_a_program_needs_a_reply() {
         let mut wakes = Wakes::default();
         let now = Instant::now();
-        for bytes in [
-            b"x".as_slice(),
-            LINE,
-            &[b'x'; 4096],
-            b"\x1b[?2026h",
-            b"\x1b[?",
+        for (bytes, rest) in [
+            (b"x".as_slice(), true),
+            (LINE, true),
+            (&[b'x'; 4096], true),
+            (b"\x1b[?2026h", true),
+            (b"\x1b[?", false),
         ] {
-            assert_eq!(wakes.delay(bytes, false, now), Some(BACKGROUND));
+            let at = now + BACKGROUND;
+            assert_eq!(wakes.delay(bytes, false, now), Some(Flush { at, rest }));
         }
         // The rest of a query that started in the previous read.
         assert_eq!(wakes.delay(b"6n", false, now), None);
-        for query in QUERIES {
-            assert_eq!(wakes.delay(query, false, now), None, "{query:?}");
+    }
+
+    #[test]
+    fn a_busy_background_tab_waits_for_a_shorter_time() {
+        let mut wakes = Wakes::default();
+        let start = Instant::now();
+        let waits: Vec<_> = (0..12)
+            .map(|n| {
+                let now = start + BUSY * n;
+                let flush = wakes.delay(&[b'x'; BULK / 4], false, now).unwrap();
+                assert!(flush.rest);
+                flush.at - now
+            })
+            .collect();
+        // The first window fills up with its last read, and the next ones stay full.
+        assert_eq!(waits[..3], [BACKGROUND; 3]);
+        assert_eq!(waits[3..], [BUSY; 9]);
+    }
+
+    #[test]
+    fn a_flood_is_read_without_a_rest_until_a_window_is_not_full() {
+        for (foreground, window) in [(true, FOREGROUND), (false, BUSY)] {
+            let start = Instant::now();
+            // The windows since the start, and what arrives in the middle of each. Wakes, such as
+            // the ones for queries, do not start a new window.
+            let rests = |reads: &[(u32, usize)]| {
+                let mut wakes = Wakes::default();
+                let read = |&(n, len): &(u32, usize)| {
+                    let now = start + window * n + window / 2;
+                    wakes.woken(now);
+                    wakes.delay(&vec![b'x'; len], foreground, now).unwrap().rest
+                };
+                reads.iter().map(read).collect::<Vec<_>>()
+            };
+            // One read that shows that the pipe was half full.
+            assert_eq!(rests(&[(0, BULK - 1)]), [true]);
+            assert_eq!(rests(&[(0, BULK), (1, 1), (2, 1)]), [false, false, true]);
+            // Many small ones.
+            let part = BULK / 4;
+            let steady: Vec<_> = (0..4).flat_map(|n| [(n, part); 4]).collect();
+            let mut expected = [false; 16];
+            expected[..3].fill(true);
+            assert_eq!(rests(&steady), expected);
+            let slow: Vec<_> = (0..4).flat_map(|n| [(n, part); 3]).collect();
+            assert_eq!(rests(&slow), [true; 12]);
+            // The flood ended long ago.
+            assert_eq!(rests(&[(0, BULK), (9, 1)]), [false, true]);
         }
     }
 }

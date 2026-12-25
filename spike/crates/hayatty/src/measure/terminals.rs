@@ -1,5 +1,5 @@
-//! Foreground echo while other real terminals keep printing. Every terminal goes through
-//! ConPTY or a PTY, so the results include reading, waking the UI and writing input.
+//! Foreground echo while real terminals keep printing. Every terminal goes through ConPTY or
+//! a PTY, so the results include reading, waking the UI and writing input.
 use super::{Samples, samples, typing_trial};
 use crate::{app::App, measure_window, platform, shell::Launch};
 use os::Event;
@@ -11,7 +11,7 @@ use std::{
     io::{self, Read, Write},
     path::Path,
     process::{Command, ExitCode},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -20,8 +20,13 @@ const COUNTS: [usize; 2] = [1, 20];
 const KEYS: usize = 200;
 const FRAME: Duration = Duration::from_millis(33);
 const LINE: Duration = Duration::from_micros(3_333);
+const CHUNK: Duration = Duration::from_millis(1);
+const UPDATE: Duration = Duration::from_millis(2);
 
-/// What the background terminals do. The first scene leaves them waiting.
+/// The foreground terminal, the first one in the background and the others.
+const ROLES: [&str; 3] = ["echo", "first", "load"];
+
+/// What the terminals print. The first scene leaves them waiting.
 #[derive(Clone, Copy)]
 enum Load {
     /// Small writes that redraw a few rows 30 times a second, as agent CLIs do.
@@ -30,12 +35,28 @@ enum Load {
     Log,
     /// Large writes without a pause.
     Flood,
+    /// 8 MB a second from a single terminal in the background.
+    Stream,
+    /// Small writes that update a line 500 times a second, in the foreground terminal itself.
+    Status,
 }
-const LOADS: [(Load, &str); 3] = [
+const LOADS: [(Load, &str); 5] = [
     (Load::Agent, "agent"),
     (Load::Log, "log"),
     (Load::Flood, "flood"),
+    (Load::Stream, "stream"),
+    (Load::Status, "status"),
 ];
+
+impl Load {
+    fn printed_by(self, role: &str) -> bool {
+        match self {
+            Self::Agent | Self::Log | Self::Flood => role != "echo",
+            Self::Stream => role == "first",
+            Self::Status => role == "echo",
+        }
+    }
+}
 
 pub(super) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -63,7 +84,7 @@ pub(super) fn suite(root: &Path) -> io::Result<Value> {
             measure_window::saved_size(),
         )?;
         fs::write(dir.join("count"), count.to_string())?;
-        for role in ["echo", "load"] {
+        for role in ROLES {
             os::script(&dir, role)?;
         }
         runs.push(super::run_trial(&mut Command::new(&exe), &dir)?);
@@ -100,8 +121,8 @@ pub fn setup(app: &mut App) {
     if !active() {
         return;
     }
-    for _ in 1..count() {
-        app.append_tab(os::launch("load").unwrap(), false);
+    for i in 1..count() {
+        app.append_tab(os::launch(ROLES[i.min(2)]).unwrap(), false);
     }
     app.select_tab(0);
 }
@@ -114,7 +135,7 @@ pub(super) struct Trial {
 pub(super) fn received(s: &mut Samples, bytes: &[u8], foreground: bool) {
     if foreground {
         s.prompt_received = true;
-        // No background output contains this letter, and neither does the setup of either ConPTY.
+        // No scene prints this letter, and neither does the setup of either ConPTY.
         s.echoed |= bytes.contains(&b'x');
     } else {
         s.terminals.background_bytes += bytes.len() as u64;
@@ -171,25 +192,38 @@ pub(super) fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     Some(report)
 }
 
-/// Run inside a terminal under test. Neither role reads the shell or the user's files.
+/// Run inside a terminal under test. No role reads the shell or the user's files.
 pub fn child(role: &str) -> ExitCode {
     let run = || -> io::Result<()> {
         let (mut input, output) = os::terminal()?;
         (&output).write_all(b"$ ")?;
         fs::create_dir_all("ready")?;
         File::create(format!("ready/{}", std::process::id()))?;
-        if role == "echo" {
-            let mut buf = [0; 64];
-            loop {
-                let n = input.read(&mut buf)?;
-                (&output).write_all(&buf[..n])?;
+        // A program that echoes a key and updates its screen does one after the other.
+        let turn = Mutex::new(());
+        let scenes = || -> io::Result<()> {
+            for (i, (load, _)) in LOADS.into_iter().enumerate() {
+                if !load.printed_by(role) {
+                    continue;
+                }
+                let (begin, end) = (Event::open(2 * i)?, Event::open(2 * i + 1)?);
+                begin.wait();
+                print(load, &output, &turn, || end.is_set())?;
             }
+            Ok(())
+        };
+        if role == "echo" {
+            return thread::scope(|scope| {
+                scope.spawn(scenes);
+                let mut buf = [0; 64];
+                loop {
+                    let n = input.read(&mut buf)?;
+                    let _turn = turn.lock().unwrap();
+                    (&output).write_all(&buf[..n])?;
+                }
+            });
         }
-        for (i, (load, _)) in LOADS.into_iter().enumerate() {
-            let (begin, end) = (Event::open(2 * i)?, Event::open(2 * i + 1)?);
-            begin.wait();
-            print(load, &output, || end.is_set())?;
-        }
+        scenes()?;
         loop {
             thread::park();
         }
@@ -200,7 +234,12 @@ pub fn child(role: &str) -> ExitCode {
     }
 }
 
-fn print(load: Load, mut output: &File, stop: impl Fn() -> bool) -> io::Result<()> {
+fn print(
+    load: Load,
+    mut output: &File,
+    turn: &Mutex<()>,
+    stop: impl Fn() -> bool,
+) -> io::Result<()> {
     // Spread the terminals over a period instead of starting all of them at once.
     let id = std::process::id() / os::PROCESS_ID_STEP;
     let mut next = Instant::now() + FRAME * (id % 19) / 19;
@@ -210,6 +249,7 @@ fn print(load: Load, mut output: &File, stop: impl Fn() -> bool) -> io::Result<(
         .collect::<String>();
     while !stop() {
         frame += 1;
+        let turn = turn.lock().unwrap();
         match load {
             Load::Flood => {
                 output.write_all(block.as_bytes())?;
@@ -235,7 +275,22 @@ fn print(load: Load, mut output: &File, stop: impl Fn() -> bool) -> io::Result<(
                 output.write_all(b"\x1b[?2026l")?;
                 next += FRAME;
             }
+            Load::Stream => {
+                // 100 of the 700 lines, 81 bytes each.
+                let part = block.len() / 7;
+                let start = frame as usize % 7 * part;
+                output.write_all(&block.as_bytes()[start..start + part])?;
+                next += CHUNK;
+            }
+            Load::Status => {
+                output.write_all(b"\x1b7\x1b[30;1H")?;
+                output.write_all(b"\x1b[33m")?;
+                output.write_all(format!("update {frame:08}").as_bytes())?;
+                output.write_all(b"\x1b[0m\x1b8")?;
+                next += UPDATE;
+            }
         }
+        drop(turn);
         thread::sleep(next.saturating_duration_since(Instant::now()));
     }
     Ok(())
@@ -557,6 +612,22 @@ mod tests {
     }
 
     #[test]
+    fn no_scene_prints_the_letter_of_an_echo() {
+        let path = env::temp_dir().join(format!("hayatty-scene-{}", std::process::id()));
+        for (load, name) in LOADS {
+            let left = std::cell::Cell::new(3);
+            let stop = || left.replace(left.get() - 1) == 0;
+            print(load, &File::create(&path).unwrap(), &Mutex::new(()), stop).unwrap();
+            let printed = fs::read(&path).unwrap();
+            assert!(!printed.is_empty() && !printed.contains(&b'x'), "{name}");
+            // Only the scene about the foreground itself makes it print.
+            assert_eq!(load.printed_by(ROLES[0]), name == "status");
+            assert_eq!(load.printed_by(ROLES[1]), name != "status");
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn the_thread_count_covers_every_thread_of_the_process() {
         let barrier = std::sync::Barrier::new(41);
         let counts = thread::scope(|scope| {
@@ -657,10 +728,11 @@ mod macos_tests {
     #[test]
     fn the_terminal_delivers_each_scene_as_written() {
         let dir = folder();
-        for ((load, name), steps) in LOADS.into_iter().zip([3, 9, 2]) {
+        for ((load, name), steps) in LOADS.into_iter().zip([3, 9, 2, 9, 9]) {
             let run = |output: &File| {
                 let left = Cell::new(steps);
-                print(load, output, || left.replace(left.get() - 1) == 0)
+                let stop = || left.replace(left.get() - 1) == 0;
+                print(load, output, &Mutex::new(()), stop)
             };
             let file = File::create(dir.join(name)).unwrap();
             run(&file).unwrap();

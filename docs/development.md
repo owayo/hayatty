@@ -214,7 +214,7 @@ foreach ($n in 1, 20) {
 
 ### Keep many terminals busy on Windows
 
-Run this after updating ConPTY or changing the PTY code. Twenty terminals share the I/O thread that tabs use. They keep writing numbered lines while the tool checks for missing, repeated or reordered lines, replies to input and exit codes. Half of the terminals stay open to the end. The rest close and reopen. The tool also resizes them and runs other processes inside.
+Run this after updating ConPTY or changing the PTY code. Twenty terminals share the I/O thread that tabs use. They keep writing numbered lines while the tool checks for missing, repeated or reordered lines, replies to input and exit codes. Half of the terminals stay open to the end. The rest close and reopen. The tool also resizes them and runs other processes inside. Like the app, it collects output for a short time before taking it. Output that arrives over a second late counts as a fault.
 
 ```powershell
 . ./packaging/conpty.ps1
@@ -229,7 +229,7 @@ mise exec -- cargo build --locked --release --manifest-path spike/Cargo.toml -p 
 
 Any fault makes the tool exit with code 1 and appears on standard error and under `failures` in the JSON. `opened` counts the terminals opened. `deaf` counts those that never processed any input, and `ungreeted` counts bundled terminals whose startup query never arrived. `samples` records memory, handles and threads every minute. Steady growth counts as a fault. OpenConsole keeps some freed memory, so its usage climbs for the first few gigabytes of output even without a leak. Only growth beyond twice the initial size counts there.
 
-Load from other processes also lengthens the input round trips in `round_trips`. Compare `samples` whose `machine_cpu_percent` is low. Stopping the tool early leaves no child processes behind.
+The input round trips in `round_trips` include the time spent collecting output, up to about 16 ms. Load from other processes lengthens them, too. Compare `samples` whose `machine_cpu_percent` is low. Stopping the tool early leaves no child processes behind.
 
 ### Measure PTY and rendering stages
 
@@ -284,7 +284,7 @@ Set `HAYATTY_MEASURE_STYLES` to `1` to add `offscreen` scenes to `make measure-u
 
 Set `HAYATTY_MEASURE_HEADERS` to `1` and run `make measure-ui` to compare 19 idle background tabs (`idle`) with staggered updates to progress (`progress`) or titles (`title`) every 50 ms per tab. Git diff display is off. Each entry in `headers` records the requested window size (`requested_size`), actual drawing area (`size`), columns and rows (`grid`) and visible tab count (`visible_tabs`). The trial sends 40 keys to the foreground tab and waits for the row containing each echo to be painted. The increase in p99 over idle (`p99_delta_ms`) should stay within 2 ms. Compare full paints while typing (`events.full_paints`) and in the preceding half second (`without_input.full_paints`). Header changes alone should cause zero full paints. Unset the variable before other trials.
 
-Set `HAYATTY_MEASURE_TERMINALS=1` and run `make measure-ui` to compare typing in a window with one terminal and with 20. Each terminal is a real session, through ConPTY on Windows and a PTY on macOS. The trial sends 200 keys to the foreground terminal and times each one from sending the key to painting the row that contains its echo. Meanwhile the 19 background terminals wait (`idle`), redraw a few rows 30 times a second (`agent`), print 300 lines a second (`log`) and print without a pause (`flood`). Check these values under `terminals`:
+Set `HAYATTY_MEASURE_TERMINALS=1` and run `make measure-ui` to compare typing in a window with one terminal and with 20. Each terminal is a real session, through ConPTY on Windows and a PTY on macOS. The trial sends 200 keys to the foreground terminal and times each one from sending the key to painting the row that contains its echo. Meanwhile the 19 background terminals wait (`idle`), redraw a few rows 30 times a second (`agent`), print 300 lines a second (`log`) and print without a pause (`flood`). Only one terminal prints in the last two scenes. In `stream`, a background terminal prints 8 MB a second. In `status`, the foreground terminal itself updates another row 500 times a second in short writes. Check these values under `terminals`:
 
 - `p99_delta_ms`: the increase in p99 over a single idle terminal, which should stay within 2 ms. This target excludes `flood`, where the child processes use up the CPU
 - `threads`: the thread count of the process, which should not depend on the number of terminals. On macOS it includes dispatch workers, which come and go with the load, so compare `threads_without_workers` instead

@@ -115,7 +115,11 @@ struct TabUpdate {
     share_changed: bool,
     repaint: bool,
     full_batch: bool,
+    // 受け取り切れなかった分がある。もう一度起こす。
+    more: bool,
     received: bool,
+    // 最後の入力を書いた後に届いた出力を含む。
+    fresh: bool,
 }
 
 fn action_width(text: &str, em: i32) -> i32 {
@@ -384,6 +388,7 @@ impl Tab {
                 break;
             };
             received += 1;
+            update.fresh |= self.shell.as_ref().is_some_and(Shell::may_answer);
             let bytes = match event {
                 Output::Data(bytes) => {
                     let bytes = bytes.as_slice();
@@ -499,6 +504,9 @@ impl Tab {
             self.trim_after = Some(Instant::now() + sync_output::HOLD);
         }
         update.full_batch = (received == limit || budget.exhausted()) && self.shell.is_some();
+        // 上限に達しても、残りが無いことは多い。残りを調べられない相手だけ、もう一度起きて確かめる。
+        let more = self.shell.as_ref().and_then(Shell::has_more);
+        update.more = more.unwrap_or(update.full_batch);
         if (received > 0 || installed)
             && let Some(top) = self.history_anchor
             && (self.term.alternate_screen()
@@ -1796,10 +1804,10 @@ impl App {
         // Mixed history/live output can lose individual dirty flags
         // on the next drain. Keep this request until the next paint.
         self.reading_dirty |= foreground.repaint && !tab.history.rows.is_empty();
-        // 背面の未読表示、タイトルや進捗だけの更新、同期出力の保留は、入力への応答とみなさない。
-        // 前面のタブに見える変化が届くまで、入力直後の枠を残す。
+        // 背面の未読表示、タイトルや進捗だけの更新、同期出力の保留と、入力より前に届いていた出力は、
+        // 入力への応答とみなさない。前面のタブに見える変化が届くまで、入力直後の枠を残す。
         let answered = slice.is_some()
-            && foreground.received
+            && foreground.fresh
             && foreground.repaint
             && !self.presentation.held()
             && !self.presentation.hidden
@@ -1844,7 +1852,7 @@ impl App {
             self.chrome_dirty |= !self.headers.mark(ws.active.saturating_sub(ws.first));
         }
         let mut repaint = expired || foreground.repaint || header;
-        let mut more = foreground.full_batch;
+        let mut more = foreground.more;
         let mut history_changed = foreground.history_changed;
         let mut images_grew = foreground.images_grew;
         if foreground.directory_changed && ws.active == 0 {
@@ -1929,7 +1937,7 @@ impl App {
                 repaint |= changed || named || header || listed;
                 history_changed |= background.history_changed;
                 images_grew |= background.images_grew;
-                more |= background.full_batch;
+                more |= background.more;
             }
         }
         if history_changed {
@@ -4956,6 +4964,131 @@ pub(crate) mod tests {
         assert_eq!(a.tab().status.as_deref(), Some("Exit 0"));
         assert_eq!(count.load(Ordering::Relaxed), 3);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_console_asks_for_another_wake_only_while_something_is_left() {
+        let mut a = app();
+        // Git の結果通知は、出力の残りと関係がない。
+        a.changes = Tracker::new(Arc::new(|| {}));
+        // 背面のタブが多いと、1 回の通知で受け取るのは 1 件ずつになる。
+        let launch = a.tab().shell_launch();
+        for _ in 0..20 {
+            a.append_tab(launch.clone(), true);
+        }
+        a.select_tab(1);
+        let (shell, add) = Shell::mock_console();
+        a.spaces[0].tabs[0].shell = Some(shell);
+        let drain = |a: &mut App| {
+            a.drain_output(Some(Duration::MAX));
+            a.wake_pending.load(Ordering::Acquire)
+        };
+        add(Output::from_bytes(b"one"));
+        assert!(!drain(&mut a));
+        assert_eq!(a.spaces[0].tabs[0].term.row_text(0), "one");
+        // 出力だけでなく、終了の知らせも残りに数える。
+        add(Output::from_bytes(b" two"));
+        add(Output::End("Exit 0".into()));
+        assert!(drain(&mut a));
+        assert_eq!(a.spaces[0].tabs[0].term.row_text(0), "one two");
+        assert!(a.spaces[0].tabs[0].status.is_none());
+        assert!(!drain(&mut a));
+        assert_eq!(a.spaces[0].tabs[0].status.as_deref(), Some("Exit 0"));
+    }
+
+    /// 入力への応答か、その続きか。
+    #[cfg(windows)]
+    fn drained(a: &mut App) -> (bool, bool) {
+        a.drain_output(Some(Duration::MAX));
+        (a.input_response, a.input_follow_up)
+    }
+
+    #[cfg(windows)]
+    const STATUS: &[u8] = b"\x1b7\x1b[5;1Hstatus\x1b8";
+
+    #[cfg(windows)]
+    #[test]
+    fn output_that_waited_before_a_key_is_not_its_answer() {
+        for reading in [false, true] {
+            let mut a = app();
+            a.changes = Tracker::new(Arc::new(|| {}));
+            let (shell, add) = Shell::mock_console();
+            a.tab_mut().shell = Some(shell);
+            for _ in 0..2 {
+                // 打鍵の前から待っていた分と、打鍵を書く前に届いた分。どちらも表示を変える。
+                add(Output::from_bytes(STATUS));
+                a.write("x");
+                assert_eq!(drained(&mut a), (false, false));
+                add(Output::from_bytes(STATUS));
+                a.tab().shell.as_ref().unwrap().mock_writing();
+                assert_eq!(drained(&mut a), (false, false));
+                if reading {
+                    // 少しさかのぼっていても、見えている最新の行が変われば同じになる。
+                    a.tab_mut().term.feed(&b"\r\n".repeat(60));
+                    a.scroll(false, 3);
+                }
+                add(Output::from_bytes(b"\x1b[Hx"));
+                assert_eq!(drained(&mut a), (true, false), "{reading}");
+                // 続いて届いた分は、応答の続きとして急ぐ。
+                add(Output::from_bytes(b"\x1b[Hy"));
+                assert_eq!(drained(&mut a), (false, true), "{reading}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_answer_is_found_behind_older_output() {
+        let mut a = app();
+        a.changes = Tracker::new(Arc::new(|| {}));
+        let (shell, add) = Shell::mock_console();
+        a.tab_mut().shell = Some(shell);
+        let key = |a: &mut App| {
+            a.write("x");
+            a.tab().shell.as_ref().unwrap().mock_writing();
+        };
+        // 古い出力だけで 1 回分の枠を使い切る。応答は次の回に受け取る。
+        for _ in 0..OutputBudget::BYTES / (16 * 1024) {
+            add(Output::Data(PtyBytes::Owned(vec![b'o'; 16 * 1024])));
+        }
+        key(&mut a);
+        add(Output::from_bytes(b"\x1b[Hx"));
+        assert_eq!(drained(&mut a), (false, false));
+        assert_eq!(drained(&mut a), (true, false));
+        // 短い出力は、応答とつながって 1 つになる。
+        add(Output::from_bytes(b"\x1b[Hold\x1b["));
+        key(&mut a);
+        add(Output::from_bytes(b"Hnew"));
+        assert_eq!(drained(&mut a), (true, false));
+        // 見えない変化は、応答とみなさない。
+        key(&mut a);
+        add(Output::from_bytes(b"\x1b]0;title\x07"));
+        assert_eq!(drained(&mut a), (false, false));
+        add(Output::from_bytes(b"\x1b[Hx"));
+        assert_eq!(drained(&mut a), (true, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_full_batch_ends_the_follow_ups_even_if_nothing_is_left() {
+        let mut a = app();
+        a.changes = Tracker::new(Arc::new(|| {}));
+        let (shell, add) = Shell::mock_console();
+        a.tab_mut().shell = Some(shell);
+        a.write("x");
+        a.tab().shell.as_ref().unwrap().mock_writing();
+        add(Output::from_bytes(b"\x1b[?25l"));
+        a.drain_output(Some(Duration::MAX));
+        assert!(a.input_response && a.follow_until.is_some());
+        add(Output::Data(PtyBytes::Owned(vec![
+            0x7f;
+            OutputBudget::BYTES
+        ])));
+        a.drain_output(Some(Duration::MAX));
+        assert!(!a.input_follow_up && a.follow_until.is_none());
+        assert!(!a.wake_pending.load(Ordering::Acquire));
+    }
+
     #[test]
     fn resizing_terminal_fonts_updates_every_grid_and_hit_test_independently() {
         let mut a = app();
