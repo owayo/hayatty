@@ -350,7 +350,7 @@ impl Tab {
         }
     }
 
-    fn replies(shell: &Option<Shell>) -> impl FnMut(Vec<u8>) {
+    fn replies(shell: &Option<Shell>) -> impl FnMut(PtyBytes) {
         |reply| {
             if let Some(shell) = shell {
                 shell.send_reply(reply);
@@ -360,7 +360,7 @@ impl Tab {
 
     fn flush_replies(&mut self) {
         if self.term.has_replies() {
-            Self::replies(&self.shell)(self.term.take_replies());
+            Self::replies(&self.shell)(self.term.take_reply_bytes());
         }
     }
 
@@ -372,12 +372,12 @@ impl Tab {
 
     fn feed_output(&mut self, bytes: &[u8]) {
         self.term
-            .feed_with_replies(bytes, Self::replies(&self.shell));
+            .feed_with_reply_bytes(bytes, Self::replies(&self.shell));
     }
 
     fn feed_segment(&mut self, bytes: &[u8]) -> usize {
         self.term
-            .feed_display_segment_with_replies(bytes, Self::replies(&self.shell))
+            .feed_display_segment_with_reply_bytes(bytes, Self::replies(&self.shell))
     }
 
     fn update(
@@ -4327,6 +4327,32 @@ pub(crate) mod tests {
         a.tab_mut().term.feed(b"\x1b[?1004l");
         a.select_tab(0);
         assert!(main.try_recv().is_err());
+    }
+
+    #[test]
+    fn short_replies_reach_the_queue_inline_before_the_next_key() {
+        let mut a = app();
+        let tab = &mut a.spaces[0].tabs[0];
+        let (input, keys) = std::sync::mpsc::channel();
+        let (_tx, output) = std::sync::mpsc::channel();
+        tab.shell = Some(Shell::mock(input, output));
+        tab.feed_output(b"\x1b[?2033h");
+        tab.set_visible(true);
+        assert_eq!(tab.feed_segment(b"\x1b[6n"), 4);
+        tab.send(Input::Write(PtyBytes::copy(b"K")));
+        for expected in [
+            b"\x1b[?999;2n".as_slice(),
+            b"\x1b[?999;1n",
+            b"\x1b[1;1R",
+            b"K",
+        ] {
+            let Input::Write(bytes) = keys.try_recv().unwrap() else {
+                panic!()
+            };
+            assert!(matches!(bytes, PtyBytes::Inline { .. }));
+            assert_eq!(bytes.as_slice(), expected);
+        }
+        assert!(keys.try_recv().is_err());
     }
 
     #[test]

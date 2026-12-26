@@ -6,6 +6,7 @@
 //! 画面は 2 枚ある。ふだん使う主画面と、エディタやページャが使う代替画面である。表示していない
 //! ほうの中身は [`OffScreen`] に置き、切り替えるときに入れ替える。履歴へ行を送るのは、主画面だけである。
 
+use crate::PtyBytes;
 use crate::audit::{AuditRecord, Unhandled};
 use crate::bulk;
 use crate::cell::{Cell, WidthKind};
@@ -483,7 +484,7 @@ pub struct Terminal {
     pub(crate) visible: bool,
     pub(crate) palette: Palette,
     /// 端末への問い合わせに対する応答。解釈した順にたまる。
-    pub(crate) replies: Vec<u8>,
+    pub(crate) replies: PtyBytes,
     /// 実行しなかったシーケンスの件数。
     pub(crate) unhandled: Unhandled,
     pub(crate) commands: crate::commands::Commands,
@@ -564,7 +565,7 @@ impl Terminal {
             size_reports: SizeReports::Off,
             visible: true,
             palette: Palette::default(),
-            replies: Vec::new(),
+            replies: PtyBytes::default(),
             unhandled: Unhandled::default(),
             commands: Default::default(),
             audit_on: false,
@@ -745,6 +746,11 @@ impl Terminal {
     /// 応答は、問い合わせを解釈した順に並ぶ。[`Self::feed`] を呼ぶたびに取り出すこと。
     /// 取り出さずにためておける量には上限があり、超えたぶんは捨てる（[`Counters::replies_dropped`]）。
     pub fn take_replies(&mut self) -> Vec<u8> {
+        self.take_reply_bytes().into_vec()
+    }
+
+    /// [`Self::take_replies`] と同じ応答を、短いものはヒープに移さずに取り出す。
+    pub fn take_reply_bytes(&mut self) -> PtyBytes {
         std::mem::take(&mut self.replies)
     }
 

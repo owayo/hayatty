@@ -9,8 +9,10 @@
 //! 端末への問い合わせには、解釈した順に応答を作る。応答は端末がためておき、呼び出し側が
 //! [`Terminal::take_replies`] で取り出して、PTY へ書く。
 
+use std::fmt::Write as _;
 use std::io::{self, Write};
 
+use crate::PtyBytes;
 use crate::audit::{Outcome, SeqKey, SeqKind};
 use crate::cell::{Cell, WidthKind};
 use crate::palette::{FOREGROUND, parse_color};
@@ -92,14 +94,14 @@ const MAX_PALETTE_ANSWERS: usize = 16;
 const REPLY_RESERVE: usize = MAX_PALETTE_ANSWERS * b"\x1b]4;255;rgb:ffff/ffff/ffff\x1b\\".len();
 
 /// 応答を整形しながら、バッファの上限まで直接書き込む。
-struct ReplyWriter<'a>(&'a mut Vec<u8>);
+struct ReplyWriter<'a>(&'a mut PtyBytes);
 
 impl std::fmt::Write for ReplyWriter<'_> {
     fn write_str(&mut self, text: &str) -> std::fmt::Result {
         if self.0.len() + text.len() > REPLY_BUFFER_MAX {
             return Err(std::fmt::Error);
         }
-        self.0.extend_from_slice(text.as_bytes());
+        self.0.append(text.as_bytes());
         Ok(())
     }
 }
@@ -370,9 +372,14 @@ impl Terminal {
 
     /// 応答を上限に達する前と入力の末尾で順に渡す。途中で表示を確定しない。
     pub fn feed_with_replies(&mut self, input: &[u8], mut send: impl FnMut(Vec<u8>)) {
-        self.parse_input::<false>(input, &mut |t| send(t.take_replies()));
+        self.feed_with_reply_bytes(input, |bytes| send(bytes.into_vec()));
+    }
+
+    /// [`Self::feed_with_replies`] と同じ順で、短い応答はヒープに移さずに渡す。
+    pub fn feed_with_reply_bytes(&mut self, input: &[u8], mut send: impl FnMut(PtyBytes)) {
+        self.parse_input::<false>(input, &mut |t| send(t.take_reply_bytes()));
         if self.has_replies() {
-            send(self.take_replies());
+            send(self.take_reply_bytes());
         }
     }
 
@@ -388,9 +395,18 @@ impl Terminal {
         input: &[u8],
         mut send: impl FnMut(Vec<u8>),
     ) -> usize {
-        let used = self.display_segment(input, &mut |t| send(t.take_replies()));
+        self.feed_display_segment_with_reply_bytes(input, |bytes| send(bytes.into_vec()))
+    }
+
+    /// [`Self::feed_display_segment_with_replies`] と同じ境界で、短い応答はヒープに移さずに渡す。
+    pub fn feed_display_segment_with_reply_bytes(
+        &mut self,
+        input: &[u8],
+        mut send: impl FnMut(PtyBytes),
+    ) -> usize {
+        let used = self.display_segment(input, &mut |t| send(t.take_reply_bytes()));
         if self.has_replies() {
-            send(self.take_replies());
+            send(self.take_reply_bytes());
         }
         used
     }
@@ -1361,7 +1377,7 @@ impl Terminal {
             self.counters.replies_dropped += 1;
             return Outcome::Dropped;
         }
-        self.replies.extend_from_slice(bytes);
+        self.replies.append(bytes);
         Outcome::Executed
     }
 
@@ -1426,7 +1442,7 @@ impl Terminal {
         } else {
             write!(self.replies, "\x1b[{row};{col}R")
         }
-        .expect("writing to a byte vector cannot fail");
+        .expect("writing to PtyBytes cannot fail");
         debug_assert_eq!(self.replies.len() - start, len);
         Outcome::Executed
     }

@@ -803,12 +803,17 @@ fn a_long_paste_gives_way_to_other_tabs() {
     send(&paste);
     tab.typed(&signaled).unwrap();
     assert_eq!(received(), paste[..4096]);
-    // More input does not bring the next turn forward.
+    // More input does not bring the next turn forward. Neither the reply nor the
+    // key following it can pass the rest of the paste.
+    let mut term = hayatty_vt::Terminal::new(80, 24, Default::default());
+    term.feed_with_reply_bytes(b"\x1b[6n", |reply| tx.send(Input::Write(reply)).unwrap());
     send(b"next");
     tab.typed(&signaled).unwrap();
     assert_eq!(received(), b"");
     tab.write(&signaled).unwrap();
     assert_eq!(received(), paste[4096..]);
+    tab.write(&signaled).unwrap();
+    assert_eq!(received(), b"\x1b[1;1R");
     tab.write(&signaled).unwrap();
     assert_eq!(received(), b"next");
     finish(tab);

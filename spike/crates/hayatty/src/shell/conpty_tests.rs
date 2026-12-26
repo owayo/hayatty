@@ -119,7 +119,7 @@ fn send_through(
     // 同梱版の起動時の DA1 に先に答える。読み捨てると、次に子が求めた応答を
     // ConPTY が受け取ってしまう。試験で使う画面に起動時の表示は残さない。
     hayatty_vt::Terminal::new(120, 24, Default::default())
-        .feed_with_replies(&out, |bytes| shell.send_reply(bytes));
+        .feed_with_reply_bytes(&out, |bytes| shell.send_reply(bytes));
     let mut a = app();
     a.spaces[0].tabs[1].shell = Some(shell);
     input(&mut a);
@@ -179,7 +179,9 @@ fn conemu_directory_reports_forwarded_by_the_console() {
                 match shell.recv_output(Duration::from_secs(30)).unwrap() {
                     Output::Data(bytes) => {
                         raw.extend_from_slice(bytes.as_slice());
-                        term.feed_with_replies(bytes.as_slice(), |reply| shell.send_reply(reply));
+                        term.feed_with_reply_bytes(bytes.as_slice(), |reply| {
+                            shell.send_reply(reply)
+                        });
                     }
                     Output::End(status) => {
                         assert_eq!(status, "Exit 0");
@@ -230,7 +232,7 @@ fn palette_replies_reach_the_console_with_both_terminators() {
                 .shell
                 .as_ref()
                 .unwrap()
-                .send_reply(REPLIES.to_vec())
+                .send_reply(PtyBytes::copy(REPLIES))
         },
     );
 }
@@ -589,7 +591,7 @@ fn program_status_replies_reach_the_console_before_da1() {
             let shell = tab.shell.as_ref().unwrap();
             for b in b"\x1b]7501;?\x1b\\\x1b[c" {
                 tab.term
-                    .feed_with_replies(&[*b], |bytes| shell.send_reply(bytes));
+                    .feed_with_reply_bytes(&[*b], |bytes| shell.send_reply(bytes));
             }
         },
     );

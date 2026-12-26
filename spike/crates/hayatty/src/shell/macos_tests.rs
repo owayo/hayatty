@@ -719,7 +719,7 @@ fn visibility_queries_round_trip_through_the_raw_pty() {
                 let tab = app.tab_mut();
                 let shell = tab.shell.as_ref().unwrap();
                 tab.term
-                    .feed_with_replies(&[byte], |bytes| shell.send_reply(bytes));
+                    .feed_with_reply_bytes(&[byte], |bytes| shell.send_reply(bytes));
             }
             received.push(byte);
             if received.len() == query.len() {
@@ -745,7 +745,7 @@ fn program_status_and_da1_round_trip_through_the_pty() {
     while let Output::Data(data) = shell.recv_output(START_LIMIT).unwrap() {
         for &b in data.as_slice() {
             if received.len() < query.len() {
-                term.feed_with_replies(&[b], |bytes| shell.send_reply(bytes));
+                term.feed_with_reply_bytes(&[b], |bytes| shell.send_reply(bytes));
             }
             received.push(b);
         }

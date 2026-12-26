@@ -1,7 +1,7 @@
 //! Shells on the shared ConPTY thread. No tab owns a thread, so a paste waiting for an
 //! answer or a program that stopped reading delays only the input of its own tab.
 use super::{
-    INLINE, Input, Launch, Output, PtyBytes, Wake, conpty_backend, latest_queued_size,
+    Input, Launch, Output, PtyBytes, Wake, conpty_backend, latest_queued_size,
     mailbox::Mailbox,
     output_wake::Wakes,
     paste_mode::{Paste, Question, Reply, Review, Step, confirmed},
@@ -432,8 +432,11 @@ impl Client for Terminal {
                     encode_input(&bytes, data);
                     self.typed = true;
                 }
-                // The user is not waiting to see the answer to these two.
+                // Neither replies nor pointer motion should trigger a wait for an echo.
                 Input::Reply(bytes) => data.extend_from_slice(&bytes),
+                Input::InlineReply { len, bytes } => {
+                    data.extend_from_slice(&bytes[..usize::from(len)])
+                }
                 Input::Motion(motion) => match motion.take() {
                     Some(bytes) => data.extend_from_slice(bytes.as_slice()),
                     None => continue,
@@ -503,7 +506,8 @@ impl Client for Terminal {
 
 const ESC: &[u8] = b"\x1b[0;0;27;1;0;1_";
 
-pub(super) fn reply(data: Vec<u8>) -> Vec<u8> {
+pub(super) fn reply(bytes: PtyBytes) -> Input {
+    let data = bytes.as_slice();
     // The system ConPTY can consume OSC responses as console commands. Send
     // the opening ESC as a key event and keep BEL/ST and adjacent replies intact.
     let mut start = 0;
@@ -518,11 +522,14 @@ pub(super) fn reply(data: Vec<u8>) -> Vec<u8> {
             start = i + 1;
         }
     }
-    if start == 0 {
-        return data;
+    if start != 0 {
+        encoded.extend_from_slice(&data[start..]);
+        return Input::Reply(encoded.into_boxed_slice());
     }
-    encoded.extend_from_slice(&data[start..]);
-    encoded
+    match bytes {
+        PtyBytes::Inline { len, bytes, .. } => Input::InlineReply { len, bytes },
+        PtyBytes::Owned(data) => Input::Reply(data.into_boxed_slice()),
+    }
 }
 
 fn encode_input(bytes: &PtyBytes, data: &mut Vec<u8>) {
@@ -533,7 +540,7 @@ fn encode_input(bytes: &PtyBytes, data: &mut Vec<u8>) {
             [27, b'[', .., b'u'] | [27, b'[', b'2', b'7', b';', .., b'~']
         )
     {
-        debug_assert!(input.len() <= INLINE);
+        debug_assert!(input.len() <= PtyBytes::INLINE);
         // VT 入力が無効だと ConPTY が未対応の CSI を消費する。先頭の ESC だけを
         // win32-input-mode の文字イベントにして、後続を CSI として解釈させない。
         data.extend_from_slice(ESC);
@@ -742,12 +749,47 @@ mod tests {
     }
 
     #[test]
+    fn inline_replies_bypass_key_encoding_and_preserve_input_order() {
+        let query = b"\x1b[?0u";
+        let short = reply(PtyBytes::copy(query));
+        assert!(matches!(short, Input::InlineReply { .. }));
+        let key = Input::Write(PtyBytes::copy(query));
+        let mut terminal = terminal(vec![short, key], false);
+        let mut data = Vec::new();
+        assert!(matches!(terminal.next(&mut data), Action::Write));
+        assert_eq!(data, query);
+        assert!(!terminal.typed);
+        data.clear();
+        assert!(matches!(terminal.next(&mut data), Action::Write));
+        assert_eq!(data, [ESC, &query[1..]].concat());
+        assert!(terminal.typed);
+    }
+
+    #[test]
+    fn only_palette_and_program_replies_escape_the_opening_byte() {
+        let input = b"\x1b[1;1R\x1b]4;1;rgb:ffff/7373/7f7f\x07\x1b]7501;answer\x1b\\\x1b[?0u";
+        let Input::Reply(encoded) = reply(PtyBytes::copy(input)) else {
+            panic!()
+        };
+        let expected = [
+            b"\x1b[1;1R".as_slice(),
+            ESC,
+            b"]4;1;rgb:ffff/7373/7f7f\x07",
+            ESC,
+            b"]7501;answer\x1b\\\x1b[?0u",
+        ]
+        .concat();
+        assert_eq!(&*encoded, expected);
+    }
+
+    #[test]
     fn only_input_of_the_user_is_followed_by_an_echo() {
         let motion = Motion::default();
         motion.replace(PtyBytes::copy(b"\x1b[<35;1;1M"));
         for (input, written, echo) in [
             (Input::Write(PtyBytes::copy(b"x")), b"x".as_slice(), true),
-            (Input::Reply((*b"\x1b[1;1R").into()), b"\x1b[1;1R", false),
+            (reply(PtyBytes::copy(b"\x1b[1;1R")), b"\x1b[1;1R", false),
+            (reply(PtyBytes::copy(&[b'r'; 16])), &[b'r'; 16], false),
             (Input::Motion(motion), b"\x1b[<35;1;1M", false),
         ] {
             let mut terminal = terminal(vec![input], false);
