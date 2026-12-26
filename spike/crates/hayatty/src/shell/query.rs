@@ -11,14 +11,16 @@ pub(super) enum Seen {
     Unfinished,
 }
 
-// 応答が要り得る制御列の途中かだけを覚える。パラメーターの解釈は端末側に任せる。
+// 応答が要り得る制御列の途中かだけを覚える。頻出する ?2026h などで起こさないよう、
+// 表示報告を伴う ?2033h と ?2033r だけはモード番号も区別する。
 #[derive(Clone, Copy, Default)]
 pub(super) enum Prefix {
     #[default]
     Text,
     Escape,
     Csi,
-    Private,
+    Private(u16),
+    Visibility,
     Unknown,
 }
 
@@ -55,12 +57,19 @@ impl Prefix {
                     Text
                 }
                 (Escape, _) => Text,
-                (_, b'?') => Private,
+                (_, b'?') => Private(0),
+                (Private(2033), b';') => Visibility,
+                (Private(_), b';') => Private(0),
+                (Private(n), b'0'..=b'9') => {
+                    Private(n.saturating_mul(10).saturating_add(u16::from(b - b'0')))
+                }
                 (_, 0x20..=0x3f) => *self,
                 (prefix, _) => {
                     // 通常の m は色や書式の指定。?4m などの問い合わせだけを急ぐ。
                     query |= matches!(b, b'n' | b'c' | b't' | b'p' | b'u' | b'q')
-                        || (b == b'm' && matches!(prefix, Private | Unknown));
+                        || (b == b'm' && matches!(prefix, Private(_) | Visibility | Unknown))
+                        || (matches!(b, b'h' | b'r')
+                            && matches!(prefix, Private(2033) | Visibility | Unknown));
                     Text
                 }
             };
@@ -79,7 +88,12 @@ impl Prefix {
 mod tests {
     use super::*;
 
-    const QUERIES: [&[u8]; 13] = [
+    const QUERIES: [&[u8]; 18] = [
+        b"\x1b[?998n",
+        b"\x1b[?2033h",
+        b"\x1b[?2033r",
+        b"\x1b[?2026;2033h",
+        b"\x1b[?2033;25h",
         b"\x1b[5n",
         b"\x1b[6n",
         b"\x1b[?6n",
@@ -105,6 +119,9 @@ mod tests {
             b"c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
             b"abcdef1234567890 4m 0n 1t 2q 3c 4p 5u",
             b"\x1b[?2026h",
+            b"\x1b[?2033l",
+            b"\x1b[?2033s",
+            b"\x1b[?20331h",
             b"+",
         ] {
             assert_eq!(prefix.scan(bytes), Seen::Nothing, "{bytes:?}");

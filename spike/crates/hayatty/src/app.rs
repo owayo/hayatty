@@ -364,6 +364,12 @@ impl Tab {
         }
     }
 
+    fn set_visible(&mut self, visible: bool) {
+        if self.term.set_visible(visible) {
+            self.flush_replies();
+        }
+    }
+
     fn feed_output(&mut self, bytes: &[u8]) {
         self.term
             .feed_with_replies(bytes, Self::replies(&self.shell));
@@ -1001,6 +1007,20 @@ impl Workspace {
             .max_by_key(|state| state.priority())
     }
 
+    // ウィンドウ、ワークスペース、フィルタの切り替え。見出しだけのタブは対象外。
+    fn set_visible(&mut self, visible: bool) {
+        if let Some(splits) = &self.splits {
+            let show_others = self.tab().filter.is_none();
+            for (i, tab) in self.tabs.iter_mut().enumerate() {
+                if splits.selected(tab.id) {
+                    tab.set_visible(visible && (i == self.active || show_others));
+                }
+            }
+        } else {
+            self.tabs[self.active].set_visible(visible);
+        }
+    }
+
     // Only the first tab can supply the workspace emoji, even when it is in the background.
     fn output_tabs(
         &mut self,
@@ -1418,6 +1438,8 @@ impl App {
             rows,
             HistoryConfig::with_budget(self.scrollback.per_terminal),
         );
+        // 遅延起動したタブには選択前に AppleScript でコマンドが届くこともある。
+        term.set_visible(false);
         configure_colors(&mut term, self.appearance);
         term.set_reply_config(hayatty_vt::ReplyConfig {
             cursor_blink: self.blink.allowed(),
@@ -1524,6 +1546,20 @@ impl App {
             return;
         }
         self.close_search();
+        // 追加や並べ替えで添字が変わっても、切り替え前の端末に通知する。
+        // 分割内の入れ替えは配置確定後に start_visible_panes が処理する。
+        let (previous_space, previous_tab) = self.presentation.target();
+        let ws = &mut self.spaces[self.current];
+        if ws.id != previous_space {
+            if let Some(old) = self.spaces.iter_mut().find(|w| w.id == previous_space) {
+                old.set_visible(false);
+            }
+        } else if ws.splits.is_none()
+            && ws.tabs[i].id != previous_tab
+            && let Some(old) = ws.tabs.iter_mut().find(|t| t.id == previous_tab)
+        {
+            old.set_visible(false);
+        }
         let ws = &self.spaces[self.current];
         self.presentation.focus(ws.id, ws.tabs[i].id);
         self.select_pane_tab(i);
@@ -1531,6 +1567,9 @@ impl App {
         self.spaces[self.current].active = i;
         self.prune_pane_frames();
         self.sync_tab_size(self.current, i);
+        if !self.split_view() {
+            self.sync_visibility();
+        }
         let ws = &mut self.spaces[self.current];
         if let Some(shell) = &ws.tabs[i].shell {
             shell.set_foreground(true);
@@ -1577,6 +1616,10 @@ impl App {
         self.sync_focus();
     }
 
+    fn sync_visibility(&mut self) {
+        self.spaces[self.current].set_visible(!self.presentation.hidden);
+    }
+
     pub fn change_visibility(&mut self, visible: bool) {
         let hidden = !visible;
         if self.presentation.hidden == hidden {
@@ -1592,6 +1635,7 @@ impl App {
         self.read_visible_notification();
         self.presentation.clear();
         if !self.spaces.is_empty() {
+            self.sync_visibility();
             self.clear_pane_frames();
             self.tab_mut().term.cancel_sync_output();
             if hidden {
@@ -3481,6 +3525,7 @@ impl App {
         let b = blocks[i].clone();
         tab.selected = Some(b.prompt);
         tab.filter = Some(Box::new(Filter::new(&mut tab.term, &b, case, cols)));
+        self.sync_visibility();
         self.clear_pane_frames();
         self.menu = None;
         self.selection = None;
@@ -3491,6 +3536,7 @@ impl App {
         self.menu = None;
         if self.tab_mut().filter.take().is_some() {
             self.tab_mut().selected = None;
+            self.sync_visibility();
             return;
         }
         if let Some(b) = self.block().cloned() {
@@ -3501,6 +3547,7 @@ impl App {
             let tab = self.tab_mut();
             tab.selected = Some(b.prompt);
             tab.filter = Some(Box::new(Filter::new(&mut tab.term, &b, case, cols)));
+            self.sync_visibility();
             self.selection = None;
         }
     }
@@ -3550,6 +3597,7 @@ impl App {
             self.close_search();
         } else if self.tab_mut().filter.take().is_some() {
             self.tab_mut().selected = None;
+            self.sync_visibility();
             self.hover = Target::None;
         } else {
             return self.tab_mut().selected.take().is_some();
@@ -3680,6 +3728,9 @@ pub(crate) mod tests {
             },
         ];
         app.next_id = 3;
+        app.presentation.focus(1, 2);
+        app.spaces[0].tabs[0].term.set_visible(false);
+        app.spaces[1].set_visible(false);
         app.refresh_terminal_colors();
         app
     }
