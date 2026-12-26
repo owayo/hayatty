@@ -104,7 +104,7 @@ impl Terminal {
     }
 
     fn next_col(&self) -> usize {
-        self.col + usize::from(self.pending_wrap)
+        self.col + usize::from(self.pending_wrap())
     }
 
     /// 画面の `row` 行目から下を、行頭から消した。`all` は、画面の全体を消す指示だったか。

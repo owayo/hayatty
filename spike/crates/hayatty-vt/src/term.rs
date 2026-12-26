@@ -379,6 +379,21 @@ pub(crate) enum SizeReports {
     AwaitingPixels,
 }
 
+/// 右端まで書いた直後は、幅 0 の文字をカーソルのあるセルに付ける。
+/// 次の幅のある文字を書くときは、保留があれば折り返し、なければ右端に重ねる。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RightEdge {
+    Clear,
+    Overwrite,
+    Wrap,
+}
+
+impl RightEdge {
+    fn from_pending(pending: bool) -> Self {
+        if pending { Self::Wrap } else { Self::Clear }
+    }
+}
+
 pub struct Terminal {
     pub(crate) cols: usize,
     pub(crate) rows: usize,
@@ -396,8 +411,7 @@ pub struct Terminal {
     pub(crate) col: usize,
     /// カーソルのある行の物理的な番号。行を動かしたら必ず更新する。
     pub(crate) cur_phys: usize,
-    /// 右端に書いた直後で、次の文字で折り返す状態か。
-    pub(crate) pending_wrap: bool,
+    right_edge: RightEdge,
     pub(crate) autowrap: bool,
     /// 印字幅だけ行の残りを右へ送る（IRM）。
     pub(crate) insert_mode: bool,
@@ -491,7 +505,7 @@ impl Terminal {
             row: 0,
             col: 0,
             cur_phys: 0,
-            pending_wrap: false,
+            right_edge: RightEdge::Clear,
             autowrap: true,
             insert_mode: false,
             newline_mode: false,
@@ -555,7 +569,14 @@ impl Terminal {
     }
 
     pub fn pending_wrap(&self) -> bool {
-        self.pending_wrap
+        self.right_edge == RightEdge::Wrap
+    }
+
+    pub(crate) fn set_autowrap(&mut self, on: bool) {
+        self.autowrap = on;
+        if !on && self.pending_wrap() {
+            self.right_edge = RightEdge::Overwrite;
+        }
     }
 
     pub fn history(&self) -> &History {
@@ -991,6 +1012,16 @@ impl Terminal {
 
     // ----- 文字の書き込み -----
 
+    #[inline]
+    pub(crate) fn wrote_right_edge(&mut self) {
+        self.col = self.cols - 1;
+        self.right_edge = if self.autowrap {
+            RightEdge::Wrap
+        } else {
+            RightEdge::Overwrite
+        };
+    }
+
     /// 表示できる ASCII の連なりを、まとめて画面へ書く。
     ///
     /// 出力のほとんどが通る。呼び出し元（`feed`）がどれだけ大きくなっても、必ずその中に展開させる。
@@ -1030,7 +1061,7 @@ impl Terminal {
         let cols = self.cols;
         let tmpl = self.tmpl;
         while !s.is_empty() {
-            if self.pending_wrap {
+            if self.pending_wrap() {
                 self.wrap_to_next_row();
             }
             let col = self.col;
@@ -1066,10 +1097,10 @@ impl Terminal {
                 // 文字なので、詰め物は残っていない。印を落とすだけでよい。
                 debug_assert!(self.cells[base + cols - 1].kind() != WidthKind::WrapPad);
                 meta.cut_wrap_written();
-                self.col = cols - 1;
-                if self.autowrap {
-                    self.pending_wrap = true;
-                } else if let Some(&last) = s.last() {
+                self.wrote_right_edge();
+                if !self.autowrap
+                    && let Some(&last) = s.last()
+                {
                     // 折り返さないモードでは、残りの文字は最終桁に重ねて書かれる。
                     self.cells[base + cols - 1] = Cell(tmpl | u64::from(decode(last) as u32));
                     s = &[];
@@ -1108,7 +1139,7 @@ impl Terminal {
     }
 
     fn write_cell(&mut self, c: char, w: usize, mut occupied: usize) {
-        if self.pending_wrap {
+        if self.pending_wrap() {
             self.wrap_to_next_row();
         }
         let cols = self.cols;
@@ -1173,8 +1204,7 @@ impl Terminal {
             // 右端のセルを書いた（全角文字の右半分が入った場合を含む）。詰め物は残っていない。
             debug_assert!(self.cells[base + cols - 1].kind() != WidthKind::WrapPad);
             meta.cut_wrap_written();
-            self.col = cols - 1;
-            self.pending_wrap = self.autowrap;
+            self.wrote_right_edge();
         } else {
             self.col = end;
         }
@@ -1184,7 +1214,7 @@ impl Terminal {
         let cols = self.cols;
         let phys = self.cur_phys;
         let base = phys * cols;
-        let mut col = if self.pending_wrap {
+        let mut col = if self.right_edge != RightEdge::Clear {
             self.col
         } else if self.col == 0 {
             // 行頭には、結び付ける相手がいない。
@@ -1238,14 +1268,15 @@ impl Terminal {
         if len > RowExtra::MAX_CLUSTER_BYTES {
             return true;
         }
-        if cell.kind() != WidthKind::WideLeft {
+        // 右端で折り返せないときは、幅を変えずに元のセルへ付ける。
+        if cell.kind() != WidthKind::WideLeft && (col + 1 < self.cols || self.autowrap) {
             let mut bytes = [0u8; RowExtra::MAX_CLUSTER_BYTES];
             let joined = clusters::join(&mut bytes, text, c);
             if clusters::regional(c) || joined.width() >= 2 {
                 // VS16 and regional indicators can promote a narrow cell. Rewrite
                 // using the normal wide-character path so the last column wraps too.
                 let first = joined.chars().next().unwrap();
-                self.pending_wrap = false;
+                self.right_edge = RightEdge::Clear;
                 self.col = col;
                 let tmpl = self.tmpl;
                 self.tmpl = cell.0 & Cell::STYLE_MASK;
@@ -1302,7 +1333,7 @@ impl Terminal {
     /// 次の行へ進めないとき（スクロール領域の外の最下行）は、同じ行の先頭へ戻るだけで、印は付けない。
     #[inline]
     fn wrap_to_next_row(&mut self) {
-        self.pending_wrap = false;
+        self.right_edge = RightEdge::Clear;
         self.col = 0;
         let bottom = self.row == self.region_bot;
         if !bottom && self.row + 1 == self.rows {
@@ -1397,7 +1428,7 @@ impl Terminal {
     #[inline(always)]
     pub(crate) fn index_down(&mut self) {
         // 行頭への復帰（CR）の直後に呼ばれることが多い。同じ欄への書き込みが続くように、先頭に置く。
-        self.pending_wrap = false;
+        self.right_edge = RightEdge::Clear;
         if self.row == self.region_bot {
             if self.region_top == 0 && self.row + 1 == self.rows {
                 self.scroll_one_full();
@@ -1413,7 +1444,7 @@ impl Terminal {
     /// 1 行上へ。スクロール領域の上端なら、領域を逆向きに 1 行スクロールする。
     /// 折り返しの保留は、解除する。
     pub(crate) fn reverse_index(&mut self) {
-        self.pending_wrap = false;
+        self.right_edge = RightEdge::Clear;
         if self.row == self.region_top {
             self.scroll_down(1);
         } else if self.row > 0 {
@@ -1437,7 +1468,7 @@ impl Terminal {
     #[inline(always)]
     pub(crate) fn carriage_return(&mut self) {
         self.col = 0;
-        self.pending_wrap = false;
+        self.right_edge = RightEdge::Clear;
     }
 
     pub(crate) fn set_tab_stop(&mut self, enabled: bool) {
@@ -1466,7 +1497,7 @@ impl Terminal {
         self.row = row.min(self.rows - 1);
         self.col = col.min(self.cols - 1);
         self.cur_phys = self.phys(self.row);
-        self.pending_wrap = false;
+        self.right_edge = RightEdge::Clear;
     }
 
     pub(crate) fn cursor_up(&mut self, n: usize) {
@@ -1493,8 +1524,8 @@ impl Terminal {
 
     /// BS と CUB はセル単位で左へ動く。逆折り返しは自動折り返しと併用したときだけ有効。
     pub(crate) fn cursor_left(&mut self, mut n: usize) {
-        let pending = self.pending_wrap;
-        self.pending_wrap = false;
+        let pending = self.pending_wrap();
+        self.right_edge = RightEdge::Clear;
         if self.screen.0 & ScreenState::REVERSE_WRAP == 0 || !self.autowrap {
             self.col = self.col.saturating_sub(n);
             return;
@@ -1529,7 +1560,7 @@ impl Terminal {
     /// 前のタブ位置へ、`n` 回戻る（CBT）。
     pub(crate) fn tab_backward(&mut self, n: usize) {
         self.col = self.tabs.backward(self.col, n);
-        self.pending_wrap = false;
+        self.right_edge = RightEdge::Clear;
     }
 
     /// カーソルを保存する。保存先は、主画面と代替画面で別になっている。
@@ -1538,7 +1569,7 @@ impl Terminal {
             row: self.row,
             col: self.col,
             origin: self.modes.origin,
-            pending_wrap: self.pending_wrap,
+            pending_wrap: self.pending_wrap(),
             style: self.cur_style,
             charsets: self.charsets,
         };
@@ -1569,7 +1600,8 @@ impl Terminal {
         };
         self.cursor_to(row, s.col);
         self.charsets = s.charsets;
-        self.pending_wrap = s.pending_wrap && self.autowrap && self.col + 1 == self.cols;
+        self.right_edge =
+            RightEdge::from_pending(s.pending_wrap && self.autowrap && self.col + 1 == self.cols);
         // DECRC restores graphic rendition, not the OSC 8 scope.
         self.cur_style = Style {
             link: self.cur_style.link,
@@ -1608,7 +1640,7 @@ impl Terminal {
             self.mouse.mark_changed();
             self.swap_screens();
             self.screen.0 |= ScreenState::ALT_ACTIVE;
-            self.pending_wrap = false;
+            self.right_edge = RightEdge::Clear;
             // 代替画面の行は、履歴へ送らない。
             self.hist_on = false;
         }
@@ -1620,7 +1652,7 @@ impl Terminal {
             self.mouse.mark_changed();
             self.swap_screens();
             self.screen.0 &= !ScreenState::ALT_ACTIVE;
-            self.pending_wrap = false;
+            self.right_edge = RightEdge::Clear;
             self.hist_on = self.hist.enabled();
         }
     }
@@ -1657,7 +1689,7 @@ impl Terminal {
             app_keypad: false,
             ..self.modes
         };
-        self.pending_wrap = false;
+        self.right_edge = RightEdge::Clear;
         self.charsets = Charsets::default();
         self.cur_style = Style {
             link: self.cur_style.link,
@@ -1986,7 +2018,7 @@ impl Terminal {
 
     /// DECSEL / DECSED。通常の消去経路には保護の判定を入れない。
     pub(crate) fn selective_erase(&mut self, mode: u16, display: bool) {
-        self.pending_wrap = false;
+        self.right_edge = RightEdge::Clear;
         if self.style_dirty {
             self.sync_style();
         }
@@ -2049,7 +2081,7 @@ impl Terminal {
             2 => self.erase_range(phys, 0, self.cols),
             _ => return,
         }
-        self.pending_wrap = false;
+        self.right_edge = RightEdge::Clear;
     }
 
     /// ED。0: カーソルから画面の終わり、1: 画面の先頭からカーソル、2: 画面の全体、3: 履歴。
@@ -2093,13 +2125,13 @@ impl Terminal {
             }
             _ => return,
         }
-        self.pending_wrap = false;
+        self.right_edge = RightEdge::Clear;
     }
 
     /// ECH。カーソルから `n` セルを消去する。折り返しの保留は、解除する。
     pub(crate) fn erase_chars(&mut self, n: usize) {
         self.erase_range(self.cur_phys, self.col, self.col.saturating_add(n));
-        self.pending_wrap = false;
+        self.right_edge = RightEdge::Clear;
     }
 
     // ----- 挿入と削除 -----
@@ -2115,7 +2147,7 @@ impl Terminal {
         self.scroll_down(n);
         self.region_top = top;
         self.col = 0;
-        self.pending_wrap = false;
+        self.right_edge = RightEdge::Clear;
     }
 
     /// DL。カーソルのある行から `n` 行を消す。下の行は上へ詰まり、スクロール領域の下端に空の行が入る。
@@ -2130,7 +2162,7 @@ impl Terminal {
         self.scroll_up(n);
         self.region_top = top;
         self.col = 0;
-        self.pending_wrap = false;
+        self.right_edge = RightEdge::Clear;
     }
 
     /// ICH。カーソルの位置に、空のセルを `n` 個入れる。右のセルは右へずれ、右端から出たぶんは捨てる。
@@ -2150,7 +2182,7 @@ impl Terminal {
         let base = phys * cols;
         let meta = &mut self.meta[phys];
         let hw = usize::from(meta.hw);
-        self.pending_wrap = false;
+        self.right_edge = RightEdge::Clear;
         if col >= hw && erase == Cell::EMPTY {
             // カーソルより右には何も無い。
             return;
@@ -2195,7 +2227,7 @@ impl Terminal {
         let erase = self.erase_cell;
         let meta = &mut self.meta[phys];
         let hw = usize::from(meta.hw);
-        self.pending_wrap = false;
+        self.right_edge = RightEdge::Clear;
         if col >= hw && erase == Cell::EMPTY {
             // カーソルより右には何も無い。右端のセルも変わらない。
             return;
@@ -2286,7 +2318,9 @@ impl Terminal {
             // 次に代替画面に入るまで空の画面を持たない。
             self.off = None;
             self.resize_primary(new_cols, new_rows);
-            self.pending_wrap &= self.autowrap;
+            if !self.autowrap {
+                self.right_edge = RightEdge::Clear;
+            }
             return;
         }
 
@@ -2299,18 +2333,18 @@ impl Terminal {
         let s = self.saved;
         self.row = s.row.min(self.rows - 1);
         self.col = s.col.min(self.cols - 1);
-        self.pending_wrap = s.pending_wrap;
+        self.right_edge = RightEdge::from_pending(s.pending_wrap);
         self.cur_phys = self.phys(self.row);
         self.resize_primary(new_cols, new_rows);
         self.saved.row = self.row;
         self.saved.col = self.col;
-        self.saved.pending_wrap = self.pending_wrap;
+        self.saved.pending_wrap = self.pending_wrap();
         // 3. 代替画面へ戻る。
         self.off = Some(Box::new(alt));
         self.enter_alt_screen();
         self.row = alt_cursor.0;
         self.col = alt_cursor.1;
-        self.pending_wrap = alt_cursor.2;
+        self.right_edge = RightEdge::from_pending(alt_cursor.2);
         self.cur_phys = self.phys(self.row);
     }
 
@@ -2358,7 +2392,7 @@ impl Terminal {
         }
         let row = (self.row - shift).min(new_rows - 1);
         let col = self.col.min(new_cols - 1);
-        let pending = self.pending_wrap && new_cols == old_cols;
+        let pending = self.pending_wrap() && new_cols == old_cols;
         (out, (row, col, pending))
     }
 
@@ -2392,6 +2426,7 @@ impl Terminal {
             self.hist.take_open_line()
         };
         let mut continued = open.is_some();
+        let pending = self.pending_wrap();
         let mut out = Reflow::for_screen(
             new_cols,
             new_rows,
@@ -2416,7 +2451,7 @@ impl Terminal {
             }
             // 先に読んだ行の長さを数え直さず、カーソル行に着いてから残りを数える。
             if r == self.row {
-                out.to_cursor = Some(self.col + usize::from(self.pending_wrap));
+                out.to_cursor = Some(self.col + usize::from(pending));
             }
             let extra = self.extras[p].take();
             if !continued && !meta.continues() && cells.len() <= new_cols {
@@ -2454,7 +2489,7 @@ impl Terminal {
         self.row = cursor.0.saturating_sub(overflow).min(new_rows - 1);
         self.col = cursor.1.min(new_cols - 1);
         // 非表示の主画面では再配置後の保留をそのまま保存し、自動折り返しの設定は復元時に見る。
-        self.pending_wrap = cursor.2;
+        self.right_edge = RightEdge::from_pending(cursor.2);
         self.cur_phys = self.phys(self.row);
         for s in [&mut self.saved, &mut self.saved_alt] {
             s.row = s.row.min(new_rows - 1);
@@ -2812,7 +2847,7 @@ impl Terminal {
             self.rows,
             self.row,
             self.col,
-            self.pending_wrap,
+            self.pending_wrap(),
             self.autowrap,
             self.newline_mode,
             self.region_top,
