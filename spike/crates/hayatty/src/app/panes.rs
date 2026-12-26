@@ -112,6 +112,8 @@ pub(crate) struct Splits {
     dragging: Option<usize>,
     #[serde(skip)]
     painted_preedit: String,
+    #[serde(skip)]
+    painted_mouse_status: Option<&'static str>,
 }
 
 impl Axis {
@@ -382,6 +384,7 @@ impl Splits {
             dividers: vec![],
             dragging: None,
             painted_preedit: String::new(),
+            painted_mouse_status: None,
         }
     }
 
@@ -721,6 +724,7 @@ impl App {
             || self.dirty_headers().next().is_some()
             || self.title_dirty
             || self.status_dirty
+            || self.mouse_status() != splits.painted_mouse_status
             || self.selection.is_some()
             || self.hovered_link().is_some()
             || self.marked != splits.painted_preedit
@@ -820,8 +824,10 @@ impl App {
     }
 
     pub(super) fn record_panes(&mut self) {
-        // 変換中も隣のペインの出力で未確定文字列を描き直さずに済むようにする。
+        let mouse_status = self.mouse_status();
         let splits = self.spaces[self.current].splits.as_mut().unwrap();
+        splits.painted_mouse_status = mouse_status;
+        // 変換中も隣のペインの出力で未確定文字列を描き直さずに済むようにする。
         if splits.painted_preedit != self.marked {
             splits.painted_preedit = self.marked.clone();
         }
