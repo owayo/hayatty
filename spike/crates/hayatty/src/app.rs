@@ -1033,6 +1033,7 @@ pub struct App {
     pub(crate) notices: notifications::Inbox,
     pub mcp_panel: Option<Box<mcp_panel::Panel>>,
     pub transient: bool,
+    pub(crate) restore_error: Option<crate::session::LayoutError>,
     pub changes: Tracker,
     pub show_git: bool,
     pub case_sensitive: bool,
@@ -1119,6 +1120,9 @@ impl App {
             return app;
         }
         app.new_space(launch);
+        if app.restore_error.is_some() {
+            app.open_settings();
+        }
         #[cfg(feature = "measure-ui")]
         crate::measure::headers::setup(&mut app);
         #[cfg(feature = "measure-ui")]
@@ -1143,6 +1147,7 @@ impl App {
         Self {
             live_resize: false,
             transient: false,
+            restore_error: None,
             directory_emojis: Default::default(),
             scrollback: preferences::scrollback(&config),
             search: None,
@@ -2904,7 +2909,7 @@ impl App {
                 self.font.menu = None;
                 self.marked.clear();
                 self.page = page;
-                self.message = None;
+                self.message = self.restore_warning();
                 #[cfg(all(windows, feature = "store"))]
                 self.store_integration(None);
             }
@@ -2912,7 +2917,7 @@ impl App {
                 Ok(()) => {
                     self.language = choice;
                     choice.apply();
-                    self.message = None;
+                    self.message = self.restore_warning();
                     self.chrome_dirty = true;
                     #[cfg(target_os = "macos")]
                     crate::platform::update_quit_title();
@@ -3122,6 +3127,11 @@ impl App {
             self.select_font(i);
         }
     }
+    fn restore_warning(&self) -> Option<String> {
+        self.restore_error
+            .filter(|_| self.page == Page::General)
+            .map(|error| error.warning())
+    }
     pub fn open_settings(&mut self) {
         self.cancel_reorder();
         self.close_search();
@@ -3139,6 +3149,7 @@ impl App {
         self.selection = None;
         self.options.clear();
         if self.settings {
+            self.message = self.restore_warning();
             let config = preferences::snapshot();
             self.options
                 .extend(SETTINGS.iter().map(|(key, _)| read_from(&config, *key)));
@@ -3308,11 +3319,15 @@ impl App {
             return Action::None;
         }
         self.options[i] = on;
-        self.message = None;
+        self.message = self.restore_warning();
         match key {
-            Setting::Restore if !on => {
-                self.message = crate::session::forget().err().map(|e| e.to_string());
-            }
+            Setting::Restore if !on => match crate::session::forget() {
+                Ok(()) => {
+                    self.restore_error = None;
+                    self.message = None;
+                }
+                Err(e) => self.message = Some(e.to_string()),
+            },
             #[cfg(windows)]
             Setting::FolderMenu if on => {
                 if let Err(err) = crate::associations::enable_primary_menu() {
