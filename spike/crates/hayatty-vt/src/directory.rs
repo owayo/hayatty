@@ -3,16 +3,20 @@ use crate::{Outcome, Terminal};
 
 pub struct DirectoryReport {
     uri: Box<str>,
-    path: String,
+    host: std::ops::Range<usize>,
+    // Literal paths already live in the URI kept for detecting repeats.
+    decoded: Option<Box<str>>,
 }
 
 impl DirectoryReport {
     pub fn path(&self) -> &str {
-        &self.path
+        self.decoded
+            .as_deref()
+            .unwrap_or(&self.uri[self.host.end..])
     }
 
     pub fn is_local(&self, hostname: &str) -> bool {
-        let host = self.uri[7..].split('/').next().unwrap_or_default();
+        let host = &self.uri[self.host.clone()];
         host.is_empty()
             || host.eq_ignore_ascii_case("localhost")
             || host.eq_ignore_ascii_case(hostname)
@@ -52,29 +56,39 @@ impl Terminal {
         let Some(slash) = rest.find('/') else {
             return Outcome::Malformed;
         };
-        let host = &rest[..slash];
-        if !scheme.eq_ignore_ascii_case("file")
+        let (host, path) = rest.split_at(slash);
+        let file = scheme.eq_ignore_ascii_case("file");
+        if !(file || scheme.eq_ignore_ascii_case("kitty-shell-cwd"))
             || !host
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-            || rest.contains(['?', '#'])
+            || (file && path.contains(['?', '#']))
         {
             return Outcome::Malformed;
         }
-        let Some(path) = crate::commands::percent_decode(&rest[slash..]) else {
-            return Outcome::Malformed;
+        // kitty-shell-cwd carries the shell's literal UTF-8 path, including any '%'.
+        let decoded = if file && path.contains('%') {
+            let Some(decoded) = crate::commands::percent_decode(path) else {
+                return Outcome::Malformed;
+            };
+            Some(decoded.into_boxed_str())
+        } else {
+            None
         };
+        let path = decoded.as_deref().unwrap_or(path);
         if path.starts_with("//")
             || path.contains('\\')
             || path.split('/').any(|p| p == "..")
             || matches!(path.split('/').nth(1), Some("net" | "Network"))
-            || crate::title::unsafe_label(&path)
+            || crate::title::unsafe_label(path)
         {
             return Outcome::Malformed;
         }
+        let start = uri.len() - rest.len();
         self.pext.directory = Some(Box::new(DirectoryReport {
             uri: uri.into(),
-            path,
+            host: start..start + slash,
+            decoded,
         }));
         self.pext.directory_changed = true;
         Outcome::Executed
@@ -87,9 +101,20 @@ mod tests {
 
     #[test]
     fn directory_reports_do_not_start_commands_or_prompts() {
-        let uri = b"\x1b]7;file://localhost/tmp/%E7%8C%AB%20%2520\x1b\\";
+        for uri in [
+            "\x1b]7;file://localhost/tmp/%E7%8C%AB%20%2520\x1b\\",
+            "\x1b]7;kitty-shell-cwd://localhost/tmp/猫 %20\x07",
+            "\x1b]7;kitty-shell-cwd://localhost/tmp/猫 %20\x1b\\",
+        ] {
+            check_directory_report(uri.as_bytes());
+        }
+    }
+
+    fn check_directory_report(uri: &[u8]) {
         for i in 0..=uri.len() {
             let mut t = Terminal::new(10, 3, Default::default());
+            t.feed(b"\x1b]7;file://localhost/tmp/old\x07");
+            assert!(t.take_directory_change());
             for part in [&uri[..i], &uri[i..]] {
                 assert!(part.is_empty() || t.is_tab_status_run(part));
                 t.feed(part);
@@ -109,6 +134,21 @@ mod tests {
             assert!(t.directory_report().is_none());
             assert_eq!(t.shell_directory(), ("/new", 1));
         }
+    }
+
+    #[test]
+    fn kitty_and_file_reports_treat_percent_escapes_differently() {
+        let mut t = Terminal::new(10, 3, Default::default());
+        for (scheme, path) in [
+            ("file", "/tmp/next dir%20"),
+            ("kitty-shell-cwd", "/tmp/next%20dir%2520"),
+            ("file", "/tmp/next dir%20"),
+        ] {
+            t.feed(format!("\x1b]7;{scheme}:///tmp/next%20dir%2520\x07").as_bytes());
+            assert_eq!(t.directory_report().unwrap().path(), path);
+        }
+        t.feed(b"\x1b]7;kitty-shell-cwd:///tmp/%#?\x07");
+        assert_eq!(t.directory_report().unwrap().path(), "/tmp/%#?");
     }
 
     #[test]
@@ -163,6 +203,16 @@ mod tests {
             "\x1b]7; \x07",
             "\x1b]7;\n\x07",
             "\x1b]7;file:///tmp/%GG\x07",
+            "\x1b]7;kitty-shell-cwd://localhost\x07",
+            "\x1b]7;kitty-shell-cwd://user@localhost/tmp\x07",
+            "\x1b]7;kitty-shell-cwd:///tmp/\n\x07",
+            "\x1b]7;kitty-shell-cwd:///tmp/\u{202e}\x07",
+            "\x1b]7;kitty-shell-cwd:///tmp/\\x\x07",
+            "\x1b]7;kitty-shell-cwd:////share\x07",
+            "\x1b]7;kitty-shell-cwd:///tmp/../net/server\x07",
+            "\x1b]7;kitty-shell-cwd:///net/server\x07",
+            "\x1b]7;kitty-shell-cwd:///Network/Servers/a\x07",
+            "\x1b]7;unknown:///tmp\x07",
             "\x1b]7;\x18",
             "\x1b]7;\x1a",
             "\x1b]7;\x1b[m",
@@ -204,10 +254,13 @@ mod tests {
             ("MY-MAC", true),
             ("other", false),
         ] {
-            t.feed(format!("\x1b]7;file://{host}/tmp\x07").as_bytes());
-            let d = t.directory_report().unwrap();
-            assert_eq!(d.path(), "/tmp");
-            assert_eq!(d.is_local("my-mac"), local);
+            for scheme in ["file", "kitty-shell-cwd"] {
+                t.feed(format!("\x1b]7;{scheme}://{host}/tmp\x07").as_bytes());
+                assert!(t.take_directory_change());
+                let d = t.directory_report().unwrap();
+                assert_eq!(d.path(), "/tmp");
+                assert_eq!(d.is_local("my-mac"), local);
+            }
         }
         t.feed(b"\x1b]7;file:///tmp\x07\x1b]7;file:///x\x18");
         assert_eq!(t.directory_report().unwrap().path(), "/tmp");

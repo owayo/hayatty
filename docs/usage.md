@@ -18,6 +18,8 @@ New tabs open in the working directory of the selected tab in that workspace. Af
 
 On Mac, the sidebar can also show the folder name from shells that send only OSC 7. When you open a tab, Hayatty checks that the directory exists on this Mac. A different host, a network share or a deleted directory sends the new shell to your home directory. Hayatty keeps the reported path out of Git lookups. An explicit folder in AppleScript takes precedence.
 
+In OSC 7 reports, `file://` treats `%20` as a space. With `kitty-shell-cwd://`, the three characters `%20` are part of the folder name. An empty directory report clears the previous one.
+
 Drag a workspace up or down, or drag a tab within its workspace. Pressing selects the item. Release it at the insertion line to move it. Hold it near the edge to scroll through hidden items. Press `Esc`, release far outside the strip, or switch to another app to cancel.
 
 To move an item without switching to it, right-click it and choose **Move up**, **Move down**, **Move left**, or **Move right**. Moves stop at the ends. Number shortcuts follow the new order. Workspace and tab IDs stay the same for the current session. On Windows, Hayatty uses `Ctrl` + `Shift` + `PageUp` / `PageDown` to move tabs and consumes those keys before they reach the shell. If the first tab changes, its folder determines future folder matches. A workspace keeps its emoji. If it has none, it can pick up the new first folder’s saved emoji.
