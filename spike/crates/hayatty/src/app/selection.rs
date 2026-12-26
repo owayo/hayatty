@@ -135,24 +135,27 @@ impl App {
     }
 
     pub(super) fn clear_expired_drag(&mut self) -> bool {
-        let (anchor, end, alternate) = match self.selection {
-            Some(Selection::Anchored { anchor, end, .. }) => (anchor, end, false),
+        let (alternate, first) = match self.selection {
+            Some(Selection::Drag(..)) => (true, None),
+            Some(Selection::Anchored { anchor, end, .. }) => (false, Some(anchor.min(end))),
             Some(Selection::Rectangle {
                 anchor,
                 end,
                 alternate,
                 ..
-            }) => (anchor, end, alternate),
+            }) => (alternate, Some(anchor.min(end))),
             Some(Selection::Span {
                 start,
                 end,
                 alternate,
-            }) => (start, end, alternate),
-            _ => return false,
+            }) => (alternate, Some(start.min(end))),
+            None => return false,
         };
         let term = &self.tab().term;
-        if term.alternate_screen() != alternate || anchor.min(end) < term.history().first_pos() {
-            // Do not silently copy a different range after history eviction.
+        if term.alternate_screen() != alternate
+            || first.is_some_and(|pos| pos < term.history().first_pos())
+        {
+            // Never reuse coordinates on another screen or after history eviction.
             self.selection = None;
             self.selecting = false;
             return true;
@@ -526,14 +529,50 @@ mod tests {
         assert!(a.selection.is_none());
     }
 
+    fn send(a: &mut App, tx: &std::sync::mpsc::Sender<crate::shell::Output>, bytes: &[u8]) {
+        tx.send(crate::shell::Output::from_bytes(bytes)).unwrap();
+        a.handle_wake();
+    }
+
+    #[test]
+    fn alternate_selection_copies_only_while_its_screen_is_active() {
+        use crate::app::{MouseModifiers, tests::connect_output};
+
+        let setup = |clicks, alt| {
+            let mut a = app();
+            a.copy_on_select = true;
+            let tx = connect_output(a.tab_mut());
+            send(&mut a, &tx, b"main\x1b[?1049h\x1b[Htemp");
+            let x = a.left() + PAD;
+            let mods = MouseModifiers {
+                alt,
+                ..Default::default()
+            };
+            a.local_click(x, TOP, clicks, mods);
+            if clicks == 1 {
+                assert!(a.drag(x + 4 * a.font.cell_width(), TOP));
+            }
+            assert_eq!(a.copy(), "temp");
+            (a, tx)
+        };
+
+        for (clicks, alt) in [(1, false), (1, true), (2, false)] {
+            let (mut a, tx) = setup(clicks, alt);
+            send(&mut a, &tx, b"\x1b[?1049l");
+            assert!(a.selection.is_none());
+            assert!(!a.selecting);
+            assert!(!a.finish_selection());
+
+            let (mut a, tx) = setup(clicks, alt);
+            send(&mut a, &tx, b"\x1b[2;1Hmore");
+            assert!(a.finish_selection());
+            assert_eq!(a.copy(), "temp");
+        }
+    }
+
     #[test]
     fn a_clicked_line_follows_its_rows_and_ends_with_them() {
         use crate::app::tests::{connect_output, grid};
-        use crate::shell::Output;
-        let send = |a: &mut App, tx: &std::sync::mpsc::Sender<Output>, bytes: &[u8]| {
-            tx.send(Output::from_bytes(bytes)).unwrap();
-            a.handle_wake();
-        };
         // The line takes up three rows, from the second one.
         let line = "x".repeat(100);
         let setup = || {
