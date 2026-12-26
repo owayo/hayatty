@@ -53,6 +53,98 @@ fn color_scheme_reports_only_subscribed_transitions_in_reply_order() {
 }
 
 #[test]
+fn in_band_resize_replies_on_every_enable_even_during_sync_output() {
+    let input = b"\x1b[?2026;2048h\x1b[?2048$p\x1b[?2048h\x1b[18t";
+    for split in 0..=input.len() {
+        let mut t = term();
+        assert_eq!(ask(&mut t, "\x1b[?2048$p"), "\x1b[?2048;2$y");
+        let mut replies = Vec::new();
+        for bytes in [&input[..split], &input[split..]] {
+            t.feed_with_replies(bytes, |b| replies.extend(b));
+        }
+        assert_eq!(
+            replies, b"\x1b[48;24;80;384;640t\x1b[?2048;1$y\x1b[48;24;80;384;640t\x1b[8;24;80t",
+            "split {split}"
+        );
+        assert!(t.modes().sync_output);
+    }
+}
+
+#[test]
+fn in_band_resize_drains_before_repeated_mode_reports() {
+    let mut t = term();
+    t.set_reply_config(ReplyConfig {
+        grid_px: (u32::MAX, u32::MAX),
+        ..*t.reply_config()
+    });
+    let report = ask(&mut t, "\x1b[?2048h\x1b[?2048s");
+    // 通常の応答（OSC 4 の 16 色）は収まるが、32 回分の寸法報告は収まらない。
+    let prefix = b"\x1b[5n".repeat(900);
+    let expected = ["\x1b[0n".repeat(900), report.repeat(32)].concat();
+    for command in ['h', 'r'] {
+        let csi = format!("\x1b[?2048{}{command}", ";2048".repeat(31));
+        for split in [0, 1, 2, csi.len() - 1] {
+            t.feed(&prefix);
+            t.feed(&csi.as_bytes()[..split]);
+            let mut replies = Vec::new();
+            t.feed_with_replies(&csi.as_bytes()[split..], |b| replies.extend(b));
+            assert_eq!(t.counters().replies_dropped, 0);
+            assert_eq!(replies, expected.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn in_band_resize_matches_queries_and_stops_on_reset() {
+    let mut t = term();
+    assert_eq!(ask(&mut t, "\x1b[?2048h"), "\x1b[48;24;80;384;640t");
+    t.resize(100, 30);
+    t.resize(100, 30);
+    assert_eq!(
+        ask(&mut t, "\x1b[14t\x1b[18t"),
+        "\x1b[48;30;100;480;800t\x1b[4;480;800t\x1b[8;30;100t"
+    );
+    t.feed(b"\x1b[?2048s\x1b[?2048l");
+    t.resize(80, 24);
+    assert_eq!(ask(&mut t, "\x1b[?2048$p"), "\x1b[?2048;2$y");
+    assert_eq!(ask(&mut t, "\x1b[?2048r"), "\x1b[48;24;80;384;640t");
+    t.feed(b"\x1bc");
+    t.resize(100, 30);
+    assert_eq!(ask(&mut t, "\x1b[?2048$p"), "\x1b[?2048;2$y");
+}
+
+#[test]
+fn in_band_resize_waits_for_measured_pixels_and_skips_unchanged_sizes() {
+    let mut t = term();
+    let mut config = ReplyConfig {
+        grid_px: (900, 552),
+        ..*t.reply_config()
+    };
+    t.set_reply_config(config);
+    assert_eq!(ask(&mut t, "\x1b[?2048h"), "\x1b[48;24;80;552;900t");
+    t.resize(100, 30);
+    assert!(!t.has_replies());
+    config.grid_px = (1125, 690);
+    t.set_reply_config(config);
+    t.set_reply_config(config);
+    assert_eq!(
+        ask(&mut t, "\x1b[14t\x1b[18t"),
+        "\x1b[48;30;100;690;1125t\x1b[4;690;1125t\x1b[8;30;100t"
+    );
+    // 列数だけ、または物理寸法だけが変わったときも 1 回ずつ通知する。
+    t.resize(125, 30);
+    t.set_reply_config(config);
+    config.grid_px = (1250, 690);
+    t.set_reply_config(config);
+    config.dark = !config.dark;
+    t.set_reply_config(config);
+    assert_eq!(
+        t.take_replies(),
+        b"\x1b[48;30;125;690;1125t\x1b[48;30;125;690;1250t"
+    );
+}
+
+#[test]
 fn origin_mode_addresses_and_reports_rows_inside_the_scroll_region() {
     let input = b"header\x1b[3;6r\x1b[?6h\x1b[1;1HX\x1b[6n\x1b[?6n\x1b[?6$p";
     for split in 0..=input.len() {

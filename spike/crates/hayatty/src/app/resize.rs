@@ -27,6 +27,7 @@ impl Layout {
             tab.refresh_history(visible);
         }
         self.metrics.apply(&mut tab.term);
+        tab.flush_replies();
         if let Some(filter) = &mut tab.filter {
             if width_changed {
                 filter.reflow(cols, self.filter_rows);
@@ -276,6 +277,69 @@ mod tests {
         assert!(matches!(keys.try_recv(), Ok(Input::Write(b)) if b.as_slice()==b"\x1b[8;30;100t"));
         a.end_live_resize();
         assert!(keys.try_recv().is_err());
+    }
+
+    fn check_report(keys: &Receiver<Input>, tab: &Tab) {
+        let (w, h) = tab.term.reply_config().grid_px;
+        let (cols, rows) = (tab.term.cols(), tab.term.rows());
+        let report = format!("\x1b[48;{rows};{cols};{h};{w}t");
+        assert!(
+            matches!(keys.try_recv(), Ok(Input::Write(b)) if b.as_slice() == report.as_bytes())
+        );
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn in_band_resize_follows_the_applied_tab_size_before_input() {
+        let mut a = app();
+        grid(&mut a, 80, 24);
+        let tab = &mut a.spaces[0].tabs[0];
+        let (keys, _output) = connect(tab);
+        tab.feed_output(b"\x1b[?2048h");
+        check_report(&keys, tab);
+        a.begin_live_resize();
+        grid(&mut a, 90, 25);
+        grid(&mut a, 100, 30);
+        assert!(keys.try_recv().is_err());
+        a.select_tab(0);
+        assert!(matches!(keys.try_recv(), Ok(Input::Resize(100, 30))));
+        check_report(&keys, a.tab());
+        a.write("x");
+        a.end_live_resize();
+        assert!(matches!(keys.try_recv(), Ok(Input::Write(b)) if b.as_slice() == b"x"));
+        assert!(keys.try_recv().is_err());
+        a.set_display_scale(2.0);
+        check_report(&keys, a.tab());
+        grid(&mut a, 100, 30);
+        assert!(keys.try_recv().is_err());
+        a.tab_mut().feed_output(b"\x1b[?2048l");
+        grid(&mut a, 80, 24);
+        assert!(matches!(keys.try_recv(), Ok(Input::Resize(80, 24))));
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn in_band_resize_uses_the_pane_grid_after_split_and_drag() {
+        let mut a = app();
+        grid(&mut a, 120, 36);
+        a.set_display_scale(1.25);
+        let (keys, _output) = connect(a.tab_mut());
+        a.tab_mut().feed_output(b"\x1b[?2048h");
+        check_report(&keys, a.tab());
+        let index = a.workspace().active;
+        assert!(a.pane_key('d', false));
+        let bar = a.dividers().next().unwrap();
+        for drag in [false, true] {
+            if drag {
+                a.click(bar.left + 1, bar.top + 4);
+                assert!(a.drag(bar.left - 70, bar.top + 3));
+                a.finish_selection();
+            }
+            let tab = &a.workspace().tabs[index];
+            assert!(matches!(keys.try_recv(), Ok(Input::Resize(w, h))
+                if (w as usize, h as usize) == (tab.term.cols(), tab.term.rows())));
+            check_report(&keys, tab);
+        }
     }
 
     #[test]

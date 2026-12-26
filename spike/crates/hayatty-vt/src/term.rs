@@ -304,6 +304,18 @@ pub struct ReplyConfig {
     pub grid_px: (u32, u32),
 }
 
+impl ReplyConfig {
+    pub(crate) fn grid_pixels(&self, cols: usize, rows: usize) -> (usize, usize) {
+        match self.grid_px {
+            (0, 0) => (
+                cols * usize::from(self.cell_width_px),
+                rows * usize::from(self.cell_height_px),
+            ),
+            (w, h) => (w as usize, h as usize),
+        }
+    }
+}
+
 impl Default for ReplyConfig {
     fn default() -> Self {
         ReplyConfig {
@@ -353,6 +365,14 @@ impl ScreenState {
     pub(crate) fn report(&self, mode: u16) -> Option<bool> {
         Self::mode_bit(mode).map(|bit| self.0 & bit != 0)
     }
+}
+
+/// DECSET 2048。描画側が画素数を決める場合、行列数だけが新しい間は通知を待つ。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SizeReports {
+    Off,
+    On,
+    AwaitingPixels,
 }
 
 pub struct Terminal {
@@ -411,6 +431,7 @@ pub struct Terminal {
     pub(crate) keyboard_stack: [u16; 2],
     pub(crate) modify_other_keys: u8,
     pub(crate) reply_config: ReplyConfig,
+    pub(crate) size_reports: SizeReports,
     pub(crate) palette: Palette,
     /// 端末への問い合わせに対する応答。解釈した順にたまる。
     pub(crate) replies: Vec<u8>,
@@ -491,6 +512,7 @@ impl Terminal {
             keyboard_stack: [0; 2],
             modify_other_keys: 0,
             reply_config: ReplyConfig::default(),
+            size_reports: SizeReports::Off,
             palette: Palette::default(),
             replies: Vec::new(),
             unhandled: Unhandled::default(),
@@ -604,13 +626,26 @@ impl Terminal {
 
     // ----- 応答 -----
 
-    /// 応答を作るときに使う値を決める。明暗が変わると、購読中なら
-    /// 既存の応答の末尾に通知が加わる。呼び出し側は take_replies で送る。
+    /// 明暗とグリッド寸法の変更は、購読中なら既存の応答の末尾に加える。
+    /// 呼び出し側は take_replies で送る。
     pub fn set_reply_config(&mut self, config: ReplyConfig) {
-        let changed = config.dark != self.reply_config.dark;
-        self.reply_config = config;
-        if changed && self.modes.color_scheme_updates {
+        if self.size_reports != SizeReports::AwaitingPixels && self.reply_config == config {
+            return;
+        }
+        let old = std::mem::replace(&mut self.reply_config, config);
+        if old.dark != config.dark && self.modes.color_scheme_updates {
             self.reply_color_scheme();
+        }
+        let resized = match self.size_reports {
+            SizeReports::Off => false,
+            SizeReports::AwaitingPixels => true,
+            SizeReports::On => {
+                old.grid_pixels(self.cols, self.rows) != config.grid_pixels(self.cols, self.rows)
+            }
+        };
+        if resized {
+            self.size_reports = SizeReports::On;
+            self.reply_size();
         }
     }
 
@@ -1670,6 +1705,7 @@ impl Terminal {
         self.reset_tab_stops();
         self.screen = ScreenState::default();
         self.modes = Modes::default();
+        self.size_reports = SizeReports::Off;
         self.keyboard_stack = [0; 2];
         self.modify_other_keys = 0;
         self.mouse.mark_changed();
@@ -2205,6 +2241,9 @@ impl Terminal {
     ///
     /// 代替画面を表示しているときは、代替画面を折り返さずに作り直す（はみ出たぶんは捨てる）。
     /// 主画面は、表示していなくても、同じように折り返し直す。
+    ///
+    /// [`ReplyConfig::grid_px`] を指定している場合、変更後に同じ画素数でも
+    /// [`Self::set_reply_config`] で確定させると、行列数と画素数をまとめて報告する。
     pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
         let new_cols = new_cols.clamp(MIN_COLS, MAX_COLS);
         let new_rows = new_rows.clamp(1, MAX_ROWS);
@@ -2214,6 +2253,17 @@ impl Terminal {
         self.styles_seen.used = 0;
         self.wrapped_to.0 = usize::MAX;
         self.hist.fit_screen(new_cols * new_rows);
+        self.resize_screen(new_cols, new_rows);
+        if self.size_reports == SizeReports::On {
+            if self.reply_config.grid_px == (0, 0) {
+                self.reply_size();
+            } else {
+                self.size_reports = SizeReports::AwaitingPixels;
+            }
+        }
+    }
+
+    fn resize_screen(&mut self, new_cols: usize, new_rows: usize) {
         if !self.alternate_screen() {
             // 次に代替画面に入るまで空の画面を持たない。
             self.off = None;
