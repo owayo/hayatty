@@ -2191,14 +2191,22 @@ impl Terminal {
         Outcome::Executed
     }
 
+    // 直前の SGR やリンクの変更が、まだセルに反映されていないこともある。
+    #[inline]
+    fn apply_sgr_style(&mut self, style: Style) {
+        if style != self.cur_style {
+            self.cur_style = style;
+            self.style_dirty = true;
+        }
+    }
+
     /// SGR（表示属性）を実行する。返り値は、シーケンスの全体としての扱いである。
     ///
     /// `AUDIT` が真なら、指定 1 つごとに扱いを記録する。偽なら、扱えなかった指定だけを数える。
     /// 色の多い出力が通る経路なので、記録が要らないときの処理を増やさないように、型で分けてある。
     fn sgr<const AUDIT: bool>(&mut self, params: &[u16], sub_mask: u32) -> Outcome {
-        self.style_dirty = true;
         if params.is_empty() {
-            self.cur_style = self.cur_style.reset_sgr();
+            self.apply_sgr_style(self.cur_style.reset_sgr());
             if AUDIT {
                 self.note_slow(SeqKey::sgr(0), Outcome::Executed);
             }
@@ -2290,7 +2298,7 @@ impl Terminal {
             }
             i += 1 + subs + skip;
         }
-        self.cur_style = st;
+        self.apply_sgr_style(st);
         match bad {
             Outcome::Executed => Outcome::Executed,
             _ if any_ok => Outcome::Partly,
@@ -2374,5 +2382,78 @@ fn ext_color_colon(subs: &[u16]) -> Option<Color> {
         [2, r, g, b] => Some(Color::rgb(byte(*r), byte(*g), byte(*b))),
         [2, _, r, g, b, ..] => Some(Color::rgb(byte(*r), byte(*g), byte(*b))),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_sgr_only_needs_one_style_sync() {
+        for audit in [false, true] {
+            let mut t = Terminal::new(120, 2, Default::default());
+            t.set_audit(audit);
+            let mut syncs = 0;
+            for _ in 0..120 {
+                t.feed(b"\x1b[31m");
+                syncs += usize::from(t.style_dirty);
+                t.feed(b"X");
+                assert!(!t.style_dirty);
+            }
+            assert_eq!(syncs, 1);
+            t.feed(b"\x1b[32;31m\x1b[999m");
+            assert!(!t.style_dirty);
+            t.feed(b"\x1b[mX\x1b[m");
+            assert!(!t.style_dirty);
+        }
+    }
+
+    #[test]
+    fn repeated_sgr_preserves_history_reports_and_audit() {
+        let input = "\x1b[31m\x1b[31m赤\x1b[31;999mX\x1bP$qm\x1b\\\r\n2\r\n3";
+        for i in 0..=input.len() {
+            let mut t = Terminal::new(12, 2, Default::default());
+            t.set_audit(true);
+            let first = t.first_screen_line_id();
+            let (a, b) = input.as_bytes().split_at(i);
+            t.feed(a);
+            t.feed(b);
+            assert!(t.first_screen_line_id() > first);
+            assert_eq!(t.logical_line_text(first).as_deref(), Some("赤X"));
+            assert_eq!(t.take_replies(), b"\x1bP1$r0;38:5:1m\x1b\\");
+            let audit = t.take_audit();
+            assert_eq!(
+                audit
+                    .iter()
+                    .filter(|r| r.key == SeqKey::sgr(31) && r.outcome == Outcome::Executed)
+                    .count(),
+                3
+            );
+            assert!(
+                audit
+                    .iter()
+                    .any(|r| r.key == SeqKey::sgr(999) && r.outcome == Outcome::Unsupported)
+            );
+        }
+    }
+
+    #[test]
+    fn unchanged_sgr_preserves_pending_color_link_and_protection() {
+        let input = "\x1b[31;44m\x1b[31;44mあ\x1b[K\x1b]8;;https://example.com\x07\x1b[31mA\x1b[1\"q\x1b[31mB\x1b[m\x1b[mC";
+        for i in 0..=input.len() {
+            let mut t = Terminal::new(12, 2, Default::default());
+            let (a, b) = input.as_bytes().split_at(i);
+            t.feed(a);
+            t.feed(b);
+            let style = |n| t.style_of(t.row_cells(0)[n]);
+            assert_eq!(style(0).fg, Color::indexed(1));
+            assert_eq!(style(0).bg, Color::indexed(4));
+            assert_eq!(style(5).bg, Color::indexed(4));
+            assert_ne!(style(2).link, 0);
+            assert_eq!(style(2).attrs & attr::PROTECTED, 0);
+            assert_ne!(style(3).attrs & attr::PROTECTED, 0);
+            assert_eq!(style(4), style(3).reset_sgr());
+        }
     }
 }
