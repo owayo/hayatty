@@ -3965,6 +3965,19 @@ pub(crate) mod tests {
             Some(std::path::Path::new("/tmp"))
         );
         for changed in [true, false] {
+            tx.send(Output::from_bytes(
+                b"\x1b]7;kitty-shell-cwd://localhost/tmp/next%20dir\x07",
+            ))
+            .unwrap();
+            assert_eq!(a.drain_output(None), changed);
+            assert_eq!(a.tab().dir, dir);
+            assert_eq!(a.tab().display_folder(), "next%20dir");
+            assert_eq!(
+                a.tab().shell_launch().reported_dir.as_deref(),
+                Some(std::path::Path::new("/tmp/next%20dir"))
+            );
+        }
+        for changed in [true, false] {
             tx.send(Output::from_bytes(b"\x1b]7;\x07")).unwrap();
             assert_eq!(a.drain_output(None), changed);
             assert_eq!(a.tab().display_folder(), "usr");

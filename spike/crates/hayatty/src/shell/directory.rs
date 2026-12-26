@@ -87,7 +87,7 @@ mod tests {
     fn only_existing_local_directories_can_be_inherited() {
         let tmp = std::env::temp_dir();
         let id = getrandom::u64().unwrap();
-        let dir = tmp.join(format!("hayatty osc7 猫 {id}"));
+        let dir = tmp.join(format!("hayatty osc7 猫%20{id}"));
         let command = tmp.join(format!("hayatty-osc7-{id}"));
         let mut script = File::options()
             .create_new(true)
@@ -99,20 +99,19 @@ mod tests {
         drop(script);
         fs::create_dir(&dir).unwrap();
         let mut term = hayatty_vt::Terminal::new(80, 24, Default::default());
-        term.feed(
-            format!(
-                "\x1b]7;file://localhost{}\x07",
-                dir.to_str().unwrap().replace(' ', "%20")
-            )
-            .as_bytes(),
-        );
+        let path = dir.to_str().unwrap();
+        let encoded = path.replace('%', "%25").replace(' ', "%20");
         let mut launch = Launch {
             command: command.clone(),
             ..Launch::shell()
         };
-        launch.inherit_directory(term.directory_report().unwrap());
-        launch.dir = tmp.clone();
-        check_pty(launch.clone(), &dir, true);
+        for (scheme, value) in [("file", encoded.as_str()), ("kitty-shell-cwd", path)] {
+            term.feed(format!("\x1b]7;{scheme}://localhost{value}\x07").as_bytes());
+            assert!(term.take_directory_change());
+            launch.inherit_directory(term.directory_report().unwrap());
+            launch.dir = tmp.clone();
+            check_pty(launch.clone(), &dir, true);
+        }
         fs::remove_dir(&dir).unwrap();
         check_pty(launch, &tmp, false);
         fs::remove_file(command).unwrap();
