@@ -10,6 +10,7 @@ mod mcp_panel;
 mod mouse;
 mod notifications;
 pub(crate) use notifications::program_label;
+pub(crate) mod panes;
 mod path_drop;
 mod reorder;
 mod repaint;
@@ -961,6 +962,7 @@ pub struct Workspace {
     pub emoji: String,
     next_tab: usize,
     pub tabs: Vec<Tab>,
+    pub(crate) splits: Option<Box<panes::Splits>>,
     pub active: usize,
     pub first: usize,
 }
@@ -984,13 +986,21 @@ impl Workspace {
     }
 
     // Only the first tab can supply the workspace emoji, even when it is in the background.
-    fn output_tabs(&mut self) -> impl Iterator<Item = (usize, &mut Tab, Option<&mut String>)> {
+    fn output_tabs(
+        &mut self,
+    ) -> impl Iterator<Item = (usize, &mut Tab, Option<&mut String>, bool)> {
+        let splits = self.splits.as_deref();
+        let visible = move |id| splits.is_some_and(|s| s.selected(id));
         let id = self.id;
         let mut tabs = self.tabs.iter_mut();
-        let first = tabs.next().map(|tab| (id, tab, Some(&mut self.emoji)));
-        first
-            .into_iter()
-            .chain(tabs.map(move |tab| (id, tab, None)))
+        let first = tabs.next().map(|tab| {
+            let shown = visible(tab.id);
+            (id, tab, Some(&mut self.emoji), shown)
+        });
+        first.into_iter().chain(tabs.map(move |tab| {
+            let shown = visible(tab.id);
+            (id, tab, None, shown)
+        }))
     }
 }
 
@@ -1202,7 +1212,16 @@ impl App {
         ((self.height - LIST - 54) / ITEM).max(1) as usize
     }
     pub fn size(&self) -> (usize, usize) {
+        if self.split_view() {
+            return self
+                .pane_area()
+                .size(self.font.cell_width(), self.font.line_height());
+        }
         self.grid_for(self.width, self.height)
+    }
+    #[cfg(windows)]
+    pub(crate) fn grid_rows(&self) -> usize {
+        self.grid_for(self.width, self.height).1
     }
     fn grid_for(&self, width: i32, height: i32) -> (usize, usize) {
         (
@@ -1214,7 +1233,7 @@ impl App {
     }
     fn grid_metrics(&self) -> GridMetrics {
         GridMetrics {
-            left: self.left() + PAD,
+            left: self.pane_area().left + PAD,
             width: self.font.cell_width(),
             height: self.row_grid(),
             scale: self.display_scale,
@@ -1236,7 +1255,7 @@ impl App {
         self.resize(self.width, self.height);
     }
     fn grid_bottom(&self) -> i32 {
-        TOP + self.tab().term.rows() as i32 * self.font.line_height()
+        self.pane_area().top + self.tab().term.rows() as i32 * self.font.line_height()
     }
     pub fn workspace(&self) -> &Workspace {
         &self.spaces[self.current]
@@ -1260,8 +1279,8 @@ impl App {
     pub(crate) fn cursor_cell(&self) -> (i32, i32) {
         let ((r, c), _) = self.display_cursor();
         (
-            self.left() + PAD + c as i32 * self.font.cell_width(),
-            TOP + r as i32 * self.font.line_height(),
+            self.pane_area().left + PAD + c as i32 * self.font.cell_width(),
+            self.pane_area().top + r as i32 * self.font.line_height(),
         )
     }
 
@@ -1318,6 +1337,7 @@ impl App {
             custom_name: None,
             emoji: String::new(),
             next_tab: 1,
+            splits: None,
             tabs: vec![],
             active: 0,
             first: 0,
@@ -1399,6 +1419,9 @@ impl App {
         // A script holding a closed tab's ID must never target its replacement.
         let id = ws.next_tab;
         ws.next_tab += 1;
+        if let Some(s) = &mut ws.splits {
+            s.add(ws.tabs[ws.active].id, id);
+        }
         if log {
             // A pipe has no terminal driver to translate bare LF to CRLF.
             term.feed(b"\x1b[20h");
@@ -1434,8 +1457,10 @@ impl App {
         if !self.spaces[workspace].tabs[index].deferred {
             return;
         }
-        let (cols, rows) = self.size();
-        let term = self.new_terminal(cols, rows);
+        let layout = self.tab_layout(workspace, index);
+        let (cols, rows) = layout.size;
+        let mut term = self.new_terminal(cols, rows);
+        layout.metrics.apply(&mut term);
         let tab = &mut self.spaces[workspace].tabs[index];
         let launch = tab.shell_launch();
         if tab.dir != launch.dir {
@@ -1478,6 +1503,8 @@ impl App {
             return;
         }
         self.close_search();
+        self.presentation.clear();
+        self.select_pane_tab(i);
         self.start_restored_shell(self.current, i);
         self.spaces[self.current].active = i;
         self.sync_tab_size(self.current, i);
@@ -1487,7 +1514,6 @@ impl App {
         }
         self.input_wakes_left = 0;
         self.follow_until = None;
-        self.presentation.clear();
         ws.tabs[i].term.cancel_sync_output();
         self.grid_picker = None;
         self.mcp_panel = None;
@@ -1593,8 +1619,13 @@ impl App {
             .min(ws.tabs.len().saturating_sub(capacity));
     }
     pub fn cycle(&mut self, reverse: bool) {
-        let n = self.workspace().tabs.len();
-        self.select_tab((self.workspace().active + if reverse { n - 1 } else { 1 }) % n);
+        let ws = self.workspace();
+        if ws.splits.is_none() {
+            let n = ws.tabs.len();
+            self.select_tab((ws.active + if reverse { n - 1 } else { 1 }) % n);
+        } else {
+            self.select_tab(ws.cycle_in_pane(reverse));
+        }
     }
     pub fn cycle_space(&mut self, reverse: bool) {
         let n = self.spaces.len();
@@ -1607,11 +1638,23 @@ impl App {
             return self.close_workspace(self.current);
         }
         self.chrome_dirty |= self.notices.retain(|n| n.source != (ws.id, ws.tabs[i].id));
+        let fallback = ws
+            .splits
+            .as_ref()
+            .and_then(|s| s.replacement(&ws.tabs, ws.active, i));
         ws.tabs.remove(i);
         if ws.active > i {
             ws.active -= 1;
         }
-        let next = ws.active.min(ws.tabs.len() - 1);
+        let next = fallback
+            .and_then(|id| ws.tabs.iter().position(|t| t.id == id))
+            .unwrap_or_else(|| ws.active.min(ws.tabs.len() - 1));
+        let split = ws.splits.is_some();
+        let next = ws.prune_panes(next);
+        if split && ws.splits.is_none() {
+            ws.active = next;
+            self.resize(self.width, self.height);
+        }
         self.select_tab(next);
         Action::None
     }
@@ -1714,6 +1757,12 @@ impl App {
                 0
             }
         };
+        let split = ws.splits.is_some();
+        let next = ws.prune_panes(next);
+        if split && ws.splits.is_none() {
+            ws.active = next;
+            self.resize(self.width, self.height);
+        }
         self.chrome_dirty |= self.notices.retain_live(&self.spaces);
         self.select_tab(next);
         false
@@ -1914,10 +1963,13 @@ impl App {
         let ws = self.workspace();
         let base = active - ws.active;
         let visible_tabs = base + ws.first..base + (ws.first + self.capacity()).min(ws.tabs.len());
-        let pending = self.live_resize.then(|| self.layout());
+        let pending = (self.live_resize && self.spaces.iter().all(|ws| ws.splits.is_none()))
+            .then(|| self.layout());
+        let visible_space = ws.id;
+        let show_panes = !self.presentation.hidden && !self.filtering();
         let mut budget = self.background_budget(slice, foreground.received, answered);
         'scan: for range in [start..count, 0..start] {
-            for (index, (space, t, emoji)) in self
+            for (index, (space, t, emoji, pane)) in self
                 .spaces
                 .iter_mut()
                 .flat_map(Workspace::output_tabs)
@@ -1934,7 +1986,16 @@ impl App {
                     break 'scan;
                 }
                 t.term.set_clipboard_writes(false);
-                let background = t.update(None, limit, &mut budget, pending.as_ref(), muted);
+                let shown = space == visible_space && show_panes && pane;
+                let mut background = t.update(None, limit, &mut budget, pending.as_ref(), muted);
+                if shown {
+                    t.unread = false;
+                    if background.received {
+                        t.restore_history();
+                    }
+                    repaint |= background.received || background.repaint;
+                    background.repaint = background.directory_changed;
+                }
                 if background.directory_changed
                     && let Some(emoji) = emoji
                 {
@@ -2663,11 +2724,18 @@ impl App {
                     }
                     return Target::None;
                 }
+                if self.split_view() && !self.pane_area().contains(x, y) {
+                    return if self.whole_area().contains(x, y) {
+                        Target::Screen
+                    } else {
+                        Target::None
+                    };
+                }
                 if y >= self.grid_bottom() {
                     return Target::None;
                 }
-                if right < PAD
-                    && y >= TOP
+                if self.pane_area().left + self.pane_area().width - x < PAD
+                    && y >= self.pane_area().top
                     && let row = self.point(x, y).0
                     && self.block_at(row).is_some()
                 {
@@ -2715,9 +2783,11 @@ impl App {
     fn point(&self, x: i32, y: i32) -> Point {
         let (cols, rows) = self.size();
         (
-            ((y - TOP) / self.font.line_height()).clamp(0, rows as i32 - 1) as usize,
-            ((x - self.left() - PAD + self.font.cell_width() / 2) / self.font.cell_width())
-                .clamp(0, cols as i32) as usize,
+            ((y - self.pane_area().top) / self.font.line_height()).clamp(0, rows as i32 - 1)
+                as usize,
+            ((x - self.pane_area().left - PAD + self.font.cell_width() / 2)
+                / self.font.cell_width())
+            .clamp(0, cols as i32) as usize,
         )
     }
     #[cfg(test)]
@@ -2731,6 +2801,17 @@ impl App {
     pub fn local_click(&mut self, x: i32, y: i32, clicks: usize, mods: MouseModifiers) -> Action {
         self.cancel_reorder();
         self.selecting = false;
+        if self.begin_divider(x, y) {
+            return Action::None;
+        }
+        self.focus_pane(x, y);
+        if self.split_view()
+            && !self.marked.is_empty()
+            && self.whole_area().contains(x, y)
+            && !self.pane_area().contains(x, y)
+        {
+            return Action::None;
+        }
         if self.rename.is_some() {
             self.rename_click(x, y);
             return Action::None;
@@ -2907,6 +2988,9 @@ impl App {
         Action::None
     }
     pub fn drag(&mut self, x: i32, y: i32) -> bool {
+        if self.drag_divider(x, y) {
+            return true;
+        }
         if self.reorder.is_some() {
             return self.drag_reorder(x, y);
         }
@@ -2932,6 +3016,7 @@ impl App {
     // ボタンを離したときに一度だけコピーする。選択なしで通常のコピーを
     // 呼ぶと、直近のコマンドと出力がクリップボードに入ってしまう。
     pub fn finish_selection(&mut self) -> bool {
+        self.stop_divider();
         self.clear_expired_drag();
         self.end_selection_drag()
             && self.copy_on_select
@@ -2941,6 +3026,7 @@ impl App {
     }
     #[cfg(windows)]
     pub fn cancel_drag(&mut self) -> bool {
+        self.stop_divider();
         self.cancel_link_press();
         if self.reporting_drag() {
             self.stop_mouse();
@@ -3296,7 +3382,9 @@ impl App {
             self.show_tab_menu(x, y, i);
             return;
         }
-        if self.tab().filter.is_some() || x < self.left() || !(TOP..self.grid_bottom()).contains(&y)
+        if self.tab().filter.is_some()
+            || x < self.pane_area().left
+            || !(self.pane_area().top..self.grid_bottom()).contains(&y)
         {
             return;
         }
@@ -3530,6 +3618,7 @@ pub(crate) mod tests {
             Workspace {
                 id: 1,
                 next_tab: 3,
+                splits: None,
                 custom_name: None,
                 emoji: String::new(),
                 tabs: vec![shell(1), shell(2)],
@@ -3539,6 +3628,7 @@ pub(crate) mod tests {
             Workspace {
                 id: 2,
                 next_tab: 2,
+                splits: None,
                 custom_name: None,
                 emoji: String::new(),
                 tabs: vec![shell(1)],

@@ -12,6 +12,8 @@ Choose **Settings → General → Display language** (設定 → 一般 → 表�
 
 Choose **Hayatty** from the Windows Start menu or open `Hayatty.app` on Mac. Use New workspace in the sidebar to group sessions and **+** in the tab strip to add a shell. Each workspace remembers its selected tab.
 
+Split the current pane to the right or below to keep a log in view while you type. A line on the left marks the pane that receives input. Click a pane to focus it or drag a divider to resize it. The tab strip lists all tabs in the workspace. `Ctrl` + `Tab` cycles through the focused pane’s tabs. Closing its last tab expands the adjacent pane. If the window is too small to fit all panes, only the focused pane is shown until the window grows again.
+
 New tabs open in the working directory of the selected tab in that workspace. After `cd`, Hayatty uses the latest directory reported by PowerShell or zsh. If the directory has been deleted, the new shell starts in its default directory.
 
 On Mac, the sidebar can also show the folder name from shells that send only OSC 7. When you open a tab, Hayatty checks that the directory exists on this Mac. A different host, a network share or a deleted directory sends the new shell to your home directory. Hayatty keeps the reported path out of Git lookups. An explicit folder in AppleScript takes precedence.
@@ -176,6 +178,9 @@ Hayatty keeps the latest notification per tab, up to 32 per window. Closing a ta
 | Move tab left or right | `Ctrl` + `Shift` + `PageUp` / `PageDown` | `⌥` + `⇧` + `⌘` + `[` / `]` |
 | Select tab | `Ctrl` + `1`…`9` | `⌃` + `1`…`9` |
 | Open the latest notification | `Ctrl` + `Shift` + `U` | `⇧` + `⌘` + `U` |
+| Split right or down | `Ctrl` + `Alt` + `D` / `Ctrl` + `Alt` + `Shift` + `D` | `⌘` + `D` / `⇧` + `⌘` + `D` |
+| Focus a neighboring pane | `Ctrl` + `Alt` + arrow | `⌥` + `⌘` + arrow |
+| Toggle pane zoom or equalize splits | `Ctrl` + `Alt` + `Z` / `E` | `⌥` + `⌘` + `Z` / `E` |
 | Next or previous tab | `Ctrl` + `Tab` / `Ctrl` + `Shift` + `Tab` | `⌃` + `Tab` / `⌃` + `⇧` + `Tab` |
 | Toggle sidebar | `Ctrl` + `Shift` + `B` | `⌘` + `B` |
 | Settings | `Ctrl` + `Shift` + `,` | `⌘` + `,` |

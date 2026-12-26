@@ -251,16 +251,35 @@ impl App {
     }
 
     pub(crate) fn blocks_in(&self, rows: Range<usize>) -> impl Iterator<Item = Option<Guide>> {
-        let mut live = self.tab().live_guides(rows.clone());
-        rows.map(move |row| match &self.presentation.frame {
+        self.pane_blocks(self.workspace().active, rows)
+    }
+
+    pub(crate) fn pane_blocks(
+        &self,
+        index: usize,
+        rows: Range<usize>,
+    ) -> impl Iterator<Item = Option<Guide>> {
+        let mut live = self.workspace().tabs[index].live_guides(rows.clone());
+        let frame = self
+            .presentation
+            .frame
+            .as_ref()
+            .filter(|_| self.workspace().active == index);
+        rows.map(move |row| match frame {
             Some(frame) => frame.rows[row].guide,
             None => live.next().flatten(),
         })
     }
 
     pub(crate) fn display_row(&self, row: usize) -> (&[Cell], usize, Option<&RowExtra>) {
-        let t = &self.tab().term;
-        if let Some(frame) = &self.presentation.frame {
+        self.pane_row(self.workspace().active, row)
+    }
+
+    pub(crate) fn pane_row(&self, index: usize, row: usize) -> (&[Cell], usize, Option<&RowExtra>) {
+        let t = &self.workspace().tabs[index].term;
+        if let Some(frame) = &self.presentation.frame
+            && index == self.workspace().active
+        {
             let r = &frame.rows[row];
             (
                 &frame.cells[r.cells.clone()],

@@ -1,6 +1,6 @@
 //! Resolve the displayed cell, not the rounded selection boundary. Never scan
 //! output as it arrives, and never pass terminal text to a command interpreter.
-use super::{App, PAD, Point, TOP, Target};
+use super::{App, PAD, Point, Target};
 use hayatty_vt::{OSC_MAX_BYTES, style::attr};
 use std::rc::Rc;
 
@@ -39,8 +39,8 @@ impl App {
         self.links.last_cell = None;
         if let Some(link) = self.links.hover.as_ref() {
             let (row, col) = link.start;
-            let x = self.left() + PAD + col as i32 * self.font.cell_width();
-            let y = TOP + row as i32 * self.font.line_height();
+            let x = self.pane_area().left + PAD + col as i32 * self.font.cell_width();
+            let y = self.pane_area().top + row as i32 * self.font.line_height();
             if self.hover != Target::Screen || self.link_at(x, y).as_ref() != Some(link) {
                 self.links.hover = None;
             }
@@ -97,11 +97,11 @@ impl App {
         if !self.terminal_input_active() || self.presentation.held() || !self.marked.is_empty() {
             return None;
         }
-        let left = self.left() + PAD;
-        if x < left || y < TOP {
+        let left = self.pane_area().left + PAD;
+        if x < left || y < self.pane_area().top {
             return None;
         }
-        let row = ((y - TOP) / self.font.line_height()) as usize;
+        let row = ((y - self.pane_area().top) / self.font.line_height()) as usize;
         let col = ((x - left) / self.font.cell_width()) as usize;
         (row < self.tab().term.rows() && col < self.tab().term.cols()).then_some((row, col))
     }
@@ -340,7 +340,7 @@ mod tests {
     fn point(a: &App, row: i32, col: i32) -> (i32, i32) {
         (
             a.left() + PAD + (col + 1) * a.font.cell_width() - 1,
-            TOP + row * a.font.line_height() + 1,
+            crate::app::TOP + row * a.font.line_height() + 1,
         )
     }
 

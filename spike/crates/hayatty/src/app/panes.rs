@@ -1,0 +1,760 @@
+//! A workspace owns its terminals once. Leaves only refer to stable tab IDs.
+use super::{App, PAD, TOP, Tab, Workspace, repaint::CommandState};
+use serde::{Deserialize, Serialize};
+use std::ops::Range;
+
+#[cfg(test)]
+mod tests;
+
+const HALF: u16 = 500;
+const GAP: i32 = 5;
+const MIN_ROWS: i32 = 2;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct Area {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Area {
+    pub fn contains(self, x: i32, y: i32) -> bool {
+        (self.left..self.left + self.width).contains(&x)
+            && (self.top..self.top + self.height).contains(&y)
+    }
+    pub(super) fn size(self, cw: i32, lh: i32) -> (usize, usize) {
+        (
+            ((self.width - 2 * PAD) / cw).clamp(8, 1000) as usize,
+            (self.height / lh).clamp(2, 500) as usize,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum Axis {
+    Right,
+    Down,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum Node {
+    Leaf {
+        tabs: Vec<usize>,
+        selected: usize,
+    },
+    Split {
+        axis: Axis,
+        ratio: u16,
+        children: Box<[Node; 2]>,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct Divider {
+    parent: Area,
+    area: Area,
+    axis: Axis,
+}
+
+#[derive(Clone, PartialEq)]
+struct Painted {
+    scroll: u64,
+    palette: u64,
+    images: u64,
+    alternate: bool,
+    command: (Option<hayatty_vt::TextPos>, Option<CommandState>),
+    cursor: Option<(usize, usize, hayatty_vt::CursorShape, bool)>,
+    overlay: bool,
+}
+
+#[derive(Clone)]
+struct Pane {
+    id: usize,
+    area: Area,
+    painted: Option<Painted>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Splits {
+    root: Node,
+    zoom: bool,
+    #[serde(skip)]
+    panes: Vec<Pane>,
+    #[serde(skip)]
+    dividers: Vec<Divider>,
+    #[serde(skip)]
+    dragging: Option<usize>,
+    #[serde(skip)]
+    painted_preedit: String,
+}
+
+impl Node {
+    fn leaf(&self, id: usize) -> Option<(&[usize], usize)> {
+        match self {
+            Self::Leaf { tabs, selected } => tabs.contains(&id).then_some((tabs, *selected)),
+            Self::Split { children, .. } => children.iter().find_map(|c| c.leaf(id)),
+        }
+    }
+
+    fn leaf_mut(&mut self, id: usize) -> Option<&mut Self> {
+        match self {
+            Self::Leaf { tabs, .. } if !tabs.contains(&id) => None,
+            Self::Leaf { .. } => Some(self),
+            Self::Split { children, .. } => children.iter_mut().find_map(|c| c.leaf_mut(id)),
+        }
+    }
+
+    // Prune a closed tab or a whole set of tabs from a context-menu action.
+    fn retain(&mut self, tabs: &[Tab], preferred: usize) -> bool {
+        match self {
+            Self::Leaf {
+                tabs: ids,
+                selected,
+            } => {
+                ids.retain(|id| tabs.iter().any(|t| t.id == *id));
+                let Some(&first) = ids.first() else {
+                    return false;
+                };
+                if !ids.contains(selected) {
+                    *selected = if ids.contains(&preferred) {
+                        preferred
+                    } else {
+                        first
+                    };
+                }
+            }
+            Self::Split { children, .. } => {
+                let keep = children
+                    .each_mut()
+                    .map(|child| child.retain(tabs, preferred));
+                if !keep[0] && !keep[1] {
+                    return false;
+                }
+                if keep[0] != keep[1] {
+                    *self = std::mem::take(&mut children[usize::from(keep[1])]);
+                }
+            }
+        }
+        true
+    }
+
+    fn map_ids(&mut self, f: &mut impl FnMut(usize) -> usize) {
+        match self {
+            Self::Leaf { tabs, selected } => {
+                *selected = f(*selected);
+                for id in tabs {
+                    *id = f(*id);
+                }
+            }
+            Self::Split { children, .. } => {
+                for child in children.iter_mut() {
+                    child.map_ids(f);
+                }
+            }
+        }
+    }
+
+    fn validate(&self, seen: &mut [bool]) -> bool {
+        match self {
+            Self::Leaf { tabs, selected } => {
+                tabs.contains(selected)
+                    && tabs.iter().all(|&id| {
+                        id > 0 && id <= seen.len() && !std::mem::replace(&mut seen[id - 1], true)
+                    })
+            }
+            Self::Split {
+                children, ratio, ..
+            } => (1..1000).contains(ratio) && children.iter().all(|child| child.validate(seen)),
+        }
+    }
+
+    fn minimum(&self, cell: (i32, i32)) -> (i32, i32) {
+        match self {
+            Self::Leaf { .. } => (2 * PAD + 8 * cell.0, MIN_ROWS * cell.1),
+            Self::Split { axis, children, .. } => {
+                let [(w1, h1), (w2, h2)] = children.each_ref().map(|c| c.minimum(cell));
+                match axis {
+                    Axis::Right => (w1 + GAP + w2, h1.max(h2)),
+                    Axis::Down => (w1.max(w2), h1 + cell.1 + h2),
+                }
+            }
+        }
+    }
+
+    // Vertical boundaries use whole rows so a shared RowGrid works at fractional DPI.
+    fn arrange(
+        &self,
+        area: Area,
+        cell: (i32, i32),
+        panes: &mut Vec<Pane>,
+        dividers: &mut Vec<Divider>,
+    ) {
+        match self {
+            Self::Leaf { selected, .. } => panes.push(Pane {
+                id: *selected,
+                area,
+                painted: None,
+            }),
+            Self::Split {
+                axis,
+                ratio,
+                children,
+            } => {
+                let [(w1, h1), (w2, h2)] = children.each_ref().map(|c| c.minimum(cell));
+                let portion = |len: i32| (len * i32::from(*ratio) + 500) / 1000;
+                let (first, bar, last) = match axis {
+                    Axis::Right => {
+                        let span = area.width - GAP;
+                        let width = portion(span).clamp(w1, span - w2);
+                        (
+                            Area { width, ..area },
+                            Area {
+                                left: area.left + width,
+                                width: GAP,
+                                ..area
+                            },
+                            Area {
+                                left: area.left + width + GAP,
+                                width: span - width,
+                                ..area
+                            },
+                        )
+                    }
+                    Axis::Down => {
+                        let span = area.height - cell.1;
+                        let height = (portion(span / cell.1) * cell.1).clamp(h1, span - h2);
+                        (
+                            Area { height, ..area },
+                            Area {
+                                top: area.top + height,
+                                height: cell.1,
+                                ..area
+                            },
+                            Area {
+                                top: area.top + height + cell.1,
+                                height: span - height,
+                                ..area
+                            },
+                        )
+                    }
+                };
+                dividers.push(Divider {
+                    parent: area,
+                    area: bar,
+                    axis: *axis,
+                });
+                children[0].arrange(first, cell, panes, dividers);
+                children[1].arrange(last, cell, panes, dividers);
+            }
+        }
+    }
+
+    fn adjust(&mut self, index: &mut usize, ratio: Option<u16>) {
+        if let Self::Split {
+            ratio: value,
+            children,
+            ..
+        } = self
+        {
+            if *index == 0 || ratio.is_none() {
+                *value = ratio.unwrap_or(HALF);
+            }
+            *index = index.wrapping_sub(1);
+            for child in children.iter_mut() {
+                child.adjust(index, ratio);
+            }
+        }
+    }
+}
+
+impl Default for Node {
+    fn default() -> Self {
+        Self::Leaf {
+            tabs: vec![],
+            selected: 0,
+        }
+    }
+}
+
+impl Splits {
+    pub(crate) fn saved(&self, tabs: &[Tab]) -> Self {
+        let mut root = self.root.clone();
+        root.map_ids(&mut |id| tabs.iter().position(|t| t.id == id).unwrap() + 1);
+        Self::new(root, self.zoom)
+    }
+
+    pub(crate) fn valid(&self, count: usize, active: usize) -> bool {
+        let mut seen = vec![false; count];
+        matches!(self.root, Node::Split { .. })
+            && self.root.validate(&mut seen)
+            && seen.iter().all(|&v| v)
+            && self
+                .root
+                .leaf(active + 1)
+                .is_some_and(|(_, id)| id == active + 1)
+    }
+
+    fn new(root: Node, zoom: bool) -> Self {
+        Self {
+            root,
+            zoom,
+            panes: vec![],
+            dividers: vec![],
+            dragging: None,
+            painted_preedit: String::new(),
+        }
+    }
+
+    pub(super) fn add(&mut self, from: usize, id: usize) {
+        if let Some(Node::Leaf { tabs, selected }) = self.root.leaf_mut(from) {
+            tabs.push(id);
+            *selected = id;
+        }
+    }
+
+    pub(super) fn replacement(&self, tabs: &[Tab], active: usize, closing: usize) -> Option<usize> {
+        if closing != active {
+            return Some(tabs[active].id);
+        }
+        let (ids, _) = self.root.leaf(tabs[active].id)?;
+        tabs.iter()
+            .skip(closing + 1)
+            .chain(tabs[..closing].iter().rev())
+            .find(|t| ids.contains(&t.id))
+            .map(|t| t.id)
+    }
+
+    pub(super) fn selected(&self, id: usize) -> bool {
+        self.panes.iter().any(|p| p.id == id)
+    }
+
+    pub(super) fn area(&self, id: usize) -> Option<Area> {
+        let (_, selected) = self.root.leaf(id)?;
+        self.panes.iter().find(|p| p.id == selected).map(|p| p.area)
+    }
+
+    fn layout(&mut self, active: usize, area: Area, cell: (i32, i32)) {
+        self.panes.clear();
+        self.dividers.clear();
+        let (w, h) = self.root.minimum(cell);
+        if self.zoom || area.width < w || area.height < h {
+            self.panes.push(Pane {
+                id: active,
+                area,
+                painted: None,
+            });
+            self.dragging = None;
+        } else {
+            self.root
+                .arrange(area, cell, &mut self.panes, &mut self.dividers);
+        }
+    }
+}
+
+impl Workspace {
+    pub(super) fn prune_panes(&mut self, preferred: usize) -> usize {
+        let Some(s) = &mut self.splits else {
+            return preferred;
+        };
+        s.root.retain(&self.tabs, self.tabs[preferred].id);
+        s.panes.clear();
+        s.dragging = None;
+        let chosen = s.root.leaf(self.tabs[preferred].id).unwrap().1;
+        if matches!(s.root, Node::Leaf { .. }) {
+            self.splits = None;
+        }
+        self.tabs.iter().position(|t| t.id == chosen).unwrap()
+    }
+
+    pub(super) fn cycle_in_pane(&self, reverse: bool) -> usize {
+        let n = self.tabs.len();
+        let ids = self
+            .splits
+            .as_ref()
+            .and_then(|s| s.root.leaf(self.tab().id))
+            .map(|(ids, _)| ids);
+        (1..=n)
+            .map(|offset| (self.active + if reverse { n - offset } else { offset }) % n)
+            .find(|&i| ids.is_none_or(|ids| ids.contains(&self.tabs[i].id)))
+            .unwrap()
+    }
+}
+
+pub(crate) struct Band {
+    pub index: usize,
+    pub area: Area,
+    pub rows: Range<usize>,
+}
+
+impl App {
+    pub(crate) fn split_view(&self) -> bool {
+        self.spaces
+            .get(self.current)
+            .is_some_and(|w| w.splits.is_some())
+    }
+
+    pub(super) fn whole_area(&self) -> Area {
+        Area {
+            left: self.left(),
+            top: TOP,
+            width: self.width - self.left(),
+            height: self.grid_for(self.width, self.height).1 as i32 * self.font.line_height(),
+        }
+    }
+
+    pub(crate) fn pane_area(&self) -> Area {
+        if self.split_view() {
+            let ws = self.workspace();
+            if let Some(area) = ws.splits.as_ref().and_then(|s| s.area(ws.tab().id)) {
+                return area;
+            }
+        }
+        Area {
+            left: self.left(),
+            top: TOP,
+            width: self.width - self.left(),
+            height: self.height - TOP - super::BOTTOM,
+        }
+    }
+
+    pub(super) fn arrange_panes(&mut self) {
+        let area = self.whole_area();
+        let cell = (self.font.cell_width(), self.font.line_height());
+        for ws in &mut self.spaces {
+            if let Some(s) = &mut ws.splits {
+                s.layout(ws.tabs[ws.active].id, area, cell);
+            }
+        }
+    }
+
+    pub(super) fn select_pane_tab(&mut self, index: usize) {
+        let ws = &mut self.spaces[self.current];
+        let Some(s) = &mut ws.splits else { return };
+        let id = ws.tabs[index].id;
+        if let Some(Node::Leaf { selected, .. }) = s.root.leaf_mut(id) {
+            *selected = id;
+        }
+        ws.active = index;
+        self.chrome_dirty = true;
+        // Switching a pane's tab keeps the grid. Do not walk or resize other terminals.
+        if let Some((ids, _)) = s.root.leaf(id)
+            && let Some(pane) = s.panes.iter_mut().find(|p| ids.contains(&p.id))
+        {
+            pane.id = id;
+            self.start_visible_panes();
+        } else {
+            self.resize(self.width, self.height);
+        }
+    }
+
+    pub(super) fn start_visible_panes(&mut self) {
+        if !self.split_view() {
+            return;
+        }
+        for i in 0..self.workspace().tabs.len() {
+            let ws = self.workspace();
+            if ws.splits.as_ref().unwrap().selected(ws.tabs[i].id) {
+                self.start_restored_shell(self.current, i);
+                self.spaces[self.current].tabs[i].restore_history();
+            }
+        }
+    }
+
+    fn split(&mut self, axis: Axis) {
+        let a = self.pane_area();
+        let (cw, lh) = (self.font.cell_width(), self.font.line_height());
+        let fits = match axis {
+            Axis::Right => a.width >= 2 * (2 * PAD + 8 * cw) + GAP,
+            Axis::Down => a.height >= (2 * MIN_ROWS + 1) * lh,
+        };
+        if !fits
+            || self
+                .workspace()
+                .splits
+                .as_ref()
+                .is_some_and(|s| s.dividers.is_empty())
+        {
+            return;
+        }
+        let launch = self.tab().shell_launch();
+        let ws = &mut self.spaces[self.current];
+        let old = ws.tab().id;
+        let next = ws.next_tab;
+        let mut splits = ws.splits.take().unwrap_or_else(|| {
+            Box::new(Splits::new(
+                Node::Leaf {
+                    tabs: ws.tabs.iter().map(|t| t.id).collect(),
+                    selected: old,
+                },
+                false,
+            ))
+        });
+        splits.dragging = None;
+        let node = splits.root.leaf_mut(old).unwrap();
+        *node = Node::Split {
+            axis,
+            ratio: HALF,
+            children: Box::new([
+                std::mem::take(node),
+                Node::Leaf {
+                    tabs: vec![next],
+                    selected: next,
+                },
+            ]),
+        };
+        splits.zoom = false;
+        // Start the new PTY only after the new grid has been calculated.
+        self.append_tab(launch, true);
+        let ws = &mut self.spaces[self.current];
+        ws.splits = Some(splits);
+        let i = ws.active;
+        self.select_tab(i);
+    }
+
+    pub(crate) fn pane_key(&mut self, key: char, shift: bool) -> bool {
+        if !self.terminal_input_active() || !self.marked.is_empty() {
+            return false;
+        }
+        match key {
+            'd' => self.split(if shift { Axis::Down } else { Axis::Right }),
+            'z' | 'e' if self.split_view() => {
+                let s = self.spaces[self.current].splits.as_mut().unwrap();
+                if key == 'z' {
+                    s.zoom = !s.zoom;
+                } else {
+                    s.root.adjust(&mut 0, None);
+                    s.zoom = false;
+                }
+                self.resize(self.width, self.height);
+            }
+            '←' | '→' | '↑' | '↓' if self.split_view() => {
+                let from = self.pane_area();
+                let s = self.workspace().splits.as_ref().unwrap();
+                let distance = |a: Area| {
+                    let dx = 2 * (a.left - from.left) + a.width - from.width;
+                    let dy = 2 * (a.top - from.top) + a.height - from.height;
+                    match key {
+                        '←' if dx < 0 && a.left + a.width <= from.left => Some((-dx, dy.abs())),
+                        '→' if dx > 0 && a.left >= from.left + from.width => Some((dx, dy.abs())),
+                        '↑' if dy < 0 && a.top + a.height <= from.top => Some((-dy, dx.abs())),
+                        '↓' if dy > 0 && a.top >= from.top + from.height => Some((dy, dx.abs())),
+                        _ => None,
+                    }
+                };
+                if let Some((_, id)) = s
+                    .panes
+                    .iter()
+                    .filter_map(|p| Some((distance(p.area)?, p.id)))
+                    .min()
+                {
+                    let i = self
+                        .workspace()
+                        .tabs
+                        .iter()
+                        .position(|t| t.id == id)
+                        .unwrap();
+                    self.select_tab(i);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(crate) fn focus_pane(&mut self, x: i32, y: i32) -> bool {
+        if !self.split_view()
+            || !self.terminal_input_active()
+            || !self.marked.is_empty()
+            || self.reporting_drag()
+        {
+            return false;
+        }
+        let hit = self.panes().find(|(_, a)| a.contains(x, y));
+        if let Some((i, _)) = hit
+            && i != self.workspace().active
+        {
+            self.select_tab(i);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn begin_divider(&mut self, x: i32, y: i32) -> bool {
+        if !self.split_view() || !self.terminal_input_active() || !self.marked.is_empty() {
+            return false;
+        }
+        let s = self.spaces[self.current].splits.as_mut().unwrap();
+        s.dragging = s.dividers.iter().position(|b| b.area.contains(x, y));
+        s.dragging.is_some()
+    }
+
+    pub(super) fn drag_divider(&mut self, x: i32, y: i32) -> bool {
+        let Some(s) = &mut self.spaces[self.current].splits else {
+            return false;
+        };
+        let Some(mut i) = s.dragging else {
+            return false;
+        };
+        let Some(&d) = s.dividers.get(i) else {
+            return false;
+        };
+        let (offset, span) = match d.axis {
+            Axis::Right => (x - d.parent.left - GAP / 2, d.parent.width - GAP),
+            Axis::Down => (
+                y - d.parent.top - d.area.height / 2,
+                d.parent.height - d.area.height,
+            ),
+        };
+        let ratio = ((i64::from(offset) * 1000) / i64::from(span)).clamp(1, 999) as u16;
+        s.root.adjust(&mut i, Some(ratio));
+        self.resize(self.width, self.height);
+        true
+    }
+    pub(super) fn stop_divider(&mut self) {
+        if let Some(s) = &mut self.spaces[self.current].splits {
+            s.dragging = None;
+        }
+    }
+
+    pub(crate) fn panes(&self) -> impl Iterator<Item = (usize, Area)> + '_ {
+        let ws = self.workspace();
+        ws.splits
+            .iter()
+            .flat_map(|s| &s.panes)
+            .filter_map(|p| Some((ws.tabs.iter().position(|t| t.id == p.id)?, p.area)))
+    }
+
+    pub(crate) fn pane_changes(&self) -> Option<Vec<Band>> {
+        let ws = self.workspace();
+        let splits = ws.splits.as_ref()?;
+        if self.chrome_dirty
+            || self.reading_dirty
+            || !self.terminal_input_active()
+            || self.insertion_line().is_some()
+            || self.dirty_headers().next().is_some()
+            || self.title_dirty
+            || self.status_dirty
+            || self.selection.is_some()
+            || self.hovered_link().is_some()
+            || self.marked != splits.painted_preedit
+            || self.hover != super::Target::None && self.hover != super::Target::Screen
+        {
+            return None;
+        }
+        let mut bands = Vec::new();
+        for pane in &splits.panes {
+            let index = ws.tabs.iter().position(|t| t.id == pane.id)?;
+            let tab = &ws.tabs[index];
+            let before = pane.painted.as_ref()?;
+            let now = self.painted_pane(index);
+            if before.overlay
+                || now.overlay
+                || before.command != now.command
+                || (!self.marked.is_empty() && before.cursor != now.cursor)
+            {
+                return None;
+            }
+            let active = index == ws.active;
+            let full = before.scroll != now.scroll
+                || before.images != now.images
+                || before.alternate != now.alternate
+                || before.palette != now.palette;
+            super::runs(
+                0..tab.term.rows(),
+                |row| {
+                    full || (now.cursor != before.cursor
+                        && [now.cursor, before.cursor]
+                            .into_iter()
+                            .flatten()
+                            .any(|c| c.0 == row))
+                        || if active {
+                            self.display_dirty(row)
+                        } else {
+                            tab.term.row_meta(row).is_dirty()
+                        }
+                },
+                |rows| {
+                    bands.push(Band {
+                        index,
+                        area: pane.area,
+                        rows,
+                    })
+                },
+            );
+        }
+        Some(bands)
+    }
+
+    fn painted_pane(&self, index: usize) -> Painted {
+        let tab = &self.workspace().tabs[index];
+        let active = self.workspace().active == index;
+        let term = &tab.term;
+        let cursor = if active && tab.shell.is_some() {
+            let ((row, col), shape) = self.display_cursor();
+            if self.marked.is_empty() {
+                shape.map(|s| (row, col, s, self.focused))
+            } else {
+                Some((row, col, hayatty_vt::CursorShape::Bar, self.focused))
+            }
+        } else {
+            None
+        };
+        let palette = if active {
+            self.display_palette()
+        } else {
+            term.palette()
+        };
+        let images = if active {
+            self.display_images()
+        } else {
+            term.images()
+        };
+        Painted {
+            scroll: if active {
+                self.display_scroll()
+            } else {
+                term.scroll_generation()
+            },
+            palette: palette.generation(),
+            images: images.map_or(0, |i| i.version()),
+            alternate: term.alternate_screen(),
+            command: tab.command_range(),
+            cursor,
+            overlay: !tab.history.rows.is_empty()
+                || active
+                    && (!self.terminal_input_active()
+                        || self.selection.is_some()
+                        || self.hovered_link().is_some()
+                        || self.insertion_line().is_some()
+                        || !matches!(self.hover, super::Target::None | super::Target::Screen)),
+        }
+    }
+
+    pub(super) fn record_panes(&mut self) {
+        // 変換中も隣のペインの出力で未確定文字列を描き直さずに済むようにする。
+        let splits = self.spaces[self.current].splits.as_mut().unwrap();
+        if splits.painted_preedit != self.marked {
+            splits.painted_preedit = self.marked.clone();
+        }
+        let n = splits.panes.len();
+        for i in 0..n {
+            let ws = self.workspace();
+            let id = ws.splits.as_ref().unwrap().panes[i].id;
+            let index = ws.tabs.iter().position(|t| t.id == id).unwrap();
+            let painted = self.painted_pane(index);
+            let ws = &mut self.spaces[self.current];
+            ws.splits.as_mut().unwrap().panes[i].painted = Some(painted);
+            if index != ws.active {
+                ws.tabs[index].term.clear_dirty_rows();
+            }
+        }
+    }
+
+    pub(crate) fn dividers(&self) -> impl Iterator<Item = Area> + '_ {
+        self.workspace()
+            .splits
+            .iter()
+            .flat_map(|s| s.dividers.iter().map(|d| d.area))
+    }
+}

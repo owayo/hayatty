@@ -2405,6 +2405,24 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
     // 変わった所だけを描けば済む操作。
     let mut partial = false;
     let action = with_app(|a| {
+        if ctrl
+            && alt
+            && a.pane_key(
+                match k {
+                    VK_D => 'd',
+                    VK_E => 'e',
+                    VK_Z => 'z',
+                    VK_LEFT => '←',
+                    VK_RIGHT => '→',
+                    VK_UP => '↑',
+                    VK_DOWN => '↓',
+                    _ => ' ',
+                },
+                shift,
+            )
+        {
+            return Some(Action::None);
+        }
         if order_shortcut(a, k, mods) {
             update_drag_timer(hwnd, a);
             return Some(Action::None);
@@ -2920,6 +2938,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 SetFocus(hwnd);
                 let (x, y) = position(hwnd, l);
                 let button = mouse_button(msg);
+                if with_app(|a| a.focus_pane(x, y)) == Some(true) {
+                    InvalidateRect(hwnd, null(), 0);
+                }
                 if button == MouseButton::Left
                     && with_app(|a| a.press_link(x, y, mouse_modifiers(w).control)) == Some(true)
                 {

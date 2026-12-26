@@ -1303,7 +1303,43 @@ impl HalfRun {
     }
 }
 
-fn terminal(app: &App, c: &mut impl Canvas) {
+fn terminal<C: Canvas>(app: &App, c: &mut C) {
+    if app.split_view() {
+        if C::IMAGES {
+            app.images.borrow_mut().begin();
+        }
+        for (index, area) in app.panes() {
+            pane_rows(
+                app,
+                c,
+                index,
+                area,
+                0..app.workspace().tabs[index].term.rows(),
+            );
+        }
+        if C::IMAGES {
+            app.images.borrow_mut().trim();
+        }
+        c.rows(Some(app.font.line_height()));
+        for area in app.dividers() {
+            c.rect(
+                area.left,
+                area.top,
+                area.width,
+                area.height,
+                0,
+                app.colors().side,
+            );
+            let (x, y, w, h) = if area.width < area.height {
+                (area.width / 2, 0, 1, area.height)
+            } else {
+                (0, area.height / 2, area.width, 1)
+            };
+            c.rect(area.left + x, area.top + y, w, h, 0, app.colors().line);
+        }
+        c.rows(None);
+        return;
+    }
     let bg = app.terminal_background();
     if bg != app.colors().base {
         c.rect(
@@ -1319,16 +1355,70 @@ fn terminal(app: &App, c: &mut impl Canvas) {
 }
 
 pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Range<usize>) {
-    let palette = app.display_palette();
+    draw_rows(app, c, app.workspace().active, app.pane_area(), rows);
+}
+
+pub(crate) fn pane_rows(
+    app: &App,
+    c: &mut impl Canvas,
+    index: usize,
+    area: crate::app::panes::Area,
+    rows: std::ops::Range<usize>,
+) {
+    let lh = app.font.line_height();
+    let y = area.top + rows.start as i32 * lh;
+    let height = rows.len() as i32 * lh;
+    let active = app.workspace().active == index;
+    let bg = if active {
+        app.terminal_background()
+    } else {
+        app.workspace().tabs[index]
+            .term
+            .palette()
+            .background(app.colors().base)
+    };
+    c.rows(Some(lh));
+    c.rect(area.left, y, area.width, height, 0, bg);
+    c.clipped([area.left, y, area.width, height], |c| {
+        draw_rows(app, c, index, area, rows)
+    });
+    if active {
+        c.rows(Some(lh));
+        c.rect(area.left + 1, y, 2, height, 0, app.colors().accent);
+    }
+    c.rows(None);
+}
+
+fn draw_rows<C: Canvas>(
+    app: &App,
+    c: &mut C,
+    index: usize,
+    area: crate::app::panes::Area,
+    rows: std::ops::Range<usize>,
+) {
+    let active = index == app.workspace().active;
+    let tab = &app.workspace().tabs[index];
+    let palette = if active {
+        app.display_palette()
+    } else {
+        tab.term.palette()
+    };
     let mut ui = *app.colors();
     ui.fg = palette.foreground(ui.fg);
     ui.base = palette.background(ui.base);
-    let (w, left) = (app.width, app.left());
-    let tab = app.tab();
-    let styles = app.display_styles();
-    let link = app.hovered_link();
+    let (w, left) = (area.left + area.width, area.left);
+    let styles = if active {
+        app.display_styles()
+    } else {
+        tab.term.styles().entries()
+    };
+    let link = app.hovered_link().filter(|_| active);
     let x0 = left + PAD;
-    let selection = app.range().or_else(|| app.search_range());
+    let selection = if active {
+        app.range().or_else(|| app.search_range())
+    } else {
+        None
+    };
     let rectangle = app.rectangle_columns().is_some();
     let (cw, lh) = (app.font.cell_width(), app.font.line_height());
     c.rows(Some(lh));
@@ -1346,14 +1436,14 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
     };
     let mut halves = HalfRun::default();
     // 右端の印をコマンドの先頭にだけ描くため、更新範囲の直前も 1 行だけ調べる。
-    let mut blocks = app.blocks_in(rows.start.saturating_sub(1)..rows.end);
+    let mut blocks = app.pane_blocks(index, rows.start.saturating_sub(1)..rows.end);
     let mut previous = if rows.start == 0 {
         None
     } else {
         blocks.next().flatten().map(|b| b.prompt)
     };
     for (row, block) in rows.clone().zip(blocks) {
-        let y = TOP + row as i32 * lh;
+        let y = area.top + row as i32 * lh;
         let mut row_bg = ui.base;
         if let Some(b) = block {
             let selected = Some(b.prompt) == tab.selected;
@@ -1377,7 +1467,9 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
             }
             // 行の境目に隙間ができないよう、左の線は角を丸めずに描く。
             c.rect(left + 6, y, 2, lh, 0, ink);
-            if matches!(app.hover,Target::More(r) if r==row) || previous != Some(b.prompt) {
+            if (active && matches!(app.hover,Target::More(r) if r==row))
+                || previous != Some(b.prompt)
+            {
                 for d in [-4, 0, 4] {
                     c.command_mark([w - 12, y + (lh - 3) / 2 + d, 3, 3], ui.muted, row_bg);
                 }
@@ -1386,7 +1478,7 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
         previous = block.map(|b| b.prompt);
         let live = row
             .checked_sub(tab.history.rows.len())
-            .map(|r| app.display_row(r));
+            .map(|r| app.pane_row(index, r));
         let highlight = link.filter(|link| (link.start.0..=link.end.0).contains(&row));
         #[cfg(windows)]
         if highlight.is_none()
@@ -1588,10 +1680,11 @@ pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Ran
         halves.flush(c);
     }
     if C::IMAGES {
-        terminal_images(app, c, rows.clone());
+        terminal_images(app, c, index, area, rows.clone());
     }
     let ((row, col), shape) = app.display_cursor();
-    if shape.is_some()
+    if active
+        && shape.is_some()
         && !app.omit_cursor
         && !app.searching()
         && rows.contains(&row)
@@ -1646,7 +1739,7 @@ impl Cursor {
             .is_some_and(|cell| cell.kind() == WidthKind::WideRight);
         let start = col.saturating_sub(usize::from(edge));
         let cell = cells.get(start).copied().unwrap_or_default();
-        let x = app.left() + PAD + start as i32 * cw;
+        let x = app.pane_area().left + PAD + start as i32 * cw;
         let width = if cell.kind() == WidthKind::WideLeft {
             cw * 2
         } else {
@@ -1747,10 +1840,22 @@ impl ImageStrip {
 }
 
 /// 文字を描き終えた行に、画像を重ねる。画像を持たない画面では、最初の判定だけで戻る。
-fn terminal_images(app: &App, c: &mut impl Canvas, rows: std::ops::Range<usize>) {
-    let all = rows.len() == app.tab().term.rows();
-    let Some(images) = app.display_images() else {
-        if all {
+fn terminal_images(
+    app: &App,
+    c: &mut impl Canvas,
+    index: usize,
+    area: crate::app::panes::Area,
+    rows: std::ops::Range<usize>,
+) {
+    let tab = &app.workspace().tabs[index];
+    let all = rows.len() == tab.term.rows();
+    let images = if index == app.workspace().active {
+        app.display_images()
+    } else {
+        tab.term.images()
+    };
+    let Some(images) = images else {
+        if all && !app.split_view() {
             app.images.borrow_mut().trim_unseen();
         }
         return;
@@ -1763,24 +1868,25 @@ fn terminal_images(app: &App, c: &mut impl Canvas, rows: std::ops::Range<usize>)
     );
     let fit = |strip: &ImageStrip| {
         let (image, place) = images.find(strip.image, strip.placement)?;
-        let native = app
-            .tab()
+        let native = tab
             .image_click
             .as_ref()
             .is_some_and(|click| click.native(image, strip.placement, place));
         Some((image, Fit::new(image, place, cell, native)))
     };
     let mut cache = app.images.borrow_mut();
-    cache.begin();
-    for strip in image_strips(app, rows) {
+    if !app.split_view() {
+        cache.begin();
+    }
+    for strip in image_strips(app, index, rows) {
         let Some((image, fit)) = fit(&strip) else {
             continue;
         };
         let Some(bitmap) = cache.get(image, fit.size, app.waker()) else {
             continue;
         };
-        let x = |col: i32| app.left() + PAD + col * cw;
-        let y = |row: i32| TOP + row * lh;
+        let x = |col: i32| area.left + PAD + col * cw;
+        let y = |row: i32| area.top + row * lh;
         c.image(&ImagePart {
             bitmap: &bitmap,
             frame: (x(strip.corner.0), y(strip.corner.1)),
@@ -1794,13 +1900,16 @@ fn terminal_images(app: &App, c: &mut impl Canvas, rows: std::ops::Range<usize>)
             scale,
         });
     }
+    if app.split_view() {
+        return;
+    }
     if !all {
         // 書き直しの多くは、変わった行だけを描いて済ませる。全体を描くのを待つと、見えなくなった
         // 画像の画素が、合計の上限までたまる。
         if !cache.crowded() {
             return;
         }
-        for (image, fit) in image_strips(app, 0..app.tab().term.rows())
+        for (image, fit) in image_strips(app, index, 0..tab.term.rows())
             .iter()
             .filter_map(fit)
         {
@@ -1810,13 +1919,13 @@ fn terminal_images(app: &App, c: &mut impl Canvas, rows: std::ops::Range<usize>)
     cache.trim();
 }
 
-fn image_strips(app: &App, rows: std::ops::Range<usize>) -> Vec<ImageStrip> {
+fn image_strips(app: &App, index: usize, rows: std::ops::Range<usize>) -> Vec<ImageStrip> {
     // 縦に続く相手は直前の行にある。1 行に多くの画像が並ぶ画面でも、探す量を増やさない。
     const NEIGHBOURS: usize = 16;
     let mut strips: Vec<ImageStrip> = Vec::new();
     for row in rows {
         let first = strips.len();
-        image_cells(app, row, |col, place| {
+        image_cells(app, index, row, |col, place| {
             let cell = ImageStrip::cell(row, col, place);
             match strips[first..].last_mut() {
                 Some(last) if last.cols.end == col && last.continues(&cell) => last.cols.end += 1,
@@ -1840,7 +1949,7 @@ fn image_strips(app: &App, rows: std::ops::Range<usize>) -> Vec<ImageStrip> {
 pub(crate) fn image_click(app: &App, col: usize, row: usize) -> Option<crate::images::ImageClick> {
     let images = app.display_images()?;
     let mut hit = None;
-    image_cells(app, row, |at, p| {
+    image_cells(app, app.workspace().active, row, |at, p| {
         if at == col {
             hit = Some(p);
         }
@@ -1856,12 +1965,17 @@ pub(crate) fn image_click(app: &App, col: usize, row: usize) -> Option<crate::im
 }
 
 /// 1 行にある画像のセルを、左から順に渡す。
-fn image_cells(app: &App, row: usize, mut visit: impl FnMut(usize, Placeholder)) {
-    let tab = app.tab();
+fn image_cells(app: &App, index: usize, row: usize, mut visit: impl FnMut(usize, Placeholder)) {
+    let tab = &app.workspace().tabs[index];
     if let Some(row) = row.checked_sub(tab.history.rows.len()) {
-        let (cells, used, extra) = app.display_row(row);
+        let (cells, used, extra) = app.pane_row(index, row);
         let cells = &cells[..used.min(cells.len())];
-        Placeholder::in_cells(cells, extra, app.display_styles(), visit);
+        let styles = if index == app.workspace().active {
+            app.display_styles()
+        } else {
+            tab.term.styles().entries()
+        };
+        Placeholder::in_cells(cells, extra, styles, visit);
     } else if tab.history.row_text(row).contains(Placeholder::CHAR) {
         let mut left: Option<(usize, Placeholder)> = None;
         let mut read = |col: usize, text: &str, style: &Style| {
@@ -1909,7 +2023,7 @@ fn draw_preedit(app: &App, c: &mut impl Canvas, mut row: usize, mut col: usize) 
     use unicode_segmentation::UnicodeSegmentation;
     let (cw, lh) = (app.font.cell_width(), app.font.line_height());
     let (cols, rows) = (app.tab().term.cols(), app.tab().term.rows());
-    let left = app.left() + PAD;
+    let left = app.pane_area().left + PAD;
     let palette = app.display_palette();
     let mut ui = *app.colors();
     ui.fg = palette.foreground(ui.fg);
@@ -1946,7 +2060,7 @@ fn draw_preedit(app: &App, c: &mut impl Canvas, mut row: usize, mut col: usize) 
             };
             let start = col.saturating_sub(usize::from(right_half(col)));
             let stop = end + usize::from(right_half(end));
-            let y = TOP + row as i32 * lh;
+            let y = app.pane_area().top + row as i32 * lh;
             c.rect(
                 left + start as i32 * cw,
                 y,

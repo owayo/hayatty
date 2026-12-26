@@ -18,6 +18,8 @@ struct Space {
     emoji: String,
     active: usize,
     tabs: Vec<Tab>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    splits: Option<crate::app::panes::Splits>,
 }
 #[derive(Serialize, Deserialize)]
 struct Tab {
@@ -36,6 +38,7 @@ impl Layout {
                     name: space.custom_name.clone(),
                     emoji: space.emoji.clone(),
                     active: space.active,
+                    splits: space.splits.as_ref().map(|s| s.saved(&space.tabs)),
                     tabs: space
                         .tabs
                         .iter()
@@ -50,7 +53,12 @@ impl Layout {
     }
     fn apply(self, app: &mut App, activate: bool) -> bool {
         if self.current >= self.spaces.len()
-            || self.spaces.iter().any(|s| s.active >= s.tabs.len())
+            || self.spaces.iter().any(|s| {
+                s.active >= s.tabs.len()
+                    || s.splits
+                        .as_ref()
+                        .is_some_and(|split| !split.valid(s.tabs.len(), s.active))
+            })
             || self.spaces.iter().map(|s| s.tabs.len()).sum::<usize>() > 128
         {
             return false;
@@ -72,6 +80,7 @@ impl Layout {
             ws.emoji = space.emoji;
             app.directory_emojis.apply(&mut ws.emoji, &ws.tabs[0].dir);
             ws.active = space.active;
+            ws.splits = space.splits.map(Box::new);
         }
         app.current = self.current;
         // An explicit directory will open a new tab immediately after restore.
@@ -149,12 +158,46 @@ mod tests {
     }
 
     #[test]
+    fn splits_restore_visible_tabs_after_reordering_and_accept_legacy_sessions() {
+        let mut a = crate::app::tests::app();
+        let legacy = serde_json::to_string(&Layout::capture(&a)).unwrap();
+        assert!(!legacy.contains("splits"));
+        assert!(
+            serde_json::from_str::<Layout>(&legacy)
+                .unwrap()
+                .apply(&mut App::empty(900, 600, Arc::new(|| {})), false)
+        );
+        a.pane_key('d', false);
+        a.pane_key('d', true);
+        a.move_by(crate::app::Target::Tab(3), -1);
+        let before = a.panes().collect::<Vec<_>>();
+        let bytes = serde_json::to_vec(&Layout::capture(&a)).unwrap();
+        let mut restored = App::empty(a.width, a.height, Arc::new(|| {}));
+        restored.sidebar = a.sidebar;
+        assert!(
+            serde_json::from_slice::<Layout>(&bytes)
+                .unwrap()
+                .apply(&mut restored, true)
+        );
+        assert_eq!(restored.panes().collect::<Vec<_>>(), before);
+        assert_eq!(restored.workspace().active, 2);
+        assert!(restored.workspace().tabs[0].shell.is_none());
+        for (i, _) in restored.panes() {
+            assert!(restored.workspace().tabs[i].shell.is_some());
+        }
+        let mut bad = Layout::capture(&a);
+        bad.spaces[0].tabs.pop();
+        assert!(!bad.apply(&mut restored, false));
+    }
+
+    #[test]
     fn twenty_restored_tabs_only_start_shells_on_first_use() {
         let dir = std::env::temp_dir();
         let layout = Layout {
             current: 0,
             spaces: vec![Space {
                 active: 13,
+                splits: None,
                 name: None,
                 emoji: "📂".into(),
                 tabs: (0..20)

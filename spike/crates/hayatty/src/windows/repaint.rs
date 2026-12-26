@@ -17,6 +17,7 @@ struct Band {
 
 enum Section {
     Rows,
+    Pane(usize, crate::app::panes::Area),
     Headers(Range<usize>),
     Title,
     Status,
@@ -191,6 +192,29 @@ impl Band {
             rows,
             part: Section::Rows,
             rect,
+        }
+    }
+
+    fn pane(
+        app: &App,
+        dpi: f32,
+        index: usize,
+        area: crate::app::panes::Area,
+        rows: Range<usize>,
+    ) -> Self {
+        let px = |n: i32| (n as f32 * dpi).round() as i32;
+        let grid = RowGrid::new(app.font.line_height(), dpi);
+        let y = |r: usize| grid.device(area.top + r as i32 * app.font.line_height());
+        let rect = RECT {
+            left: px(area.left),
+            right: px(area.left + area.width),
+            top: y(rows.start),
+            bottom: y(rows.end),
+        };
+        Self {
+            rect,
+            rows,
+            part: Section::Pane(index, area),
         }
     }
 
@@ -619,6 +643,27 @@ impl Repaint {
         emoji: Option<&mut EmojiRenderer>,
     ) -> bool {
         let dpi = scale(hwnd);
+        if app.split_view() {
+            self.pending = None;
+            if let Some(parts) = app.pane_changes() {
+                let changed = !parts.is_empty();
+                for part in parts {
+                    let band = Band::pane(app, dpi, part.index, part.area, part.rows);
+                    if unsafe { InvalidateRect(hwnd, &band.rect, 0) } == 0 {
+                        return unsafe { InvalidateRect(hwnd, null(), 0) != 0 };
+                    }
+                }
+                if changed {
+                    self.pending = Some(Pending {
+                        band: Band::new(app, dpi, 0..app.grid_rows()),
+                        bars: Bars::default(),
+                        shifted: false,
+                    });
+                }
+                return changed;
+            }
+            return unsafe { InvalidateRect(hwnd, null(), 0) != 0 };
+        }
         let Some(band) = self.band(app, dpi) else {
             self.pending = None;
             return unsafe { InvalidateRect(hwnd, null(), 0) != 0 };
@@ -705,6 +750,9 @@ impl Repaint {
         app: &mut App,
         resources: &mut RenderResources,
     ) -> bool {
+        if app.split_view() {
+            return false;
+        }
         let Some(cell) = self.cursor.take() else {
             return false;
         };
@@ -790,7 +838,7 @@ impl Repaint {
     ) {
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
         let rows = band.map_or_else(|| 0..app.tab().term.rows(), |b| b.rows.clone());
-        let direct = cell_cache::needed(app, rows);
+        let direct = !app.split_view() && cell_cache::needed(app, rows);
         let drawn = &mut self.drawn;
         drawn.width = drawn.width.max(w);
         drawn.height = drawn.height.max(h);
@@ -857,7 +905,21 @@ impl Repaint {
                 #[cfg(feature = "measure-ui")]
                 crate::measure::commands::presented(app, band.is_none());
                 let mut painted = Vec::new();
-                if let Some(Pending { band, bars, .. }) = band {
+                if band.is_some() && app.split_view() {
+                    for (index, area) in app.panes() {
+                        runs(
+                            0..app.workspace().tabs[index].term.rows(),
+                            |row| {
+                                let strip = Band::pane(app, dpi, index, area, row..row + 1);
+                                RectVisible(dst, &strip.rect) != 0
+                            },
+                            |rows| {
+                                let strip = Band::pane(app, dpi, index, area, rows);
+                                self.copy(dst, resources, app, dpi, strip.rect, Some(&strip));
+                            },
+                        );
+                    }
+                } else if let Some(Pending { band, bars, .. }) = band {
                     for strip in Band::strips(app, dpi, bars) {
                         self.copy(dst, resources, app, dpi, strip.rect, Some(&strip));
                     }
@@ -968,6 +1030,11 @@ fn draw_surface(
         SetBkMode(dc, TRANSPARENT as i32);
         let updated = band.map(|b| match b.part {
             Section::Rows => logical_rows(app, &b.rows),
+            Section::Pane(_, area) => {
+                let offset = area.top - TOP;
+                let y = logical_rows(app, &b.rows);
+                y.start + offset..y.end + offset
+            }
             Section::Headers(_) => BAR..BAR + 41,
             Section::Title => 0..BAR,
             Section::Status => app.height - BOTTOM..app.height,
@@ -982,6 +1049,9 @@ fn draw_surface(
                 Section::Headers(slots) => paint::headers(app, &mut canvas, slots.clone()),
                 Section::Title => paint::titlebar(app, &mut canvas),
                 Section::Status => paint::status_bar(app, &mut canvas),
+                Section::Pane(index, area) => {
+                    paint::pane_rows(app, &mut canvas, *index, *area, band.rows.clone())
+                }
                 Section::Rows => unreachable!(),
             }
         } else if let Some(band) = band {

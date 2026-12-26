@@ -461,7 +461,12 @@ impl OutputDamage {
         dpi: f32,
         rows: impl Iterator<Item = usize>,
     ) {
-        let view = View::current(app, dpi);
+        let view = if app.split_view() {
+            app.record_panes();
+            None
+        } else {
+            View::current(app, dpi)
+        };
         // 履歴とフィルタの行は、端末の行と対応しない。見た目の条件が変われば、同じセルでも画素が違う。
         let live = view.is_some() && app.tab().history.rows.is_empty();
         if !live || view != self.view {

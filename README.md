@@ -237,6 +237,9 @@ PowerShell や zsh で `git st` と入力し、`git status --short` が候補に
 | タブを追加、閉じる | `Ctrl` + `Shift` + `T` / `Ctrl` + `Shift` + `W` | `⌘` + `T` / `⌘` + `W` |
 | タブを選択 | `Ctrl` + `1`…`9` | `⌃` + `1`…`9` |
 | 最新の通知元へ移動 | `Ctrl` + `Shift` + `U` | `⇧` + `⌘` + `U` |
+| ペインを右、下に追加 | `Ctrl` + `Alt` + `D` / `Ctrl` + `Alt` + `Shift` + `D` | `⌘` + `D` / `⇧` + `⌘` + `D` |
+| 隣のペインへ移動 | `Ctrl` + `Alt` + 矢印 | `⌥` + `⌘` + 矢印 |
+| ペインの最大化と復元、分割を均等にする | `Ctrl` + `Alt` + `Z` / `E` | `⌥` + `⌘` + `Z` / `E` |
 | 次、前のタブ | `Ctrl` + `Tab` / `Ctrl` + `Shift` + `Tab` | `⌃` + `Tab` / `⌃` + `⇧` + `Tab` |
 | サイドバーを切り替え | `Ctrl` + `Shift` + `B` | `⌘` + `B` |
 | 設定 | `Ctrl` + `Shift` + `,` | `⌘` + `,` |
