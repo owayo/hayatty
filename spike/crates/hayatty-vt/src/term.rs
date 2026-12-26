@@ -181,7 +181,7 @@ pub(crate) struct StylesSeen {
     pub(crate) lost: usize,
 }
 
-/// 端末内のアプリが要求したマウスイベント。座標の符号化（?1006、?1016）は独立に切り替える。
+/// 端末内のアプリが要求したマウスイベント。座標の符号化は独立に切り替える。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MouseTracking {
     #[default]
@@ -199,8 +199,12 @@ pub enum MouseTracking {
 pub enum MouseEncoding {
     #[default]
     Legacy,
-    /// セル単位（?1006）。
+    /// ボタンとセル座標を UTF-8 で送る（?1005）。
+    Utf8,
+    /// SGR のセル単位（?1006）。
     Sgr,
+    /// urxvt のセル単位（?1015）。
+    Urxvt,
     /// 端末領域の左上を (1, 1) とする物理ピクセル単位（?1016）。
     SgrPixels,
 }

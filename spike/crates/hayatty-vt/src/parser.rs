@@ -28,6 +28,16 @@ fn mouse_tracking_mode(mode: u16) -> Option<MouseTracking> {
     }
 }
 
+fn mouse_encoding_mode(mode: u16) -> Option<MouseEncoding> {
+    match mode {
+        1005 => Some(MouseEncoding::Utf8),
+        1006 => Some(MouseEncoding::Sgr),
+        1015 => Some(MouseEncoding::Urxvt),
+        1016 => Some(MouseEncoding::SgrPixels),
+        _ => None,
+    }
+}
+
 /// 既定値から現在の書式を再現する。DECSCA の消去保護は SGR には含めない。
 fn write_sgr_reply(out: &mut impl Write, style: Style) -> io::Result<()> {
     out.write_all(b"\x1bP1$r0")?;
@@ -1411,8 +1421,9 @@ impl Terminal {
             66 => flag(self.modes.app_keypad),
             1000 | 1002 | 1003 => flag(mouse_tracking_mode(mode) == Some(self.mouse.tracking)),
             1004 => flag(self.modes.focus_events),
-            1006 => flag(self.mouse.encoding == MouseEncoding::Sgr),
-            1016 => flag(self.mouse.encoding == MouseEncoding::SgrPixels),
+            1005 | 1006 | 1015 | 1016 => {
+                flag(mouse_encoding_mode(mode) == Some(self.mouse.encoding))
+            }
             1007 => flag(self.modes.alternate_scroll),
             2004 => flag(self.modes.bracketed_paste),
             2026 => flag(self.modes.sync_output),
@@ -2044,8 +2055,8 @@ impl Terminal {
     /// XTSAVE / XTRESTORE。保存先はモード番号の大きさにかかわらず一定にする。
     fn save_or_restore_modes(&mut self, params: &[u16], restore: bool) -> Outcome {
         const MODES: &[u16] = &[
-            1, 5, 6, 7, 12, 25, 45, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1016, 1047, 1048,
-            1049, 2004, 2026, 2027, 2031, 2048,
+            1, 5, 6, 7, 12, 25, 45, 47, 66, 1000, 1002, 1003, 1004, 1005, 1006, 1007, 1015, 1016,
+            1047, 1048, 1049, 2004, 2026, 2027, 2031, 2048,
         ];
         const {
             assert!(MODES.len() * 2 <= u64::BITS as usize);
@@ -2118,6 +2129,13 @@ impl Terminal {
             }
             return Outcome::Executed;
         }
+        if let Some(encoding) = mouse_encoding_mode(mode) {
+            if on != (self.mouse.encoding == encoding) {
+                self.mouse.mark_changed();
+                self.mouse.encoding = if on { encoding } else { MouseEncoding::Legacy };
+            }
+            return Outcome::Executed;
+        }
         match mode {
             1 => self.modes.app_cursor_keys = on,
             5 => self.modes.reverse_video = on,
@@ -2183,17 +2201,6 @@ impl Terminal {
                 }
             }
             1004 => self.modes.focus_events = on,
-            1006 | 1016 => {
-                let encoding = if mode == 1016 {
-                    MouseEncoding::SgrPixels
-                } else {
-                    MouseEncoding::Sgr
-                };
-                if on != (self.mouse.encoding == encoding) {
-                    self.mouse.mark_changed();
-                    self.mouse.encoding = if on { encoding } else { MouseEncoding::Legacy };
-                }
-            }
             1007 => {
                 // キーへ変換中の端数だけを捨てる。マウス報告中のドラッグは継続する。
                 if self.modes.alternate_scroll != on
@@ -2215,8 +2222,8 @@ impl Terminal {
                 }
                 self.size_reports = SizeReports::Off;
             }
-            // その他の座標形式、Windows のキー入力の形式。
-            1005 | 1015 | 9001 => {
+            // Windows のキー入力の形式。
+            9001 => {
                 return Outcome::Ignored;
             }
             _ => return Outcome::Unsupported,

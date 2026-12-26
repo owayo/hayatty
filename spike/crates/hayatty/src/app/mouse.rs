@@ -96,48 +96,66 @@ impl MouseState {
     }
 }
 
-// The original encoding has no room for a position past 223.
+// Both X10-style encodings add 32. UTF-8 mode uses at most two bytes per value.
 fn fits((col, row): Cell, mode: MouseMode) -> bool {
-    mode.encoding != MouseEncoding::Legacy || (col <= 223 && row <= 223)
+    let limit = match mode.encoding {
+        MouseEncoding::Legacy => 223,
+        MouseEncoding::Utf8 => 2015,
+        MouseEncoding::Urxvt | MouseEncoding::Sgr | MouseEncoding::SgrPixels => return true,
+    };
+    col <= limit && row <= limit
 }
 
 // ESC [ <, three digits, two semicolons, two u32 coordinates and M/m.
 const REPORT_BYTES: usize = 3 + 3 + 2 + 2 * 10 + 1;
 
-fn encode(
+fn encode_mouse_report(
     bytes: &mut [u8; REPORT_BYTES],
     (x, y): Coordinates,
     code: u8,
     release: bool,
-    sgr: bool,
+    encoding: MouseEncoding,
 ) -> &[u8] {
-    if sgr {
-        let end = if release { 'm' } else { 'M' };
-        let mut output = &mut bytes[..];
-        // The usual report fits inline in PtyBytes.
-        write!(&mut output, "\x1b[<{code};{x};{y}{end}").unwrap();
-        let remaining = output.len();
-        &bytes[..bytes.len() - remaining]
-    } else {
-        let code = if release { code | 3 } else { code };
-        bytes[..6].copy_from_slice(&[27, b'[', b'M', 32 + code, 32 + x as u8, 32 + y as u8]);
-        &bytes[..6]
+    // Only SGR identifies a release by its final byte instead of button 3.
+    let button = || 32 + if release { code | 3 } else { code };
+    let mut output = &mut bytes[..];
+    match encoding {
+        MouseEncoding::Legacy => {
+            bytes[..6].copy_from_slice(&[27, b'[', b'M', button(), 32 + x as u8, 32 + y as u8]);
+            return &bytes[..6];
+        }
+        MouseEncoding::Utf8 => {
+            bytes[..3].copy_from_slice(b"\x1b[M");
+            let mut len = 3;
+            for value in [u32::from(button()), 32 + x, 32 + y] {
+                let ch = char::from_u32(value).unwrap();
+                len += ch.encode_utf8(&mut bytes[len..]).len();
+            }
+            return &bytes[..len];
+        }
+        MouseEncoding::Urxvt => write!(&mut output, "\x1b[{};{x};{y}M", button()).unwrap(),
+        MouseEncoding::Sgr | MouseEncoding::SgrPixels => {
+            let end = if release { 'm' } else { 'M' };
+            write!(&mut output, "\x1b[<{code};{x};{y}{end}").unwrap();
+        }
     }
+    let remaining = output.len();
+    &bytes[..bytes.len() - remaining]
 }
 
 fn report(tab: &Tab, hit: Hit, code: u8, release: bool, count: usize) {
     let mode = tab.term.mouse_mode();
-    // SGR may have been turned off since the pointer was last seen in a cell.
+    // The encoding may have changed since the pointer was last seen in a cell.
     if !fits(hit.cell, mode) {
         return;
     }
     let mut bytes = [0; REPORT_BYTES];
-    let data = encode(
+    let data = encode_mouse_report(
         &mut bytes,
         hit.coordinates(mode.encoding),
         code,
         release,
-        mode.encoding != MouseEncoding::Legacy,
+        mode.encoding,
     );
     // Bit 5 identifies motion reports. Button and wheel events keep their place in the queue.
     if code & 32 != 0 {
@@ -504,7 +522,7 @@ mod tests {
     use super::{
         App, Input,
         MouseButton::{Left, Middle, Right},
-        MouseModifiers, PAD, PtyBytes, encode,
+        MouseEncoding, MouseModifiers, PAD, PtyBytes, encode_mouse_report,
     };
     use crate::app::{Action, BOTTOM, TOP};
     use crate::shell::{Output, Shell};
@@ -925,7 +943,12 @@ mod tests {
 
     #[test]
     fn local_selection_chrome_modals_and_history_are_never_forwarded() {
-        for modes in [b"\x1b[?1003;1006h", b"\x1b[?1003;1016h"] {
+        for modes in [
+            b"\x1b[?1003;1005h",
+            b"\x1b[?1003;1006h",
+            b"\x1b[?1003;1015h",
+            b"\x1b[?1003;1016h",
+        ] {
             local_input_stays_local(modes);
         }
     }
@@ -1013,6 +1036,99 @@ mod tests {
     }
 
     #[test]
+    fn utf8_and_urxvt_report_both_axes_beyond_the_legacy_limit() {
+        let (mut a, keys, _) = mouse_app(b"");
+        let w = a.font.cell_width();
+        let h = a.font.line_height();
+        a.width = a.left() + PAD * 2 + 240 * w;
+        a.height = TOP + BOTTOM + 241 * h;
+        a.tab_mut().term = hayatty_vt::Terminal::new(240, 240, Default::default());
+        let mods = MouseModifiers::default();
+        a.tab_mut().term.feed(b"\x1b[?1000h");
+        for (n, utf8) in [
+            (1, "!"),
+            (95, "\x7f"),
+            (96, "\u{80}"),
+            (223, "\u{ff}"),
+            (224, "\u{100}"),
+            (240, "\u{110}"),
+        ] {
+            for (col, row, cx, cy) in [(n, 1, utf8, "!"), (1, n, "!", utf8)] {
+                let x = a.left() + PAD + (col - 1) * w;
+                let y = TOP + (row - 1) * h;
+                a.tab_mut().term.feed(b"\x1b[?1005h");
+                assert!(a.mouse_down(x, y, Left, mods));
+                assert!(a.mouse_up(x, y, Left));
+                check_bytes(&keys, format!("\x1b[M {cx}{cy}").as_bytes());
+                check_bytes(&keys, format!("\x1b[M#{cx}{cy}").as_bytes());
+                a.tab_mut().term.feed(b"\x1b[?1015h");
+                assert!(a.mouse_down(x, y, Left, mods));
+                assert!(a.mouse_up(x, y, Left));
+                check_bytes(&keys, format!("\x1b[32;{col};{row}M").as_bytes());
+                check_bytes(&keys, format!("\x1b[35;{col};{row}M").as_bytes());
+            }
+        }
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn utf8_stops_at_two_bytes_and_rechecks_the_limit_on_release() {
+        let (mut a, keys, _) = mouse_app(b"");
+        let w = a.font.cell_width();
+        a.width = a.left() + PAD * 2 + 2016 * w;
+        a.tab_mut().term = hayatty_vt::Terminal::new(2016, 20, Default::default());
+        let x = a.left() + PAD + 2014 * w;
+        let mods = MouseModifiers::default();
+        a.tab_mut().term.feed(b"\x1b[?1002;1005h");
+        assert!(super::fits((1, 2015), a.tab().term.mouse_mode()));
+        assert!(!super::fits((1, 2016), a.tab().term.mouse_mode()));
+        assert!(!a.mouse_down(x + w, TOP, Left, mods));
+        assert!(a.mouse_down(x, TOP, Left, mods));
+        check_bytes(&keys, b"\x1b[M \xdf\xbf!");
+        a.mouse_moved(x + w, TOP, mods);
+        assert!(a.mouse_up(x + w, TOP, Left));
+        check_bytes(&keys, b"\x1b[M#\xdf\xbf!");
+        a.tab_mut().term.feed(b"\x1b[?1015h");
+        assert!(a.mouse_down(x + w, TOP, Left, mods));
+        check_bytes(&keys, b"\x1b[32;2016;1M");
+        a.tab_mut().term.feed(b"\x1b[?1005h");
+        assert!(a.mouse_up(-1, -1, Left));
+        assert!(!a.reporting_drag());
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn extended_mouse_reports_follow_mode_changes_during_a_drag() {
+        let (mut a, keys, events) = mouse_app(b"\x1b[?1003;1005h");
+        let x = a.left() + PAD;
+        let w = a.font.cell_width();
+        let mods = MouseModifiers {
+            alt: true,
+            control: true,
+            local: false,
+        };
+        a.mouse_moved(x, TOP, mods);
+        assert!(keys.try_recv().is_err());
+        assert!(a.mouse_down(x, TOP, Right, mods));
+        check_bytes(&keys, b"\x1b[M:!!");
+        a.mouse_moved(x + w, TOP, mods);
+        check_bytes(&keys, b"\x1b[MZ\"!");
+        events.send(Output::from_bytes(b"\x1b[?1015h")).unwrap();
+        a.sync_output();
+        a.mouse_moved(x + w, TOP, mods);
+        check_bytes(&keys, b"\x1b[90;2;1M");
+        assert!(a.mouse_up(-1, -1, Right));
+        check_bytes(&keys, b"\x1b[59;2;1M");
+        a.mouse_moved(x, TOP, mods);
+        assert!(keys.try_recv().is_err());
+        a.pointer_wheel(x, TOP, 1.0, false, mods);
+        check_bytes(&keys, b"\x1b[120;1;1M");
+        a.tab_mut().term.feed(b"\x1b[?1005h");
+        a.pointer_wheel(x, TOP, -1.0, false, mods);
+        check_bytes(&keys, b"\x1b[My!!");
+    }
+
+    #[test]
     fn legacy_coordinates_never_wrap_and_sgr_handles_wide_grids() {
         let (mut a, keys, _) = mouse_app(b"");
         a.width = a.left() + PAD * 2 + 300 * a.font.cell_width();
@@ -1040,12 +1156,12 @@ mod tests {
         a.pointer_wheel(next, TOP, 1.0, false, mods);
         check_bytes(&keys, b"\x1b[A");
         assert_eq!(
-            encode(
+            encode_mouse_report(
                 &mut [0; super::REPORT_BYTES],
                 (u32::MAX, u32::MAX),
                 255,
                 false,
-                true
+                MouseEncoding::SgrPixels
             ),
             b"\x1b[<255;4294967295;4294967295M"
         );
