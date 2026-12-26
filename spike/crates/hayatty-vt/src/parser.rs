@@ -21,6 +21,7 @@ use crate::term::{MouseEncoding, MouseTracking, SizeReports, Terminal};
 
 fn mouse_tracking_mode(mode: u16) -> Option<MouseTracking> {
     match mode {
+        9 => Some(MouseTracking::X10),
         1000 => Some(MouseTracking::Buttons),
         1002 => Some(MouseTracking::Drag),
         1003 => Some(MouseTracking::Any),
@@ -1437,7 +1438,7 @@ impl Terminal {
             12 => flag(self.cursor_blinks()),
             25 => flag(self.modes.cursor_visible),
             66 => flag(self.modes.app_keypad),
-            1000 | 1002 | 1003 => flag(mouse_tracking_mode(mode) == Some(self.mouse.tracking)),
+            9 | 1000 | 1002 | 1003 => flag(mouse_tracking_mode(mode) == Some(self.mouse.tracking)),
             1004 => flag(self.modes.focus_events),
             1005 | 1006 | 1015 | 1016 => {
                 flag(mouse_encoding_mode(mode) == Some(self.mouse.encoding))
@@ -2073,8 +2074,8 @@ impl Terminal {
     /// XTSAVE / XTRESTORE。保存先はモード番号の大きさにかかわらず一定にする。
     fn save_or_restore_modes(&mut self, params: &[u16], restore: bool) -> Outcome {
         const MODES: &[u16] = &[
-            1, 5, 6, 7, 12, 25, 45, 47, 66, 1000, 1002, 1003, 1004, 1005, 1006, 1007, 1015, 1016,
-            1047, 1048, 1049, 2004, 2026, 2027, 2031, 2048,
+            1, 5, 6, 7, 9, 12, 25, 45, 47, 66, 1000, 1002, 1003, 1004, 1005, 1006, 1007, 1015,
+            1016, 1047, 1048, 1049, 2004, 2026, 2027, 2031, 2048,
         ];
         const {
             assert!(MODES.len() * 2 <= u64::BITS as usize);

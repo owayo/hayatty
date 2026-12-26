@@ -63,6 +63,13 @@ impl Hit {
 
 const MAX_WHEEL_STEPS: usize = 32;
 
+fn reports_releases_and_wheel(tracking: MouseTracking) -> bool {
+    matches!(
+        tracking,
+        MouseTracking::Buttons | MouseTracking::Drag | MouseTracking::Any
+    )
+}
+
 #[derive(Default)]
 pub(super) struct MouseState {
     pressed: Option<MouseButton>,
@@ -89,7 +96,7 @@ impl MouseState {
             shell.discard_motion();
         }
         if let (Some(button), Some(hit)) = (self.pressed, self.last)
-            && tab.term.mouse_mode().tracking != MouseTracking::Off
+            && reports_releases_and_wheel(tab.term.mouse_mode().tracking)
         {
             report(tab, hit, button as u8 + self.modifiers, true, 1);
         }
@@ -298,7 +305,12 @@ impl App {
         self.mouse.last = Some(hit);
         self.mouse.mode_changed = false;
         self.mouse.modifiers = mods.bits();
-        report(self.tab(), hit, button as u8 + mods.bits(), false, 1);
+        // Keep the actual modifiers in case the application changes modes before release.
+        let mut code = button as u8;
+        if self.tab().term.mouse_mode().tracking != MouseTracking::X10 {
+            code += self.mouse.modifiers;
+        }
+        report(self.tab(), hit, code, false, 1);
         true
     }
 
@@ -340,7 +352,7 @@ impl App {
         }
         self.mouse.pressed = None;
         if self.focused
-            && self.tab().term.mouse_mode().tracking != MouseTracking::Off
+            && reports_releases_and_wheel(self.tab().term.mouse_mode().tracking)
             && let Some(hit) = self.mouse.last
         {
             report(
@@ -420,11 +432,16 @@ impl App {
             dy
         };
         let term = &self.tab().term;
+        let tracking = term.mouse_mode().tracking;
         let arrows = term.modes().alternate_scroll
             && term.alternate_screen()
-            && term.mouse_mode().tracking == MouseTracking::Off;
+            && tracking == MouseTracking::Off;
         let active = self.focused && !mods.local;
-        let target = if active && !arrows {
+        // Local scrolling ends a drag. Keep X10's pending press until its matching button-up.
+        if active && tracking == MouseTracking::X10 && self.mouse.pressed.is_some() && !side {
+            return false;
+        }
+        let target = if active && reports_releases_and_wheel(tracking) {
             self.mouse_hit(pointer, false)
         } else {
             None
@@ -655,6 +672,73 @@ mod tests {
             a.local_right_click(x - 1, TOP, MouseModifiers::default()),
             Action::None
         );
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn x10_reports_only_button_presses_without_modifiers() {
+        let (mut a, keys, _) = mouse_app(b"\x1b[?9h");
+        let x = a.left() + PAD;
+        let mods = MouseModifiers {
+            alt: true,
+            control: true,
+            local: false,
+        };
+        a.mouse_motion_enabled = true;
+        assert!(!a.wants_hover());
+        for button in [Left, Middle, Right] {
+            assert!(a.mouse_down(x, TOP, button, mods));
+            check_bytes(&keys, &[27, b'[', b'M', 32 + button as u8, 33, 33]);
+            a.mouse_moved(x + a.font.cell_width(), TOP, mods);
+            assert!(a.mouse_up(x, TOP, button));
+            a.mouse_moved(x, TOP, mods);
+            a.pointer_wheel(x, TOP, 1.0, false, mods);
+            assert!(keys.try_recv().is_err());
+        }
+
+        assert!(a.mouse_down(x, TOP, Right, mods));
+        check_bytes(&keys, b"\x1b[M\"!!");
+        a.pointer_wheel(x, TOP, 1.0, false, mods);
+        a.tab_mut().term.feed(b"\x1b[?1002;1006h");
+        assert!(a.mouse_up(x, TOP, Right));
+        check_bytes(&keys, b"\x1b[<26;1;1m");
+
+        a.tab_mut().term.feed(b"\x1b[?9;1007;1049h");
+        a.pointer_wheel(x, TOP, -1.0, false, mods);
+        assert!(a.mouse_down(x, TOP, Middle, mods));
+        check_bytes(&keys, b"\x1b[<1;1;1M");
+        a.set_focused(false);
+        assert!(!a.reporting_drag());
+        assert!(!a.mouse_up(x, TOP, Middle));
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn x10_right_click_stays_with_the_pane_until_tracking_stops() {
+        let (mut a, keys, _) = mouse_app(b"\x1b[?9h");
+        let mods = MouseModifiers::default();
+        let x = a.left() + PAD;
+        assert!(a.pane_key('d', false));
+        assert!(a.focus_pane(x, TOP));
+        assert!(
+            keys.try_iter()
+                .all(|input| matches!(input, Input::Resize(..)))
+        );
+        assert!(a.mouse_down(x, TOP, Right, mods));
+        check_bytes(&keys, b"\x1b[M\"!!");
+        assert!(!a.focus_pane(a.width - PAD - 1, TOP));
+        assert!(a.mouse_up(-1, -1, Right));
+        assert!(!a.mouse_down(x - 1, TOP, Right, mods));
+        assert_eq!(a.local_right_click(x - 1, TOP, mods), Action::None);
+        a.tab_mut().mouse_paused = true;
+        assert!(!a.mouse_down(x, TOP, Right, mods));
+        a.tab_mut().mouse_paused = false;
+        a.mouse_enabled = false;
+        assert!(!a.mouse_down(x, TOP, Right, mods));
+        a.mouse_enabled = true;
+        a.tab_mut().term.feed(b"\x1b[?9l");
+        assert!(!a.mouse_down(x, TOP, Right, mods));
+        assert_eq!(a.local_right_click(x, TOP, mods), Action::Paste);
         assert!(keys.try_recv().is_err());
     }
 
@@ -944,6 +1028,7 @@ mod tests {
     #[test]
     fn local_selection_chrome_modals_and_history_are_never_forwarded() {
         for modes in [
+            b"\x1b[?9h".as_slice(),
             b"\x1b[?1003;1005h",
             b"\x1b[?1003;1006h",
             b"\x1b[?1003;1015h",
@@ -999,6 +1084,8 @@ mod tests {
         assert!(!a.tab().history.rows.is_empty());
         assert!(a.mouse_status().is_none());
         assert!(!a.mouse_down(x, TOP, Left, mods));
+        assert!(!a.mouse_down(x, TOP, Right, mods));
+        assert_eq!(a.local_right_click(x, TOP, mods), Action::None);
         assert!(a.pointer_wheel(x, TOP, -1.0, false, mods));
         assert!(a.tab().history.rows.is_empty());
         a.toggle_filter();
@@ -1137,6 +1224,13 @@ mod tests {
         let next = x + a.font.cell_width();
         let mods = MouseModifiers::default();
         assert!(!a.mouse_down(x, TOP, Right, mods));
+        a.tab_mut().term.feed(b"\x1b[?9h");
+        assert!(a.mouse_down(x, TOP, Right, mods));
+        assert!(a.mouse_up(x, TOP, Right));
+        check_bytes(&keys, b"\x1b[M\"\xff!");
+        assert!(!a.mouse_down(next, TOP, Right, mods));
+        assert_eq!(a.local_right_click(next, TOP, mods), Action::None);
+        assert!(keys.try_recv().is_err());
         a.tab_mut().term.feed(b"\x1b[?1002h");
         assert!(!a.mouse_down(next, TOP, Right, mods));
         assert!(a.mouse_down(x, TOP, Right, mods));
@@ -1333,6 +1427,7 @@ mod tests {
             ("\x1b[?1049h", sgr),
             ("\x1b[?1049h\x1b[?1049l", sgr),
             ("\x1b[?1006l", Some(b"\x1b[M##!")),
+            ("\x1b[?9h", None),
             ("\x1b[?1003l", None),
             ("\x1bc", None),
         ] {
@@ -1371,6 +1466,9 @@ mod tests {
         assert!(matches!(keys.try_recv(), Ok(Input::Motion(motion)) if motion.take().is_none()));
         a.mouse_moved(x + 2 * w, TOP, mods);
         check_bytes(&keys, b"\x1b[M@#!");
+        receive(&mut a, b"\x1b[?9h");
+        a.mouse_moved(x + 3 * w, TOP, mods);
+        assert!(keys.try_recv().is_err());
         receive(&mut a, b"\x1b[?1000h");
         a.mouse_moved(x + 3 * w, TOP, mods);
         assert!(keys.try_recv().is_err());

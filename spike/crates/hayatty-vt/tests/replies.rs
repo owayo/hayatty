@@ -480,6 +480,37 @@ fn mouse_tracking_is_exclusive_and_encoding_is_independent() {
 }
 
 #[test]
+fn x10_can_be_queried_saved_and_restored_across_tracking_changes() {
+    use hayatty_vt::MouseTracking::{Any, Buttons, Drag, Off, X10};
+
+    let mut t = term();
+    for byte in b"\x1b[?9$p\x1b[?1006;9h\x1b[?9$p\x1b[?9s" {
+        t.feed(&[*byte]);
+    }
+    assert_eq!(t.take_replies(), b"\x1b[?9;2$y\x1b[?9;1$y");
+    assert_eq!(t.mouse_mode().tracking, X10);
+    for (number, tracking) in [(1000, Buttons), (1002, Drag), (1003, Any)] {
+        let before = t.mouse_mode();
+        t.feed(format!("\x1b[?9h\x1b[?{number}l").as_bytes());
+        assert_eq!(t.mouse_mode(), before);
+        t.feed(format!("\x1b[?{number}h\x1b[?9l").as_bytes());
+        assert_eq!(t.mouse_mode().tracking, tracking);
+        assert_eq!(ask(&mut t, "\x1b[?9$p"), "\x1b[?9;2$y");
+        assert_eq!(
+            ask(&mut t, &format!("\x1b[?9r\x1b[?9$p\x1b[?{number}$p")),
+            format!("\x1b[?9;1$y\x1b[?{number};2$y")
+        );
+        assert_eq!(t.mouse_mode().tracking, X10);
+        assert_eq!(t.mouse_mode().encoding, hayatty_vt::MouseEncoding::Sgr);
+        assert_ne!(t.mouse_mode(), before);
+    }
+    t.feed(b"\x1b[?9l\x1b[?9s\x1b[?9h\x1b[?9r");
+    assert_eq!(t.mouse_mode().tracking, Off);
+    t.feed(b"\x1b[?9h\x1b[?9s\x1bc\x1b[?9r");
+    assert_eq!(t.mouse_mode().tracking, Off);
+}
+
+#[test]
 fn extended_cell_encodings_are_exclusive_and_independent_of_tracking() {
     use hayatty_vt::{MouseEncoding::Legacy, MouseTracking};
 
