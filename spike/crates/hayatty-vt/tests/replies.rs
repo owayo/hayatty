@@ -975,6 +975,67 @@ fn position_replies_fill_the_buffer_or_drop_one_whole_report() {
 }
 
 #[test]
+fn formatted_replies_drop_only_the_report_that_does_not_fit() {
+    let mut t = term();
+    let count = (REPLY_BUFFER_MAX - 8) / 4;
+    t.feed(&b"\x1b[5n".repeat(count));
+    // 残り 8 バイトに 9 バイトの応答は入らない。次の 8 バイトの応答は入る。
+    t.feed(b"\x1b[?25$p\x1b[20$p");
+    let mut expected = b"\x1b[0n".repeat(count);
+    expected.extend_from_slice(b"\x1b[20;2$y");
+    assert_eq!(expected.len(), REPLY_BUFFER_MAX);
+    assert_eq!(t.take_replies(), expected);
+    assert_eq!(t.counters().replies_dropped, 1);
+}
+
+#[test]
+fn formatted_replies_preserve_batch_sizes() {
+    for (query, reply, batches) in [
+        ("\x1b[?25$p", "\x1b[?25;1$y", 11),
+        ("\x1b[?u", "\x1b[?0u", 6),
+        ("\x1b[18t", "\x1b[8;24;80t", 12),
+        ("\x1b[6n", "\x1b[1;1R", 7),
+    ] {
+        let mut t = term();
+        let input = query.repeat(4096);
+        let mut received = Vec::new();
+        let mut calls = 0;
+        let consumed = t.feed_display_segment_with_replies(input.as_bytes(), |chunk| {
+            assert!(chunk.len() <= REPLY_BUFFER_MAX);
+            assert_eq!(chunk.len() % reply.len(), 0);
+            received.extend(chunk);
+            calls += 1;
+        });
+        assert_eq!(consumed, input.len());
+        assert_eq!(calls, batches, "{query:?}");
+        assert_eq!(received, reply.repeat(4096).as_bytes());
+        assert!(!t.has_replies());
+        assert_eq!(t.counters().replies_dropped, 0);
+    }
+}
+
+#[test]
+fn formatted_replies_keep_order_across_synchronized_output_and_split_queries() {
+    let mut t = term();
+    let input = b"\x1b[?2026h\x1b[9$p\x1b[10$p\x1b[?99$p\x1b[?100$p\x1b[?2026$p\
+        \x1b]4;9;#010203;10;#abcdef\x07\x1b]4;9;?;10;?\x07\x1b[>0q\
+        \x1b]10;?;?;?\x1b\\\x1b[?2026l\x1b[?2026$p";
+    for byte in input {
+        t.feed(std::slice::from_ref(byte));
+    }
+    let expected = format!(
+        "\x1b[9;0$y\x1b[10;0$y\x1b[?99;0$y\x1b[?100;0$y\x1b[?2026;1$y\
+         \x1b]4;9;rgb:0101/0202/0303\x07\x1b]4;10;rgb:abab/cdcd/efef\x07\
+         \x1bP>|hayatty-vt {}\x1b\\\
+         \x1b]10;rgb:d0d0/d0d0/d0d0\x1b\\\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\\
+         \x1b]12;rgb:d0d0/d0d0/d0d0\x1b\\\x1b[?2026;2$y",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(t.take_replies(), expected.as_bytes());
+    assert_eq!(t.counters().replies_dropped, 0);
+}
+
+#[test]
 fn streaming_drains_pending_replies_before_the_largest_query() {
     let mut t = term();
     let palette = format!("\x1b]4{}\x1b\\", ";255;?".repeat(16));

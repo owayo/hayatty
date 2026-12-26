@@ -90,6 +90,19 @@ const MAX_PALETTE_ANSWERS: usize = 16;
 // 場合は、これより長い応答を作り得るため、モードの実行前にも確かめる。
 const REPLY_RESERVE: usize = MAX_PALETTE_ANSWERS * b"\x1b]4;255;rgb:ffff/ffff/ffff\x1b\\".len();
 
+/// 応答を整形しながら、バッファの上限まで直接書き込む。
+struct ReplyWriter<'a>(&'a mut Vec<u8>);
+
+impl std::fmt::Write for ReplyWriter<'_> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        if self.0.len() + text.len() > REPLY_BUFFER_MAX {
+            return Err(std::fmt::Error);
+        }
+        self.0.extend_from_slice(text.as_bytes());
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum State {
     /// 通常。表示文字と C0 制御文字を受ける。
@@ -1351,8 +1364,14 @@ impl Terminal {
     }
 
     fn reply_fmt(&mut self, text: std::fmt::Arguments<'_>) -> Outcome {
-        let text = text.to_string();
-        self.reply(text.as_bytes())
+        let start = self.replies.len();
+        if std::fmt::write(&mut ReplyWriter(&mut self.replies), text).is_err() {
+            // 整形の途中で上限に達しても、先にたまっていた応答だけは残す。
+            self.replies.truncate(start);
+            self.counters.replies_dropped += 1;
+            return Outcome::Dropped;
+        }
+        Outcome::Executed
     }
 
     pub(crate) fn reply_size(&mut self) -> Outcome {
