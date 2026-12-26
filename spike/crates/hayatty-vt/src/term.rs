@@ -186,6 +186,8 @@ pub(crate) struct StylesSeen {
 pub enum MouseTracking {
     #[default]
     Off,
+    /// 左・中・右のボタンを押したときだけ、修飾キーを含めずに報告する（?9）。
+    X10,
     /// ボタンとホイール（?1000）。
     Buttons,
     /// ボタンを押しながら移動したときも報告する（?1002）。

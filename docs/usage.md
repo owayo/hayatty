@@ -259,6 +259,8 @@ When an app requests pointer movement, the indicator changes to **All motion**. 
 
 The original mouse protocol can only report clicks in the first 223 rows and columns. Apps that select UTF-8 (mode 1005), urxvt (1015) or SGR (1006) can receive clicks beyond that range. UTF-8 supports rows and columns up to 2015.
 
+When an app requests X10 tracking (mode 9), Hayatty reports only left, middle and right button presses. It does not report releases, pointer motion or wheel events.
+
 ## Find text in a tab
 
 Press `Ctrl` + `Shift` + `F` on Windows or `⌘` + `F` on Mac. On the primary screen, Hayatty searches the current tab from the newest output back through scrollback. Even with a command selected, you can find earlier output and logs without prompt markers.
