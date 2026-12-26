@@ -301,6 +301,7 @@ fn mode_reports_tell_what_the_core_really_tracks() {
     assert_eq!(ask(&mut t, "\x1b[?1004$p"), "\x1b[?1004;2$y");
     assert_eq!(ask(&mut t, "\x1b[?1000$p"), "\x1b[?1000;2$y");
     assert_eq!(ask(&mut t, "\x1b[?1006$p"), "\x1b[?1006;2$y");
+    assert_eq!(ask(&mut t, "\x1b[?1016$p"), "\x1b[?1016;2$y");
     assert_eq!(ask(&mut t, "\x1b[?2004$p"), "\x1b[?2004;2$y");
     assert_eq!(ask(&mut t, "\x1b[?2026$p"), "\x1b[?2026;2$y");
     assert_eq!(ask(&mut t, "\x1b[?1049$p"), "\x1b[?1049;2$y");
@@ -320,7 +321,6 @@ fn mode_reports_tell_what_the_core_really_tracks() {
     // 持っていないモードには、0（知らない）を答える。2 と答えると、設定できると言ったことになる。
     assert_eq!(ask(&mut t, "\x1b[?9001$p"), "\x1b[?9001;0$y");
     assert_eq!(ask(&mut t, "\x1b[?1005$p"), "\x1b[?1005;0$y");
-    assert_eq!(ask(&mut t, "\x1b[?1016$p"), "\x1b[?1016;0$y");
     assert_eq!(ask(&mut t, "\x1b[?12345$p"), "\x1b[?12345;0$y");
     assert_eq!(ask(&mut t, "\x1b[?2027$p"), "\x1b[?2027;1$y");
     assert_eq!(ask(&mut t, "\x1b[?9999$p"), "\x1b[?9999;0$y");
@@ -359,7 +359,7 @@ fn mouse_tracking_is_exclusive_and_encoding_is_independent() {
         t.feed(&input[..split]);
         t.feed(&input[split..]);
         assert_eq!(t.mouse_mode().tracking, Drag);
-        assert!(t.mouse_mode().sgr);
+        assert_eq!(t.mouse_mode().encoding, hayatty_vt::MouseEncoding::Sgr);
         let before = t.mouse_mode();
         t.feed(b"\x1b[?1002;1006h\x1b[?1000l");
         assert_eq!(t.mouse_mode(), before);
@@ -374,15 +374,51 @@ fn mouse_tracking_is_exclusive_and_encoding_is_independent() {
             "\x1b[?1003;1$y"
         );
         assert_eq!(t.mouse_mode().tracking, Any);
-        assert!(!t.mouse_mode().sgr);
+        assert_eq!(t.mouse_mode().encoding, hayatty_vt::MouseEncoding::Legacy);
         t.feed(b"\x1b[?1003l");
         assert_eq!(t.mouse_mode().tracking, Off);
         t.feed(b"\x1b[?1000;1006h");
         assert_eq!(t.mouse_mode().tracking, Buttons);
         t.feed(b"\x1bc");
         assert_eq!(t.mouse_mode().tracking, Off);
-        assert!(!t.mouse_mode().sgr);
+        assert_eq!(t.mouse_mode().encoding, hayatty_vt::MouseEncoding::Legacy);
         assert_eq!(*t.modes(), Modes::default());
+    }
+}
+
+#[test]
+fn pixel_mouse_is_an_encoding_and_survives_split_reads() {
+    use hayatty_vt::{
+        MouseEncoding::{Legacy, Sgr, SgrPixels},
+        MouseTracking::{Drag, Off},
+    };
+    let input = b"\x1b[?1002;1006;1016h\x1b[?1016$p";
+    for split in 0..=input.len() {
+        let mut t = term();
+        t.feed(&input[..split]);
+        t.feed(&input[split..]);
+        assert_eq!(t.take_replies(), b"\x1b[?1016;1$y");
+        assert_eq!(t.mouse_mode().tracking, Drag);
+        let pixels = t.mouse_mode();
+        assert_eq!(pixels.encoding, SgrPixels);
+        assert_eq!(
+            ask(&mut t, "\x1b[?1006l\x1b[?1016h\x1b[?1006$p"),
+            "\x1b[?1006;2$y"
+        );
+        assert_eq!(t.mouse_mode(), pixels);
+        t.feed(b"\x1b[?1006;1016s\x1b[?1006h\x1b[?1016l");
+        assert_eq!(t.mouse_mode().encoding, Sgr);
+        t.feed(b"\x1b[?1006;1016r");
+        assert_eq!(t.mouse_mode().encoding, SgrPixels);
+        assert_ne!(t.mouse_mode(), pixels);
+        t.feed(b"\x1b[?1016l");
+        assert_eq!(t.mouse_mode().encoding, Legacy);
+        assert_eq!(t.mouse_mode().tracking, Drag);
+        t.feed(b"\x1b[?1016h\x1bc\x1b[?1016r");
+        assert_eq!(t.mouse_mode().encoding, Legacy);
+        assert_eq!(t.mouse_mode().tracking, Off);
+        t.feed(b"\x1b[?1016h");
+        assert_eq!(t.mouse_mode().tracking, Off);
     }
 }
 
@@ -406,7 +442,7 @@ fn alternate_scroll_is_independent_of_tracking_and_resets_on_ris() {
     t.feed(b"\x1b[?1007l");
     assert_eq!(ask(&mut t, "\x1b[?1007$p"), "\x1b[?1007;2$y");
     assert_eq!(t.mouse_mode().tracking, hayatty_vt::MouseTracking::Buttons);
-    assert!(t.mouse_mode().sgr);
+    assert_eq!(t.mouse_mode().encoding, hayatty_vt::MouseEncoding::Sgr);
     t.feed(b"\x1b[?1007h\x1bc");
     assert_eq!(ask(&mut t, "\x1b[?1007$p"), "\x1b[?1007;2$y");
 }
@@ -923,7 +959,7 @@ fn cursor_style_is_independent_of_visibility_and_text() {
 fn sequences_that_are_not_executed_are_counted() {
     let mut t = term();
     t.feed(b"\x1b[1;5;31;53mx\x1b[5m\x1b[38;5m\x1b[4:9m\x1b[0m");
-    t.feed(b"\x1b[?25;9999h\x1b[?1000;1006h\x1b[?1005;1016h\x1b[?9999l\x1b[9999h");
+    t.feed(b"\x1b[?25;9999h\x1b[?1000;1006;1016h\x1b[?1005;1015h\x1b[?9999l\x1b[9999h");
     t.feed(b"\x1b[1;10s\x1b]9999;x\x07\x1b]0;title\x07\x1b(0\x1b(B\x1b[2 q\x07\x07\x0e");
     t.feed(b"\x1b_Gf=24;AAAA\x1b\\\x1bPq#0\x1b\\\x1b^pm\x1b\\\x1b[1;2");
     t.feed(b"\x18\xff");
@@ -953,7 +989,8 @@ fn sequences_that_are_not_executed_are_counted() {
     assert_eq!(c(SeqKey::mode(b'?', 1000, true), Outcome::Ignored), 0);
     assert_eq!(c(SeqKey::mode(b'?', 1006, true), Outcome::Ignored), 0);
     assert_eq!(c(SeqKey::mode(b'?', 1005, true), Outcome::Ignored), 1);
-    assert_eq!(c(SeqKey::mode(b'?', 1016, true), Outcome::Ignored), 1);
+    assert_eq!(c(SeqKey::mode(b'?', 1015, true), Outcome::Ignored), 1);
+    assert_eq!(c(SeqKey::mode(b'?', 1016, true), Outcome::Ignored), 0);
     assert_eq!(c(SeqKey::mode(0, 9999, true), Outcome::Unsupported), 1);
     assert_eq!(c(csi(b'?', [0; 2], b'h'), Outcome::Partly), 1);
     assert_eq!(c(csi(b'?', [0; 2], b'h'), Outcome::Ignored), 1);
