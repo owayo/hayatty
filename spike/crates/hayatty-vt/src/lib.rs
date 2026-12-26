@@ -30,6 +30,7 @@ mod parser;
 mod payload;
 mod program;
 mod progress;
+mod pty_bytes;
 pub mod row;
 pub mod scan;
 pub mod style;
@@ -49,6 +50,7 @@ pub use palette::Palette;
 pub use parser::{OSC_MAX_BYTES, REPLY_BUFFER_MAX};
 pub use program::{BlockReason, ProgramState, ProgramStatus};
 pub use progress::Progress;
+pub use pty_bytes::PtyBytes;
 pub use row::{RowMeta, row_flag};
 pub use style::{Color, Style};
 pub use term::{

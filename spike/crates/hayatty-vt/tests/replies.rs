@@ -4,8 +4,8 @@
 //! 同じ応答になる。
 
 use hayatty_vt::{
-    HistoryConfig, Modes, OSC_MAX_BYTES, Outcome, REPLY_BUFFER_MAX, ReplyConfig, SeqKey, SeqKind,
-    Terminal,
+    HistoryConfig, Modes, OSC_MAX_BYTES, Outcome, PtyBytes, REPLY_BUFFER_MAX, ReplyConfig, SeqKey,
+    SeqKind, Terminal,
 };
 
 fn term() -> Terminal {
@@ -1079,6 +1079,53 @@ fn position_replies_fill_the_buffer_or_drop_one_whole_report() {
 }
 
 #[test]
+fn individual_cursor_reports_stay_inline_on_every_read() {
+    let mut t = term();
+    let mut calls = 0;
+    for _ in 0..4096 {
+        let used = t.feed_display_segment_with_reply_bytes(b"\x1b[6n", |reply| {
+            assert!(matches!(reply, PtyBytes::Inline { .. }));
+            assert_eq!(reply.as_slice(), b"\x1b[1;1R");
+            calls += 1;
+        });
+        assert_eq!(used, 4);
+    }
+    assert_eq!(calls, 4096);
+    assert!(!t.has_replies());
+    assert_eq!(t.counters().replies_dropped, 0);
+}
+
+#[test]
+fn mixed_replies_move_to_a_vec_only_when_the_batch_exceeds_fifteen_bytes() {
+    let mut t = term();
+    for (query, expected) in [
+        ("\x1b[6n\x1b[?25$p", "\x1b[1;1R\x1b[?25;1$y"),
+        ("\x1b[6n\x1b[18t", "\x1b[1;1R\x1b[8;24;80t"),
+        ("\x1b[?25$p\x1b[6n", "\x1b[?25;1$y\x1b[1;1R"),
+        ("\x1b[18t\x1b[6n", "\x1b[8;24;80t\x1b[1;1R"),
+    ] {
+        for split in 0..=query.len() {
+            t.feed(&query.as_bytes()[..split]);
+            let mut calls = 0;
+            t.feed_with_reply_bytes(&query.as_bytes()[split..], |reply| {
+                assert_eq!(reply.as_slice(), expected.as_bytes());
+                assert_eq!(
+                    matches!(reply, PtyBytes::Inline { .. }),
+                    expected.len() == 15
+                );
+                calls += 1;
+            });
+            assert_eq!(calls, 1);
+            assert!(matches!(
+                t.take_reply_bytes(),
+                PtyBytes::Inline { len: 0, .. }
+            ));
+        }
+    }
+    assert_eq!(t.counters().replies_dropped, 0);
+}
+
+#[test]
 fn formatted_replies_drop_only_the_report_that_does_not_fit() {
     let mut t = term();
     let count = (REPLY_BUFFER_MAX - 8) / 4;
@@ -1088,7 +1135,9 @@ fn formatted_replies_drop_only_the_report_that_does_not_fit() {
     let mut expected = b"\x1b[0n".repeat(count);
     expected.extend_from_slice(b"\x1b[20;2$y");
     assert_eq!(expected.len(), REPLY_BUFFER_MAX);
-    assert_eq!(t.take_replies(), expected);
+    let reply = t.take_reply_bytes();
+    assert!(matches!(reply, PtyBytes::Owned(_)));
+    assert_eq!(reply.as_slice(), expected);
     assert_eq!(t.counters().replies_dropped, 1);
 }
 

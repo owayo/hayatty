@@ -67,50 +67,7 @@ use console::{self as terminal, Console};
 #[cfg(target_os = "macos")]
 use pty::{self as terminal, Console};
 
-// 1 キーの入力やエコーはキューの要素に直接収める。
-// 貼り付けや端末の応答で既に確保した Vec はそのまま渡す。
-const INLINE: usize = 15;
-pub enum PtyBytes {
-    Inline { len: u8, bytes: [u8; INLINE] },
-    Owned(Vec<u8>),
-}
-impl PtyBytes {
-    pub fn copy(data: &[u8]) -> Self {
-        if data.len() > INLINE {
-            return Self::Owned(data.to_vec());
-        }
-        let mut bytes = [0; INLINE];
-        bytes[..data.len()].copy_from_slice(data);
-        Self::Inline {
-            len: data.len() as u8,
-            bytes,
-        }
-    }
-    pub fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Inline { len, bytes } => &bytes[..*len as usize],
-            Self::Owned(data) => data,
-        }
-    }
-    fn append(&mut self, more: &[u8]) {
-        match self {
-            Self::Owned(data) => data.extend_from_slice(more),
-            Self::Inline { len, bytes } => {
-                let used = usize::from(*len);
-                let total = used + more.len();
-                if total <= INLINE {
-                    bytes[used..total].copy_from_slice(more);
-                    *len = total as u8;
-                } else {
-                    let mut data = Vec::with_capacity(total);
-                    data.extend_from_slice(&bytes[..used]);
-                    data.extend_from_slice(more);
-                    *self = Self::Owned(data);
-                }
-            }
-        }
-    }
-}
+pub use hayatty_vt::PtyBytes;
 
 // キューの末尾がポインタの移動なら、未処理の位置を最新のセルで置き換える。
 // 書き込みスレッドは値を取り出してロックを離した後にだけ PTY を呼ぶ。
@@ -136,6 +93,12 @@ pub enum Input {
     /// An answer to a query, which the user did not type.
     #[cfg(windows)]
     Reply(Box<[u8]>),
+    // Write と同じ大きさの列挙子をもう 1 つ作ると、キューの要素が 24 バイトを超える。
+    #[cfg(windows)]
+    InlineReply {
+        len: u8,
+        bytes: [u8; PtyBytes::INLINE],
+    },
     #[cfg(windows)]
     Paste(Box<[u8]>),
     /// クリップボードの画像を読ませるキー。Claude Code に送るものと、ほかのアプリに送るもの。
@@ -578,15 +541,15 @@ impl Shell {
         }
     }
 
-    pub fn send_reply(&self, bytes: Vec<u8>) {
+    pub fn send_reply(&self, bytes: PtyBytes) {
         // Keep synthetic shells and user input (including pasted escape
         // sequences) byte-for-byte intact.
         #[cfg(windows)]
         if self.is_conpty() {
-            let _ = self.send(Input::Reply(console::reply(bytes).into_boxed_slice()));
+            let _ = self.send(console::reply(bytes));
             return;
         }
-        let _ = self.send(Input::Write(PtyBytes::Owned(bytes)));
+        let _ = self.send(Input::Write(bytes));
     }
 
     pub fn send(&self, command: Input) -> io::Result<()> {
