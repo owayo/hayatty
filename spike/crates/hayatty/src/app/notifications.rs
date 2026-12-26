@@ -51,6 +51,7 @@ impl Inbox {
         let program = tab.term.take_program_notification();
         let source = (space, tab.id);
         let Some(shell) = &tab.shell else {
+            tab.term.cancel_notification_transfer();
             return self.retain(|n| n.source != source);
         };
         if visible || shell.is_log() {
@@ -197,6 +198,58 @@ mod tests {
         Output,
         tests::{app, connect_output},
     };
+
+    #[test]
+    fn kitty_notices_follow_the_source_and_yield_to_program_reports() {
+        let mut a = app();
+        let fg = connect_output(a.tab_mut());
+        let bg = connect_output(&mut a.spaces[0].tabs[0]);
+        fg.send(Output::from_bytes(b"\x1b]99;;visible\x07"))
+            .unwrap();
+        bg.send(Output::from_bytes(b"\x1b]99;i=job:d=0;Build\x07"))
+            .unwrap();
+        a.drain_output(None);
+        assert!(a.notices.latest().is_none());
+        assert!(!a.spaces[0].tabs[0].unread);
+
+        let body = b"\x1b]99;i=job:p=body;done\x07";
+        bg.send(Output::from_bytes(body)).unwrap();
+        assert!(a.drain_output(None));
+        assert_eq!(a.notices.preview(1), Some("Build — done"));
+        assert!(a.notices.unread((1, 1)));
+        bg.send(Output::from_bytes(b"\x1b]99;i=job:d=0;Build\x07"))
+            .unwrap();
+        bg.send(Output::from_bytes(body)).unwrap();
+        assert!(!a.drain_output(None));
+        a.open_latest_notification();
+        assert_eq!((a.workspace().id, a.tab().id), (1, 1));
+        assert!(a.notices.latest().is_none());
+
+        fg.send(Output::from_bytes(
+            b"\x1b]7501;state=blocked:msg=QXNr\x07\x1b]99;;lower priority\x07",
+        ))
+        .unwrap();
+        a.drain_output(None);
+        assert_eq!(a.notices.preview(1), Some("Ask"));
+    }
+
+    #[test]
+    fn kitty_bursts_share_the_inbox_limit_and_attention_interval() {
+        let mut a = app();
+        let tab = a.tab_mut();
+        let _tx = connect_output(tab);
+        let mut inbox = Inbox::default();
+        let now = Instant::now();
+        for space in 1..=MAX_NOTICES + 1 {
+            tab.term.feed(b"\x1b]99;;done\x07");
+            assert!(inbox.collect(space, tab, false, true));
+            assert_eq!(inbox.take_attention(now), space == 1);
+        }
+        assert_eq!(inbox.entries.len(), MAX_NOTICES);
+        assert_eq!(inbox.preview(1), None);
+        assert_eq!(inbox.preview(2), Some("done"));
+        assert!(!inbox.take_attention(now + ATTENTION_INTERVAL));
+    }
 
     #[test]
     fn program_reports_only_notify_in_background_and_repeated_updates_are_quiet() {

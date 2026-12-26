@@ -1677,6 +1677,7 @@ impl Terminal {
 
     /// DECSTR。現在位置と画面の内容を保ったまま、以後の印字と入力の設定を戻す。
     pub(crate) fn soft_reset(&mut self) {
+        self.cancel_notification_transfer();
         self.insert_mode = false;
         // DECSTBM や DECOM の通常の切り替えはカーソルを動かす。
         self.region_top = 0;
@@ -1712,7 +1713,7 @@ impl Terminal {
     pub(crate) fn full_reset(&mut self) {
         self.pext.saved_modes = 0;
         self.commands = Default::default();
-        self.pext.notification = None;
+        self.pext.notifications = None;
         self.pext.programs = None;
         self.pext.program_seen = false;
         self.pext.progress = None;

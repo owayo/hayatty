@@ -269,3 +269,28 @@ fn invalid_program_ends_the_log_without_opening_an_interactive_shell() {
     assert!(bytes.is_empty());
     assert!(!status.is_empty() && !status.starts_with("Exit"));
 }
+
+#[test]
+fn log_suppresses_kitty_notifications_and_discards_an_unfinished_one_on_exit() {
+    use crate::app::tests::{app, connect_output};
+
+    let mut a = app();
+    let tab = &mut a.spaces[0].tabs[0];
+    let tx = connect_output(tab);
+    tab.shell.as_mut().unwrap().input =
+        Destination::Log(Control(Arc::new(Mutex::new(State::Starting))));
+    tx.send(Output::from_bytes(b"\x1b]99;;hidden\x07")).unwrap();
+    a.sync_output();
+    assert!(a.notices.latest().is_none());
+
+    tx.send(Output::from_bytes(b"\x1b]99;i=job:d=0;old\x07"))
+        .unwrap();
+    a.sync_output();
+    tx.send(Output::End("Exit 0".into())).unwrap();
+    a.sync_output();
+    assert!(a.notices.latest().is_none());
+    let tab = &mut a.spaces[0].tabs[0];
+    assert!(tab.shell.is_none());
+    tab.term.feed(b"\x1b]99;i=job:p=body;new\x07");
+    assert!(tab.term.take_notification().unwrap().title.is_empty());
+}

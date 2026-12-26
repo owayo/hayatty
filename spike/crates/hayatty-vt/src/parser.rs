@@ -224,7 +224,7 @@ pub(crate) struct ParserExt {
     /// モードごとに 2 ビット。0 は未保存、1 と 2 は DECRQM の設定・解除の値。
     pub(crate) saved_modes: u64,
     pub(crate) clipboard: crate::clipboard::Clipboard,
-    pub(crate) notification: Option<Box<crate::Notification>>,
+    pub(crate) notifications: Option<Box<crate::notification::Notifications>>,
     pub(crate) title: Option<Box<crate::title::Title>>,
     pub(crate) programs: Option<Box<crate::program::Programs>>,
     pub(crate) program_seen: bool,
@@ -249,7 +249,7 @@ impl ParserExt {
         ParserExt {
             saved_modes: 0,
             clipboard: Default::default(),
-            notification: None,
+            notifications: None,
             title: None,
             programs: None,
             program_seen: false,
@@ -510,6 +510,7 @@ impl Terminal {
         fn status(tag: Option<&u8>, second: Option<&u8>) -> &'static [u8] {
             match tag {
                 Some(b'2') => b"\x1b]2;",
+                Some(b'9') if second == Some(&b'9') => b"\x1b]99;",
                 Some(b'9') => b"\x1b]9;4;",
                 Some(b'7') if second != Some(&b';') => b"\x1b]7501;",
                 Some(b'7') if cfg!(any(target_os = "macos", test)) => b"\x1b]7;",
@@ -1013,10 +1014,7 @@ impl Terminal {
                         self.parser.state = State::Ground;
                     } else {
                         // OSC は打ち切る。この ESC から新しいシーケンスが始まるので、b は読み直す。
-                        let number = self.parser.osc_leading_number();
-                        self.note(Outcome::Malformed, || SeqKey::osc(number));
-                        self.pext.clipboard.cancel();
-                        self.parser.osc.clear();
+                        self.cancel_osc();
                         self.parser.state = State::Escape;
                     }
                 }
@@ -1252,10 +1250,7 @@ impl Terminal {
                     return i;
                 }
                 0x18 | 0x1A => {
-                    let number = self.parser.osc_leading_number();
-                    self.note(Outcome::Malformed, || SeqKey::osc(number));
-                    self.pext.clipboard.cancel();
-                    self.parser.osc.clear();
+                    self.cancel_osc();
                     self.parser.state = State::Ground;
                     return i;
                 }
@@ -1464,6 +1459,20 @@ impl Terminal {
 
     // ----- シーケンスの実行 -----
 
+    fn cancel_osc(&mut self) {
+        let number = if self.parser.osc_overflow {
+            self.pext.osc_number
+        } else {
+            self.parser.osc_leading_number()
+        };
+        self.note(Outcome::Malformed, || SeqKey::osc(number));
+        if number == 99 {
+            self.cancel_notification_transfer();
+        }
+        self.pext.clipboard.cancel();
+        self.parser.osc.clear();
+    }
+
     /// OSC を読み終えた。`bel` は、終端が BEL だったか（偽なら ST）。
     fn osc_end(&mut self, bel: bool) {
         let clipboard = self.pext.clipboard.finish();
@@ -1483,6 +1492,9 @@ impl Terminal {
             self.counters.osc_accepted += 1;
             clipboard.unwrap_or_else(|| self.osc_dispatch(number, bel))
         };
+        if number == 99 && outcome != Outcome::Executed {
+            self.cancel_notification_transfer();
+        }
         self.note(outcome, || SeqKey::osc(number));
         self.parser.osc.clear();
         self.parser.osc_overflow = false;
@@ -1511,6 +1523,8 @@ impl Terminal {
             9 if prefix == b"9" && rest.starts_with(b"4;") => self.osc_progress(&rest[2..]),
             9 | 777 if prefix.iter().all(u8::is_ascii_digit) => self.osc_notification(number, rest),
             9 | 777 => Outcome::Malformed,
+            99 if prefix == b"99" && !self.pext.osc_control => self.osc_kitty_notification(rest),
+            99 => Outcome::Malformed,
             7501 if prefix == b"7501" && !self.pext.osc_control => self.osc_program(rest, bel),
             7501 => Outcome::Malformed,
             133 | 633 if self.shell_mark(rest) => Outcome::Executed,
