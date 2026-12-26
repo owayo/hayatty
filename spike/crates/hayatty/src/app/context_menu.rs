@@ -466,7 +466,10 @@ mod tests {
         let y = BAR + 10;
         assert_eq!(a.hit(x, y), Target::Tab(index));
         assert!(!a.mouse_down(x, y, MouseButton::Right, MouseModifiers::default()));
-        a.context(x, y);
+        assert_eq!(
+            a.local_right_click(x, y, MouseModifiers::default()),
+            Action::None
+        );
         assert!(!a.mouse_up(x, y, MouseButton::Right));
         assert!(a.menu.as_ref().unwrap().targets_tab(index));
     }
@@ -505,7 +508,10 @@ mod tests {
         assert_eq!(a.hit(x, y), expected);
         let id = a.workspace().id;
         assert!(!a.mouse_down(x, y, MouseButton::Right, MouseModifiers::default()));
-        a.context(x, y);
+        assert_eq!(
+            a.local_right_click(x, y, MouseModifiers::default()),
+            Action::None
+        );
         assert!(!a.mouse_up(x, y, MouseButton::Right));
         assert_eq!(a.workspace().id, id);
         assert!(

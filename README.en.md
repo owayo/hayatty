@@ -193,7 +193,7 @@ Choose **New workspace** in the sidebar, then use **＋** to add a shell. New ta
 
 Hayatty remembers the emoji you save for the first tab’s working directory. Open a new workspace in that directory to see the emoji again, even after restarting Hayatty. If the workspace has no emoji, changing to that directory in the first tab also applies it. Choose **None** and save to forget the emoji for that directory.
 
-Drag to select text and release to copy it. On the primary screen, drag past the top or bottom of the terminal to scroll and extend the selection beyond the visible rows. In PowerShell and zsh, right-click a result to copy the command, its output or both.
+Drag to select text and release to copy it. On the primary screen, drag past the top or bottom of the terminal to scroll and extend the selection beyond the visible rows. Right-click in the terminal to paste at the cursor. In PowerShell and zsh, hold `Shift` and right-click a result to copy the command, its output or both.
 
 To copy just a column of a table, hold `Alt` on Windows or `Option` on Mac while dragging.
 

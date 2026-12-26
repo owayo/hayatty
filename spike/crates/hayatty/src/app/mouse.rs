@@ -1,6 +1,6 @@
 //! Mouse gestures belong either to the terminal application or to Hayatty.
 //! Never forward pointer coordinates from chrome, scrollback or a modal view.
-use super::{App, BOTTOM, ITEM, Input, PAD, PtyBytes, TOP, Tab};
+use super::{Action, App, BOTTOM, ITEM, Input, PAD, PtyBytes, TOP, Tab, Target};
 use hayatty_vt::{MouseMode, MouseTracking};
 use std::io::Write;
 
@@ -204,6 +204,31 @@ impl App {
         true
     }
 
+    /// Called only when the terminal application did not take the press.
+    pub fn local_right_click(&mut self, x: i32, y: i32, mods: MouseModifiers) -> Action {
+        if mods.local || mods.alt || mods.control || self.hit(x, y) != Target::Screen {
+            self.context(x, y);
+            return Action::None;
+        }
+        self.cancel_reorder();
+        let tab = self.tab();
+        // A mouse report can be suppressed in scrollback or outside the grid.
+        // Never turn such a click into terminal input.
+        if !self.focused
+            || self.presentation.hidden
+            || self.selecting
+            || !self.marked.is_empty()
+            || !self.terminal_input_active()
+            || tab.shell.as_ref().is_none_or(|shell| shell.is_log())
+            || (self.mouse_enabled
+                && !tab.mouse_paused
+                && tab.term.mouse_mode().tracking != MouseTracking::Off)
+        {
+            return Action::None;
+        }
+        Action::Paste
+    }
+
     pub fn mouse_up(&mut self, x: i32, y: i32, button: MouseButton) -> bool {
         if self.mouse.pressed != Some(button) {
             return false;
@@ -331,6 +356,7 @@ mod tests {
         MouseButton::{Left, Middle, Right},
         MouseModifiers, PAD, PtyBytes, TOP, encode,
     };
+    use crate::app::Action;
     use crate::shell::{Output, Shell};
     use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -356,6 +382,61 @@ mod tests {
         if expected.len() <= 15 {
             assert!(matches!(bytes, PtyBytes::Inline { .. }));
         }
+    }
+
+    #[test]
+    fn right_click_pastes_once_even_over_output_and_shift_opens_the_menu() {
+        let (mut a, keys, _) = mouse_app(
+            b"\x1b]133;A\x07> \x1b]133;B\x07echo test\r\n\x1b]133;C\x07test\r\n\x1b]133;D;0\x07",
+        );
+        let x = a.left() + PAD;
+        let y = TOP + a.font.line_height();
+        let mods = MouseModifiers::default();
+        for row in [y, y + a.font.line_height() * 2] {
+            assert!(!a.mouse_down(x, row, Right, mods));
+            assert_eq!(a.local_right_click(x, row, mods), Action::Paste);
+            assert!(!a.mouse_up(x, row, Right));
+            assert!(a.menu.is_none());
+        }
+        let shift = MouseModifiers {
+            local: true,
+            ..mods
+        };
+        assert_eq!(a.local_right_click(x, y, shift), Action::None);
+        assert!(a.menu.is_some());
+        assert_eq!(a.local_right_click(x, y, mods), Action::None);
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn right_click_never_pastes_into_an_inactive_terminal() {
+        let (mut a, keys, _) = mouse_app(b"");
+        let x = a.left() + PAD;
+        let click = |a: &mut App| a.local_right_click(x, TOP, MouseModifiers::default());
+        a.marked = "変換中".into();
+        assert_eq!(click(&mut a), Action::None);
+        a.marked.clear();
+        a.open_settings();
+        assert_eq!(click(&mut a), Action::None);
+        a.open_settings();
+        a.toggle_history_search();
+        assert_eq!(click(&mut a), Action::None);
+        a.close_search();
+        a.set_focused(false);
+        assert_eq!(click(&mut a), Action::None);
+        a.set_focused(true);
+        assert_eq!(click(&mut a), Action::Paste);
+        a.tab_mut().term.feed(b"\x1b[?1000;1006h");
+        assert!(a.mouse_down(x, TOP, Right, MouseModifiers::default()));
+        assert!(a.mouse_up(x, TOP, Right));
+        check_bytes(&keys, b"\x1b[<2;1;1M");
+        check_bytes(&keys, b"\x1b[<2;1;1m");
+        assert!(!a.mouse_down(x - 1, TOP, Right, MouseModifiers::default()));
+        assert_eq!(
+            a.local_right_click(x - 1, TOP, MouseModifiers::default()),
+            Action::None
+        );
+        assert!(keys.try_recv().is_err());
     }
 
     #[test]

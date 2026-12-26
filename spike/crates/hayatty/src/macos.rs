@@ -2586,11 +2586,12 @@ define_class!(
         #[unsafe(method(rightMouseDown:))]
         fn context(&self,event:&NSEvent){
             let (x,y)=self.coords(event);
-            if self.ivars().borrow_mut().mouse_down(x,y,MouseButton::Right,mouse_modifiers(event)){
+            let mods=mouse_modifiers(event);
+            if self.ivars().borrow_mut().mouse_down(x,y,MouseButton::Right,mods){
                 return;
             }
-            self.ivars().borrow_mut().context(x,y);
-            self.setNeedsDisplay(true);
+            let action=self.ivars().borrow_mut().local_right_click(x,y,mods);
+            self.act(action);
         }
         #[unsafe(method(rightMouseUp:))]
         fn release_right(&self,event:&NSEvent){
@@ -2939,6 +2940,7 @@ impl View {
             Action::Settings => self.ivars().borrow_mut().open_settings(),
             Action::OpenFontPage(url) => self.open_link(Destination::Web(url.into())),
             Action::Copy(part) => self.copy(self.ivars().borrow_mut().copy_part(part)),
+            Action::Paste => self.paste(),
             Action::CopyMcp(button) => {
                 let text = self.ivars().borrow().mcp_copy(button);
                 let ok = text.is_some_and(|value| Self::put_text(&value));
@@ -2947,6 +2949,27 @@ impl View {
             Action::None => {}
         }
         self.setNeedsDisplay(true);
+    }
+    fn paste(&self) {
+        let board = NSPasteboard::generalPasteboard();
+        let Some(text) = board.stringForType(unsafe { NSPasteboardTypeString }) else {
+            if offers_image(&board) {
+                self.ivars().borrow_mut().paste_image();
+            }
+            return;
+        };
+        let result = self.ivars().borrow_mut().paste(&text.to_string());
+        if let PasteResult::Confirm(pending) = result {
+            let alert = NSAlert::new(self.mtm());
+            alert.setMessageText(&NSString::from_str(PendingPaste::WARNING.get()));
+            let cancel = alert.addButtonWithTitle(&NSString::from_str(tr!("キャンセル", "Cancel")));
+            alert.addButtonWithTitle(&NSString::from_str(tr!("貼り付け", "Paste")));
+            cancel.setKeyEquivalent(ns_string!("\r"));
+            alert.window().setInitialFirstResponder(Some(&cancel));
+            if alert.runModal() == objc2_app_kit::NSAlertSecondButtonReturn {
+                pending.accept(&mut self.ivars().borrow_mut());
+            }
+        }
     }
     fn copy(&self, text: String) {
         Self::put_text(&text);
@@ -3146,29 +3169,7 @@ impl View {
                 "f" => a.toggle_history_search(),
                 "c" if option && shift => action = Action::Copy(Part::Output),
                 "c" => self.copy(a.copy()),
-                "v" => {
-                    let board = NSPasteboard::generalPasteboard();
-                    let text = board.stringForType(unsafe { NSPasteboardTypeString });
-                    if text.is_none() && offers_image(&board) {
-                        a.paste_image();
-                    } else if let Some(s) = text
-                        && let PasteResult::Confirm(pending) = a.paste(&s.to_string())
-                    {
-                        drop(a);
-                        let alert = NSAlert::new(self.mtm());
-                        alert.setMessageText(&NSString::from_str(PendingPaste::WARNING.get()));
-                        let cancel = alert
-                            .addButtonWithTitle(&NSString::from_str(tr!("キャンセル", "Cancel")));
-                        alert.addButtonWithTitle(&NSString::from_str(tr!("貼り付け", "Paste")));
-                        cancel.setKeyEquivalent(ns_string!("\r"));
-                        alert.window().setInitialFirstResponder(Some(&cancel));
-                        if alert.runModal() == objc2_app_kit::NSAlertSecondButtonReturn {
-                            pending.accept(&mut self.ivars().borrow_mut());
-                        }
-                        self.setNeedsDisplay(true);
-                        return true;
-                    }
-                }
+                "v" => action = Action::Paste,
                 "[" | "]" | "{" | "}" if ctrl || shift => {
                     bracket_shortcut(
                         &mut a,

@@ -2061,6 +2061,7 @@ fn act(hwnd: HWND, action: Action) {
                 }
             }
             Action::Copy(part) => clipboard(hwnd, true, Some(part)),
+            Action::Paste => clipboard(hwnd, false, None),
             Action::CopyMcp(button) => {
                 let text = with_app(|a| a.mcp_copy(button)).flatten();
                 let ok = text.is_some_and(|value| put_text(hwnd, &value));
@@ -2925,12 +2926,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     SetCapture(hwnd);
                     return 0;
                 }
-                if with_app(|a| a.mouse_down(x, y, button, mouse_modifiers(w))) == Some(true) {
+                let mods = mouse_modifiers(w);
+                if with_app(|a| a.mouse_down(x, y, button, mods)) == Some(true) {
                     SetCapture(hwnd);
                     return 0;
                 }
                 if button == MouseButton::Right {
-                    with_app(|a| a.context(x, y));
+                    if let Some(action) = state(|s| {
+                        let action = s.app.local_right_click(x, y, mods);
+                        if s.composing { Action::None } else { action }
+                    }) {
+                        act(hwnd, action);
+                    }
                     InvalidateRect(hwnd, null(), 0);
                     return 0;
                 }
@@ -2979,8 +2986,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         clicks = 3;
                     }
                 }
-                if let Some(action) = with_app(|a| a.local_click(x, y, clicks, mouse_modifiers(w)))
-                {
+                if let Some(action) = with_app(|a| a.local_click(x, y, clicks, mods)) {
                     act(hwnd, action);
                 }
                 // 本文のクリックで変わるのは、選んだコマンドの行と操作のボタン、文字の強調。
