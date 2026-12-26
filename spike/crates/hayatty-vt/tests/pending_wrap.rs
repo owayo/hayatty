@@ -232,6 +232,57 @@ fn switching_screens_cancels_the_pending_wrap() {
 }
 
 #[test]
+fn restoring_wrap_after_resizing_the_alternate_screen() {
+    let mut t = term(4, 3);
+    t.feed(b"abcd\x1b[?1049h\x1b[?7l");
+    t.resize(4, 4);
+    assert!(!t.pending_wrap());
+
+    t.feed(b"\x1b[?7h\x1b[?1049l");
+    assert_eq!(t.cursor(), (0, 3));
+    assert!(t.pending_wrap());
+    t.feed(b"X");
+    assert_eq!(rows_of(&t), ["abcd", "X", "", ""]);
+    assert!(t.row_meta(0).is_wrapped());
+}
+
+#[test]
+fn returning_with_autowrap_disabled_after_an_alternate_screen_resize() {
+    let mut t = term(4, 3);
+    t.feed(b"abcd\x1b[?1049h\x1b[?7l");
+    t.resize(4, 4);
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(t.cursor(), (0, 3));
+    assert!(!t.pending_wrap());
+    t.feed(b"X");
+    assert_eq!(rows_of(&t), ["abcX", "", "", ""]);
+}
+
+#[test]
+fn widening_the_alternate_screen_moves_the_saved_cursor_off_the_edge() {
+    let mut t = term(4, 3);
+    t.feed(b"abcd\x1b[?1049h\x1b[?7l");
+    t.resize(8, 3);
+    t.feed(b"\x1b[?7h\x1b[?1049l");
+    assert_eq!(t.cursor(), (0, 4));
+    assert!(!t.pending_wrap());
+    t.feed(b"X");
+    assert_eq!(rows_of(&t), ["abcdX", "", ""]);
+}
+
+#[test]
+fn resizing_the_visible_primary_screen_respects_autowrap() {
+    // 幅を狭めて文字が右端まで埋まっても、自動折り返しが無効なら保留しない。
+    let mut t = term(8, 3);
+    t.feed(b"abcd\x1b[?7l");
+    t.resize(4, 3);
+    assert_eq!(t.cursor(), (0, 3));
+    assert!(!t.pending_wrap());
+    t.feed(b"X");
+    assert_eq!(rows_of(&t), ["abcX", "", ""]);
+}
+
+#[test]
 fn restoring_the_cursor_brings_the_pending_wrap_back_only_at_the_right_edge() {
     // 右端で保留したまま保存して、カーソルを動かして、復元する。保留も戻る。
     for (save, restore) in [
