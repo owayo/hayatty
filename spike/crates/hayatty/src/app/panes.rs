@@ -625,16 +625,24 @@ impl App {
             '←' | '→' | '↑' | '↓' if self.split_view() => {
                 let from = self.pane_area();
                 let s = self.workspace().splits.as_ref().unwrap();
+                let from_x = from.left..from.left + from.width;
+                let from_y = from.top..from.top + from.height;
                 let distance = |a: Area| {
-                    let dx = 2 * (a.left - from.left) + a.width - from.width;
-                    let dy = 2 * (a.top - from.top) + a.height - from.height;
-                    match key {
-                        '←' if dx < 0 && a.left + a.width <= from.left => Some((-dx, dy.abs())),
-                        '→' if dx > 0 && a.left >= from.left + from.width => Some((dx, dy.abs())),
-                        '↑' if dy < 0 && a.top + a.height <= from.top => Some((-dy, dx.abs())),
-                        '↓' if dy > 0 && a.top >= from.top + from.height => Some((dy, dx.abs())),
-                        _ => None,
+                    let x = a.left..a.left + a.width;
+                    let y = a.top..a.top + a.height;
+                    let (gap, base, other) = match key {
+                        '←' => (from_x.start - x.end, &from_y, y),
+                        '→' => (x.start - from_x.end, &from_y, y),
+                        '↑' => (from_y.start - y.end, &from_x, x),
+                        '↓' => (y.start - from_y.end, &from_x, x),
+                        _ => return None,
+                    };
+                    if gap < 0 || base.start >= other.end || other.start >= base.end {
+                        return None;
                     }
+                    // Break ties along the nearest edge by twice the perpendicular center offset.
+                    let offset = (base.start - other.start) + (base.end - other.end);
+                    Some((gap, offset.abs()))
                 };
                 if let Some((_, id)) = s
                     .panes

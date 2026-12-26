@@ -70,6 +70,52 @@ fn nested_panes_keep_their_tabs_directory_and_input_target() {
 }
 
 #[test]
+fn arrows_stay_in_the_same_row_or_column_across_uneven_splits() {
+    for (down, forward, back) in [(false, '→', '←'), (true, '↓', '↑')] {
+        let mut a = app();
+        grid(&mut a, 160, 40);
+        // Two panes above three, then the same layout transposed.
+        a.pane_key('d', !down);
+        a.pane_key('d', down);
+        a.pane_key('d', down);
+        assert!(a.focus_pane(a.left(), TOP));
+        a.pane_key('d', down);
+        assert_eq!(a.panes().count(), 5);
+        let second = (a.tab().id, a.pane_area());
+        assert!(a.focus_pane(a.left(), TOP));
+        let first = (a.tab().id, a.pane_area());
+
+        for (key, expected) in [(forward, second), (back, first)] {
+            assert!(a.pane_key(key, false));
+            assert_eq!((a.tab().id, a.pane_area()), expected, "{key}");
+        }
+    }
+}
+
+#[test]
+fn arrows_choose_the_closest_center_along_a_shared_edge() {
+    let mut a = app();
+    grid(&mut a, 160, 40);
+    a.pane_key('d', false);
+    a.pane_key('d', true);
+    let bar = a.dividers().nth(1).unwrap();
+    assert!(a.begin_divider(bar.left, bar.top));
+    assert!(a.drag_divider(bar.left, TOP + 10 * a.font.line_height()));
+    a.stop_divider();
+    let lower = (a.tab().id, a.pane_area());
+
+    // Narrow the upper neighbor so its center is closer horizontally.
+    assert!(a.focus_pane(bar.left, TOP));
+    a.pane_key('d', false);
+    assert!(a.focus_pane(a.left(), TOP));
+    let left = (a.tab().id, a.pane_area());
+    assert!(a.pane_key('→', false));
+    assert_eq!((a.tab().id, a.pane_area()), lower);
+    assert!(a.pane_key('←', false));
+    assert_eq!((a.tab().id, a.pane_area()), left);
+}
+
+#[test]
 fn dragging_zoom_and_equalizing_keep_grid_and_mouse_in_sync() {
     let mut a = app();
     grid(&mut a, 120, 36);
