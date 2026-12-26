@@ -1,10 +1,10 @@
 //! A workspace owns its terminals once. Leaves only refer to stable tab IDs.
-use super::{App, PAD, TOP, Tab, Workspace, repaint::CommandState};
+use super::{App, Highlight, PAD, TOP, Tab, TextPos, Workspace, repaint::CommandState};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 const GAP: i32 = 5;
 const MIN_ROWS: i32 = 2;
@@ -88,7 +88,8 @@ struct Painted {
     reverse_video: bool,
     images: u64,
     alternate: bool,
-    command: (Option<hayatty_vt::TextPos>, Option<CommandState>),
+    command: (Option<TextPos>, Option<CommandState>),
+    history: Option<(TextPos, usize)>,
     cursor: Option<(usize, usize, hayatty_vt::CursorShape, bool)>,
     overlay: bool,
 }
@@ -114,6 +115,12 @@ pub(crate) struct Splits {
     painted_preedit: String,
     #[serde(skip)]
     painted_mouse_status: Option<&'static str>,
+    #[serde(skip)]
+    painted_highlight: Option<Highlight>,
+    #[serde(skip)]
+    painted_pinned: Option<String>,
+    #[serde(skip)]
+    painted_command: Option<TextPos>,
 }
 
 impl Axis {
@@ -402,6 +409,9 @@ impl Splits {
             dragging: None,
             painted_preedit: String::new(),
             painted_mouse_status: None,
+            painted_highlight: None,
+            painted_pinned: None,
+            painted_command: None,
         }
     }
 
@@ -768,56 +778,73 @@ impl App {
         let ws = self.workspace();
         let splits = ws.splits.as_ref()?;
         if self.chrome_dirty
-            || self.reading_dirty
             || !self.terminal_input_active()
             || self.insertion_line().is_some()
             || self.dirty_headers().next().is_some()
             || self.title_dirty
-            || self.status_dirty
+            // A link changes both its underline and the preview in the status bar.
+            || self.pointer_damage().status
             || self.mouse_status() != splits.painted_mouse_status
-            || self.selection.is_some()
-            || self.hovered_link().is_some()
+            || self.pinned_name() != splits.painted_pinned.as_deref()
+            || self.tab().selected != splits.painted_command
             || self.marked != splits.painted_preedit
             || self.hover != super::Target::None && self.hover != super::Target::Screen
         {
             return None;
         }
+        let highlight = Highlight::new(self);
         let mut bands = Vec::new();
         for pane in &splits.panes {
             let index = ws.tabs.iter().position(|t| t.id == pane.id)?;
             let tab = &ws.tabs[index];
             let before = pane.painted.as_ref()?;
             let now = self.painted_pane(index);
+            let active = index == ws.active;
             if before.overlay
                 || now.overlay
                 || before.command != now.command
+                // Entering or leaving history toggles the Latest button.
+                || (active && before.history.is_some() != now.history.is_some())
                 || (!self.marked.is_empty() && before.cursor != now.cursor)
             {
                 return None;
             }
-            let full = before.scroll != now.scroll
+            // Several reads can clear live row marks before a mixed page is painted.
+            let full = (active && self.reading_dirty)
+                || before.history != now.history
+                || before.scroll != now.scroll
                 || before.images != now.images
                 || before.alternate != now.alternate
                 || before.reverse_video != now.reverse_video
                 || before.palette != now.palette;
-            super::runs(
-                0..tab.term.rows(),
-                |row| {
-                    full || (now.cursor != before.cursor
-                        && [now.cursor, before.cursor]
-                            .into_iter()
-                            .flatten()
-                            .any(|c| c.0 == row))
-                        || self.pane_dirty(index, row)
-                },
-                |rows| {
-                    bands.push(Band {
-                        index,
-                        area: pane.area,
-                        rows,
-                    })
-                },
-            );
+            let selection = active && highlight != splits.painted_highlight;
+            let changed = |row: usize| {
+                (now.cursor != before.cursor
+                    && [now.cursor, before.cursor]
+                        .into_iter()
+                        .flatten()
+                        .any(|c| c.0 == row))
+                    || (selection && Highlight::changed(splits.painted_highlight, highlight, row, None))
+                    // The first live row follows the immutable history rows.
+                    || row.checked_sub(tab.history.rows.len()).is_some_and(|r| self.pane_dirty(index, r))
+            };
+            let rows = 0..tab.term.rows();
+            let mut paint = |rows| {
+                bands.push(Band {
+                    index,
+                    area: pane.area,
+                    rows,
+                })
+            };
+            // Preedit can wrap onto a changed row below the cursor. Repaint it
+            // from the cursor's pane, leaving unrelated panes untouched.
+            if full || (now.cursor.is_some() && !self.marked.is_empty()) {
+                if full || rows.clone().any(changed) {
+                    paint(rows);
+                }
+            } else {
+                super::runs(rows, changed, paint);
+            }
         }
         Some(bands)
     }
@@ -825,13 +852,18 @@ impl App {
     fn painted_pane(&self, index: usize) -> Painted {
         let tab = &self.workspace().tabs[index];
         let active = self.workspace().active == index;
-        let cursor = if active && tab.shell.is_some() {
+        let cursor = if active && tab.shell.is_some() && tab.history.rows.is_empty() {
             let ((row, col), shape) = self.display_cursor();
-            if self.marked.is_empty() {
-                shape.map(|s| (row, col, s, self.focused))
-            } else {
-                Some((row, col, hayatty_vt::CursorShape::Bar, self.focused))
-            }
+            // draw_rows hides the preedit along with the cursor. A visible
+            // preedit always uses a thin caret, regardless of the shell's shape.
+            shape.map(|s| {
+                let caret = if self.marked.is_empty() {
+                    s
+                } else {
+                    hayatty_vt::CursorShape::Bar
+                };
+                (row, col, caret, self.focused)
+            })
         } else {
             None
         };
@@ -842,21 +874,35 @@ impl App {
             images: self.pane_images(index).map_or(0, |i| i.version()),
             alternate: self.pane_alternate(index),
             command: self.pane_commands(index),
+            history: tab.history.rows.first().map(|row| {
+                (
+                    TextPos {
+                        line: row.line,
+                        cell: row.cell_start,
+                    },
+                    tab.history.rows.len(),
+                )
+            }),
             cursor,
-            overlay: !tab.history.rows.is_empty()
-                || active
-                    && (!self.terminal_input_active()
-                        || self.selection.is_some()
-                        || self.hovered_link().is_some()
-                        || self.insertion_line().is_some()
-                        || !matches!(self.hover, super::Target::None | super::Target::Screen)),
+            overlay: active
+                && (!self.terminal_input_active()
+                    || self.insertion_line().is_some()
+                    || !matches!(self.hover, super::Target::None | super::Target::Screen)),
         }
     }
 
     pub(super) fn record_panes(&mut self) {
         let mouse_status = self.mouse_status();
+        let highlight = Highlight::new(self);
+        let selected = self.tab().selected;
+        let pinned = self.pinned.as_ref().and_then(|p| p.name.as_deref());
         let splits = self.spaces[self.current].splits.as_mut().unwrap();
         splits.painted_mouse_status = mouse_status;
+        splits.painted_highlight = highlight;
+        splits.painted_command = selected;
+        if splits.painted_pinned.as_deref() != pinned {
+            splits.painted_pinned = pinned.map(String::from);
+        }
         // 変換中も隣のペインの出力で未確定文字列を描き直さずに済むようにする。
         if splits.painted_preedit != self.marked {
             splits.painted_preedit = self.marked.clone();

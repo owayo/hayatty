@@ -297,6 +297,142 @@ fn draw_places_visible_text_and_preedit_in_their_own_panes() {
     }
 }
 
+// Both native renderers also replay these updates and compare them to a full paint.
+pub(crate) fn exercise_pane_damage(mut present: impl FnMut(&mut App, &str)) {
+    let mut a = app();
+    a.font = crate::preferences::Fonts::defaults();
+    grid(&mut a, 120, 40);
+    a.pane_key('d', false);
+    a.select_tab(1);
+    let left = connect_output(a.tab_mut());
+    let right = connect_output(&mut a.spaces[0].tabs[2]);
+    a.tab_mut().term.feed(&b"sample line\r\n".repeat(60));
+    a.tab_mut()
+        .term
+        .feed(b"\x1b[?25l\x1b[Hhttps://example.com/");
+    let mut check = |a: &mut App, label: &str, expected: Option<(usize, Range<usize>)>| {
+        let actual = a.pane_changes().map(|mut bands| {
+            assert_eq!(bands.len(), 1, "{label}");
+            let band = bands.pop().unwrap();
+            (band.index, band.rows)
+        });
+        assert_eq!(actual, expected, "{label}");
+        present(a, label);
+        assert!(a.pane_changes().unwrap().is_empty(), "{label}");
+    };
+    let progress = |a: &mut App, text: &[u8]| {
+        right.send(Output::from_bytes(text)).unwrap();
+        a.sync_output();
+    };
+    let first = b"\x1b[5;1H\x1b[2K42%";
+    let second = b"\x1b[5;1H\x1b[2K43%";
+    check(&mut a, "split", None);
+    progress(&mut a, first);
+    check(&mut a, "plain", Some((2, 4..5)));
+
+    let x = a.pane_area().left + PAD + 1;
+    let y = TOP + a.font.line_height() + 1;
+    a.click(x, y);
+    assert!(a.drag(x + 5 * a.font.cell_width(), y));
+    a.finish_selection();
+    check(&mut a, "select", Some((1, 1..2)));
+    progress(&mut a, second);
+    check(&mut a, "selection unchanged", Some((2, 4..5)));
+    a.selection = None;
+    check(&mut a, "clear selection", Some((1, 1..2)));
+
+    a.update_hover(Target::Screen, x, TOP + 1);
+    assert!(a.hovered_link().is_some());
+    check(&mut a, "show link preview", None);
+    progress(&mut a, first);
+    check(&mut a, "link unchanged", Some((2, 4..5)));
+    left.send(Output::from_bytes(b"\x1b[H\x1b[2Kgone")).unwrap();
+    a.sync_output();
+    assert!(a.hovered_link().is_none());
+    check(&mut a, "hide link preview", None);
+
+    assert!(a.scroll(false, 3));
+    check(&mut a, "enter history", None);
+    progress(&mut a, second);
+    check(&mut a, "history unchanged", Some((2, 4..5)));
+    assert!(a.scroll(false, 1));
+    check(&mut a, "move history", Some((1, 0..40)));
+    // A second read can clear the first read's dirty flag before the paint.
+    left.send(Output::from_bytes(b"\x1b[2;1Hnew")).unwrap();
+    a.sync_output();
+    a.sync_output();
+    assert!(a.reading_dirty);
+    check(&mut a, "updated live row", Some((1, 0..40)));
+    a.scrollback.total = 0;
+    assert!(a.enforce_scrollback());
+    assert!(a.tab().history.rows.is_empty());
+    check(&mut a, "visible history evicted", None);
+
+    progress(&mut a, b"\x1b[?5h");
+    check(&mut a, "reverse video", Some((2, 0..40)));
+    let col = a.tab().term.cols();
+    a.tab_mut()
+        .term
+        .feed(format!("\x1b[?25h\x1b[7;{col}H").as_bytes());
+    a.marked = "変換中".into();
+    check(&mut a, "begin preedit", None);
+    progress(&mut a, first);
+    check(&mut a, "preedit unchanged", Some((2, 4..5)));
+    a.tab_mut().term.feed(b"\x1b7\x1b[8;1HX\x1b8");
+    check(&mut a, "row under wrapped preedit", Some((1, 0..40)));
+    a.tab_mut().term.feed(b"\x1b[?25l");
+    check(&mut a, "hide cursor and preedit", None);
+    a.tab_mut().term.feed(b"\x1b[10;3H");
+    assert!(a.pane_changes().unwrap().is_empty());
+    progress(&mut a, second);
+    check(&mut a, "hidden preedit moved", Some((2, 4..5)));
+    a.tab_mut().term.feed(b"\x1b[?25h");
+    check(&mut a, "show preedit at new position", None);
+    a.tab_mut().term.feed(b"\x1b[11;3H");
+    check(&mut a, "visible preedit moved", None);
+    a.marked.clear();
+    check(&mut a, "end preedit", None);
+    a.pane_key('d', true);
+    check(&mut a, "layout changed", None);
+}
+
+#[test]
+fn only_changed_pane_rows_are_invalidated_with_stable_overlays() {
+    let mut damage = OutputDamage::default();
+    exercise_pane_damage(|a, _| {
+        a.reading_dirty = false;
+        damage.presented(a, 1.);
+    });
+}
+
+#[test]
+fn inactive_history_offsets_live_rows_and_moves_when_old_lines_are_lost() {
+    let mut a = app();
+    grid(&mut a, 120, 40);
+    a.pane_key('d', false);
+    a.tab_mut().term.feed(&b"old\r\n".repeat(64));
+    a.scroll(false, 3);
+    a.select_tab(1);
+    let mut damage = OutputDamage::default();
+    damage.presented(&mut a, 1.);
+    let tab = &mut a.spaces[0].tabs[2];
+    assert_eq!(tab.history.rows.len(), 3);
+    tab.term.feed(b"\x1b[2;1Hnew");
+    let bands = a.pane_changes().unwrap();
+    assert_eq!(bands.len(), 1);
+    assert_eq!(bands[0].index, 2);
+    assert_eq!(bands[0].rows, 4..5);
+    damage.presented(&mut a, 1.);
+    let tab = &mut a.spaces[0].tabs[2];
+    tab.term.feed(b"\x1b[3J");
+    tab.refresh_history(true);
+    assert!(tab.history.rows.is_empty());
+    let bands = a.pane_changes().unwrap();
+    assert_eq!(bands.len(), 1);
+    assert_eq!(bands[0].index, 2);
+    assert_eq!(bands[0].rows, 0..40);
+}
+
 #[test]
 fn split_mouse_status_changes_request_a_full_repaint() {
     let mut a = app();

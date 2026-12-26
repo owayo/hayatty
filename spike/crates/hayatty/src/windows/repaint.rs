@@ -1275,18 +1275,45 @@ mod tests {
         assert_eq!(repaint.band(&a, 1.).unwrap().rows, 0..a.tab().term.rows());
     }
 
+    fn apply_strip(a: &App, dpi: f32, screen: &mut [u32], width: usize, strip: &Band) {
+        let update = pixels(a, dpi, Some(strip));
+        let r = strip.rect;
+        for (row, src) in screen
+            .chunks_exact_mut(width)
+            .skip(r.top as usize)
+            .zip(update.chunks_exact((r.right - r.left) as usize))
+        {
+            row[r.left as usize..r.right as usize].copy_from_slice(src);
+        }
+    }
+
     fn apply_strips(a: &App, dpi: f32, screen: &mut [u32], width: usize, bars: Bars) {
         for strip in Band::strips(a, dpi, bars) {
-            let update = pixels(a, dpi, Some(&strip));
-            let r = strip.rect;
-            for (row, src) in screen
-                .chunks_exact_mut(width)
-                .skip(r.top as usize)
-                .zip(update.chunks_exact((r.right - r.left) as usize))
-            {
-                row[r.left as usize..r.right as usize].copy_from_slice(src);
-            }
+            apply_strip(a, dpi, screen, width, &strip);
         }
+    }
+
+    #[test]
+    fn split_overlays_match_full_paint() {
+        let dpi = 1.;
+        let mut screen = Vec::new();
+        let mut repaint = Repaint::default();
+        crate::app::panes::tests::exercise_pane_damage(|a, label| {
+            if let Some(parts) = a.pane_changes() {
+                let width = a.width as usize;
+                for part in parts {
+                    let strip = Band::pane(a, dpi, part.index, part.area, part.rows);
+                    apply_strip(a, dpi, &mut screen, width, &strip);
+                }
+                let expected = pixels(a, dpi, None);
+                if let Some(i) = screen.iter().zip(expected).position(|(x, y)| *x != y) {
+                    panic!("{label}: ({}, {})", i % width, i / width);
+                }
+            } else {
+                screen = pixels(a, dpi, None);
+            }
+            repaint.presented(a, dpi);
+        });
     }
 
     fn apply_updates(

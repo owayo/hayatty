@@ -4357,6 +4357,22 @@ mod tests {
     }
 
     #[test]
+    fn split_overlays_match_full_paint() {
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            let mut screen: Option<Screen> = None;
+            crate::app::panes::tests::exercise_pane_damage(|a, label| {
+                if let Some(screen) = &mut screen {
+                    let partial = a.pane_changes().is_some();
+                    assert_eq!(screen.update(a, label).is_some(), partial, "{label}");
+                } else {
+                    screen = Some(Screen::new(a, &fonts, 1));
+                }
+            });
+        });
+    }
+
+    #[test]
     fn output_replays_damage_and_cursor_over_the_previous_frame() {
         autoreleasepool(|_| {
             let mut a = crate::app::tests::app();
