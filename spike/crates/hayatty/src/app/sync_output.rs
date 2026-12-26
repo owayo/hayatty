@@ -4,6 +4,7 @@ use super::{App, Tab, repaint::CommandState};
 use hayatty_vt::{
     Cell, CommandBlock, CursorShape, Images, Palette, Style, Terminal, TextPos, row::RowExtra,
 };
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,6 +38,9 @@ struct Row {
 
 struct Frame {
     deadline: Instant,
+    bytes: usize,
+    cols: usize,
+    alternate: bool,
     cursor: (usize, usize),
     cursor_shape: Option<CursorShape>,
     cursor_blinks: bool,
@@ -87,6 +91,9 @@ impl Frame {
         }
         Some(Box::new(Self {
             deadline,
+            bytes: budget - left,
+            cols: t.cols(),
+            alternate: t.alternate_screen(),
             cursor: t.cursor(),
             cursor_shape: t.modes().cursor_visible.then_some(t.modes().cursor_shape),
             cursor_blinks: t.cursor_blinks(),
@@ -136,12 +143,74 @@ impl Frame {
 
 #[derive(Default)]
 pub(super) struct Presentation {
+    // タブの並べ替えで保留先が変わらないよう、位置ではなく ID で識別する。
+    target: (usize, usize),
     frame: Option<Box<Frame>>,
+    panes: BTreeMap<usize, Box<Frame>>,
     timer_armed: bool,
     pub(super) hidden: bool,
 }
 
 impl Presentation {
+    pub(super) fn focus(&mut self, space: usize, id: usize) {
+        if self.target == (space, id) {
+            return;
+        }
+        if self.target.0 != space {
+            self.clear();
+            self.panes.clear();
+        } else {
+            if let Some(frame) = self.frame.take() {
+                self.panes.insert(self.target.1, frame);
+            }
+            self.frame = self.panes.remove(&id);
+        }
+        self.target = (space, id);
+    }
+
+    pub(super) fn active(&self, id: usize) -> bool {
+        self.target.1 == id
+    }
+
+    fn frames(&self) -> impl Iterator<Item = &Frame> {
+        self.frame
+            .iter()
+            .chain(self.panes.values())
+            .map(Box::as_ref)
+    }
+
+    fn for_tab(&self, id: usize) -> Option<&Frame> {
+        if self.active(id) {
+            self.frame.as_deref()
+        } else {
+            self.panes.get(&id).map(Box::as_ref)
+        }
+    }
+
+    pub(super) fn holding(&self, id: usize) -> bool {
+        self.for_tab(id).is_some()
+    }
+
+    pub(super) fn any_held(&self) -> bool {
+        self.held() || !self.panes.is_empty()
+    }
+
+    fn release_panes(&mut self, tabs: &mut [Tab], release: impl Fn(usize, &Frame) -> bool) -> bool {
+        let mut changed = false;
+        self.panes.retain(|&id, frame| {
+            if !release(id, frame) {
+                return true;
+            }
+            if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
+                frame.settle(&mut tab.term);
+                tab.term.cancel_sync_output();
+                changed = true;
+            }
+            false
+        });
+        changed
+    }
+
     pub(super) fn held(&self) -> bool {
         self.frame.is_some()
     }
@@ -152,8 +221,13 @@ impl Presentation {
     }
 
     /// End a hold, leaving marks only on the rows whose text differs from the window.
-    fn finish(&mut self, tab: &mut Tab) -> bool {
-        let Some(frame) = self.frame.take() else {
+    pub(super) fn finish(&mut self, tab: &mut Tab) -> bool {
+        let frame = if self.active(tab.id) {
+            self.frame.take()
+        } else {
+            self.panes.remove(&tab.id)
+        };
+        let Some(frame) = frame else {
             return false;
         };
         frame.settle(&mut tab.term);
@@ -173,7 +247,7 @@ impl Presentation {
             tab.feed_output(bytes);
             return false;
         }
-        if !tab.history.rows.is_empty() || tab.filter.is_some() {
+        if !tab.history.rows.is_empty() || (self.active(tab.id) && tab.filter.is_some()) {
             // 読んでいる行への影響は履歴位置とフィルタを更新した後、バッチごとに調べる。
             let held = self.finish(tab);
             tab.feed_output(bytes);
@@ -181,11 +255,15 @@ impl Presentation {
         }
 
         let mut repaint = false;
-        // 履歴から戻ったときは、途中の画面を保存せず次の開始まで通常描画を続ける。
+        // 非表示中や履歴の閲覧中に始まった出力には保存画面がない。
+        // 途中の状態は保存せず、次の開始を新しい区間として扱う。
+        if tab.term.modes().sync_output && !self.holding(tab.id) {
+            tab.term.cancel_sync_output();
+        }
         if tab.term.modes().sync_output {
             let n = tab.feed_segment(bytes);
             if tab.term.modes().sync_output {
-                return !self.held();
+                return false;
             }
             self.finish(tab);
             repaint = true;
@@ -202,8 +280,13 @@ impl Presentation {
 
         // 一つの受信データに開始と解除が何回現れても、画面の複製は 1 回まで。
         // 途中まで出力された次のフレームと一緒に描くのを避ける。
-        self.frame = Frame::capture(tab, MAX_FRAME_BYTES);
-        if self.held() {
+        let budget = MAX_FRAME_BYTES - self.frames().map(|f| f.bytes).sum::<usize>();
+        if let Some(frame) = Frame::capture(tab, budget) {
+            if self.active(tab.id) {
+                self.frame = Some(frame);
+            } else {
+                self.panes.insert(tab.id, frame);
+            }
             // The frame keeps these marks. New ones belong to the hidden output.
             tab.term.clear_dirty_rows();
         }
@@ -211,7 +294,7 @@ impl Presentation {
         if !tab.term.modes().sync_output {
             self.finish(tab);
             return true;
-        } else if !self.held() {
+        } else if !self.holding(tab.id) {
             tab.term.cancel_sync_output();
             return true;
         }
@@ -248,6 +331,10 @@ impl Tab {
 }
 
 impl App {
+    fn pane_frame(&self, index: usize) -> Option<&Frame> {
+        self.presentation.for_tab(self.workspace().tabs[index].id)
+    }
+
     pub(crate) fn visible_blocks(&self) -> impl Iterator<Item = Option<Guide>> {
         self.blocks_in(0..self.tab().term.rows())
     }
@@ -262,11 +349,7 @@ impl App {
         rows: Range<usize>,
     ) -> impl Iterator<Item = Option<Guide>> {
         let mut live = self.workspace().tabs[index].live_guides(rows.clone());
-        let frame = self
-            .presentation
-            .frame
-            .as_ref()
-            .filter(|_| self.workspace().active == index);
+        let frame = self.pane_frame(index);
         rows.map(move |row| match frame {
             Some(frame) => frame.rows[row].guide,
             None => live.next().flatten(),
@@ -279,9 +362,7 @@ impl App {
 
     pub(crate) fn pane_row(&self, index: usize, row: usize) -> (&[Cell], usize, Option<&RowExtra>) {
         let t = &self.workspace().tabs[index].term;
-        if let Some(frame) = &self.presentation.frame
-            && index == self.workspace().active
-        {
+        if let Some(frame) = self.pane_frame(index) {
             let r = &frame.rows[row];
             (
                 &frame.cells[r.cells.clone()],
@@ -299,9 +380,13 @@ impl App {
 
     /// Whether the displayed row changed since the last paint.
     pub(crate) fn display_dirty(&self, row: usize) -> bool {
-        match &self.presentation.frame {
+        self.pane_dirty(self.workspace().active, row)
+    }
+
+    pub(super) fn pane_dirty(&self, index: usize, row: usize) -> bool {
+        match self.pane_frame(index) {
             Some(frame) => frame.rows[row].dirty,
-            None => self.tab().term.row_meta(row).is_dirty(),
+            None => self.workspace().tabs[index].term.row_meta(row).is_dirty(),
         }
     }
 
@@ -314,38 +399,61 @@ impl App {
     }
 
     pub(crate) fn display_scroll(&self) -> u64 {
-        match &self.presentation.frame {
+        self.pane_scroll(self.workspace().active)
+    }
+
+    pub(super) fn pane_scroll(&self, index: usize) -> u64 {
+        match self.pane_frame(index) {
             Some(frame) => frame.scroll,
-            None => self.tab().term.scroll_generation(),
+            None => self.workspace().tabs[index].term.scroll_generation(),
         }
     }
 
     /// The first command and the state of the last one, as displayed.
     pub(crate) fn display_commands(&self) -> (Option<TextPos>, Option<CommandState>) {
-        match &self.presentation.frame {
+        self.pane_commands(self.workspace().active)
+    }
+
+    pub(super) fn pane_commands(&self, index: usize) -> (Option<TextPos>, Option<CommandState>) {
+        match self.pane_frame(index) {
             Some(frame) => frame.commands,
-            None => self.tab().command_range(),
+            None => self.workspace().tabs[index].command_range(),
         }
     }
 
-    pub(super) fn clear_displayed_marks(&mut self) {
-        match &mut self.presentation.frame {
+    pub(super) fn pane_alternate(&self, index: usize) -> bool {
+        match self.pane_frame(index) {
+            Some(frame) => frame.alternate,
+            None => self.workspace().tabs[index].term.alternate_screen(),
+        }
+    }
+
+    pub(super) fn clear_displayed_marks(&mut self, index: usize) {
+        let tab = &mut self.spaces[self.current].tabs[index];
+        let frame = if self.presentation.active(tab.id) {
+            self.presentation.frame.as_mut()
+        } else {
+            self.presentation.panes.get_mut(&tab.id)
+        };
+        match frame {
             Some(frame) => frame.rows.iter_mut().for_each(|row| row.dirty = false),
-            None => self.tab_mut().term.clear_dirty_rows(),
+            None => tab.term.clear_dirty_rows(),
         }
     }
 
     pub(crate) fn display_palette(&self) -> &Palette {
-        match &self.presentation.frame {
+        self.pane_palette(self.workspace().active)
+    }
+
+    pub(crate) fn pane_palette(&self, index: usize) -> &Palette {
+        match self.pane_frame(index) {
             Some(frame) => &frame.palette,
-            None => self.tab().term.palette(),
+            None => self.workspace().tabs[index].term.palette(),
         }
     }
 
     pub(crate) fn pane_reverse_video(&self, index: usize) -> bool {
-        if index == self.workspace().active
-            && let Some(frame) = &self.presentation.frame
-        {
+        if let Some(frame) = self.pane_frame(index) {
             return frame.reverse_video;
         }
         self.workspace().tabs[index].term.modes().reverse_video
@@ -369,9 +477,13 @@ impl App {
     }
 
     pub(crate) fn display_styles(&self) -> &[Style] {
-        match &self.presentation.frame {
+        self.pane_styles(self.workspace().active)
+    }
+
+    pub(crate) fn pane_styles(&self, index: usize) -> &[Style] {
+        match self.pane_frame(index) {
             Some(frame) => &frame.styles,
-            None => self.tab().term.styles().entries(),
+            None => self.workspace().tabs[index].term.styles().entries(),
         }
     }
 
@@ -385,9 +497,13 @@ impl App {
 
     /// 表示中の画面が持つ画像。1 枚もなければ `None`。
     pub(crate) fn display_images(&self) -> Option<&Arc<Images>> {
-        match &self.presentation.frame {
+        self.pane_images(self.workspace().active)
+    }
+
+    pub(crate) fn pane_images(&self, index: usize) -> Option<&Arc<Images>> {
+        match self.pane_frame(index) {
             Some(frame) => frame.images.as_ref(),
-            None => self.tab().term.images(),
+            None => self.workspace().tabs[index].term.images(),
         }
     }
 
@@ -430,12 +546,43 @@ impl App {
         true
     }
 
+    pub(super) fn clear_pane_frames(&mut self) -> bool {
+        let ws = &mut self.spaces[self.current];
+        self.presentation.release_panes(&mut ws.tabs, |_, _| true)
+    }
+
+    pub(super) fn prune_pane_frames(&mut self) {
+        if self.filtering() {
+            self.presentation.clear();
+            self.clear_pane_frames();
+            return;
+        }
+        if self.presentation.panes.is_empty() {
+            return;
+        }
+        // 再配置だけでは期限を変えない。非表示になった場合と行列数が変わる場合だけ解除する。
+        let (cw, lh) = (self.font.cell_width(), self.font.line_height());
+        let ws = &mut self.spaces[self.current];
+        self.presentation.release_panes(&mut ws.tabs, |id, frame| {
+            ws.splits
+                .as_ref()
+                .and_then(|s| s.visible_area(id))
+                .is_none_or(|area| area.size(cw, lh) != (frame.cols, frame.rows.len()))
+        });
+    }
+
     pub(super) fn expire_frame(&mut self, now: Instant) -> bool {
-        self.presentation
+        let mut changed = self
+            .presentation
             .frame
             .as_ref()
             .is_some_and(|frame| now >= frame.deadline)
-            && self.release_frame()
+            && self.release_frame();
+        let ws = &mut self.spaces[self.current];
+        changed |= self
+            .presentation
+            .release_panes(&mut ws.tabs, |_, f| now >= f.deadline);
+        changed
     }
 
     /// UI ごとに予約する起床は一つ。古い予約が届いたら現在の期限を再確認する。
@@ -452,26 +599,33 @@ impl App {
                 }
             }
             self.images.get_mut().drop_dead();
-            let title = self.flush_titles(now, false);
-            self.expire_frame(now) || title
+            self.flush_titles(now, false)
         } else {
             self.handle_wake()
         };
-        if !self.presentation.timer_armed
-            && let Some(frame) = &self.presentation.frame
-        {
-            let delay = frame.deadline.saturating_duration_since(Instant::now());
-            self.presentation.timer_armed = !delay.is_zero() && schedule(delay);
+        if self.presentation.timer_armed {
+            return repaint;
+        }
+        // 受信処理中に期限を迎えたペインだけを解除し、残りのうち最初の期限に起こす。
+        let delay = if self.presentation.any_held() {
+            let now = Instant::now();
+            repaint |= self.expire_frame(now);
+            self.presentation.frames().map(|f| f.deadline - now).min()
+        } else {
+            None
+        };
+        if let Some(delay) = delay {
+            self.presentation.timer_armed = schedule(delay);
             if !self.presentation.timer_armed {
                 repaint |= self.release_frame();
+                repaint |= self.clear_pane_frames();
                 repaint |= self.flush_titles(Instant::now(), true);
             }
-        } else if !self.presentation.timer_armed
-            && self
-                .spaces
-                .iter()
-                .flat_map(|ws| &ws.tabs)
-                .any(|tab| tab.trim_after.is_some() || tab.title_pending())
+        } else if self
+            .spaces
+            .iter()
+            .flat_map(|ws| &ws.tabs)
+            .any(|tab| tab.trim_after.is_some() || tab.title_pending())
         {
             // Never delay a subsequent synchronized frame beyond its hold time.
             self.presentation.timer_armed = schedule(HOLD);
@@ -612,6 +766,130 @@ mod tests {
     }
 
     #[test]
+    fn split_sync_one_timer_expires_only_the_due_pane() {
+        let mut a = app();
+        a.pane_key('d', false);
+        let id = a.workspace().tabs[1].id;
+        let left = connect_output(&mut a.spaces[0].tabs[1]);
+        let right = connect_output(a.tab_mut());
+        left.send(Output::from_bytes(b"\x1b[?2026h\x1b[?5h"))
+            .unwrap();
+        assert!(!a.output_event(false, |delay| {
+            assert!(delay > Duration::ZERO && delay <= HOLD);
+            true
+        }));
+        assert!(a.presentation.timer_armed);
+        let deadline = a.presentation.panes[&id].deadline;
+        assert!(!a.expire_frame(deadline - Duration::from_nanos(1)));
+        assert!(!a.pane_reverse_video(1));
+        right
+            .send(Output::from_bytes(b"\x1b[?2026h\x1b[?5h"))
+            .unwrap();
+        assert!(!a.output_event(false, |_| panic!("duplicate timer")));
+        a.presentation.panes.get_mut(&id).unwrap().deadline = Instant::now();
+        assert!(a.output_event(true, |_| true));
+        assert!(a.pane_reverse_video(1));
+        assert!(!a.workspace().tabs[1].term.modes().sync_output);
+        assert!(a.presentation.panes.is_empty());
+        assert!(!a.pane_reverse_video(2));
+        assert!(a.presentation.timer_armed);
+        a.presentation.frame.as_mut().unwrap().deadline = Instant::now();
+        assert!(a.output_event(true, |_| panic!("stale timer")));
+        assert!(a.pane_reverse_video(2));
+        assert!(!a.presentation.any_held());
+    }
+
+    #[test]
+    fn split_sync_keeps_the_deadline_when_the_pane_grid_is_unchanged() {
+        let mut a = app();
+        a.pane_key('d', false);
+        let left = connect_output(&mut a.spaces[0].tabs[1]);
+        let right = connect_output(a.tab_mut());
+        for tx in [&left, &right] {
+            tx.send(Output::from_bytes(b"\x1b[?2026h\x1b[?5h")).unwrap();
+        }
+        a.output_event(false, |_| true);
+        let deadline = a.pane_frame(1).unwrap().deadline;
+        a.resize(a.width, a.height);
+        assert!(!a.pane_reverse_video(1));
+        assert!(!a.pane_reverse_video(2));
+
+        // 右側だけを上下に分けても、左側の保留は延長も解除もしない。
+        assert!(a.pane_key('d', true));
+        assert_eq!(a.panes().count(), 3);
+        assert!(a.pane_reverse_video(2));
+        assert!(!a.pane_reverse_video(1));
+        assert_eq!(a.pane_frame(1).unwrap().deadline, deadline);
+        assert!(a.expire_frame(deadline));
+        assert!(a.pane_reverse_video(1));
+    }
+
+    #[test]
+    fn split_sync_only_visible_panes_keep_frames_until_hidden_or_resized() {
+        let mut a = app();
+        a.pane_key('d', false);
+        let hidden = connect_output(&mut a.spaces[0].tabs[0]);
+        hidden
+            .send(Output::from_bytes(b"\x1b[?2026hhidden"))
+            .unwrap();
+        a.output_event(false, |_| panic!("hidden tab"));
+        assert!(!a.presentation.any_held());
+
+        let left = connect_output(&mut a.spaces[0].tabs[1]);
+        let start = |a: &mut App| {
+            left.send(Output::from_bytes(b"\x1b[?2026hx")).unwrap();
+            a.output_event(false, |_| true);
+            assert!(a.pane_frame(1).is_some());
+        };
+        start(&mut a);
+        a.resize(1100, 700);
+        assert!(!a.presentation.any_held());
+        start(&mut a);
+        a.change_visibility(false);
+        assert!(!a.presentation.any_held());
+        left.send(Output::from_bytes(b"\x1b[?2026hhidden")).unwrap();
+        assert!(!a.output_event(false, |_| panic!("hidden window")));
+        assert!(!a.presentation.any_held());
+        a.change_visibility(true);
+        start(&mut a);
+        a.select_tab(0);
+        assert!(!a.presentation.any_held());
+        assert!(!a.workspace().tabs[1].term.modes().sync_output);
+        a.select_tab(1);
+        a.select_tab(2);
+        start(&mut a);
+        a.select(1);
+        assert!(!a.presentation.any_held());
+        a.select(0);
+        start(&mut a);
+    }
+
+    #[test]
+    fn split_sync_frame_budget_is_shared_and_reusable_after_release() {
+        let mut a = app();
+        a.pane_key('d', false);
+        let left = connect_output(&mut a.spaces[0].tabs[1]);
+        let right = connect_output(a.tab_mut());
+        right.send(Output::from_bytes(b"\x1b[?2026hR")).unwrap();
+        a.sync_output();
+        // 大画面を割り当てずに、先に開始したペインが全容量を使う状況を再現する。
+        a.presentation.frame.as_mut().unwrap().bytes = MAX_FRAME_BYTES;
+        left.send(Output::from_bytes(b"\x1b[?2026hL")).unwrap();
+        a.sync_output();
+        assert!(a.presentation.held());
+        assert!(!a.workspace().tabs[1].term.modes().sync_output);
+        assert_eq!(a.pane_row(1, 0).1, 1);
+        right.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
+        left.send(Output::from_bytes(b"\x1b[?2026h!")).unwrap();
+        a.sync_output();
+        assert!(!a.presentation.held());
+        assert_eq!(a.pane_row(1, 0).1, 1);
+        assert!(a.output_event(false, |_| false));
+        assert_eq!(a.pane_row(1, 0).1, 2);
+        assert!(!a.presentation.any_held());
+    }
+
+    #[test]
     fn soft_reset_restores_the_cursor_when_synchronized_output_ends() {
         let mut a = app();
         let (input, _keys) = std::sync::mpsc::channel();
@@ -675,6 +953,7 @@ mod tests {
         for width in 1..=bytes.len() {
             let mut display = Presentation::default();
             let tab = a.tab_mut();
+            display.focus(1, tab.id);
             tab.term.feed(b"\x1bc");
             let mut offset = 0;
             for chunk in bytes.chunks(width) {

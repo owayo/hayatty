@@ -492,7 +492,7 @@ impl OutputDamage {
         app.chrome_dirty = false;
         app.title_dirty = false;
         app.status_dirty = false;
-        app.clear_displayed_marks();
+        app.clear_displayed_marks(app.workspace().active);
     }
 
     /// 描いた行の写しを手放す。次の更新では、変更の印が付いた行をすべて描く。
@@ -1067,6 +1067,65 @@ mod tests {
         damage.presented(&mut a, 1.);
         a.spaces[0].tabs[1].term.feed(b"\x1b[?5h");
         assert!(a.pane_changes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn split_sync_reverse_video_waits_for_a_second_read_with_either_pane_focused() {
+        for active in [1, 2] {
+            let mut a = app();
+            assert!(a.pane_key('d', false));
+            a.select_tab(active);
+            let left = connect_output(&mut a.spaces[0].tabs[1]);
+            let mut damage = OutputDamage::default();
+            damage.presented(&mut a, 1.);
+
+            left.send(Output::from_bytes(b"\x1b[?2026h\x1b[?5h"))
+                .unwrap();
+            a.output_event(false, |_| true);
+            assert!(a.workspace().tabs[1].term.modes().reverse_video);
+            assert!(!a.pane_reverse_video(1), "active {active}");
+            assert!(a.pane_changes().unwrap().is_empty());
+
+            left.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
+            assert!(a.output_event(false, |_| panic!("duplicate timer")));
+            assert!(a.pane_reverse_video(1));
+            assert!(!a.pane_reverse_video(2));
+            let bands = a.pane_changes().unwrap();
+            assert_eq!(bands.len(), 1);
+            assert_eq!(bands[0].index, 1);
+            assert_eq!(bands[0].rows, 0..a.workspace().tabs[1].term.rows());
+            damage.presented(&mut a, 1.);
+            assert!(a.pane_changes().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn split_sync_keeps_pending_rows_across_repaint_and_focus_changes() {
+        let mut a = app();
+        a.pane_key('d', false);
+        let left = connect_output(&mut a.spaces[0].tabs[1]);
+        let mut damage = OutputDamage::default();
+        damage.presented(&mut a, 1.);
+        left.send(Output::from_bytes(b"A\x1b[?2026h\x1b[4;1HB"))
+            .unwrap();
+        assert!(a.output_event(false, |_| true));
+        let bands = a.pane_changes().unwrap();
+        assert_eq!(bands.len(), 1);
+        assert_eq!(bands[0].rows, 0..1);
+        damage.presented(&mut a, 1.);
+        a.select_tab(1);
+        assert_eq!(a.display_cursor().0, (0, 1));
+        a.select_tab(2);
+        assert_eq!(a.pane_row(1, 3).1, 0);
+        damage.presented(&mut a, 1.);
+
+        left.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
+        assert!(a.output_event(false, |_| panic!("duplicate timer")));
+        let bands = a.pane_changes().unwrap();
+        assert_eq!(bands.len(), 1);
+        assert_eq!(bands[0].index, 1);
+        assert_eq!(bands[0].rows, 3..4);
+        assert_eq!(a.pane_row(1, 3).1, 1);
     }
 
     #[test]
