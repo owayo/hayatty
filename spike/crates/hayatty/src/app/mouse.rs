@@ -535,6 +535,41 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn middle_click_targets_the_clicked_pane() {
+        let (mut a, left, _) = mouse_app(b"\x1b[?1000;1006h");
+        let left_id = a.tab().id;
+        let pointer = a.test_pointer(a.left() + PAD, TOP);
+        assert!(a.pane_key('d', false));
+        assert_ne!(a.tab().id, left_id);
+        assert!(
+            left.try_iter()
+                .all(|input| matches!(input, Input::Resize(..)))
+        );
+        let (input, right) = mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(input, mpsc::channel().1));
+        a.tab_mut().term.feed(b"\x1b[?1000;1006h");
+
+        let app = std::cell::RefCell::new(a);
+        for changed in [true, false] {
+            let mut redrawn = false;
+            crate::platform::middle_mouse_down(&app, pointer, MouseModifiers::default(), || {
+                assert_eq!(app.borrow().tab().id, left_id);
+                assert!(left.try_recv().is_err());
+                redrawn = true;
+            });
+            assert_eq!(app.borrow().tab().id, left_id);
+            assert_eq!(redrawn, changed);
+            check_bytes(&left, b"\x1b[<1;1;1M");
+            assert!(left.try_recv().is_err());
+            assert!(app.borrow_mut().mouse_up_at(pointer, Middle));
+            check_bytes(&left, b"\x1b[<1;1;1m");
+            assert!(left.try_recv().is_err());
+            assert!(right.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn right_click_targets_the_clicked_pane_and_skips_the_divider() {
         let (mut a, _keys, _events) = mouse_app(b"");
