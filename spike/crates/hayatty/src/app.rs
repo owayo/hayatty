@@ -36,6 +36,7 @@ use hayatty_vt::{HistoryConfig, Terminal, TextPos, ViewPos, ViewRows, wrap::Wrap
 pub use keyboard::TerminalKey;
 pub(crate) use links::Destination;
 pub use mcp_panel::McpButton;
+pub(crate) use mouse::Pointer;
 pub use mouse::{MouseButton, MouseModifiers};
 pub(crate) use path_drop::{DroppedPaths, FileDropTarget};
 #[cfg(target_os = "macos")]

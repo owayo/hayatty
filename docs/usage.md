@@ -250,7 +250,7 @@ On Windows, bundled ConPTY, the default, passes mode 1007 commands and queries t
 
 By default, moving the pointer without pressing a button sends nothing. If an app responds when you hover over an item, enable **Send pointer motion without clicks** in **Input**. This also requires **Send mouse events to terminal apps** to be on.
 
-When an app requests pointer movement, the indicator changes to **All motion**. Each time the pointer enters a different terminal cell, Hayatty sends its row and column to the app. Over SSH, the remote host receives this information too. Click the indicator to pause all mouse reporting for the tab.
+When an app requests pointer movement, the indicator changes to **All motion**. Hayatty normally sends the row and column when the pointer enters a different cell. Apps that request pixel coordinates (mode 1016) also receive movement within a cell. Over SSH, the remote host receives this information too. Click the indicator to pause all mouse reporting for the tab.
 
 ## Find text in a tab
 

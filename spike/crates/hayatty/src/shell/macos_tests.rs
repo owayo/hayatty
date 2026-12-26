@@ -714,3 +714,21 @@ fn program_status_and_da1_round_trip_through_the_pty() {
     }
     assert_eq!(received, [query.as_slice(), expected].concat());
 }
+
+#[test]
+fn pixel_mouse_reports_reach_the_raw_pty() {
+    let expected = b"\x1b[<0;10;20M\x1b[<32;11;20M\x1b[<0;11;20m";
+    let (shell, _) = start(&format!(
+        "stty raw -echo; echo $$; head -c {}",
+        expected.len()
+    ));
+    let mut a = crate::app::tests::app();
+    a.spaces[0].tabs[1].shell = Some(shell);
+    a.send_test_pixel_drag();
+    let shell = a.tab().shell.as_ref().unwrap();
+    let mut received = Vec::new();
+    while let Output::Data(data) = shell.recv_output(START_LIMIT).unwrap() {
+        received.extend_from_slice(data.as_slice());
+    }
+    assert_eq!(received, expected);
+}

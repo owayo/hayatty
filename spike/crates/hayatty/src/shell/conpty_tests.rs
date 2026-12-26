@@ -474,3 +474,20 @@ fn program_status_replies_reach_the_console_before_da1() {
         },
     );
 }
+
+#[test]
+fn pixel_mouse_reports_reach_the_console() {
+    if let Ok(mode) = std::env::var(CHILD_MODE) {
+        let received = receive(mode.parse().unwrap());
+        assert_eq!(
+            String::from_utf8_lossy(&received),
+            "\x1b[<0;10;20M\x1b[<32;11;20M\x1b[<0;11;20m"
+        );
+        return;
+    }
+    send(
+        "shell::conpty_tests::pixel_mouse_reports_reach_the_console",
+        ENABLE_VIRTUAL_TERMINAL_INPUT,
+        App::send_test_pixel_drag,
+    );
+}
