@@ -106,9 +106,17 @@ impl App {
         RowGrid::new(self.font.line_height(), self.display_scale)
     }
 
+    fn window_grid_bottom(&self) -> i32 {
+        if self.split_view() {
+            TOP + self.whole_area().height
+        } else {
+            self.grid_bottom()
+        }
+    }
+
     /// Where the rest of the window sees a logical position in the rows.
     pub(super) fn window_y(&self, y: i32) -> i32 {
-        if (TOP..self.grid_bottom()).contains(&y) {
+        if (TOP..self.window_grid_bottom()).contains(&y) {
             (self.row_grid().device(y) as f32 / self.display_scale).round() as i32
         } else {
             y
@@ -120,7 +128,7 @@ impl App {
     pub(crate) fn pointer(&self, x: i32, y: i32) -> (i32, i32) {
         let plain = |n: i32| (n as f32 / self.display_scale) as i32;
         let (column, grid) = (plain(x), self.row_grid());
-        let rows = grid.device(TOP)..grid.device(self.grid_bottom());
+        let rows = grid.device(TOP)..grid.device(self.window_grid_bottom());
         // Menus and other panels cover the rows in the coordinates of the window.
         let covered = self.settings
             || self.filtering()
@@ -136,7 +144,7 @@ impl App {
         } else if y < rows.start {
             plain(y).min(TOP - 1)
         } else if y >= rows.end {
-            plain(y).max(self.grid_bottom())
+            plain(y).max(self.window_grid_bottom())
         } else {
             grid.logical(y)
         };

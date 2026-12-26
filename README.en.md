@@ -237,6 +237,9 @@ Press `Ctrl+C` or close the tab to cancel. The tab keeps the final output and sh
 | New or close tab | `Ctrl` + `Shift` + `T` / `Ctrl` + `Shift` + `W` | `⌘` + `T` / `⌘` + `W` |
 | Select tab | `Ctrl` + `1`…`9` | `⌃` + `1`…`9` |
 | Open the latest notification | `Ctrl` + `Shift` + `U` | `⇧` + `⌘` + `U` |
+| Split right or down | `Ctrl` + `Alt` + `D` / `Ctrl` + `Alt` + `Shift` + `D` | `⌘` + `D` / `⇧` + `⌘` + `D` |
+| Focus a neighboring pane | `Ctrl` + `Alt` + arrow | `⌥` + `⌘` + arrow |
+| Toggle pane zoom or equalize splits | `Ctrl` + `Alt` + `Z` / `E` | `⌥` + `⌘` + `Z` / `E` |
 | Next or previous tab | `Ctrl` + `Tab` / `Ctrl` + `Shift` + `Tab` | `⌃` + `Tab` / `⌃` + `⇧` + `Tab` |
 | Toggle sidebar | `Ctrl` + `Shift` + `B` | `⌘` + `B` |
 | Settings | `Ctrl` + `Shift` + `,` | `⌘` + `,` |

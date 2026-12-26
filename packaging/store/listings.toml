@@ -19,6 +19,7 @@ MCP 対応のクライアントをお使いの場合は、選択した文字や�
 Windows 11 の x64 版に対応しています。表示言語は日本語と英語から選べます。Git の表示には Git、MCP 連携には対応クライアントが別途必要です。Microsoft Store 版には、バッチファイルの関連付けを変更する機能は含まれません。
 """
 features = [
+  "端末を左右や上下に分けて、ログを見ながら別の端末で入力",
   "ワークスペースに絵文字を設定して、プロジェクトごとにタブを整理",
   "キーワードで出力を絞り込み、コマンドと出力を選んでコピー",
   "作業中の Git ブランチと変更行数を表示",
@@ -49,6 +50,7 @@ To open Hayatty from a folder's right-click menu or a desktop shortcut, turn the
 Hayatty runs on Windows 11 (x64). You can switch the interface between English and Japanese. Git status requires Git, and MCP sharing requires a compatible client. The Microsoft Store edition does not include the option to open batch files in Hayatty.
 """
 features = [
+  "Split panes horizontally or vertically to follow a log while typing in another terminal",
   "Group tabs by project and mark each workspace with an emoji",
   "Filter output by keyword and copy a command, its output or both",
   "See the current Git branch and the number of changed lines",

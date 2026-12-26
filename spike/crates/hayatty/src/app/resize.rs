@@ -4,9 +4,9 @@ use crate::shell::Shell;
 // 大きさはウィンドウから、未反映かどうかは端末の列数と行数から分かる。
 // 背面タブごとに途中のサイズやタイマーを持たない。
 pub(super) struct Layout {
-    size: (usize, usize),
+    pub(super) size: (usize, usize),
     filter_rows: usize,
-    metrics: GridMetrics,
+    pub(super) metrics: GridMetrics,
 }
 
 impl Layout {
@@ -47,6 +47,23 @@ impl App {
         }
     }
 
+    pub(super) fn tab_layout(&self, workspace: usize, index: usize) -> Layout {
+        let ws = &self.spaces[workspace];
+        let area = ws
+            .splits
+            .as_ref()
+            .and_then(|s| s.area(ws.tabs[index].id))
+            .unwrap_or_else(|| self.whole_area());
+        Layout {
+            size: area.size(self.font.cell_width(), self.font.line_height()),
+            filter_rows: self.filter_rows(),
+            metrics: GridMetrics {
+                left: area.left + super::PAD,
+                ..self.grid_metrics()
+            },
+        }
+    }
+
     pub fn begin_live_resize(&mut self) {
         self.live_resize = true;
     }
@@ -61,7 +78,7 @@ impl App {
     pub(crate) fn sync_tab_size(&mut self, workspace: usize, index: usize) {
         if self.live_resize
             && self
-                .layout()
+                .tab_layout(workspace, index)
                 .apply(&mut self.spaces[workspace].tabs[index], false)
         {
             self.enforce_scrollback();
@@ -78,6 +95,7 @@ impl App {
         self.links = Default::default();
         self.grid_button.set(None);
         self.notices.button.set(None);
+        self.arrange_panes();
         let layout = self.layout();
         let (cols, rows) = layout.size;
         if (cols, rows) != (self.tab().term.cols(), self.tab().term.rows()) {
@@ -88,7 +106,31 @@ impl App {
             self.presentation.clear();
             self.tab_mut().term.cancel_sync_output();
         }
-        if self.live_resize {
+        if self.spaces.iter().any(|ws| ws.splits.is_some()) {
+            self.chrome_dirty = true;
+            for i in 0..self.spaces.len() {
+                for j in 0..self.spaces[i].tabs.len() {
+                    let ws = &self.spaces[i];
+                    if ws
+                        .splits
+                        .as_ref()
+                        .is_some_and(|s| s.area(ws.tabs[j].id).is_none())
+                    {
+                        continue;
+                    }
+                    let visible = i == self.current
+                        && !self.presentation.hidden
+                        && (ws.active == j
+                            || ws
+                                .splits
+                                .as_ref()
+                                .is_some_and(|s| s.selected(ws.tabs[j].id)));
+                    let grid = self.tab_layout(i, j);
+                    grid.apply(&mut self.spaces[i].tabs[j], visible);
+                }
+            }
+            self.start_visible_panes();
+        } else if self.live_resize {
             let visible = !self.presentation.hidden;
             layout.apply(self.tab_mut(), visible);
         } else {

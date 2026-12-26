@@ -221,12 +221,12 @@ impl App {
         }
         let top = tab.history.rows.first();
         let height = self.font.line_height();
-        if y < super::TOP {
+        if y < self.pane_area().top {
             let history = tab.term.history();
             if history.line_count() != 0
                 && top.is_none_or(|row| row.line > history.first_id() || row.row > 0)
             {
-                return 1 + ((super::TOP - 1).saturating_sub(y) / height).min(3);
+                return 1 + ((self.pane_area().top - 1).saturating_sub(y) / height).min(3);
             }
         } else if y >= self.grid_bottom() && top.is_some() {
             return -1 - ((y - self.grid_bottom()) / height).min(3);

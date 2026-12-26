@@ -1,6 +1,6 @@
 //! Mouse gestures belong either to the terminal application or to Hayatty.
 //! Never forward pointer coordinates from chrome, scrollback or a modal view.
-use super::{Action, App, BOTTOM, ITEM, Input, PAD, PtyBytes, TOP, Tab, Target};
+use super::{Action, App, ITEM, Input, PAD, PtyBytes, Tab, Target};
 use hayatty_vt::{MouseMode, MouseTracking};
 use std::io::Write;
 
@@ -146,13 +146,14 @@ impl App {
         {
             return None;
         }
-        let left = self.left() + PAD;
-        if !(left..self.width - PAD).contains(&x) || !(TOP..self.height - BOTTOM).contains(&y) {
+        let area = self.pane_area();
+        let left = area.left + PAD;
+        if !(left..area.left + area.width - PAD).contains(&x) || !area.contains(x, y) {
             return None;
         }
         // Selection rounds to a boundary. Mouse reports use the cell under the pointer.
         let col = ((x - left) / self.font.cell_width()) as usize + 1;
-        let row = ((y - TOP) / self.font.line_height()) as usize + 1;
+        let row = ((y - area.top) / self.font.line_height()) as usize + 1;
         if col > tab.term.cols() || row > tab.term.rows() {
             return None;
         }
@@ -208,6 +209,9 @@ impl App {
     pub fn local_right_click(&mut self, x: i32, y: i32, mods: MouseModifiers) -> Action {
         if mods.local || mods.alt || mods.control || self.hit(x, y) != Target::Screen {
             self.context(x, y);
+            return Action::None;
+        }
+        if self.split_view() && !self.pane_area().contains(x, y) {
             return Action::None;
         }
         self.cancel_reorder();
@@ -297,6 +301,17 @@ impl App {
             return false;
         }
         let side = x < self.left();
+        if self.split_view()
+            && !side
+            && self.whole_area().contains(x, y)
+            && !self.pane_area().contains(x, y)
+        {
+            if !self.focus_pane(x, y) {
+                return false;
+            }
+            self.pointer_wheel(x, y, dy, precise, mods);
+            return true;
+        }
         let units = if precise {
             dy / f64::from(if side { ITEM } else { self.font.line_height() })
         } else {
@@ -352,11 +367,11 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, BOTTOM, Input,
+        App, Input,
         MouseButton::{Left, Middle, Right},
-        MouseModifiers, PAD, PtyBytes, TOP, encode,
+        MouseModifiers, PAD, PtyBytes, encode,
     };
-    use crate::app::Action;
+    use crate::app::{Action, BOTTOM, TOP};
     use crate::shell::{Output, Shell};
     use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -382,6 +397,21 @@ mod tests {
         if expected.len() <= 15 {
             assert!(matches!(bytes, PtyBytes::Inline { .. }));
         }
+    }
+
+    #[test]
+    fn right_click_targets_the_clicked_pane_and_skips_the_divider() {
+        let (mut a, _keys, _events) = mouse_app(b"");
+        let mods = MouseModifiers::default();
+        let original = a.tab().id;
+        a.pane_key('d', false);
+        let divider = a.dividers().next().unwrap();
+        assert_eq!(a.local_right_click(divider.left, TOP, mods), Action::None);
+        let x = a.left() + PAD;
+        assert!(a.focus_pane(x, TOP));
+        assert!(!a.mouse_down(x, TOP, Right, mods));
+        assert_eq!(a.local_right_click(x, TOP, mods), Action::Paste);
+        assert_eq!(a.tab().id, original);
     }
 
     #[test]

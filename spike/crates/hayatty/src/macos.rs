@@ -1994,6 +1994,7 @@ impl MacDamage {
 
 // 続いた行と、その上下のはみ出し。rows には、area に字形が届く隣の行も入る。
 struct OutputBand {
+    pane: Option<(usize, crate::app::panes::Area)>,
     area: NSRect,
     rows: Range<usize>,
 }
@@ -2036,12 +2037,17 @@ impl OutputBand {
         let before = start > 0 && (above > 0 || damage.reach_of(start - 1).below > 0);
         let after = end < app.tab().term.rows() && (below > 0 || damage.reach_of(end).above > 0);
         Some(Self {
+            pane: None,
             area: rect(app.left(), y, app.width - app.left(), bottom - y),
             rows: start - usize::from(before)..end + usize::from(after),
         })
     }
 
     fn draw(&self, app: &App, canvas: &mut impl Canvas) {
+        if let Some((index, area)) = self.pane {
+            paint::pane_rows(app, canvas, index, area, self.rows.clone());
+            return;
+        }
         let (left, width) = (app.left(), self.area.size.width as i32);
         let y = self.area.origin.y as i32;
         let bottom = y + self.area.size.height as i32;
@@ -2075,6 +2081,31 @@ impl OutputBands {
     fn new(app: &App, damage: &MacDamage, scale: f32, fonts: &FontSet) -> Option<Self> {
         if !Self::eligible(app) {
             return None;
+        }
+        if app.split_view() {
+            let lh = app.font.line_height();
+            let bands = app
+                .pane_changes()?
+                .into_iter()
+                .map(|part| {
+                    let area = part.area;
+                    OutputBand {
+                        pane: Some((part.index, area)),
+                        area: rect(
+                            area.left,
+                            area.top + part.rows.start as i32 * lh,
+                            area.width,
+                            part.rows.len() as i32 * lh,
+                        ),
+                        rows: part.rows,
+                    }
+                })
+                .collect();
+            return Some(Self {
+                bands,
+                title: false,
+                status: false,
+            });
         }
         let mut bands = Some(Vec::new());
         let PointerDamage { title, status, .. } = damage.changes(app, scale, |rows| {
@@ -2559,6 +2590,7 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn click(&self,event:&NSEvent){
             let (x,y)=self.coords(event);
+            if self.ivars().borrow_mut().focus_pane(x,y){self.setNeedsDisplay(true);}
             let command = event.modifierFlags().contains(Mods::Command);
             if self.ivars().borrow_mut().press_link(x, y, command) {
                 return;
@@ -2586,6 +2618,7 @@ define_class!(
         #[unsafe(method(rightMouseDown:))]
         fn context(&self,event:&NSEvent){
             let (x,y)=self.coords(event);
+            if self.ivars().borrow_mut().focus_pane(x,y){self.setNeedsDisplay(true);}
             let mods=mouse_modifiers(event);
             if self.ivars().borrow_mut().mouse_down(x,y,MouseButton::Right,mods){
                 return;
@@ -3137,6 +3170,23 @@ impl View {
                     }
                 }
             }
+            self.setNeedsDisplay(true);
+        } else if cmd
+            && (option || event.keyCode() == 2)
+            && a.pane_key(
+                match event.keyCode() {
+                    2 => 'd',
+                    14 => 'e',
+                    6 => 'z',
+                    123 => '←',
+                    124 => '→',
+                    125 => '↓',
+                    126 => '↑',
+                    _ => ' ',
+                },
+                shift,
+            )
+        {
             self.setNeedsDisplay(true);
         } else if option && shift && event.keyCode() == 3 {
             a.toggle_filter();
