@@ -1970,6 +1970,7 @@ impl MacDamage {
         // スクロールすると、どの行の中身も入れ替わる。履歴を読んでいる間に届いた出力は、
         // 端末の行の印ではなく reading_dirty で分かる。
         let moved = self.moved
+            || self.output.reverse_video_changed(app)
             || self.reading != reading
             || app.reading_dirty
             || (live && self.output.scroll != Some(app.display_scroll()));
@@ -2029,7 +2030,11 @@ impl OutputBand {
         };
         let [above, below] = [first.above, last.below].map(i32::from);
         let y = TOP + start as i32 * height - above;
-        let bottom = (TOP + end as i32 * height + below).min(app.height - BOTTOM);
+        let bottom = if start == 0 && end == app.tab().term.rows() {
+            app.height - BOTTOM
+        } else {
+            (TOP + end as i32 * height + below).min(app.height - BOTTOM)
+        };
         if y < BAR + 42 || bottom <= y {
             return None;
         }

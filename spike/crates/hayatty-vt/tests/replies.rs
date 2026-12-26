@@ -1217,6 +1217,29 @@ fn palette_changes_follow_input_order_and_local_resets() {
 }
 
 #[test]
+fn reverse_video_tracks_the_tab_and_preserves_osc_colors() {
+    let sequence = b"A\x1b[?5h\x1b[?5$p\x1b[?5l\x1b[?5$p";
+    for cut in 0..=sequence.len() {
+        let mut t = term();
+        t.feed(&sequence[..cut]);
+        t.feed(&sequence[cut..]);
+        assert_eq!(t.take_replies(), b"\x1b[?5;1$y\x1b[?5;2$y", "split {cut}");
+        assert_eq!(t.row_text(0).trim(), "A");
+    }
+    let mut t = term();
+    let query = "\x1b]10;?;?\x07";
+    t.feed(b"\x1b]10;#123;#456\x07");
+    let colors = ask(&mut t, query);
+    let generation = t.palette().generation();
+    t.feed(b"\x1b[?5h\x1b[?5s\x1b[?5l\x1b[?5r");
+    assert_eq!(ask(&mut t, "\x1b[?5$p"), "\x1b[?5;1$y");
+    assert_eq!(ask(&mut t, query), colors);
+    assert_eq!(t.palette().generation(), generation);
+    assert_eq!(ask(&mut term(), "\x1b[?5$p"), "\x1b[?5;2$y");
+    assert_eq!(ask(&mut t, "\x1bc\x1b[?5r\x1b[?5$p"), "\x1b[?5;2$y");
+}
+
+#[test]
 fn dynamic_colours_return_to_the_latest_defaults() {
     let mut t = term();
     let query = "\x1b]10;?;?;?\x07";

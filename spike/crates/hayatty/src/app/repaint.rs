@@ -273,6 +273,7 @@ struct ReadingView {
     top: Option<TextPos>,
     alternate: bool,
     palette: u64,
+    reverse_video: bool,
     images: u64,
     command: Option<CommandState>,
 }
@@ -283,6 +284,7 @@ impl ReadingView {
             top: tab.history_anchor.filter(|_| tab.filter.is_none()),
             alternate: tab.term.alternate_screen(),
             palette: tab.term.palette().generation(),
+            reverse_video: tab.term.modes().reverse_video,
             images: version(tab.term.images()),
             command: tab.command_state(),
         }
@@ -400,6 +402,7 @@ impl View {
 #[derive(Default)]
 pub(crate) struct OutputDamage {
     view: Option<View>,
+    reverse_video: bool,
     pub(crate) cursor: usize,
     cursor_state: CursorState,
     pub(crate) scroll: Option<u64>,
@@ -407,6 +410,10 @@ pub(crate) struct OutputDamage {
 }
 
 impl OutputDamage {
+    pub(crate) fn reverse_video_changed(&self, app: &App) -> bool {
+        self.reverse_video != app.pane_reverse_video(app.workspace().active)
+    }
+
     /// 本文が前回の描画から変わった。書き直しても同じに見える行は数えない。スクロールした後は、
     /// 画素を移すか全部の行を描くので、比べずに変更の印だけで決める。
     pub(crate) fn text_changed(&self, app: &App, row: usize) -> bool {
@@ -432,7 +439,7 @@ impl OutputDamage {
     pub(crate) fn rows(&self, app: &App, dpi: f32) -> Option<Range<usize>> {
         let pointer = self.pointer(app, dpi)?;
         let count = app.tab().term.rows();
-        if self.scroll != Some(app.display_scroll()) {
+        if self.reverse_video_changed(app) || self.scroll != Some(app.display_scroll()) {
             return Some(0..count);
         }
         let mut rows = pointer.span();
@@ -476,6 +483,7 @@ impl OutputDamage {
             self.painted.record(app, rows);
         }
         self.view = view;
+        self.reverse_video = app.pane_reverse_video(app.workspace().active);
         self.cursor = app.display_cursor().0.0;
         self.cursor_state = cursor_state(app);
         app.headers = Headers::default();
@@ -1033,6 +1041,32 @@ mod tests {
             a.tab_mut().term.feed(format!("\x1b[{n} q").as_bytes());
             assert_eq!(damage.rows(&a, 1.), Some(2..3));
         }
+    }
+
+    #[test]
+    fn reverse_video_changes_only_visible_terminal_rows_once() {
+        let mut a = crate::app::tests::app();
+        let mut damage = OutputDamage::default();
+        damage.presented(&mut a, 1.);
+        for mode in [b"\x1b[?5h", b"\x1b[?5l"] {
+            a.tab_mut().term.feed(mode);
+            assert_eq!(damage.rows(&a, 1.), Some(0..a.tab().term.rows()));
+            damage.presented(&mut a, 1.);
+            a.tab_mut().term.feed(mode);
+            assert_eq!(damage.rows(&a, 1.), Some(0..0));
+        }
+        a.pane_key('d', false);
+        damage.presented(&mut a, 1.);
+        let left = &mut a.spaces[0].tabs[1].term;
+        left.feed(b"\x1b[?5h");
+        let rows = left.rows();
+        let bands = a.pane_changes().unwrap();
+        assert_eq!(bands.len(), 1);
+        assert_eq!((bands[0].index, bands[0].rows.clone()), (1, 0..rows));
+        assert_eq!(a.terminal_background(), a.colors().base);
+        damage.presented(&mut a, 1.);
+        a.spaces[0].tabs[1].term.feed(b"\x1b[?5h");
+        assert!(a.pane_changes().unwrap().is_empty());
     }
 
     #[test]

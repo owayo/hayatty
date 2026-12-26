@@ -1372,10 +1372,8 @@ pub(crate) fn pane_rows(
     let bg = if active {
         app.terminal_background()
     } else {
-        app.workspace().tabs[index]
-            .term
-            .palette()
-            .background(app.colors().base)
+        app.pane_colors(index, app.workspace().tabs[index].term.palette())
+            .1
     };
     c.rows(Some(lh));
     c.rect(area.left, y, area.width, height, 0, bg);
@@ -1404,8 +1402,7 @@ fn draw_rows<C: Canvas>(
         tab.term.palette()
     };
     let mut ui = *app.colors();
-    ui.fg = palette.foreground(ui.fg);
-    ui.base = palette.background(ui.base);
+    (ui.fg, ui.base) = app.pane_colors(index, palette);
     let (w, left) = (area.left + area.width, area.left);
     let styles = if active {
         app.display_styles()
@@ -2026,8 +2023,7 @@ fn draw_preedit(app: &App, c: &mut impl Canvas, mut row: usize, mut col: usize) 
     let left = app.pane_area().left + PAD;
     let palette = app.display_palette();
     let mut ui = *app.colors();
-    ui.fg = palette.foreground(ui.fg);
-    ui.base = palette.background(ui.base);
+    (ui.fg, ui.base) = app.pane_colors(app.workspace().active, palette);
     let mut text = app.marked.as_str();
     let mut caret = app.cursor_cell();
     while row < rows && !text.is_empty() {
@@ -3937,6 +3933,48 @@ mod tests {
                 ("すべてのタブを閉じる", Target::Menu(7), false),
             ]
         );
+    }
+
+    #[test]
+    fn reverse_video_redraws_defaults_without_changing_explicit_colors_or_history() {
+        let mut a = crate::app::tests::app();
+        let _sender = crate::app::tests::connect_output(a.tab_mut());
+        let (fg, base) = (a.colors().fg, a.colors().base);
+        a.tab_mut()
+            .term
+            .feed(b"A\x1b[7mB\x1b[0;38;2;1;2;3mC\x1b[0m");
+        a.marked = "変換".into();
+        let check = |app: &App, foreground, background| {
+            let mut grid = Grid::default();
+            terminal(app, &mut grid);
+            for (text, color) in [("A", foreground), ("B", background), ("C", 0x010203)] {
+                assert!(
+                    grid.glyphs.iter().any(|g| g.4 == text && g.3 == color),
+                    "{text} {color:x}"
+                );
+            }
+            assert_eq!(app.terminal_background(), background);
+            assert_eq!(app.colors().base, base);
+            if !app.marked.is_empty() {
+                let x = app.pane_area().left + PAD + 3 * app.font.cell_width();
+                assert!(
+                    grid.rects
+                        .iter()
+                        .any(|r| r.0 == x && r.1 == TOP && r.4 == background)
+                );
+            }
+        };
+        check(&a, fg, base);
+        a.tab_mut().term.feed(b"\x1b[?5h");
+        check(&a, base, fg);
+        a.marked.clear();
+        let rows = a.tab().term.rows();
+        a.tab_mut().term.feed(&b"\r\n".repeat(rows));
+        a.scroll(false, rows as i32);
+        assert!(!a.tab().history.rows.is_empty());
+        check(&a, base, fg);
+        a.tab_mut().term.feed(b"\x1b[?5l");
+        check(&a, fg, base);
     }
 
     #[test]
