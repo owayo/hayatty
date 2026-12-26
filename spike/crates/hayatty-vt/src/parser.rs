@@ -1513,7 +1513,7 @@ impl Terminal {
             }
             0 | 2 => Outcome::Malformed,
             7 if cfg!(any(target_os = "macos", test)) => {
-                if prefix == b"7" && !self.pext.osc_control {
+                if osc.starts_with(b"7;") && !self.pext.osc_control {
                     self.osc_directory(rest)
                 } else {
                     Outcome::Malformed

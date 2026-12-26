@@ -3949,8 +3949,9 @@ pub(crate) mod tests {
     #[cfg(target_os = "macos")]
     fn osc7_keeps_the_display_path_separate_from_the_launch_directory() {
         let mut a = app();
-        let dir = a.tab().dir.clone();
+        let dir = PathBuf::from("/usr");
         let tx = connect_output(a.tab_mut());
+        tx.send(Output::Directory(dir.clone())).unwrap();
         a.sync_output();
         for i in 0..1000 {
             tx.send(Output::from_bytes(b"\x1b]7;file://localhost/tmp\x07"))
@@ -3963,6 +3964,14 @@ pub(crate) mod tests {
             a.tab().shell_launch().reported_dir.as_deref(),
             Some(std::path::Path::new("/tmp"))
         );
+        for changed in [true, false] {
+            tx.send(Output::from_bytes(b"\x1b]7;\x07")).unwrap();
+            assert_eq!(a.drain_output(None), changed);
+            assert_eq!(a.tab().display_folder(), "usr");
+            let launch = a.tab().shell_launch();
+            assert!(launch.reported_dir.is_none());
+            assert_eq!(launch.dir, dir);
+        }
         tx.send(Output::from_bytes(
             b"\x1b]7;file://other.invalid/tmp/remote\x07",
         ))

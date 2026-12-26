@@ -33,6 +33,10 @@ impl Terminal {
     }
 
     pub(crate) fn osc_directory(&mut self, bytes: &[u8]) -> Outcome {
+        if bytes.is_empty() {
+            self.clear_directory_report();
+            return Outcome::Executed;
+        }
         if self
             .directory_report()
             .is_some_and(|d| d.uri.as_bytes() == bytes)
@@ -104,6 +108,69 @@ mod tests {
             assert!(t.take_directory_change());
             assert!(t.directory_report().is_none());
             assert_eq!(t.shell_directory(), ("/new", 1));
+        }
+    }
+
+    #[test]
+    fn empty_reports_clear_only_the_reported_directory_at_the_terminator() {
+        let report = b"\x1b]7;file://localhost/tmp/old\x07";
+        for clear in [b"\x1b]7;\x07".as_slice(), b"\x1b]7;\x1b\\"] {
+            for split in 0..=clear.len() {
+                let mut t = Terminal::new(20, 3, Default::default());
+                t.feed(b"\x1b]133;A;cwd=/start\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07");
+                t.feed(b"one\r\ntwo\r\nthree\r\nfour");
+                let cursor = t.cursor_position();
+                t.feed(report);
+                assert!(t.take_directory_change());
+                let (head, tail) = clear.split_at(split);
+                assert!(head.is_empty() || t.is_tab_status_run(head));
+                t.feed(head);
+                if !tail.is_empty() {
+                    assert_eq!(t.directory_report().unwrap().path(), "/tmp/old");
+                    assert!(!t.take_directory_change());
+                    assert!(t.is_tab_status_run(tail));
+                    t.feed(tail);
+                }
+                assert!(t.directory_report().is_none());
+                assert!(t.take_directory_change());
+                t.feed(clear);
+                assert!(!t.take_directory_change());
+                assert_eq!(t.shell_directory(), ("/start", 1));
+                assert_eq!(t.cursor_position(), cursor);
+                assert_eq!(t.commands().len(), 1);
+                assert!(t.commands()[0].end.is_none());
+                assert_eq!(t.commands()[0].cwd, "/start");
+                let output = t.commands()[0].output;
+                assert_eq!(t.extract_text(output, cursor), "one\ntwo\nthree\nfour");
+                assert!(!t.has_bell());
+                t.feed(report);
+                assert!(t.take_directory_change());
+                assert_eq!(t.directory_report().unwrap().path(), "/tmp/old");
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_or_invalid_reports_do_not_clear_the_directory() {
+        let mut t = Terminal::new(20, 3, Default::default());
+        t.feed(b"\x1b]7;file:///tmp/old\x07");
+        assert!(t.take_directory_change());
+        for invalid in [
+            "\x1b]7\x07",
+            "\x1b]7\x1b\\",
+            "\x1b]07;\x07",
+            "\x1b]7;;\x07",
+            "\x1b]7; \x07",
+            "\x1b]7;\n\x07",
+            "\x1b]7;file:///tmp/%GG\x07",
+            "\x1b]7;\x18",
+            "\x1b]7;\x1a",
+            "\x1b]7;\x1b[m",
+            &format!("\x1b]7;file:///{}\x07", "x".repeat(crate::OSC_MAX_BYTES)),
+        ] {
+            t.feed(invalid.as_bytes());
+            assert_eq!(t.directory_report().unwrap().path(), "/tmp/old");
+            assert!(!t.take_directory_change());
         }
     }
 
