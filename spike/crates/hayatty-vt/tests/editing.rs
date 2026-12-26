@@ -234,6 +234,65 @@ fn insert_and_delete_lines_work_inside_the_scroll_region() {
 }
 
 #[test]
+fn scrolling_several_rows_preserves_row_ids_and_contents_across_the_ring_boundary() {
+    for offset in [0, 3, 6] {
+        for (first, last, alternate) in [(1, 8, false), (1, 6, false), (2, 7, false), (2, 7, true)]
+        {
+            let setup = || {
+                let mut t = term(4, 8);
+                if alternate {
+                    t.feed(b"\x1b[?1049h");
+                }
+                if offset != 0 {
+                    t.feed(format!("\x1b[{offset}S").as_bytes());
+                }
+                // 2 行ごとに改行し、その間は全角文字と結合文字を含む行を折り返す。
+                t.feed(b"\x1b[31m\x1b]8;;https://example.com\x07");
+                for row in 1..=8 {
+                    if row > 1 && row % 2 == 1 {
+                        t.feed(b"\r\n");
+                    }
+                    t.feed(format!("{row}日e\u{301}").as_bytes());
+                }
+                t.feed(b"\x1b]8;;\x07\x1b[44m");
+                t.feed(format!("\x1b[{first};{last}r\x1b[{first};3H").as_bytes());
+                t.clear_dirty_rows();
+                t
+            };
+            for op in ['S', 'T', 'M', 'L'] {
+                for count in [1, 2, 3, 5, 6, 65535] {
+                    let mut batch = setup();
+                    let mut single = setup();
+                    let mut ids: Vec<_> = (0..8).map(|r| batch.row_id(r)).collect();
+                    let n = count.min(last + 1 - first);
+                    if matches!(op, 'S' | 'M') {
+                        ids[first - 1..last].rotate_left(n);
+                    } else {
+                        ids[first - 1..last].rotate_right(n);
+                    }
+                    batch.feed(format!("\x1b[{count}{op}").as_bytes());
+                    for _ in 0..n {
+                        single.feed(format!("\x1b[1{op}").as_bytes());
+                    }
+                    assert_eq!(batch.scroll_generation(), single.scroll_generation());
+                    assert_eq!(batch.changed_scroll(), single.changed_scroll());
+                    for (row, id) in ids.into_iter().enumerate() {
+                        assert_eq!(
+                            batch.row_id(row),
+                            id,
+                            "offset={offset} {count}{op} row={row}"
+                        );
+                        assert_eq!(batch.row_meta(row), single.row_meta(row));
+                        assert!(batch.row_cells(row) == single.row_cells(row));
+                    }
+                    assert_eq!(batch.debug_dump(), single.debug_dump());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn deleting_lines_at_the_top_of_the_screen_moves_them_to_history() {
     // 先頭の行での行の削除は、スクロールと同じ扱いになる。
     let mut t = term(10, 4);

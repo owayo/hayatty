@@ -1789,8 +1789,9 @@ impl Terminal {
                 self.cut_wrap_below(bot);
             }
         }
-        for _ in 0..n {
-            let p = self.phys(top);
+        // 行番号を並べ替える前に、上端から出る行を順に履歴へ送る。
+        for row in top..top + n {
+            let p = self.phys(row);
             if top == 0 && self.hist_on {
                 self.changed_scroll |= self.meta[p].flags & (row_flag::DIRTY | row_flag::LINK) != 0;
                 self.hist.push_row(
@@ -1801,23 +1802,8 @@ impl Terminal {
                 );
             }
             self.reset_row(p);
-            if full {
-                // 画面全体のスクロールは、輪の先頭を 1 つ進めるだけで済む。
-                self.top += 1;
-                if self.top == self.rows {
-                    self.top = 0;
-                }
-            } else {
-                // 領域の中だけ、番号を 1 つずつ上へ詰める。
-                for r in top..bot {
-                    let v = self.map[self.slot(r + 1)];
-                    let s = self.slot(r);
-                    self.map[s] = v;
-                }
-                let s = self.slot(bot);
-                self.map[s] = p as u16;
-            }
         }
+        self.rotate_region_left(n);
         self.cur_phys = self.phys(self.row);
         self.scrolled += n as u64;
     }
@@ -1842,21 +1828,49 @@ impl Terminal {
         if n <= bot - top {
             self.cut_wrap_below(bot - n);
         }
-        for _ in 0..n {
-            let p = self.phys(bot);
-            self.reset_row(p);
-            let mut r = bot;
-            while r > top {
-                let v = self.map[self.slot(r - 1)];
-                let s = self.slot(r);
-                self.map[s] = v;
-                r -= 1;
-            }
-            let s = self.slot(top);
-            self.map[s] = p as u16;
+        for row in (bot + 1 - n..=bot).rev() {
+            self.reset_row(self.phys(row));
         }
+        self.rotate_region_left(bot + 1 - top - n);
         self.cur_phys = self.phys(self.row);
         self.scrolled += n as u64;
+    }
+
+    /// スクロール領域の行番号だけを左へ n 個回す。全画面なら輪の先頭を動かすだけで済む。
+    fn rotate_region_left(&mut self, n: usize) {
+        let top = self.region_top;
+        let len = self.region_bot + 1 - top;
+        if n == 0 || n == len {
+            return;
+        }
+        if len == self.rows {
+            self.top = self.slot(n);
+            return;
+        }
+        let start = self.slot(top);
+        if start + len <= self.rows {
+            self.map[start..start + len].rotate_left(n);
+            return;
+        }
+
+        // 輪の末尾をまたぐ場合も、領域の外には触れない。移動先の番号を次に運び、
+        // 出発点に戻ったら隣から始める。各番号を 1 回だけ書き換える。
+        let mut moved = 0;
+        let mut first = 0;
+        while moved < len {
+            let mut row = first;
+            let mut id = self.row_id(top + first);
+            loop {
+                row = if row < n { row + len - n } else { row - n };
+                let slot = self.slot(top + row);
+                std::mem::swap(&mut id, &mut self.map[slot]);
+                moved += 1;
+                if row == first {
+                    break;
+                }
+            }
+            first += 1;
+        }
     }
 
     /// 物理的な 1 行を、何も書かれていない状態に戻す。
