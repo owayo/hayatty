@@ -653,7 +653,7 @@ impl Terminal {
     /// 短い単語が並ぶ出力では何度も通るので、呼び出し元に展開させる。
     #[inline(always)]
     fn prepare_utf8_run(&mut self, separate: bool) -> bool {
-        if self.pending_wrap || self.insert_mode {
+        if self.pending_wrap() || self.insert_mode {
             return false;
         }
         // ZWJ に続く記号は直前の書記素に含まれる場合がある。
@@ -880,8 +880,7 @@ impl Terminal {
         }
         if col == cols {
             // 右端のセルを書いた。`print_char` と同じ扱いである。
-            self.col = cols - 1;
-            self.pending_wrap = self.autowrap;
+            self.wrote_right_edge();
         } else {
             self.col = col;
         }
@@ -2163,12 +2162,7 @@ impl Terminal {
                 self.cursor_address(0, 0);
             }
             66 => self.modes.app_keypad = on,
-            7 => {
-                self.autowrap = on;
-                if !on {
-                    self.pending_wrap = false;
-                }
-            }
+            7 => self.set_autowrap(on),
             12 => self.modes.blink_requested = on,
             25 => self.modes.cursor_visible = on,
             // 逆折り返しは上で記録した設定を BS と CUB の時に読む。

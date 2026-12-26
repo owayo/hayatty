@@ -65,6 +65,72 @@ fn do_not_consume_pending_wrap_until_the_cluster_ends() {
 }
 
 #[test]
+fn combining_at_the_right_margin_uses_the_last_written_cell() {
+    for chunk in [usize::MAX, 1] {
+        for screen in ["", "\x1b[?1049h"] {
+            for (mode, input, left, right, pending) in [
+                ("\x1b[?7l", "abcx\u{301}", "c", "x\u{301}", false),
+                ("\x1b[?7l", "abc\u{301}", "c\u{301}", "", false),
+                ("\x1b[?7l", "abか\u{3099}", "か\u{3099}", "", false),
+                ("\x1b[?7l", "abcα\u{301}", "c", "α\u{301}", false),
+                ("\x1b[?7l", "abc❤️", "c", "❤️", false),
+                (
+                    "\x1b[?7l",
+                    "abcxy\u{301}\u{302}",
+                    "c",
+                    "y\u{301}\u{302}",
+                    false,
+                ),
+                ("\x1b[?7h", "abcx\u{301}", "c", "x\u{301}", true),
+            ] {
+                let mut t = term(4, 2);
+                for bytes in format!("{screen}{mode}{input}").as_bytes().chunks(chunk) {
+                    t.feed(bytes);
+                }
+                let expected = format!("ab{left}{right}");
+                let context = format!("{screen:?} {mode:?} {input:?} chunk={chunk}");
+                assert_eq!(t.cursor(), (0, 3), "{context}");
+                assert_eq!(t.pending_wrap(), pending, "{context}");
+                assert_eq!(t.cell_text(0, 2), left, "{context}");
+                assert_eq!(t.cell_text(0, 3), right, "{context}");
+                assert_eq!(t.extract_text(pos(0, 0), pos(0, 4)), expected, "{context}");
+                if !t.alternate_screen() {
+                    t.feed(b"\r\n\r\n");
+                    assert_eq!(
+                        t.history_mut().line_text(0).as_deref(),
+                        Some(expected.as_str()),
+                        "{context}"
+                    );
+                    assert_eq!(t.extract_text(pos(0, 0), pos(0, 4)), expected, "{context}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn changing_autowrap_keeps_the_base_without_rearming_wrap() {
+    let mut t = term(4, 2);
+    t.feed("abcx\x1b[?7l\u{301}\x1b[?7h\u{302}".as_bytes());
+    assert_eq!(t.cell_text(0, 3), "x\u{301}\u{302}");
+    assert!(!t.pending_wrap());
+    assert_eq!(t.cursor_position(), pos(0, 3));
+    t.feed(b"Yz");
+    assert_eq!(t.row_text(0), "abcY");
+    assert_eq!(t.row_text(1), "z");
+}
+
+#[test]
+fn moving_to_the_last_column_cancels_the_previous_write() {
+    for motion in ["\x1b[1;4H", "\x08\x1b[C", "\n\x1b[A", "\x1b[?47h\x1b[?47l"] {
+        let mut t = term(4, 2);
+        t.feed(format!("\x1b[?7labcx{motion}\u{301}").as_bytes());
+        assert_eq!(t.cell_text(0, 2), "c\u{301}", "{motion:?}");
+        assert_eq!(t.cell_text(0, 3), "x", "{motion:?}");
+    }
+}
+
+#[test]
 fn compressed_history_preserves_mixed_mode_cells() {
     let mut t = term(12, 2);
     let text = "👩‍💻X👩‍💻Y";
