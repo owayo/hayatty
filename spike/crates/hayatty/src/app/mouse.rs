@@ -1,7 +1,7 @@
 //! Mouse gestures belong either to the terminal application or to Hayatty.
 //! Never forward pointer coordinates from chrome, scrollback or a modal view.
 use super::{Action, App, BOTTOM, ITEM, Input, PAD, PtyBytes, TOP, Tab, Target};
-use hayatty_vt::{MouseMode, MouseTracking};
+use hayatty_vt::{MouseEncoding, MouseTracking};
 use std::io::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +24,25 @@ impl MouseModifiers {
     }
 }
 
-type Cell = (u16, u16);
+// Keep both positions for releases outside the grid after an encoding change.
+#[derive(Clone, Copy)]
+struct Position {
+    cell: (u16, u16),
+    pixel: (u32, u32),
+}
+
+impl Position {
+    fn coordinates(self, encoding: MouseEncoding) -> (u32, u32) {
+        match encoding {
+            MouseEncoding::SgrPixels => self.pixel,
+            _ => (self.cell.0.into(), self.cell.1.into()),
+        }
+    }
+
+    fn fits(self, encoding: MouseEncoding) -> bool {
+        encoding != MouseEncoding::Legacy || (self.cell.0 <= 223 && self.cell.1 <= 223)
+    }
+}
 
 const MAX_WHEEL_STEPS: usize = 32;
 
@@ -32,7 +50,7 @@ const MAX_WHEEL_STEPS: usize = 32;
 pub(super) struct MouseState {
     pressed: Option<MouseButton>,
     modifiers: u8,
-    last: Option<Cell>,
+    last: Option<Position>,
     wheel: f64,
 }
 
@@ -51,24 +69,27 @@ impl MouseState {
         if let Some(shell) = &tab.shell {
             shell.discard_motion();
         }
-        if let (Some(button), Some(cell)) = (self.pressed, self.last)
+        if let (Some(button), Some(pos)) = (self.pressed, self.last)
             && tab.term.mouse_mode().tracking != MouseTracking::Off
         {
-            report(tab, cell, button as u8 + self.modifiers, true, 1);
+            report(tab, pos, button as u8 + self.modifiers, true, 1);
         }
     }
 }
 
-// The original encoding has no room for a position past 223.
-fn fits((col, row): Cell, mode: MouseMode) -> bool {
-    mode.sgr || (col <= 223 && row <= 223)
-}
+// CSI <, a three-digit code, two ten-digit positions, separators and M/m.
+const REPORT_LEN: usize = 29;
 
-fn encode(bytes: &mut [u8; 20], (x, y): Cell, code: u8, release: bool, sgr: bool) -> &[u8] {
+fn encode(
+    bytes: &mut [u8; REPORT_LEN],
+    (x, y): (u32, u32),
+    code: u8,
+    release: bool,
+    sgr: bool,
+) -> &[u8] {
     if sgr {
         let end = if release { 'm' } else { 'M' };
         let mut output = &mut bytes[..];
-        // Even two five-digit coordinates fit. The usual report fits inline in PtyBytes.
         write!(&mut output, "\x1b[<{code};{x};{y}{end}").unwrap();
         let remaining = output.len();
         &bytes[..bytes.len() - remaining]
@@ -79,14 +100,20 @@ fn encode(bytes: &mut [u8; 20], (x, y): Cell, code: u8, release: bool, sgr: bool
     }
 }
 
-fn report(tab: &Tab, cell: Cell, code: u8, release: bool, count: usize) {
-    let mode = tab.term.mouse_mode();
+fn report(tab: &Tab, pos: Position, code: u8, release: bool, count: usize) {
+    let encoding = tab.term.mouse_mode().encoding;
     // SGR may have been turned off since the pointer was last seen in a cell.
-    if !fits(cell, mode) {
+    if !pos.fits(encoding) {
         return;
     }
-    let mut bytes = [0; 20];
-    let data = encode(&mut bytes, cell, code, release, mode.sgr);
+    let mut bytes = [0; REPORT_LEN];
+    let data = encode(
+        &mut bytes,
+        pos.coordinates(encoding),
+        code,
+        release,
+        encoding != MouseEncoding::Legacy,
+    );
     // Bit 5 identifies motion reports. Button and wheel events keep their place in the queue.
     if code & 32 != 0 {
         if let Some(shell) = &tab.shell {
@@ -124,16 +151,17 @@ impl App {
         })
     }
 
-    fn mouse_cell(&self, x: i32, y: i32) -> Option<Cell> {
+    fn mouse_position(&self, x: i32, y: i32) -> Option<Position> {
         let mode = self.tab().term.mouse_mode();
         if mode.tracking == MouseTracking::Off {
             return None;
         }
-        self.terminal_mouse_cell(x, y)
-            .filter(|&cell| fits(cell, mode))
+        self.terminal_position(x, y)
+            .filter(|pos| pos.fits(mode.encoding))
     }
 
-    fn terminal_mouse_cell(&self, x: i32, y: i32) -> Option<Cell> {
+    // Mouse reports take client pixels. Local gestures keep logical coordinates.
+    fn terminal_position(&self, x: i32, y: i32) -> Option<Position> {
         let tab = self.tab();
         if !self.mouse_enabled
             || tab.mouse_paused
@@ -146,22 +174,35 @@ impl App {
         {
             return None;
         }
-        let left = self.left() + PAD;
-        if !(left..self.width - PAD).contains(&x) || !(TOP..self.height - BOTTOM).contains(&y) {
+        let grid = self.grid_metrics();
+        let left = grid.px(grid.left);
+        let top = grid.height.device(TOP);
+        if !(left..grid.px(self.width - PAD)).contains(&x)
+            || !(top..grid.px(self.height - BOTTOM)).contains(&y)
+        {
             return None;
         }
-        // Selection rounds to a boundary. Mouse reports use the cell under the pointer.
-        let col = ((x - left) / self.font.cell_width()) as usize + 1;
-        let row = ((y - TOP) / self.font.line_height()) as usize + 1;
-        if col > tab.term.cols() || row > tab.term.rows() {
+        // At fractional DPI the rounded column boundaries can be a pixel apart
+        // from a grid of fixed-width cells. Use the same edges as CSI 14 t.
+        let col = ((x - left) as f32 / (grid.width as f32 * grid.scale)) as i32;
+        let col = if x < grid.px(grid.left + col * grid.width) {
+            col - 1
+        } else {
+            col + i32::from(x >= grid.px(grid.left + (col + 1) * grid.width))
+        };
+        let row = (y - top) / grid.height.pixels();
+        if col as usize >= tab.term.cols() || row as usize >= tab.term.rows() {
             return None;
         }
-        Some((col as u16, row as u16))
+        Some(Position {
+            cell: (col as u16 + 1, row as u16 + 1),
+            pixel: ((x - left) as u32, (y - top) as u32),
+        })
     }
 
     #[cfg(windows)]
     pub fn mouse_activation_click(&self, x: i32, y: i32) -> bool {
-        self.mouse_cell(x, y).is_some()
+        self.mouse_position(x, y).is_some()
     }
 
     pub fn mouse_down(
@@ -177,9 +218,10 @@ impl App {
         if mods.local || !self.focused {
             return false;
         }
-        let Some(cell) = self.mouse_cell(x, y) else {
+        let Some(pos) = self.mouse_position(x, y) else {
             return false;
         };
+        let cell = pos.cell;
         if button == MouseButton::Left
             && mods.bits() == 0
             && self.display_images().is_some()
@@ -198,9 +240,9 @@ impl App {
             }
         }
         self.mouse.pressed = Some(button);
-        self.mouse.last = Some(cell);
+        self.mouse.last = Some(pos);
         self.mouse.modifiers = mods.bits();
-        report(self.tab(), cell, button as u8 + mods.bits(), false, 1);
+        report(self.tab(), pos, button as u8 + mods.bits(), false, 1);
         true
     }
 
@@ -233,18 +275,18 @@ impl App {
         if self.mouse.pressed != Some(button) {
             return false;
         }
-        // A drag may end outside the terminal. Finish at the last known cell in that case.
-        if let Some(cell) = self.mouse_cell(x, y) {
-            self.mouse.last = Some(cell);
+        // A drag may end outside the terminal. Finish at the last known position.
+        if let Some(pos) = self.mouse_position(x, y) {
+            self.mouse.last = Some(pos);
         }
         self.mouse.pressed = None;
         if self.focused
             && self.tab().term.mouse_mode().tracking != MouseTracking::Off
-            && let Some(cell) = self.mouse.last
+            && let Some(pos) = self.mouse.last
         {
             report(
                 self.tab(),
-                cell,
+                pos,
                 button as u8 + self.mouse.modifiers,
                 true,
                 1,
@@ -274,14 +316,19 @@ impl App {
             None if tracking == MouseTracking::Any && self.mouse_motion_enabled && !mods.local => 3,
             None => return,
         };
-        let Some(cell) = self.mouse_cell(x, y) else {
+        let Some(pos) = self.mouse_position(x, y) else {
             return;
         };
-        if self.mouse.last == Some(cell) {
+        let encoding = self.tab().term.mouse_mode().encoding;
+        if self
+            .mouse
+            .last
+            .replace(pos)
+            .is_some_and(|prev| prev.coordinates(encoding) == pos.coordinates(encoding))
+        {
             return;
         }
-        self.mouse.last = Some(cell);
-        report(self.tab(), cell, 32 + button + mods.bits(), false, 1);
+        report(self.tab(), pos, 32 + button + mods.bits(), false, 1);
     }
 
     /// Whether anything in the window changed. Reports to the application don't count.
@@ -296,7 +343,7 @@ impl App {
         if self.reorder.is_some() || self.grid_picker.is_some() || !dy.is_finite() || dy == 0.0 {
             return false;
         }
-        let side = x < self.left();
+        let side = x < (self.left() as f32 * self.display_scale()).round() as i32;
         let units = if precise {
             dy / f64::from(if side { ITEM } else { self.font.line_height() })
         } else {
@@ -309,11 +356,11 @@ impl App {
         let target = if !self.focused || mods.local {
             None
         } else if arrows {
-            self.terminal_mouse_cell(x, y)
+            self.terminal_position(x, y)
         } else {
-            self.mouse_cell(x, y)
+            self.mouse_position(x, y)
         };
-        if let Some(cell) = target {
+        if let Some(pos) = target {
             self.wheel_remainder = 0.0;
             if self.mouse.wheel.signum() != units.signum() {
                 self.mouse.wheel = 0.0;
@@ -333,7 +380,7 @@ impl App {
                     return self.write(data);
                 }
                 let button = if total > 0.0 { 64 } else { 65 };
-                report(self.tab(), cell, button + mods.bits(), false, count);
+                report(self.tab(), pos, button + mods.bits(), false, count);
             }
             return false;
         }
@@ -495,6 +542,91 @@ mod tests {
     }
 
     #[test]
+    fn pixel_drag_reports_distinct_pixels_and_coalesces_only_pending_motion() {
+        let (mut a, keys, _) = mouse_app(b"\x1b[?1002;1006;1016h");
+        let x = a.left() + PAD;
+        let mods = MouseModifiers::default();
+        assert!(a.mouse_down(x + 10, TOP + 20, Left, mods));
+        check_bytes(&keys, b"\x1b[<0;10;20M");
+        a.mouse_moved(x + 11, TOP + 20, mods);
+        check_bytes(&keys, b"\x1b[<32;11;20M");
+        a.mouse_moved(x + 11, TOP + 20, mods);
+        assert!(a.mouse_up(x + 11, TOP + 20, Left));
+        check_bytes(&keys, b"\x1b[<0;11;20m");
+
+        assert!(a.mouse_down(x, TOP, Left, mods));
+        for n in 0..10_000 {
+            a.mouse_moved(x + n % 4, TOP, mods);
+        }
+        a.write(b"k");
+        a.mouse_moved(x + 4, TOP, mods);
+        assert!(a.mouse_up(-1, -1, Left));
+        check_bytes(&keys, b"\x1b[<0;0;0M");
+        check_bytes(&keys, b"\x1b[<32;3;0M");
+        check_bytes(&keys, b"k");
+        check_bytes(&keys, b"\x1b[<32;4;0M");
+        check_bytes(&keys, b"\x1b[<0;4;0m");
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn outside_release_uses_the_current_encoding_and_the_last_valid_position() {
+        let (mut a, keys, events) = mouse_app(b"\x1b[?1002;1006h");
+        let x = a.left() + PAD;
+        let mods = MouseModifiers::default();
+        assert!(a.mouse_down(x, TOP, Left, mods));
+        check_bytes(&keys, b"\x1b[<0;1;1M");
+        a.mouse_moved(x + 2, TOP + 1, mods);
+        events.send(Output::from_bytes(b"\x1b[?1016h")).unwrap();
+        a.sync_output();
+        assert!(a.mouse_up(-1, -1, Left));
+        check_bytes(&keys, b"\x1b[<0;2;1m");
+        assert!(a.mouse_down(x, TOP, Left, mods));
+        check_bytes(&keys, b"\x1b[<0;0;0M");
+        a.mouse_moved(x + a.font.cell_width(), TOP + 1, mods);
+        events.send(Output::from_bytes(b"\x1b[?1006h")).unwrap();
+        a.sync_output();
+        assert!(matches!(keys.try_recv(), Ok(Input::Motion(motion)) if motion.take().is_none()));
+        assert!(a.mouse_up(-1, -1, Left));
+        check_bytes(&keys, b"\x1b[<0;2;1m");
+    }
+
+    #[test]
+    fn pixel_hover_and_wheel_use_device_pixels_only_with_permission() {
+        let (mut a, keys, _) = mouse_app(b"\x1b[?1003;1016h");
+        a.set_display_scale(2.);
+        assert!(
+            keys.try_iter()
+                .all(|input| matches!(input, Input::Resize(..)))
+        );
+        let x = (a.left() + PAD) * 2;
+        let y = TOP * 2;
+        let mods = MouseModifiers::default();
+        a.mouse_moved(x, y, mods);
+        assert!(!a.mouse_down(
+            x,
+            y,
+            Left,
+            MouseModifiers {
+                local: true,
+                ..mods
+            }
+        ));
+        a.mouse_motion_enabled = true;
+        a.marked = "変換".to_owned();
+        a.mouse_moved(x, y, mods);
+        a.marked.clear();
+        a.tab_mut().mouse_paused = true;
+        a.mouse_moved(x, y, mods);
+        a.tab_mut().mouse_paused = false;
+        a.mouse_moved(x + 1, y + 1, mods);
+        a.pointer_wheel(x + 2, y + 1, 1., false, mods);
+        check_bytes(&keys, b"\x1b[<35;1;1M");
+        check_bytes(&keys, b"\x1b[<64;2;1M");
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
     fn motion_requires_opt_in_and_a_focused_visible_terminal() {
         let (mut a, keys, _) = mouse_app(b"\x1b[?1003;1006h");
         let x = a.left() + PAD;
@@ -563,12 +695,46 @@ mod tests {
         let bottom = TOP + rows * a.font.line_height();
         assert!(a.height - BOTTOM - bottom >= 24);
         assert_eq!(a.hit(x, bottom - 1), Target::Screen);
-        assert_eq!(a.mouse_cell(x, bottom - 1), Some((1, rows as u16)));
+        assert_eq!(
+            a.mouse_position(x, bottom - 1).unwrap().cell,
+            (1, rows as u16)
+        );
         for y in [bottom, a.height - BOTTOM - 1] {
             assert_eq!(a.hit(x, y), Target::None);
-            assert_eq!(a.mouse_cell(x, y), None);
+            assert!(a.mouse_position(x, y).is_none());
             a.click(x, y);
             assert!(!a.selecting);
+        }
+    }
+
+    #[test]
+    fn pixel_reports_share_the_edges_of_the_reported_grid() {
+        for scale in [1., 1.25, 1.5, 1.75, 2., 106. / 96.] {
+            let (mut a, _, _) = mouse_app(b"\x1b[?1000;1016h");
+            a.font.terminal_size = 13;
+            a.set_display_scale(scale);
+            a.resize(900, 600);
+            let grid = a.grid_metrics();
+            let x = grid.px(grid.left);
+            let y = grid.height.device(TOP);
+            let (w, h) = a.tab().term.reply_config().grid_px;
+            let right = x + w as i32;
+            let bottom = y + h as i32;
+            assert_eq!(a.mouse_position(x, y).unwrap().pixel, (0, 0));
+            assert_eq!(
+                a.mouse_position(right - 1, bottom - 1).unwrap().pixel,
+                (w - 1, h - 1)
+            );
+            for (px, py) in [(x - 1, y), (x, y - 1), (right, y), (x, bottom)] {
+                assert!(a.mouse_position(px, py).is_none());
+            }
+            for col in 0..a.tab().term.cols() as i32 {
+                let start = grid.px(grid.left + col * grid.width);
+                let end = grid.px(grid.left + (col + 1) * grid.width);
+                for px in start..end {
+                    assert_eq!(a.mouse_position(px, y).unwrap().cell, (col as u16 + 1, 1));
+                }
+            }
         }
     }
 
@@ -707,8 +873,14 @@ mod tests {
         a.pointer_wheel(next, TOP, 1.0, false, mods);
         check_bytes(&keys, b"\x1b[A");
         assert_eq!(
-            encode(&mut [0; 20], (u16::MAX, u16::MAX), 89, false, true),
-            b"\x1b[<89;65535;65535M"
+            encode(
+                &mut [0; super::REPORT_LEN],
+                (u32::MAX, u32::MAX),
+                u8::MAX,
+                false,
+                true
+            ),
+            b"\x1b[<255;4294967295;4294967295M"
         );
     }
 

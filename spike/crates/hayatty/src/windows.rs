@@ -2502,10 +2502,10 @@ fn logical(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
     let plain = |n: i32| (n as f32 / dpi) as i32;
     with_app(|a| a.pointer(x, y)).unwrap_or_else(|| (plain(x), plain(y)))
 }
-fn position(hwnd: HWND, l: LPARAM) -> (i32, i32) {
-    logical(hwnd, l as i16 as i32, (l >> 16) as i16 as i32)
+fn client_pixels(l: LPARAM) -> (i32, i32) {
+    (l as i16 as i32, (l >> 16) as i16 as i32)
 }
-fn mouse_position(hwnd: HWND, screen: LPARAM) -> (i32, i32) {
+fn screen_to_client_pixels(hwnd: HWND, screen: LPARAM) -> (i32, i32) {
     let mut point = POINT {
         x: screen as i16 as i32,
         y: (screen >> 16) as i16 as i32,
@@ -2513,7 +2513,7 @@ fn mouse_position(hwnd: HWND, screen: LPARAM) -> (i32, i32) {
     if unsafe { ScreenToClient(hwnd, &mut point) } == 0 {
         return (-1, -1);
     }
-    logical(hwnd, point.x, point.y)
+    (point.x, point.y)
 }
 fn mouse_modifiers(w: WPARAM) -> MouseModifiers {
     MouseModifiers {
@@ -2843,7 +2843,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 });
             }
             WM_MOUSEACTIVATE if (l & 0xffff) as u32 == HTCLIENT => {
-                let (x, y) = mouse_position(hwnd, GetMessagePos() as LPARAM);
+                let (x, y) = screen_to_client_pixels(hwnd, GetMessagePos() as LPARAM);
                 if with_app(|a| a.mouse_activation_click(x, y)) == Some(true) {
                     return MA_ACTIVATEANDEAT as isize;
                 }
@@ -2858,10 +2858,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 return 0;
             }
             WM_MOUSEMOVE => {
-                let (x, y) = position(hwnd, l);
+                let (px, py) = client_pixels(l);
+                let (x, y) = logical(hwnd, px, py);
                 let changed = with_app(|a| {
                     if a.reporting_drag() {
-                        a.mouse_moved(x, y, mouse_modifiers(w));
+                        a.mouse_moved(px, py, mouse_modifiers(w));
                         return false;
                     }
                     if w & 1 != 0 && GetCapture() == hwnd {
@@ -2873,7 +2874,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     let hover = a.hit(x, y);
                     // Ignore movement from a button press outside the terminal.
                     if hover == Target::Screen && w & 0x13 == 0 && a.wants_hover() {
-                        a.mouse_moved(x, y, mouse_modifiers(w));
+                        a.mouse_moved(px, py, mouse_modifiers(w));
                     }
                     let changed = a.update_hover(hover, x, y);
                     let link = a.hovered_link().is_some();
@@ -2918,7 +2919,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
                 let previous = state(|s| s.double_click.take()).flatten();
                 SetFocus(hwnd);
-                let (x, y) = position(hwnd, l);
+                let (px, py) = client_pixels(l);
+                let (x, y) = logical(hwnd, px, py);
                 let button = mouse_button(msg);
                 if button == MouseButton::Left
                     && with_app(|a| a.press_link(x, y, mouse_modifiers(w).control)) == Some(true)
@@ -2927,7 +2929,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     return 0;
                 }
                 let mods = mouse_modifiers(w);
-                if with_app(|a| a.mouse_down(x, y, button, mods)) == Some(true) {
+                if with_app(|a| a.mouse_down(px, py, button, mods)) == Some(true) {
                     SetCapture(hwnd);
                     return 0;
                 }
@@ -2996,7 +2998,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
             }
             WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
-                let (x, y) = position(hwnd, l);
+                let (px, py) = client_pixels(l);
+                let (x, y) = logical(hwnd, px, py);
                 if msg == WM_LBUTTONUP
                     && GetCapture() == hwnd
                     && let Some(destination) =
@@ -3007,7 +3010,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     return 0;
                 }
                 let released = with_app(|a| {
-                    let handled = a.mouse_up(x, y, mouse_button(msg));
+                    let handled = a.mouse_up(px, py, mouse_button(msg));
                     (handled, a.reporting_drag())
                 });
                 if released == Some((false, true)) {
@@ -3054,7 +3057,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 return 0;
             }
             WM_MOUSEWHEEL => {
-                let (x, y) = mouse_position(hwnd, l);
+                let (x, y) = screen_to_client_pixels(hwnd, l);
                 let delta = f64::from((w >> 16) as i16) / 120.0;
                 if state(|s| {
                     let changed = s.app.pointer_wheel(x, y, delta, false, mouse_modifiers(w));

@@ -181,7 +181,7 @@ pub(crate) struct StylesSeen {
     pub(crate) lost: usize,
 }
 
-/// 端末内のアプリが要求したマウスイベント。座標の符号化（?1006）は独立に切り替える。
+/// 端末内のアプリが要求したマウスイベント。座標の符号化は独立に切り替える。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MouseTracking {
     #[default]
@@ -194,13 +194,23 @@ pub enum MouseTracking {
     Any,
 }
 
+/// マウス報告の座標形式。最後に有効にした形式を使う。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MouseEncoding {
+    #[default]
+    Legacy,
+    /// セル単位（?1006）。
+    Sgr,
+    /// ピクセル単位（?1016）。
+    SgrPixels,
+}
+
 /// アプリが要求したマウス操作と座標形式。モードや画面が切り替わったら、
 /// 同じ受信データ内で元に戻った場合も、比較すると異なる値になる。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MouseMode {
     pub tracking: MouseTracking,
-    /// 座標を SGR 形式で報告する（?1006）。
-    pub sgr: bool,
+    pub encoding: MouseEncoding,
     generation: u32,
 }
 
@@ -1661,7 +1671,7 @@ impl Terminal {
         self.modify_other_keys = 0;
         self.mouse.mark_changed();
         self.mouse.tracking = MouseTracking::Off;
-        self.mouse.sgr = false;
+        self.mouse.encoding = MouseEncoding::Legacy;
         // 直前に書いた文字も忘れる。初期化の後の REP は、何も書かない。
         self.last_printed = None;
         self.cursor_to(0, 0);

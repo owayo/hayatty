@@ -2558,7 +2558,7 @@ define_class!(
         }
         #[unsafe(method(mouseDown:))]
         fn click(&self,event:&NSEvent){
-            let (x,y)=self.coords(event);
+            let ((x,y),(px,py))=self.coords(event);
             let command = event.modifierFlags().contains(Mods::Command);
             if self.ivars().borrow_mut().press_link(x, y, command) {
                 return;
@@ -2566,7 +2566,7 @@ define_class!(
             if event.clickCount()>1 && self.ivars().borrow().mcp_panel.is_some() {
                 return;
             }
-            if self.ivars().borrow_mut().mouse_down(x,y,MouseButton::Left,mouse_modifiers(event)){
+            if self.ivars().borrow_mut().mouse_down(px,py,MouseButton::Left,mouse_modifiers(event)){
                 return;
             }
             let target=self.ivars().borrow().hit(x,y);
@@ -2585,9 +2585,9 @@ define_class!(
         }
         #[unsafe(method(rightMouseDown:))]
         fn context(&self,event:&NSEvent){
-            let (x,y)=self.coords(event);
+            let ((x,y),(px,py))=self.coords(event);
             let mods=mouse_modifiers(event);
-            if self.ivars().borrow_mut().mouse_down(x,y,MouseButton::Right,mods){
+            if self.ivars().borrow_mut().mouse_down(px,py,MouseButton::Right,mods){
                 return;
             }
             let action=self.ivars().borrow_mut().local_right_click(x,y,mods);
@@ -2595,21 +2595,21 @@ define_class!(
         }
         #[unsafe(method(rightMouseUp:))]
         fn release_right(&self,event:&NSEvent){
-            let (x,y)=self.coords(event);
-            self.ivars().borrow_mut().mouse_up(x,y,MouseButton::Right);
+            let (_, (px,py))=self.coords(event);
+            self.ivars().borrow_mut().mouse_up(px,py,MouseButton::Right);
         }
         #[unsafe(method(otherMouseDown:))]
         fn middle(&self,event:&NSEvent){
             if event.buttonNumber()==2 {
-                let (x,y)=self.coords(event);
-                self.ivars().borrow_mut().mouse_down(x,y,MouseButton::Middle,mouse_modifiers(event));
+                let (_, (px,py))=self.coords(event);
+                self.ivars().borrow_mut().mouse_down(px,py,MouseButton::Middle,mouse_modifiers(event));
             }
         }
         #[unsafe(method(otherMouseUp:))]
         fn release_middle(&self,event:&NSEvent){
             if event.buttonNumber()==2 {
-                let (x,y)=self.coords(event);
-                self.ivars().borrow_mut().mouse_up(x,y,MouseButton::Middle);
+                let (_, (px,py))=self.coords(event);
+                self.ivars().borrow_mut().mouse_up(px,py,MouseButton::Middle);
             }
         }
         #[unsafe(method(rightMouseDragged:))]
@@ -2637,7 +2637,7 @@ define_class!(
         }
         #[unsafe(method(mouseUp:))]
         fn release_selection(&self,event:&NSEvent){
-            let (x,y)=self.coords(event);
+            let ((x,y),(px,py))=self.coords(event);
             let command = event.modifierFlags().contains(Mods::Command);
             let destination = self.ivars().borrow_mut().release_link(x, y, command);
             if let Some(destination) = destination {
@@ -2646,7 +2646,7 @@ define_class!(
             }
             let text = {
                 let mut app = self.ivars().borrow_mut();
-                if app.mouse_up(x,y,MouseButton::Left){ return; }
+                if app.mouse_up(px,py,MouseButton::Left){ return; }
                 if app.finish_reorder(x, y) {
                     self.setNeedsDisplay(true);
                 }
@@ -2660,11 +2660,11 @@ define_class!(
         }
         #[unsafe(method(mouseMoved:))]
         fn hover(&self,event:&NSEvent){
-            let (x,y)=self.coords(event);
+            let ((x,y),(px,py))=self.coords(event);
             let mut app=self.ivars().borrow_mut();
             let target=app.hit(x,y);
             if target==Target::Screen && app.wants_hover() {
-                app.mouse_moved(x,y,mouse_modifiers(event));
+                app.mouse_moved(px,py,mouse_modifiers(event));
             }
             let changed = app.update_hover(target, x, y);
             if matches!(target, Target::FontLink(_)) || app.hovered_link().is_some() {
@@ -2687,9 +2687,9 @@ define_class!(
         }
         #[unsafe(method(scrollWheel:))]
         fn scroll(&self,event:&NSEvent){
-            let (x,y)=self.coords(event);
+            let ((x,_),(px,py))=self.coords(event);
             let mut app=self.ivars().borrow_mut();
-            if app.pointer_wheel(x,y,event.scrollingDeltaY(),event.hasPreciseScrollingDeltas(),mouse_modifiers(event)) {
+            if app.pointer_wheel(px,py,event.scrollingDeltaY(),event.hasPreciseScrollingDeltas(),mouse_modifiers(event)) {
                 self.update_drag_timer(&mut app);
                 let rows = x >= app.left();
                 drop(app);
@@ -2795,11 +2795,11 @@ impl View {
         }
     }
     fn mouse_drag(&self, event: &NSEvent, left: bool) {
-        let (x, y) = self.coords(event);
+        let ((x, y), (px, py)) = self.coords(event);
         let mut app = self.ivars().borrow_mut();
         app.cancel_link_press();
         if app.reporting_drag() {
-            app.mouse_moved(x, y, mouse_modifiers(event));
+            app.mouse_moved(px, py, mouse_modifiers(event));
         } else if left {
             let changed = app.drag(x, y);
             self.update_drag_timer(&mut app);
@@ -2842,9 +2842,12 @@ impl View {
         }
     }
 
-    fn coords(&self, e: &NSEvent) -> (i32, i32) {
+    fn coords(&self, e: &NSEvent) -> ((i32, i32), (i32, i32)) {
         let pos = self.convertPoint_fromView(e.locationInWindow(), None);
-        (pos.x as i32, pos.y as i32)
+        // Keep fractional points until conversion to Retina pixels.
+        let scale = f64::from(self.ivars().borrow().display_scale());
+        let pixel = |n: f64| (n * scale).floor() as i32;
+        ((pos.x as i32, pos.y as i32), (pixel(pos.x), pixel(pos.y)))
     }
     fn resize_grid(&self, cols: i32, rows: i32) -> Result<(), &'static str> {
         let window = self

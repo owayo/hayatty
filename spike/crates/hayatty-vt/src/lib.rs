@@ -54,4 +54,4 @@ pub use style::{Color, Style};
 pub use term::{
     Counters, CursorShape, MAX_COLS, MAX_ROWS, MIN_COLS, Modes, ReplyConfig, Terminal, TextPos,
 };
-pub use term::{MouseMode, MouseTracking};
+pub use term::{MouseEncoding, MouseMode, MouseTracking};

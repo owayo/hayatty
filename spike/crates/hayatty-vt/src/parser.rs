@@ -17,7 +17,7 @@ use crate::palette::{FOREGROUND, parse_color};
 use crate::row::row_flag;
 use crate::scan;
 use crate::style::{Color, Style, Underline, attr};
-use crate::term::{MouseTracking, Terminal};
+use crate::term::{MouseEncoding, MouseTracking, Terminal};
 
 fn mouse_tracking_mode(mode: u16) -> Option<MouseTracking> {
     match mode {
@@ -1389,8 +1389,9 @@ impl Terminal {
             66 => flag(self.modes.app_keypad),
             1000 | 1002 | 1003 => flag(mouse_tracking_mode(mode) == Some(self.mouse.tracking)),
             1004 => flag(self.modes.focus_events),
-            1006 => flag(self.mouse.sgr),
+            1006 => flag(self.mouse.encoding == MouseEncoding::Sgr),
             1007 => flag(self.modes.alternate_scroll),
+            1016 => flag(self.mouse.encoding == MouseEncoding::SgrPixels),
             2004 => flag(self.modes.bracketed_paste),
             2026 => flag(self.modes.sync_output),
             2027 => flag(self.modes.graphemes),
@@ -2023,8 +2024,8 @@ impl Terminal {
     /// XTSAVE / XTRESTORE。保存先はモード番号の大きさにかかわらず一定にする。
     fn save_or_restore_modes(&mut self, params: &[u16], restore: bool) -> Outcome {
         const MODES: &[u16] = &[
-            1, 6, 7, 12, 25, 45, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1047, 1048, 1049,
-            2004, 2026, 2027, 2031,
+            1, 6, 7, 12, 25, 45, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1016, 1047, 1048,
+            1049, 2004, 2026, 2027, 2031,
         ];
         const {
             assert!(MODES.len() * 2 <= u64::BITS as usize);
@@ -2161,10 +2162,15 @@ impl Terminal {
                 }
             }
             1004 => self.modes.focus_events = on,
-            1006 => {
-                if self.mouse.sgr != on {
+            1006 | 1016 => {
+                let encoding = if mode == 1006 {
+                    MouseEncoding::Sgr
+                } else {
+                    MouseEncoding::SgrPixels
+                };
+                if on != (self.mouse.encoding == encoding) {
                     self.mouse.mark_changed();
-                    self.mouse.sgr = on;
+                    self.mouse.encoding = if on { encoding } else { MouseEncoding::Legacy };
                 }
             }
             1007 => {
@@ -2182,7 +2188,7 @@ impl Terminal {
             2027 => self.modes.graphemes = on,
             2031 => self.modes.color_scheme_updates = on,
             // その他の座標形式、Windows のキー入力の形式。
-            1005 | 1015 | 1016 | 9001 => {
+            1005 | 1015 | 9001 => {
                 return Outcome::Ignored;
             }
             // 画面の反転など。

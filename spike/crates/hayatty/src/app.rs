@@ -269,15 +269,18 @@ struct GridMetrics {
 }
 
 impl GridMetrics {
+    fn px(&self, n: i32) -> i32 {
+        (n as f32 * self.scale).round() as i32
+    }
+
     fn apply(&self, term: &mut Terminal) {
         // 幅は GDI と同じく、両端をピクセル座標に変換してから差を取る。行の高さは一定である。
-        let px = |n: i32| (n as f32 * self.scale).round() as u32;
         let grid_px = (
-            px(self.left + self.width * term.cols() as i32) - px(self.left),
+            (self.px(self.left + self.width * term.cols() as i32) - self.px(self.left)) as u32,
             self.height.pixels() as u32 * term.rows() as u32,
         );
         let config = hayatty_vt::ReplyConfig {
-            cell_width_px: px(self.width) as u16,
+            cell_width_px: self.px(self.width) as u16,
             cell_height_px: self.height.pixels() as u16,
             grid_px,
             ..*term.reply_config()

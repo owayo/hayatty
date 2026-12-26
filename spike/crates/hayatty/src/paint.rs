@@ -5574,15 +5574,21 @@ mod tests {
             put_image(&mut a, 1, 12, 4);
             let thumbnail = picture(&mut a);
             let (cw, lh) = (a.font.cell_width(), a.font.line_height());
-            let (x, y) = (a.left() + PAD + 5 * cw, TOP + lh);
-            let click = |a: &mut App| {
+            let px = |n: i32| (n as f32 * scale).round() as i32;
+            let left = a.left() + PAD;
+            let x = px(left + 5 * cw);
+            let y = a.row_grid().device(TOP + lh);
+            let click = |a: &mut App, position: &str| {
                 assert!(a.mouse_down(x, y, MouseButton::Left, Default::default()));
                 assert!(a.mouse_up(x, y, MouseButton::Left));
-                for expected in [b"\x1b[<0;6;2M", b"\x1b[<0;6;2m"] {
+                for end in ['M', 'm'] {
                     let Input::Write(data) = keys.try_recv().unwrap() else {
                         panic!()
                     };
-                    assert_eq!(data.as_slice(), expected);
+                    assert_eq!(
+                        data.as_slice(),
+                        format!("\x1b[<0;{position}{end}").as_bytes()
+                    );
                 }
             };
             let change = |a: &mut App, cols, rows, w: usize, h: usize| {
@@ -5595,7 +5601,7 @@ mod tests {
                 tx.send(Output::from_bytes(&data)).unwrap();
                 a.sync_output();
             };
-            click(&mut a);
+            click(&mut a, "6;2");
             assert_eq!(picture(&mut a), thumbnail);
             change(&mut a, 64, 20, 480, 320);
             let full = picture(&mut a);
@@ -5607,12 +5613,14 @@ mod tests {
                     20 * a.row_grid().pixels() / 2 - 160
                 )
             );
-            click(&mut a);
+            a.tab_mut().term.feed(b"\x1b[?1016h");
+            let pixel = format!("{};{}", x - px(left), y - px(TOP));
+            click(&mut a, &pixel);
             assert_eq!(picture(&mut a), full);
             change(&mut a, 12, 4, 96, 64);
             assert_eq!(picture(&mut a), thumbnail);
             assert!(a.tab().image_click.is_none());
-            click(&mut a);
+            click(&mut a, &pixel);
             change(&mut a, 24, 12, 768, 256);
             let fitted = picture(&mut a);
             let width = ((24 * cw) as f32 * scale).round() as i32;
