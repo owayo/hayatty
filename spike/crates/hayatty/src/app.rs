@@ -858,13 +858,14 @@ pub enum Target {
     None,
     Settings,
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Resize(i32, i32),
     CopyMcp(McpButton),
     #[cfg(target_os = "macos")]
     OpenFontPage(&'static str),
     Copy(Part),
+    CopyLink(String),
     Paste,
     #[cfg(windows)]
     Associate(usize, bool),
@@ -2900,6 +2901,7 @@ impl App {
                         BAR,
                         prompt,
                         tr!("画面上端のコマンド", "Command at top"),
+                        None,
                     ),
                 }
             }
@@ -3426,10 +3428,7 @@ impl App {
         {
             return;
         }
-        let row = self.point(x, y).0;
-        if let Some(pos) = self.block_at(row).map(|b| b.prompt) {
-            self.show_output_menu(x, y, pos, tr!("選んだコマンド", "Selected command"));
-        }
+        self.show_cell_menu(x, y);
     }
     // Enter・空白の長押しでメニューが閉じても、同じ打鍵の続きをシェルへ渡さない。
     pub fn overlay_active(&mut self, confirm: bool, repeat: bool) -> bool {

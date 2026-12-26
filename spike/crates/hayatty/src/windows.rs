@@ -2061,6 +2061,9 @@ fn act(hwnd: HWND, action: Action) {
                 }
             }
             Action::Copy(part) => clipboard(hwnd, true, Some(part)),
+            Action::CopyLink(url) => {
+                put_text(hwnd, &url);
+            }
             Action::Paste => clipboard(hwnd, false, None),
             Action::CopyMcp(button) => {
                 let text = with_app(|a| a.mcp_copy(button)).flatten();

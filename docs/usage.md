@@ -281,6 +281,8 @@ Releasing the mouse copies the selection by default. Turn off **Copy on selectio
 
 In PowerShell and zsh, hold `Shift` and right-click a command or its output, or use **⋮** on the right. Copy the command, output, both, prompt or working directory.
 
+Hold `Shift` and right-click a labeled link (OSC 8), then choose **Copy link address** to copy its `http`, `https` or `mailto` address without opening it. Selecting and copying the text still copies the label.
+
 When the prompt scrolls above the window during long output, **Copy output**, **Filter** and **⋮** stay at the top. These controls act on the entire command output visible at the top of the terminal, even when you scroll back to an earlier command. Narrow windows use shorter labels (**Output** and **Find**). Open **⋮** for actions that do not fit.
 
 Press `Ctrl` + `Shift` + `O` on Windows or `⇧` + `⌘` + `O` on Mac to open the pinned command’s menu. If nothing is pinned, the menu targets the last command visible on screen. Use `↑` and `↓` or `Tab` and `Shift` + `Tab` to move, `Enter` to choose and `Esc` to close. If a new prompt disables the menu, reopen it.

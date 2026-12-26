@@ -2998,6 +2998,7 @@ impl View {
             Action::Settings => self.ivars().borrow_mut().open_settings(),
             Action::OpenFontPage(url) => self.open_link(Destination::Web(url.into())),
             Action::Copy(part) => self.copy(self.ivars().borrow_mut().copy_part(part)),
+            Action::CopyLink(url) => self.copy(url),
             Action::Paste => self.paste(),
             Action::CopyMcp(button) => {
                 let text = self.ivars().borrow().mcp_copy(button);

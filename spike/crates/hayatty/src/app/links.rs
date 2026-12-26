@@ -16,6 +16,34 @@ pub(crate) struct Link {
     tab: usize,
 }
 
+// Only the open context menu owns this snapshot. A terminal reset can reuse
+// a numeric ID, so check both the ID and the original URI before copying.
+pub(super) struct MenuLink {
+    workspace: usize,
+    tab: usize,
+    alternate: bool,
+    cell: Point,
+    id: u16,
+    url: String,
+}
+
+impl MenuLink {
+    pub(super) fn same_screen(&self, app: &App) -> bool {
+        self.workspace == app.workspace().id
+            && self.tab == app.tab().id
+            && self.alternate == app.tab().term.alternate_screen()
+            && !app.presentation.held()
+    }
+
+    pub(super) fn into_url(self, app: &App) -> Option<String> {
+        if !self.same_screen(app) || !app.terminal_input_active() {
+            return None;
+        }
+        let (id, uri) = app.hyperlink_at(self.cell)?;
+        (id == self.id && uri == self.url).then_some(self.url)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Links {
     hover: Option<Rc<Link>>,
@@ -104,6 +132,52 @@ impl App {
         let row = ((y - self.pane_area().top) / self.font.line_height()) as usize;
         let col = ((x - left) / self.font.cell_width()) as usize;
         (row < self.tab().term.rows() && col < self.tab().term.cols()).then_some((row, col))
+    }
+
+    // Inspect only the clicked cell. A named link needs neither a scan for
+    // bare paths nor the surrounding text used for hover and selection.
+    fn hyperlink_at(&self, (row, col): Point) -> Option<(u16, &str)> {
+        let tab = self.tab();
+        let term = &tab.term;
+        if row >= term.rows() || col >= term.cols() {
+            return None;
+        }
+        let style = if let Some(live) = row.checked_sub(tab.history.rows.len()) {
+            if col >= usize::from(term.row_meta(live).hw) {
+                return None;
+            }
+            term.style_of(term.row_cells(live)[col])
+        } else {
+            let mut end = 0;
+            tab.history
+                .row_spans(row)
+                .iter()
+                .find(|span| {
+                    end += usize::from(span.cells);
+                    col < end
+                })?
+                .style
+        };
+        if style.link == 0 || style.attrs & attr::HIDDEN != 0 {
+            return None;
+        }
+        Some((style.link, term.hyperlink(style.link)?))
+    }
+
+    pub(super) fn menu_link(&self, x: i32, y: i32) -> Option<MenuLink> {
+        let cell = self.pointer_cell(x, y)?;
+        let (id, uri) = self.hyperlink_at(cell)?;
+        let Destination::Web(url) = Destination::parse(uri)? else {
+            return None;
+        };
+        Some(MenuLink {
+            workspace: self.workspace().id,
+            tab: self.tab().id,
+            alternate: self.tab().term.alternate_screen(),
+            cell,
+            id,
+            url,
+        })
     }
 
     pub(super) fn link_at(&self, x: i32, y: i32) -> Option<Link> {
