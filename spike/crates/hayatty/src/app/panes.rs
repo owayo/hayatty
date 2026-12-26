@@ -6,7 +6,6 @@ use std::ops::Range;
 #[cfg(test)]
 mod tests;
 
-const HALF: u16 = 500;
 const GAP: i32 = 5;
 const MIN_ROWS: i32 = 2;
 
@@ -31,10 +30,34 @@ impl Area {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 enum Axis {
     Right,
     Down,
+}
+
+// Keep the session's original thousandths. On wide desktops a thousandth can
+// span several columns, so retain the rounding error in millionths as well.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct SplitRatio {
+    #[serde(rename = "ratio")]
+    per_mille: u16,
+    #[serde(default)]
+    remainder: i16,
+}
+
+impl SplitRatio {
+    fn from_per_mille(per_mille: u16) -> Self {
+        Self {
+            per_mille,
+            remainder: 0,
+        }
+    }
+
+    fn portion(self, length: i32) -> i32 {
+        let parts = i64::from(self.per_mille) * 1000 + i64::from(self.remainder);
+        ((i64::from(length) * parts + 500_000) / 1_000_000) as i32
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -45,7 +68,8 @@ enum Node {
     },
     Split {
         axis: Axis,
-        ratio: u16,
+        #[serde(flatten)]
+        ratio: SplitRatio,
         children: Box<[Node; 2]>,
     },
 }
@@ -88,6 +112,54 @@ pub(crate) struct Splits {
     dragging: Option<usize>,
     #[serde(skip)]
     painted_preedit: String,
+}
+
+impl Axis {
+    fn partition(
+        self,
+        area: Area,
+        cell: (i32, i32),
+        ratio: SplitRatio,
+        children: &[Node; 2],
+    ) -> (Area, Area, Area) {
+        let [(w1, h1), (w2, h2)] = children.each_ref().map(|c| c.minimum(cell));
+        match self {
+            Axis::Right => {
+                let span = area.width - GAP;
+                let width = ratio.portion(span).clamp(w1, span - w2);
+                (
+                    Area { width, ..area },
+                    Area {
+                        left: area.left + width,
+                        width: GAP,
+                        ..area
+                    },
+                    Area {
+                        left: area.left + width + GAP,
+                        width: span - width,
+                        ..area
+                    },
+                )
+            }
+            Axis::Down => {
+                let span = area.height - cell.1;
+                let height = (ratio.portion(span / cell.1) * cell.1).clamp(h1, span - h2);
+                (
+                    Area { height, ..area },
+                    Area {
+                        top: area.top + height,
+                        height: cell.1,
+                        ..area
+                    },
+                    Area {
+                        top: area.top + height + cell.1,
+                        height: span - height,
+                        ..area
+                    },
+                )
+            }
+        }
+    }
 }
 
 impl Node {
@@ -166,7 +238,11 @@ impl Node {
             }
             Self::Split {
                 children, ratio, ..
-            } => (1..1000).contains(ratio) && children.iter().all(|child| child.validate(seen)),
+            } => {
+                (1..1000).contains(&ratio.per_mille)
+                    && (-500..=500).contains(&ratio.remainder)
+                    && children.iter().all(|child| child.validate(seen))
+            }
         }
     }
 
@@ -202,44 +278,7 @@ impl Node {
                 ratio,
                 children,
             } => {
-                let [(w1, h1), (w2, h2)] = children.each_ref().map(|c| c.minimum(cell));
-                let portion = |len: i32| (len * i32::from(*ratio) + 500) / 1000;
-                let (first, bar, last) = match axis {
-                    Axis::Right => {
-                        let span = area.width - GAP;
-                        let width = portion(span).clamp(w1, span - w2);
-                        (
-                            Area { width, ..area },
-                            Area {
-                                left: area.left + width,
-                                width: GAP,
-                                ..area
-                            },
-                            Area {
-                                left: area.left + width + GAP,
-                                width: span - width,
-                                ..area
-                            },
-                        )
-                    }
-                    Axis::Down => {
-                        let span = area.height - cell.1;
-                        let height = (portion(span / cell.1) * cell.1).clamp(h1, span - h2);
-                        (
-                            Area { height, ..area },
-                            Area {
-                                top: area.top + height,
-                                height: cell.1,
-                                ..area
-                            },
-                            Area {
-                                top: area.top + height + cell.1,
-                                height: span - height,
-                                ..area
-                            },
-                        )
-                    }
-                };
+                let (first, bar, last) = axis.partition(area, cell, *ratio, children);
                 dividers.push(Divider {
                     parent: area,
                     area: bar,
@@ -251,15 +290,54 @@ impl Node {
         }
     }
 
-    fn adjust(&mut self, index: &mut usize, ratio: Option<u16>) {
+    // A perpendicular split shares one interval on this axis, as do all tabs in a leaf.
+    fn intervals(&self, along: Axis) -> i32 {
+        match self {
+            Self::Split { axis, children, .. } if *axis == along => {
+                children[0].intervals(along) + children[1].intervals(along)
+            }
+            _ => 1,
+        }
+    }
+
+    fn equalize(&mut self, area: Area, cell: (i32, i32)) {
+        let Self::Split {
+            axis,
+            ratio,
+            children,
+        } = self
+        else {
+            return;
+        };
+        let [a, b] = children.each_ref().map(|c| c.intervals(*axis));
+        let (length, gap) = match axis {
+            Axis::Right => (area.width, GAP),
+            Axis::Down => (area.height / cell.1, 1),
+        };
+        // Share only the usable space. The first child also needs its internal dividers.
+        let unit = f64::from(length - (a + b - 1) * gap) / f64::from(a + b);
+        let first = unit * f64::from(a) + f64::from((a - 1) * gap);
+        let parts = (first * 1000.0 / f64::from(length - gap)).clamp(1.0, 999.0);
+        *ratio = SplitRatio {
+            per_mille: parts.round() as u16,
+            remainder: ((parts - parts.round()) * 1000.0).round() as i16,
+        };
+
+        // Use the same rounding and minimum dimensions that the final layout will see.
+        let (first, _, last) = axis.partition(area, cell, *ratio, children);
+        children[0].equalize(first, cell);
+        children[1].equalize(last, cell);
+    }
+
+    fn adjust(&mut self, index: &mut usize, ratio: u16) {
         if let Self::Split {
             ratio: value,
             children,
             ..
         } = self
         {
-            if *index == 0 || ratio.is_none() {
-                *value = ratio.unwrap_or(HALF);
+            if *index == 0 {
+                *value = SplitRatio::from_per_mille(ratio);
             }
             *index = index.wrapping_sub(1);
             for child in children.iter_mut() {
@@ -495,7 +573,7 @@ impl App {
         let node = splits.root.leaf_mut(old).unwrap();
         *node = Node::Split {
             axis,
-            ratio: HALF,
+            ratio: SplitRatio::from_per_mille(500),
             children: Box::new([
                 std::mem::take(node),
                 Node::Leaf {
@@ -519,14 +597,21 @@ impl App {
         }
         match key {
             'd' => self.split(if shift { Axis::Down } else { Axis::Right }),
-            'z' | 'e' if self.split_view() => {
+            'z' if self.split_view() => {
                 let s = self.spaces[self.current].splits.as_mut().unwrap();
-                if key == 'z' {
-                    s.zoom = !s.zoom;
-                } else {
-                    s.root.adjust(&mut 0, None);
-                    s.zoom = false;
-                }
+                s.zoom = !s.zoom;
+                self.resize(self.width, self.height);
+            }
+            'e' if self.split_view() => {
+                let mut area = self.whole_area();
+                let cell = (self.font.cell_width(), self.font.line_height());
+                let s = self.spaces[self.current].splits.as_mut().unwrap();
+                // A narrow window shows only the active tab until the full tree fits again.
+                let (w, h) = s.root.minimum(cell);
+                area.width = area.width.max(w);
+                area.height = area.height.max(h);
+                s.root.equalize(area, cell);
+                s.zoom = false;
                 self.resize(self.width, self.height);
             }
             '←' | '→' | '↑' | '↓' if self.split_view() => {
@@ -608,7 +693,7 @@ impl App {
             ),
         };
         let ratio = ((i64::from(offset) * 1000) / i64::from(span)).clamp(1, 999) as u16;
-        s.root.adjust(&mut i, Some(ratio));
+        s.root.adjust(&mut i, ratio);
         self.resize(self.width, self.height);
         true
     }

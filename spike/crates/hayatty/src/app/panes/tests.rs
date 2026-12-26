@@ -108,6 +108,111 @@ fn dragging_zoom_and_equalizing_keep_grid_and_mouse_in_sync() {
 }
 
 #[test]
+fn equalize_shares_space_between_panes_instead_of_halving_each_split() {
+    for down in [false, true] {
+        for first in [false, true] {
+            let mut a = app();
+            grid(&mut a, 150, 62);
+            a.pane_key('d', down);
+            for count in [3, 4] {
+                if first {
+                    a.pane_key(if down { '↑' } else { '←' }, false);
+                }
+                a.pane_key('d', down);
+                let active = a.tab().id;
+                a.pane_key('z', false);
+                a.pane_key('e', false);
+                let panes: Vec<_> = a.panes().collect();
+                assert_eq!(panes.len(), count);
+                assert_eq!(a.tab().id, active);
+                let cell = (a.font.cell_width(), a.font.line_height());
+                let lengths: Vec<_> = panes
+                    .iter()
+                    .map(|&(i, area)| {
+                        let term = &a.workspace().tabs[i].term;
+                        assert_eq!((term.cols(), term.rows()), area.size(cell.0, cell.1));
+                        if down { term.rows() } else { term.cols() }
+                    })
+                    .collect();
+                assert!(
+                    lengths.iter().max().unwrap() - lengths.iter().min().unwrap() <= 1,
+                    "{lengths:?}"
+                );
+                if down && count == 3 {
+                    assert_eq!(lengths, [20; 3]);
+                }
+                a.pane_key('e', false);
+                assert_eq!(a.panes().collect::<Vec<_>>(), panes);
+            }
+        }
+    }
+}
+
+#[test]
+fn equalize_keeps_sub_column_precision_when_restoring_a_wide_layout() {
+    // Old sessions contain just the per-mille ratio, even for nested splits.
+    let mut splits: Splits = serde_json::from_str(
+        r#"{
+        "zoom":false,
+        "root":{"Split":{"axis":"Right","ratio":500,"children":[
+            {"Leaf":{"tabs":[1],"selected":1}},
+            {"Split":{"axis":"Right","ratio":500,"children":[
+                {"Leaf":{"tabs":[2],"selected":2}},
+                {"Leaf":{"tabs":[3],"selected":3}}
+            ]}}
+        ]}}
+    }"#,
+    )
+    .unwrap();
+    assert!(splits.valid(3, 0));
+    let area = Area {
+        width: 20_508,
+        height: 600,
+        ..Area::default()
+    };
+    let cell = (8, 16);
+    splits.root.equalize(area, cell);
+    let mut restored: Splits =
+        serde_json::from_slice(&serde_json::to_vec(&splits).unwrap()).unwrap();
+    assert!(restored.valid(3, 0));
+    restored.layout(1, area, cell);
+    for pane in restored.panes {
+        assert_eq!(pane.area.size(cell.0, cell.1).0, 849);
+    }
+}
+
+#[test]
+fn equalize_counts_a_perpendicular_split_and_a_tab_group_once_each() {
+    let mut a = app();
+    grid(&mut a, 150, 40);
+    a.pane_key('d', false);
+    a.pane_key('d', false);
+    a.pane_key('d', true);
+    a.resize(100, 140);
+    a.pane_key('e', false);
+    assert_eq!(a.panes().count(), 1);
+    grid(&mut a, 150, 40);
+    a.pane_key('e', false);
+    let ws = a.workspace();
+    let areas: Vec<_> = a.panes().map(|(_, area)| area).collect();
+    assert_eq!(areas.len(), 4);
+    assert_eq!(areas[2].left, areas[3].left);
+    assert!(areas.iter().all(|p| p.width.abs_diff(areas[0].width) <= 2));
+    assert_eq!(
+        a.pointer_cell(areas[3].left + PAD, areas[3].top),
+        Some((0, 0))
+    );
+    let mut saved = ws.splits.as_ref().unwrap().saved(&ws.tabs);
+    assert!(saved.valid(ws.tabs.len(), ws.active));
+    saved.layout(
+        ws.active + 1,
+        a.whole_area(),
+        (a.font.cell_width(), a.font.line_height()),
+    );
+    assert!(saved.panes.iter().map(|p| p.area).eq(areas));
+}
+
+#[test]
 fn draw_places_visible_text_and_preedit_in_their_own_panes() {
     use crate::paint::{Canvas, Font, UiIcon, draw};
     #[derive(Default)]
