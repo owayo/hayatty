@@ -1134,19 +1134,74 @@ fn output_does_not_move_a_match_in_a_line_which_goes_on_on_the_screen() {
     }
 }
 
+// Start each direction with a fresh scan so a previous miss cannot skip the history.
+fn check_copy(a: &mut App, query: &str, expected: Option<&str>, context: &str) {
+    for action in [SearchAction::Next, SearchAction::Previous] {
+        a.toggle_history_search();
+        a.write(query);
+        a.search_action(action);
+        settle(a);
+        let copied = a.search_hit().map(|_| a.copy());
+        assert_eq!(copied.as_deref(), expected, "{context}, {query} {action:?}");
+        a.toggle_history_search();
+    }
+}
+
 #[test]
 fn a_voiced_mark_on_the_other_side_of_a_split_belongs_to_its_letter() {
     for newlines in [0, 40] {
-        let text = "-".repeat(SPLIT - 1) + "ｶﾞ-" + &"\r\n".repeat(newlines);
-        let mut a = fixture(80, 12, &text);
-        for query in ["ガ", "-ガ", "ガ-"] {
-            a.toggle_history_search();
-            a.write(query);
-            settle(&mut a);
-            assert_eq!(a.copy(), query.replace('ガ', "ｶﾞ"), "{newlines} newlines");
-            a.toggle_history_search();
+        for before in [SPLIT - 2, SPLIT - 1, SPLIT] {
+            let text = "-".repeat(before) + "ｶﾞ-" + &"\r\n".repeat(newlines);
+            let mut a = fixture(80, 12, &text);
+            assert!(a.tab_mut().term.line_continues_previous(1));
+            let context = format!("{before} cells before, {newlines} newlines");
+            for query in ["カ", "ﾞ", "-カ", "ﾞ-"] {
+                check_copy(&mut a, query, None, &context);
+            }
+            for query in ["ガ", "-ガ", "ガ-"] {
+                check_copy(&mut a, query, Some(&query.replace('ガ', "ｶﾞ")), &context);
+            }
         }
     }
+}
+
+#[test]
+fn rejecting_half_a_kana_at_a_split_keeps_other_matches_in_the_same_part() {
+    // The last カ before the split is invalid, as is the first ﾞ after it.
+    let text = "カ".to_owned() + &"-".repeat(SPLIT - 3) + "ｶﾞ-xﾞ-";
+    let mut a = fixture(80, 12, &text);
+    check_copy(&mut a, "カ", Some("カ"), "before");
+    check_copy(&mut a, "ﾞ-", Some("xﾞ-"), "after");
+
+    let mut a = fixture(80, 12, &("-".repeat(SPLIT - 1) + "ﾊﾟ-"));
+    check_copy(&mut a, "ハ", None, "semi-voiced");
+    check_copy(&mut a, "ﾟ", None, "semi-voiced");
+    check_copy(&mut a, "パ", Some("ﾊﾟ"), "semi-voiced");
+}
+
+#[test]
+fn a_mark_written_on_the_screen_can_change_the_last_kana_in_history() {
+    let text = "-".repeat(SPLIT - 1) + "ｶx-" + &"\r\n".repeat(4);
+    let mut a = fixture(80, 5, &text);
+    assert_eq!(a.tab().term.first_screen_line_id(), 1);
+    a.toggle_history_search();
+    a.write("カ");
+    settle(&mut a);
+    assert_eq!(a.copy(), "ｶ");
+    output(&mut a, "\x1b[Hﾞ".as_bytes());
+    settle(&mut a);
+    assert!(a.search_hit().is_none());
+    output(&mut a, b"\x1b[Hx");
+    settle(&mut a);
+    assert_eq!(a.copy(), "ｶ");
+}
+
+#[test]
+fn a_voiced_mark_after_a_newline_does_not_join_the_previous_line() {
+    let mut a = fixture(80, 12, "-ｶ\r\nﾞ-");
+    check_copy(&mut a, "ガ", None, "newline");
+    check_copy(&mut a, "-カ", Some("-ｶ"), "newline");
+    check_copy(&mut a, "ﾞ-", Some("ﾞ-"), "newline");
 }
 
 #[test]
