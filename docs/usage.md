@@ -191,6 +191,8 @@ When Codex CLI shows `⇧← to answer`, press `Shift` + `←` to open the answe
 
 On a Japanese JIS keyboard on macOS, press `¥` for a backslash (`\`) and `Option` + `¥` for a yen sign.
 
+Right-click in the terminal to paste at the cursor in the active tab. When Hayatty is sending mouse events to an app such as Vim or tmux, the app receives the right-click instead.
+
 On Windows, `Ctrl` + `V` pastes just like `Ctrl` + `Shift` + `V`. If you need `Ctrl` + `V` in a terminal app, for example as `quoted-insert` in bash, turn off **Settings → Input → Paste with Ctrl + V**. Vim also starts a block selection with `Ctrl` + `Q`. With nothing to paste, the app receives the key even while the setting is on.
 
 Items chosen from clipboard history with `Win` + `V` are pasted even with the setting off. Hayatty identifies clipboard history by a zero scan code for `V`. Remote control tools that send the same code can also trigger a paste.
@@ -261,7 +263,7 @@ On the primary screen, keep dragging past the top or bottom of the terminal to s
 
 Releasing the mouse copies the selection by default. Turn off **Copy on selection** in **Settings → Input** to disable automatic copying. Manual copy is always available with `Ctrl` + `Shift` + `C` on Windows or `⌘` + `C` on Mac.
 
-In PowerShell and zsh, right-click a command or its output, or use **⋮** on the right. Copy the command, output, both, prompt or working directory.
+In PowerShell and zsh, hold `Shift` and right-click a command or its output, or use **⋮** on the right. Copy the command, output, both, prompt or working directory.
 
 When the prompt scrolls above the window during long output, **Copy output**, **Filter** and **⋮** stay at the top. These controls act on the entire command output visible at the top of the terminal, even when you scroll back to an earlier command. Narrow windows use shorter labels (**Output** and **Find**). Open **⋮** for actions that do not fit.
 

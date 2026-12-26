@@ -843,6 +843,7 @@ pub enum Action {
     #[cfg(target_os = "macos")]
     OpenFontPage(&'static str),
     Copy(Part),
+    Paste,
     #[cfg(windows)]
     Associate(usize, bool),
     #[cfg(windows)]
