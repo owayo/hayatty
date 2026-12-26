@@ -284,9 +284,7 @@ impl GridMetrics {
             grid_px,
             ..*term.reply_config()
         };
-        if config != *term.reply_config() {
-            term.set_reply_config(config);
-        }
+        term.set_reply_config(config);
     }
 }
 
@@ -354,6 +352,12 @@ impl Tab {
             if let Some(shell) = shell {
                 shell.send_reply(reply);
             }
+        }
+    }
+
+    fn flush_replies(&mut self) {
+        if self.term.has_replies() {
+            Self::replies(&self.shell)(self.term.take_replies());
         }
     }
 
@@ -3140,9 +3144,7 @@ impl App {
     fn refresh_terminal_colors(&mut self) {
         for tab in self.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
             configure_colors(&mut tab.term, self.appearance);
-            if tab.term.has_replies() {
-                Tab::replies(&tab.shell)(tab.term.take_replies());
-            }
+            tab.flush_replies();
         }
     }
 

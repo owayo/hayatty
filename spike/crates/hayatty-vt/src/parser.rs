@@ -17,7 +17,7 @@ use crate::palette::{FOREGROUND, parse_color};
 use crate::row::row_flag;
 use crate::scan;
 use crate::style::{Color, Style, Underline, attr};
-use crate::term::{MouseEncoding, MouseTracking, Terminal};
+use crate::term::{MouseEncoding, MouseTracking, SizeReports, Terminal};
 
 fn mouse_tracking_mode(mode: u16) -> Option<MouseTracking> {
     match mode {
@@ -76,8 +76,8 @@ pub const REPLY_BUFFER_MAX: usize = 4096;
 /// 1 つの OSC 4 で答える色の数の上限。
 const MAX_PALETTE_ANSWERS: usize = 16;
 
-// 1 シーケンスで最も長い応答は OSC 4 の 16 色分。次のシーケンスを
-// 途中で切らずに解釈できるだけの余裕を残して PTY へ渡す。
+// 通常は OSC 4 の 16 色分を残して PTY に渡す。1 つの CSI で 2048 を繰り返す
+// 場合は、これより長い応答を作り得るため、モードの実行前にも確かめる。
 const REPLY_RESERVE: usize = MAX_PALETTE_ANSWERS * b"\x1b]4;255;rgb:ffff/ffff/ffff\x1b\\".len();
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -403,7 +403,7 @@ impl Terminal {
                 if self.replies.len() > REPLY_BUFFER_MAX - REPLY_RESERVE {
                     drain(self);
                 }
-                let used = self.advance_sequence(input);
+                let used = self.advance_sequence(input, drain);
                 input = &input[used..];
                 if STOP_AT_SYNC && self.modes.sync_output != sync {
                     break;
@@ -447,7 +447,7 @@ impl Terminal {
                             }
                             self.parser.csi_reset();
                             self.parser.state = State::Csi;
-                            let used = self.advance_csi(&input[1..]);
+                            let used = self.advance_csi(&input[1..], drain);
                             input = &input[1 + used..];
                             if STOP_AT_SYNC && self.modes.sync_output != sync {
                                 break;
@@ -917,7 +917,7 @@ impl Terminal {
 
     /// 通常以外の状態を進める。通常の状態に戻るか、入力が尽きたら戻る。返り値は消費したバイト数。
     #[inline(never)]
-    fn advance_sequence(&mut self, input: &[u8]) -> usize {
+    fn advance_sequence(&mut self, input: &[u8], drain: &mut dyn FnMut(&mut Self)) -> usize {
         let mut i = 0;
         while i < input.len() {
             let b = input[i];
@@ -981,7 +981,7 @@ impl Terminal {
                         _ => {}
                     }
                 }
-                State::Csi => i += self.advance_csi(&input[i..]),
+                State::Csi => i += self.advance_csi(&input[i..], drain),
                 State::Osc => i += self.advance_osc(&input[i..]),
                 State::OscEscape => {
                     if b == b'\\' {
@@ -1086,7 +1086,7 @@ impl Terminal {
     }
 
     /// CSI の中身を読む。終端のバイトが来たら実行して戻る。
-    fn advance_csi(&mut self, input: &[u8]) -> usize {
+    fn advance_csi(&mut self, input: &[u8], drain: &mut dyn FnMut(&mut Self)) -> usize {
         let mut i = 0;
         while i < input.len() {
             let b = input[i];
@@ -1128,6 +1128,21 @@ impl Terminal {
                         // 副引数を別々のパラメータとして読むと、違う指示を実行してしまう。
                         self.csi_malformed(b);
                     } else {
+                        // 設定・復元した 2048 の個数だけ寸法を返す。通常の CSI では
+                        // 送信を早めない。行列数は最大 4096、画素数は u32。
+                        const REPORT: usize = b"\x1b[48;4096;4096;4294967295;4294967295t".len();
+                        const { assert!(REPORT * MAX_PARAMS <= REPLY_BUFFER_MAX) }
+                        let n = usize::from(p.nparams);
+                        if n > REPLY_RESERVE / REPORT
+                            && p.private == b'?'
+                            && p.ninterm == 0
+                            && matches!(b, b'h' | b'r')
+                            && self.replies.len()
+                                + REPORT * p.params[..n].iter().filter(|&&v| v == 2048).count()
+                                > REPLY_BUFFER_MAX
+                        {
+                            drain(self);
+                        }
                         self.csi_dispatch(b);
                     }
                     return i;
@@ -1330,6 +1345,12 @@ impl Terminal {
         self.reply(text.as_bytes())
     }
 
+    pub(crate) fn reply_size(&mut self) -> Outcome {
+        let (rows, cols) = (self.rows, self.cols);
+        let (w, h) = self.reply_config.grid_pixels(cols, rows);
+        self.reply_fmt(format_args!("\x1b[48;{rows};{cols};{h};{w}t"))
+    }
+
     pub(crate) fn reply_color_scheme(&mut self) -> Outcome {
         self.reply(if self.reply_config.dark {
             b"\x1b[?997;1n"
@@ -1397,6 +1418,7 @@ impl Terminal {
             2026 => flag(self.modes.sync_output),
             2027 => flag(self.modes.graphemes),
             2031 => flag(self.modes.color_scheme_updates),
+            2048 => flag(self.size_reports != SizeReports::Off),
             _ => 0,
         }
     }
@@ -1865,10 +1887,7 @@ impl Terminal {
                 );
                 return match mode {
                     14 => {
-                        let (w, h) = match self.reply_config.grid_px {
-                            (0, 0) => (cols * cw, rows * ch),
-                            (w, h) => (w as usize, h as usize),
-                        };
+                        let (w, h) = self.reply_config.grid_pixels(cols, rows);
                         self.reply_fmt(format_args!("\x1b[4;{h};{w}t"))
                     }
                     16 => self.reply_fmt(format_args!("\x1b[6;{ch};{cw}t")),
@@ -2026,7 +2045,7 @@ impl Terminal {
     fn save_or_restore_modes(&mut self, params: &[u16], restore: bool) -> Outcome {
         const MODES: &[u16] = &[
             1, 5, 6, 7, 12, 25, 45, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1016, 1047, 1048,
-            1049, 2004, 2026, 2027, 2031,
+            1049, 2004, 2026, 2027, 2031, 2048,
         ];
         const {
             assert!(MODES.len() * 2 <= u64::BITS as usize);
@@ -2189,6 +2208,13 @@ impl Terminal {
             2026 => self.modes.sync_output = on,
             2027 => self.modes.graphemes = on,
             2031 => self.modes.color_scheme_updates = on,
+            2048 => {
+                if on {
+                    self.size_reports = SizeReports::On;
+                    return self.reply_size();
+                }
+                self.size_reports = SizeReports::Off;
+            }
             // その他の座標形式、Windows のキー入力の形式。
             1005 | 1015 | 9001 => {
                 return Outcome::Ignored;
