@@ -5,7 +5,69 @@ use crate::{
     shell::Launch,
 };
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs,
+    io::{self, Read},
+    path::PathBuf,
+};
+
+const MAX_BYTES: usize = 1024 * 1024;
+// Even a deferred tab owns a small terminal. Bound their total across workspaces.
+const MAX_TABS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayoutError {
+    Read,
+    Invalid,
+    TooLarge,
+    TooManyTabs,
+}
+
+impl LayoutError {
+    fn reason(self) -> String {
+        match self {
+            Self::Read => tr!("配置を読み込めません", "Cannot read layout").into(),
+            Self::Invalid => tr!("配置が不正です", "Invalid layout").into(),
+            Self::TooLarge => tr!("配置は 1 MiB までです", "Layout over 1 MiB").into(),
+            Self::TooManyTabs => tr_format!("タブは {MAX_TABS} 個までです", "Over {MAX_TABS} tabs"),
+        }
+    }
+
+    pub(crate) fn warning(self) -> String {
+        let reason = self.reason();
+        tr_format!(
+            "{reason}。保存停止中。復元オフで配置を削除",
+            "{reason}. Saving paused. Disable restore to delete it."
+        )
+    }
+}
+
+impl From<LayoutError> for io::Error {
+    fn from(error: LayoutError) -> Self {
+        let reason = error.reason();
+        Self::new(
+            io::ErrorKind::InvalidData,
+            tr_format!(
+                "{reason}。ワークスペースの配置を保存できませんでした。",
+                "{reason}. Could not save workspace layout."
+            ),
+        )
+    }
+}
+
+fn check_tabs(total: usize) -> Result<(), LayoutError> {
+    if total > MAX_TABS {
+        return Err(LayoutError::TooManyTabs);
+    }
+    Ok(())
+}
+
+fn check_size(data: &[u8]) -> Result<(), LayoutError> {
+    if data.len() > MAX_BYTES {
+        return Err(LayoutError::TooLarge);
+    }
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 struct Layout {
@@ -51,7 +113,7 @@ impl Layout {
                 .collect(),
         }
     }
-    fn apply(self, app: &mut App, activate: bool) -> bool {
+    fn validate(&self) -> Result<(), LayoutError> {
         if self.current >= self.spaces.len()
             || self.spaces.iter().any(|s| {
                 s.active >= s.tabs.len()
@@ -59,14 +121,22 @@ impl Layout {
                         .as_ref()
                         .is_some_and(|split| !split.valid(s.tabs.len(), s.active))
             })
-            || self.spaces.iter().map(|s| s.tabs.len()).sum::<usize>() > 128
         {
-            return false;
+            return Err(LayoutError::Invalid);
         }
+        Ok(())
+    }
+
+    fn apply(self, app: &mut App, activate: bool) -> Result<(), LayoutError> {
+        check_tabs(self.spaces.iter().map(|s| s.tabs.len()).sum())?;
+        self.validate()?;
         let shell = Launch::shell();
         app.directory_emojis.reload();
+        app.spaces.reserve_exact(self.spaces.len());
         for (i, space) in self.spaces.into_iter().enumerate() {
             app.append_space();
+            // A growing Vec would leave nearly half the terminal slots unused at 129 tabs.
+            app.spaces[i].tabs.reserve_exact(space.tabs.len());
             for (j, tab) in space.tabs.into_iter().enumerate() {
                 let mut launch = shell.clone();
                 if tab.directory.is_absolute() {
@@ -87,7 +157,7 @@ impl Layout {
         if activate {
             app.select(self.current);
         }
-        true
+        Ok(())
     }
 }
 
@@ -98,12 +168,25 @@ fn write(name: &str, data: &[u8]) -> io::Result<()> {
     fs::write(&temp, data)?;
     fs::rename(temp, dir.join(name))
 }
-fn load(name: &str) -> Option<Vec<u8>> {
-    let path = preferences::settings_dir().ok()?.join(name);
-    (fs::metadata(&path).ok()?.len() <= 1024 * 1024).then(|| fs::read(path).ok())?
+fn load(name: &str) -> Result<Option<Vec<u8>>, LayoutError> {
+    let path = preferences::settings_dir()
+        .map_err(|_| LayoutError::Read)?
+        .join(name);
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(LayoutError::Read),
+    };
+    let mut data = Vec::new();
+    file.take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| LayoutError::Read)?;
+    check_size(&data)?;
+    Ok(Some(data))
 }
 pub fn window_size() -> Option<(i32, i32)> {
-    let (w, h) = serde_json::from_slice::<(i32, i32)>(&load("window-size.json")?).ok()?;
+    let data = load("window-size.json").ok()??;
+    let (w, h) = serde_json::from_slice::<(i32, i32)>(&data).ok()?;
     (w >= 580 && h >= 370 && w <= 32768 && h <= 32768).then_some((w, h))
 }
 pub fn save_size(width: i32, height: i32) {
@@ -119,23 +202,208 @@ pub fn forget() -> io::Result<()> {
     }
 }
 pub fn save(app: &App) -> io::Result<()> {
-    if !app.transient && preferences::read(Setting::Restore) {
-        write(FILE, &serde_json::to_vec_pretty(&Layout::capture(app))?)?;
+    if !app.transient && app.restore_error.is_none() && preferences::read(Setting::Restore) {
+        check_tabs(app.spaces.iter().map(|s| s.tabs.len()).sum())?;
+        let layout = Layout::capture(app);
+        layout.validate()?;
+        let data = serde_json::to_vec_pretty(&layout)?;
+        check_size(&data)?;
+        // Deep splits can exceed the JSON reader's nesting limit even when they serialize.
+        if layout.spaces.iter().any(|space| space.splits.is_some()) {
+            serde_json::from_slice::<Layout>(&data).map_err(|_| LayoutError::Invalid)?;
+        }
+        write(FILE, &data)?;
     }
     Ok(())
 }
+
+fn try_restore(app: &mut App, activate: bool) -> Result<bool, LayoutError> {
+    let Some(data) = load(FILE)? else {
+        return Ok(false);
+    };
+    let layout: Layout = serde_json::from_slice(&data).map_err(|_| LayoutError::Invalid)?;
+    layout.apply(app, activate)?;
+    Ok(true)
+}
+
 pub fn restore(app: &mut App, activate: bool) -> bool {
-    !app.transient
-        && preferences::read(Setting::Restore)
-        && load(FILE)
-            .and_then(|data| serde_json::from_slice::<Layout>(&data).ok())
-            .is_some_and(|layout| layout.apply(app, activate))
+    if app.transient || !preferences::read(Setting::Restore) {
+        return false;
+    }
+    try_restore(app, activate).unwrap_or_else(|error| {
+        // A fresh workspace must not replace the one we failed to load on exit.
+        app.restore_error = Some(error);
+        false
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    fn deferred_app(counts: &[usize]) -> App {
+        let mut app = App::empty(800, 500, Arc::new(|| {}));
+        app.show_git = false;
+        let mut launch = Launch::shell();
+        launch.dir = std::env::temp_dir();
+        for (i, &count) in counts.iter().enumerate() {
+            app.append_space();
+            app.spaces[i].custom_name = Some(format!("project {i}"));
+            for j in 0..count {
+                app.append_tab(launch.clone(), true);
+                app.spaces[i].tabs[j].custom_name = Some(format!("tab {i}.{j}"));
+            }
+            app.spaces[i].active = count / 2;
+        }
+        app.current = counts.len() / 2;
+        app
+    }
+
+    #[test]
+    fn layouts_at_and_above_128_tabs_restore_in_order_and_stay_lazy() {
+        for counts in [&[128][..], &[129], &[32, 64, 33]] {
+            let layout = Layout::capture(&deferred_app(counts));
+            let saved = serde_json::to_vec_pretty(&layout).unwrap();
+            let mut app = deferred_app(&[]);
+            let activate = counts.len() > 1;
+            serde_json::from_slice::<Layout>(&saved)
+                .unwrap()
+                .apply(&mut app, activate)
+                .unwrap();
+            app.resize(960, 610);
+            assert_eq!(app.current, counts.len() / 2);
+            assert_eq!(app.spaces.len(), counts.len());
+            for (i, ws) in app.spaces.iter().enumerate() {
+                assert_eq!(ws.display_name(), format!("project {i}"));
+                assert_eq!(ws.tabs.len(), counts[i]);
+                assert_eq!(ws.active, counts[i] / 2);
+                for (j, tab) in ws.tabs.iter().enumerate() {
+                    assert_eq!(tab.display_name(), format!("tab {i}.{j}"));
+                    assert_eq!(
+                        tab.shell.is_some(),
+                        activate && i == app.current && j == ws.active
+                    );
+                    if tab.shell.is_none() {
+                        assert_eq!((tab.term.cols(), tab.term.rows()), (2, 1));
+                    }
+                }
+            }
+            assert_eq!(
+                serde_json::to_vec_pretty(&Layout::capture(&app)).unwrap(),
+                saved
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_indices_reject_the_whole_layout_before_starting_any_tabs() {
+        let source = deferred_app(&[2, 1]);
+        for (current, active) in [(2, 0), (0, 1), (1, usize::MAX)] {
+            let mut layout = Layout::capture(&source);
+            layout.current = current;
+            layout.spaces[1].active = active;
+            let mut app = deferred_app(&[]);
+            assert_eq!(layout.apply(&mut app, true), Err(LayoutError::Invalid));
+            assert!(app.spaces.is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_restores_and_rejected_saves_preserve_the_existing_file() {
+        // Only the child reads these settings. Other tests may run concurrently.
+        const CHILD: &str = "HAYATTY_TEST_SESSION_DIR";
+        let Some(dir) = std::env::var_os(CHILD) else {
+            let root = std::env::temp_dir().join(format!("hayatty-session-{}", std::process::id()));
+            let dir = root.join("hayatty");
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("config.toml"), "restore-workspaces = true\n").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, &dir)
+                .env("XDG_CONFIG_HOME", &root)
+                .output()
+                .unwrap();
+            fs::remove_dir_all(root).unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        assert_eq!(preferences::settings_dir().unwrap(), dir);
+        let file = dir.join(FILE);
+        let mut fresh = deferred_app(&[]);
+        assert!(!restore(&mut fresh, false));
+        assert!(fresh.restore_error.is_none());
+
+        fs::create_dir(&file).unwrap();
+        let mut unreadable = deferred_app(&[]);
+        assert!(!restore(&mut unreadable, false));
+        assert_eq!(unreadable.restore_error, Some(LayoutError::Read));
+        fs::remove_dir(&file).unwrap();
+        unreadable.append_space();
+        unreadable.append_tab(Launch::shell(), true);
+
+        let mut source = deferred_app(&[MAX_TABS - 1, 1]);
+        save(&source).unwrap();
+        assert!(restore(&mut fresh, false));
+        assert_eq!(fresh.spaces[0].tabs.len(), MAX_TABS - 1);
+        let saved = fs::read(&file).unwrap();
+        save(&unreadable).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), saved);
+        source.append_tab(Launch::shell(), true);
+        assert!(save(&source).is_err());
+        assert_eq!(fs::read(&file).unwrap(), saved);
+        let excess = serde_json::to_vec(&Layout::capture(&source)).unwrap();
+        let mut oversized = deferred_app(&[1]);
+        oversized.spaces[0].custom_name = Some("a".repeat(MAX_BYTES));
+        assert!(save(&oversized).is_err());
+        assert_eq!(fs::read(&file).unwrap(), saved);
+
+        let mut invalid = Layout::capture(&fresh);
+        invalid.current = invalid.spaces.len();
+        for (data, error) in [
+            (excess, LayoutError::TooManyTabs),
+            (vec![b' '; MAX_BYTES + 1], LayoutError::TooLarge),
+            (serde_json::to_vec(&invalid).unwrap(), LayoutError::Invalid),
+            (b"{".to_vec(), LayoutError::Invalid),
+        ] {
+            fs::write(&file, &data).unwrap();
+            let mut app = deferred_app(&[]);
+            assert!(!restore(&mut app, false));
+            assert_eq!(app.restore_error, Some(error));
+            assert!(app.spaces.is_empty());
+            app.append_space();
+            app.append_tab(Launch::shell(), true);
+            app.open_settings();
+            assert_eq!(app.message, Some(error.warning()));
+            app.open_settings();
+            save(&app).unwrap();
+            assert_eq!(fs::read(&file).unwrap(), data);
+        }
+
+        let mut app = deferred_app(&[]);
+        assert!(!restore(&mut app, false));
+        app.append_space();
+        app.append_tab(Launch::shell(), true);
+        app.open_settings();
+        let row = app
+            .page_settings()
+            .position(|(i, _)| preferences::SETTINGS[i].0 == Setting::Restore)
+            .unwrap();
+        let (x, y) = app.settings_origin();
+        let y = y + app.options_y() + row as i32 * app.preference_height() + 12;
+        app.click(x + 460, y);
+        assert!(app.restore_error.is_none());
+        assert!(!file.exists());
+        app.click(x + 460, y);
+        save(&app).unwrap();
+        assert!(restore(&mut deferred_app(&[]), false));
+    }
 
     #[test]
     fn restoring_the_manual_order_preserves_both_active_positions() {
@@ -147,11 +415,10 @@ mod tests {
         a.move_by(Target::Workspace(0), 1);
         let bytes = serde_json::to_vec(&Layout::capture(&a)).unwrap();
         let mut restored = App::empty(800, 500, Arc::new(|| {}));
-        assert!(
-            serde_json::from_slice::<Layout>(&bytes)
-                .unwrap()
-                .apply(&mut restored, false)
-        );
+        serde_json::from_slice::<Layout>(&bytes)
+            .unwrap()
+            .apply(&mut restored, false)
+            .unwrap();
         assert_eq!((restored.current, restored.workspace().active), (1, 0));
         assert_eq!(restored.workspace().display_name(), "project");
         assert_eq!(restored.tab().display_name(), "build");
@@ -162,11 +429,10 @@ mod tests {
         let mut a = crate::app::tests::app();
         let legacy = serde_json::to_string(&Layout::capture(&a)).unwrap();
         assert!(!legacy.contains("splits"));
-        assert!(
-            serde_json::from_str::<Layout>(&legacy)
-                .unwrap()
-                .apply(&mut App::empty(900, 600, Arc::new(|| {})), false)
-        );
+        serde_json::from_str::<Layout>(&legacy)
+            .unwrap()
+            .apply(&mut App::empty(900, 600, Arc::new(|| {})), false)
+            .unwrap();
         a.pane_key('d', false);
         a.pane_key('d', true);
         a.move_by(crate::app::Target::Tab(3), -1);
@@ -174,11 +440,10 @@ mod tests {
         let bytes = serde_json::to_vec(&Layout::capture(&a)).unwrap();
         let mut restored = App::empty(a.width, a.height, Arc::new(|| {}));
         restored.sidebar = a.sidebar;
-        assert!(
-            serde_json::from_slice::<Layout>(&bytes)
-                .unwrap()
-                .apply(&mut restored, true)
-        );
+        serde_json::from_slice::<Layout>(&bytes)
+            .unwrap()
+            .apply(&mut restored, true)
+            .unwrap();
         assert_eq!(restored.panes().collect::<Vec<_>>(), before);
         assert_eq!(restored.workspace().active, 2);
         assert!(restored.workspace().tabs[0].shell.is_none());
@@ -187,7 +452,7 @@ mod tests {
         }
         let mut bad = Layout::capture(&a);
         bad.spaces[0].tabs.pop();
-        assert!(!bad.apply(&mut restored, false));
+        assert_eq!(bad.apply(&mut restored, false), Err(LayoutError::Invalid));
     }
 
     #[test]
@@ -210,7 +475,7 @@ mod tests {
         };
         let saved = serde_json::to_vec(&layout).unwrap();
         let mut app = App::empty(800, 500, Arc::new(|| {}));
-        assert!(layout.apply(&mut app, true));
+        layout.apply(&mut app, true).unwrap();
         app.resize(960, 610);
         assert_eq!(serde_json::to_vec(&Layout::capture(&app)).unwrap(), saved);
         for (i, tab) in app.workspace().tabs.iter().enumerate() {
@@ -235,7 +500,7 @@ mod tests {
         let mut explicit = App::empty(800, 500, Arc::new(|| {}));
         let mut layout: Layout = serde_json::from_slice(&saved).unwrap();
         layout.spaces[0].tabs[3].directory = dir.join("hayatty-missing-test-folder");
-        assert!(layout.apply(&mut explicit, false));
+        layout.apply(&mut explicit, false).unwrap();
         assert!(
             explicit
                 .workspace()
@@ -263,22 +528,22 @@ mod tests {
         assert!(!json.contains("not part of the layout"));
         assert!(!json.contains("dynamic-title"));
         let mut restored = App::empty(800, 500, Arc::new(|| {}));
-        assert!(
-            serde_json::from_str::<Layout>(&json)
-                .unwrap()
-                .apply(&mut restored, true)
-        );
+        serde_json::from_str::<Layout>(&json)
+            .unwrap()
+            .apply(&mut restored, true)
+            .unwrap();
         assert_eq!(restored.spaces.len(), 2);
         assert_eq!(restored.workspace().display_name(), "開発");
         assert_eq!(restored.workspace().emoji, "🧑‍💻");
         assert_eq!(restored.tab().custom_name.as_deref(), Some("日本語"));
         assert_eq!(restored.tab().dir, app.tab().dir);
-        assert!(
-            !Layout {
+        assert_eq!(
+            Layout {
                 current: 0,
                 spaces: vec![]
             }
-            .apply(&mut restored, true)
+            .apply(&mut restored, true),
+            Err(LayoutError::Invalid)
         );
     }
 }

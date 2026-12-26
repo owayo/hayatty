@@ -60,6 +60,8 @@ In **General**, single-window mode is on by default. On Windows, launching Hayat
 
 Enable **Restore workspaces on startup** to restore workspace and tab names, order, emoji, directories and selections. It starts off. Only the selected tab starts a shell at launch. Other tabs start a fresh shell when you first select them or send them a command via AppleScript. Hayatty saves neither commands nor output. A batch file opens separately.
 
+Hayatty can save and restore up to 256 tabs across all workspaces in a layout file of up to 1 MiB. If you exceed either limit, Hayatty warns you on exit and keeps the last saved layout. If it cannot read a layout at startup, it displays the reason in **General** and pauses automatic saves to protect the file. Turning off workspace restoration deletes the saved layout.
+
 **Theme** covers themes, the cursor color and the sidebar. **Input** covers copying and filtering. **Windows** only appears on Windows.
 
 ## Log windows

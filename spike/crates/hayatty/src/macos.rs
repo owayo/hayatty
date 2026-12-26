@@ -3392,6 +3392,8 @@ fn spawn_window(dir: std::path::PathBuf) -> std::io::Result<()> {
 
 thread_local! {
     static QUIT: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
+    // runModal 中にもう一度終了を求められても、保存エラーの画面を重ねない。
+    static SAVE_WARNING_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // applicationWillTerminate: の後は run から戻らないので、run の変数には持たせない。
     static LAUNCH_ENDPOINT: std::cell::Cell<Option<crate::window_launch::WindowEndpoint>> =
         const { std::cell::Cell::new(None) };
@@ -3426,7 +3428,22 @@ pub(crate) fn finish(app: &RefCell<App>, size: NSSize) {
     }
     MCP_WINDOW.take();
     if let Err(err) = saved {
-        error(&err.to_string());
+        let message = err.to_string();
+        error(&message);
+        // ログアウトやシステム終了の途中で、もう一度ユーザーの応答を待たない。
+        if let Some(mtm) = MainThreadMarker::new()
+            && SessionEnd::requested().is_none()
+            && !SAVE_WARNING_SHOWN.replace(true)
+        {
+            let alert = NSAlert::new(mtm);
+            alert.setMessageText(&NSString::from_str(&message));
+            alert.setInformativeText(&NSString::from_str(tr!(
+                "以前のワークスペースの配置は上書きしていません。",
+                "Any previously saved workspace layout is unchanged."
+            )));
+            alert.addButtonWithTitle(ns_string!("OK"));
+            alert.runModal();
+        }
     }
 }
 
