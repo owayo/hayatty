@@ -150,6 +150,71 @@ fn send_through(
 }
 
 #[test]
+fn conemu_directory_reports_forwarded_by_the_console() {
+    const TEST: &str = "shell::conpty_tests::conemu_directory_reports_forwarded_by_the_console";
+    const PATH: &str = "C:\\demo\\\u{65e5}\u{672c} \u{8a9e}";
+    if let Ok(mode) = std::env::var(CHILD_MODE) {
+        assert_eq!(set_code_pages(65001, 65001), (true, true));
+        let out = std_handle(Std::Out).unwrap();
+        out.set_console_mode(OUTPUT_MODE).unwrap();
+        let end = if mode == "BEL" { "\x07" } else { "\x1b\\" };
+        let text = format!("\x1b]9;9;{PATH}{end}\x1b]9;4;1;42{end}\x1b]9;Done{end}sent\r\n");
+        out.write_all(text.as_bytes()).unwrap();
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let command = command_line(&[exe.to_str().unwrap(), "--exact", TEST, "--nocapture"]);
+    for backend in backends() {
+        for end in ["BEL", "ST"] {
+            let shell = Shell::command(
+                &backend,
+                command.clone(),
+                &[(CHILD_MODE, end.into())],
+                120,
+                Arc::new(|| {}),
+            );
+            let mut term = hayatty_vt::Terminal::new(120, 24, Default::default());
+            let mut raw = Vec::new();
+            loop {
+                match shell.recv_output(Duration::from_secs(30)).unwrap() {
+                    Output::Data(bytes) => {
+                        raw.extend_from_slice(bytes.as_slice());
+                        term.feed_with_replies(bytes.as_slice(), |reply| shell.send_reply(reply));
+                    }
+                    Output::End(status) => {
+                        assert_eq!(status, "Exit 0");
+                        break;
+                    }
+                    _ => panic!("unexpected event"),
+                }
+            }
+            // ConPTY versions can consume individual sequences or change the terminator.
+            let text = String::from_utf8_lossy(&raw);
+            assert!(text.contains("sent"));
+            let cwd = text.contains("\x1b]9;9;");
+            let progress = text.contains("\x1b]9;4;");
+            let notice = text.contains("\x1b]9;Done");
+            eprintln!(
+                "{} {end} OSC 9;9={cwd} 9;4={progress} 9={notice}",
+                backend.name()
+            );
+            assert_eq!(
+                term.directory_report().map(|r| r.path()),
+                cwd.then_some(PATH)
+            );
+            assert_eq!(
+                term.progress(),
+                progress.then_some(hayatty_vt::Progress::Running(42))
+            );
+            assert_eq!(
+                term.take_notification().as_ref().map(|n| n.body.as_str()),
+                notice.then_some("Done")
+            );
+        }
+    }
+}
+
+#[test]
 fn palette_replies_reach_the_console_with_both_terminators() {
     const REPLIES: &[u8] =
         b"\x1b]4;1;rgb:ffff/7373/7f7f\x1b\\\x1b]4;1;rgb:ffff/7373/7f7f\x07\x1b[?997;2n";

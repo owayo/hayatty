@@ -61,6 +61,8 @@ mod output_wake;
 mod pty;
 mod query;
 #[cfg(windows)]
+mod windows_directory;
+#[cfg(windows)]
 use console::{self as terminal, Console};
 #[cfg(target_os = "macos")]
 use pty::{self as terminal, Console};
@@ -167,7 +169,6 @@ const OUTPUT_SLOTS: usize = 32;
 
 pub enum Output {
     Data(PtyBytes),
-    #[cfg(target_os = "macos")]
     Directory(PathBuf),
     End(String),
     #[cfg(windows)]
@@ -268,7 +269,6 @@ pub struct Launch {
     pub name: String,
     pub explicit: bool,
     pub dir: PathBuf,
-    #[cfg(target_os = "macos")]
     pub(crate) reported_dir: Option<PathBuf>,
     command: PathBuf,
     log_args: Option<Vec<OsString>>,
@@ -311,7 +311,6 @@ impl Launch {
             name: format!("Log · {}", name.to_string_lossy()),
             explicit: true,
             dir: std::env::current_dir()?,
-            #[cfg(target_os = "macos")]
             reported_dir: None,
             command,
             log_args: Some(args),
@@ -381,7 +380,6 @@ impl Launch {
             command,
             log_args: None,
             dir,
-            #[cfg(target_os = "macos")]
             reported_dir: None,
             #[cfg(windows)]
             batch: None,
@@ -413,6 +411,7 @@ impl Launch {
             dir: path.parent().unwrap().into(),
             command: PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default())
                 .join(r"System32\cmd.exe"),
+            reported_dir: None,
             batch: Some(path),
             log_args: None,
         })
@@ -772,7 +771,7 @@ impl Shell {
         env.set
             .extend(vars.iter().map(|(k, v)| (k.to_string(), v.clone())));
         let (input, commands) = mpsc::channel();
-        let console = console::start(commands, wake, move || {
+        let console = console::start(commands, wake, move |_| {
             let mut options = SessionOptions::new(&backend, &command, &env);
             options.cols = cols;
             Connection::open(&options)
@@ -833,6 +832,7 @@ mod tests {
                 Output::Data(bytes) => raw.extend_from_slice(bytes.as_slice()),
                 Output::End(status) => break status,
                 Output::ReviewPaste(_) => panic!("unexpected paste"),
+                Output::Directory(_) => panic!("unexpected inherited directory"),
             }
         };
         assert_eq!(status, "Exit 0");
@@ -1428,6 +1428,7 @@ mod tests {
                 Output::Data(bytes) => raw.extend_from_slice(bytes.as_slice()),
                 Output::End(status) => break status,
                 Output::ReviewPaste(_) => panic!("unexpected paste in batch"),
+                Output::Directory(_) => panic!("unexpected inherited directory in batch"),
             }
         };
         drop(shell);

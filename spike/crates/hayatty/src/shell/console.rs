@@ -155,14 +155,25 @@ pub(super) fn open(
     commands: Receiver<Input>,
     wake: Wake,
 ) -> Console {
-    start(commands, wake, move || connect(&launch, cols, rows))
+    let notify = wake.clone();
+    start(commands, wake, move |output| {
+        let mut launch = launch;
+        // Keep the checked directories open until CreateProcessW has used the path.
+        let inherited = super::windows_directory::inherit(&mut launch);
+        let connection = connect(&launch, cols, rows)?;
+        if inherited.is_some() {
+            output.send(Output::Directory(launch.dir));
+            notify();
+        }
+        Ok(connection)
+    })
 }
 
 /// `connect` runs on a helper thread. A slow disk or an unreachable folder never stops the UI.
 pub(super) fn start(
     commands: Receiver<Input>,
     wake: Wake,
-    connect: impl FnOnce() -> io::Result<Connection> + Send + 'static,
+    connect: impl FnOnce(&Mailbox) -> io::Result<Connection> + Send + 'static,
 ) -> Console {
     let output = Arc::new(Mailbox::new(true));
     let reflows = Arc::new(AtomicBool::new(false));
@@ -185,6 +196,7 @@ pub(super) fn start(
         }
     };
     let (connected, told) = (reflows.clone(), reflows.clone());
+    let starting = output.clone();
     let handle = hub.open(
         |handle| {
             Box::new(Terminal {
@@ -202,7 +214,7 @@ pub(super) fn start(
             })
         },
         move || {
-            let connection = connect()?;
+            let connection = connect(&starting)?;
             connected.store(connection.reflows(), Relaxed);
             Ok(connection)
         },

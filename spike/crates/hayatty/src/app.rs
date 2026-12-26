@@ -299,7 +299,6 @@ impl Tab {
         self.term.progress()
     }
 
-    #[cfg(target_os = "macos")]
     fn reported_directory(&self) -> Option<&hayatty_vt::DirectoryReport> {
         self.term
             .directory_report()
@@ -307,7 +306,6 @@ impl Tab {
     }
 
     pub(crate) fn display_folder(&self) -> &str {
-        #[cfg(target_os = "macos")]
         if let Some(report) = self.reported_directory() {
             return std::path::Path::new(report.path())
                 .file_name()
@@ -326,6 +324,11 @@ impl Tab {
         }
         if self.dir.is_absolute() && self.dir.is_dir() {
             launch.dir.clone_from(&self.dir);
+        }
+        #[cfg(windows)]
+        if let Some(report) = self.reported_directory() {
+            // Keep the last confirmed directory as the fallback until the worker checks the hint.
+            launch.reported_dir = Some(report.path().into());
         }
         launch
     }
@@ -452,7 +455,6 @@ impl Tab {
                     }
                     0
                 }
-                #[cfg(target_os = "macos")]
                 Output::Directory(path) => {
                     self.folder = folder_name(&path);
                     self.dir = path;
@@ -492,8 +494,10 @@ impl Tab {
         }
         update.received = received != 0;
         update.title_changed = update.received && self.term.take_title_change();
-        #[cfg(target_os = "macos")]
-        if update.received && self.term.take_directory_change() {
+        if update.received
+            && self.term.take_directory_change()
+            && self.shell.as_ref().is_some_and(|shell| !shell.is_log())
+        {
             update.directory_changed = true;
             update.repaint = true;
         }
@@ -4003,6 +4007,38 @@ pub(crate) mod tests {
         a.sync_output();
         assert_eq!(a.tab().dir, std::path::Path::new("/tmp"));
         assert!(a.tab().shell_launch().reported_dir.is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn conemu_changes_only_the_display_and_the_next_shell_hint() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        let start = std::env::temp_dir();
+        tx.send(Output::Directory(start.clone())).unwrap();
+        a.sync_output();
+        let path = r"C:\demo\猫 next";
+        let report = format!("\x1b]9;9;{path}\x07");
+        for i in 0..1000 {
+            tx.send(Output::from_bytes(report.as_bytes())).unwrap();
+            assert_eq!(a.drain_output(None), i == 0);
+        }
+        assert_eq!(a.tab().dir, start);
+        assert_eq!(a.tab().display_folder(), "猫 next");
+        assert_eq!(a.tab().generation, 0);
+        assert!(a.tab().term.commands().is_empty());
+        assert!(a.notices.latest().is_none());
+        let launch = a.tab().shell_launch();
+        assert_eq!(launch.dir, start);
+        assert_eq!(launch.reported_dir, Some(PathBuf::from(path)));
+        assert!(Launch::directory(start).unwrap().reported_dir.is_none());
+
+        tx.send(Output::from_bytes(b"\x1b]133;A;cwd=D:\\confirmed\x07"))
+            .unwrap();
+        a.sync_output();
+        assert_eq!(a.tab().display_folder(), "confirmed");
+        assert_eq!(a.tab().dir, std::path::Path::new(r"D:\confirmed"));
+        assert!(a.tab().term.directory_report().is_none());
     }
 
     #[test]

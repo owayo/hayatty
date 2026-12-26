@@ -554,7 +554,6 @@ fn headless(launch: Launch) -> Option<Value> {
                 }
                 #[cfg(windows)]
                 Output::ReviewPaste(_) => return None,
-                #[cfg(target_os = "macos")]
                 Output::Directory(_) => return None,
                 Output::End(status) => {
                     ended(&status, &term);
