@@ -38,13 +38,14 @@ function Read-HayattyConPtyPackage {
 }
 $conptyPackage = Read-HayattyConPtyPackage
 $conptyFiles = $conptyPackage.Files
+$conptyNames = @($conptyFiles.Keys) + 'LICENSE.txt'
 
 function Assert-HayattyConPty([string] $Folder) {
     $dir = Get-Item -LiteralPath $Folder -Force
     if (-not $dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw "Expected a regular directory: $Folder"
     }
-    foreach ($name in @($conptyFiles.Keys) + 'LICENSE.txt') {
+    foreach ($name in $conptyNames) {
         $file = Get-Item -LiteralPath (Join-Path $Folder $name) -Force
         if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw "Expected a regular file: $file"
@@ -61,7 +62,7 @@ function Assert-HayattyConPty([string] $Folder) {
 }
 
 function Remove-HayattyConPty([string] $Folder) {
-    foreach ($name in @($conptyFiles.Keys) + 'LICENSE.txt') {
+    foreach ($name in $conptyNames) {
         [IO.File]::Delete((Join-Path $Folder $name))
     }
     if (-not (Get-ChildItem -LiteralPath $Folder -Force)) { [IO.Directory]::Delete($Folder) }

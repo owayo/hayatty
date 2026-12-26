@@ -146,18 +146,66 @@ if ($root -eq (Join-Path $env:LOCALAPPDATA 'Programs\Hayatty')) {
     exit 0
 }
 
-function Get-HayattyInstallHash {
-    foreach ($path in @($binary, $receipt)) {
+function Get-HayattyInstallHash([string] $Exe = $binary, [string] $ReceiptPath = $receipt) {
+    foreach ($path in @($Exe, $ReceiptPath)) {
         $item = Get-Item -LiteralPath $path -Force
         if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw "Expected a regular file: $path"
         }
     }
-    $expected = [IO.File]::ReadAllText($receipt).Trim()
-    if (-not $expected -or (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash -ne $expected) {
-        throw "The installed file has changed. Refusing to modify or run $binary"
+    $expected = [IO.File]::ReadAllText($ReceiptPath).Trim()
+    if (-not $expected -or (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash -ne $expected) {
+        throw "The installed file has changed. Refusing to modify or run $Exe"
     }
     return $expected
+}
+
+function Remove-HayattyInstall {
+    # A sharing violation on any one file must leave the whole set verifiable.
+    # Stage only the known names, on the same volume, leaving other files in place.
+    $files = @($binary, $receipt)
+    if ($hasBundle) {
+        foreach ($name in $conptyNames) { $files += Join-Path $bundle $name }
+    }
+    $stage = Join-Path $root ('.hayatty-' + [guid]::NewGuid().ToString('N'))
+    $moved = [ordered]@{}
+    [void][IO.Directory]::CreateDirectory($stage)
+    try {
+        foreach ($file in $files) {
+            $item = Get-Item -LiteralPath $file -Force
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                ($item.Directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Expected a regular file and directory: $file"
+            }
+            # Windows can rename a read-only file but cannot delete it.
+            if ($item.Attributes -band [IO.FileAttributes]::ReadOnly) {
+                throw "Cannot remove a read-only file: $file"
+            }
+            $target = Join-Path $stage ([IO.Path]::GetFileName($file))
+            [IO.File]::Move($file, $target)
+            $moved[$file] = $target
+        }
+
+        # A file may have changed while the Explorer commands were running.
+        if ((Get-HayattyInstallHash $moved[$binary] $moved[$receipt]) -ne $installedHash) {
+            throw "Another update changed $binary"
+        }
+        if ($hasBundle) {
+            Assert-HayattyConPty $stage
+            if (-not (Get-ChildItem -LiteralPath $bundle -Force)) { [IO.Directory]::Delete($bundle) }
+        }
+    } catch {
+        foreach ($file in $moved.Keys) {
+            # Never overwrite a file created during the uninstall.
+            try { [IO.File]::Move($moved[$file], $file) }
+            catch { Write-Warning "Cannot restore $file from $($moved[$file]): $_" }
+        }
+        if (-not (Get-ChildItem -LiteralPath $stage -Force)) { [IO.Directory]::Delete($stage) }
+        throw
+    }
+
+    foreach ($file in $moved.Values) { Remove-HayattyBackup $file }
+    [IO.Directory]::Delete($stage)
 }
 
 # Never replace or delete an unrelated app, even if its name matches.
@@ -174,13 +222,17 @@ if ($hasBundle) {
 switch ($Action) {
     'uninstall' {
         if ($managed) {
+            if ([IO.File]::GetAttributes($root) -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Expected a regular directory: $root"
+            }
+            if (Get-HayattyProcessId $binary) {
+                throw "Close the running copy of $binary before removing it."
+            }
             & $binary --folder-menu off | Out-Null
             if ($LASTEXITCODE -notin @(0, 2)) { throw 'Cannot remove Explorer folder menu.' }
             & $binary --remove-batch-handler | Out-Null
             if ($LASTEXITCODE -ne 0) { throw 'Cannot restore Explorer associations.' }
-            if ($hasBundle) { Remove-HayattyConPty $bundle }
-            Remove-Item -LiteralPath $binary
-            Remove-Item -LiteralPath $receipt
+            Remove-HayattyInstall
             Write-Output "Removed $binary"
         }
         exit 0

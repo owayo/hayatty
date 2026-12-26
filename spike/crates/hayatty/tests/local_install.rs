@@ -325,6 +325,39 @@ fn installs_updates_and_removes_only_the_managed_binary() {
             run("verify", true);
         }
 
+        // Permit the ownership checks to read every file, but deny deletion.
+        // Both the app and the bundle must be intact after either failure.
+        let kept = bundle.join("keep.txt");
+        let contents = || {
+            [&root, &bundle].map(|dir| {
+                fs::read_dir(dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect::<std::collections::BTreeSet<_>>()
+            })
+        };
+        for locked in [bundle.join("LICENSE.txt"), root.join(".hayatty.exe.sha256")] {
+            fs::write(&kept, "keep in bundle").unwrap();
+            let before = contents();
+            let lock = fs::File::options()
+                .read(true)
+                .share_mode(3)
+                .open(&locked)
+                .unwrap();
+            run("uninstall", false);
+            drop(lock);
+            assert_eq!(contents(), before, "{locked:?}");
+            run("verify", true);
+
+            run("uninstall", true);
+            assert_eq!(fs::read(&kept).unwrap(), b"keep in bundle");
+            fs::remove_file(&kept).unwrap();
+            fs::remove_dir(&bundle).unwrap();
+            assert_eq!(fs::read(&other).unwrap(), b"keep");
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+            run("install", true);
+        }
+
         let start_bridge = |path: &Path| {
             Command::new(path)
                 .arg("--mcp")
@@ -336,6 +369,7 @@ fn installs_updates_and_removes_only_the_managed_binary() {
         let mut installed = start_bridge(&bin);
         // Windows can report the same executable with the extended path prefix.
         let mut canonical = start_bridge(&bin.canonicalize().unwrap());
+        run("uninstall", false);
         run("verify", true);
         assert!(installed.try_wait().unwrap().is_none());
         assert!(canonical.try_wait().unwrap().is_none());
