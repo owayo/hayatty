@@ -507,10 +507,12 @@ impl Terminal {
     /// 続いたときは、受信全体を通常の描画経路へ戻す。
     pub fn is_tab_status_run(&self, mut bytes: &[u8]) -> bool {
         // タイトルと進捗が同じ受信に混在する場合も、各 OSC の先頭で見分ける。
-        fn status(tag: Option<&u8>, second: Option<&u8>) -> &'static [u8] {
+        fn status<'a>(mut bytes: impl Iterator<Item = &'a u8>) -> &'static [u8] {
+            let (tag, second) = (bytes.next(), bytes.next());
             match tag {
                 Some(b'2') => b"\x1b]2;",
                 Some(b'9') if second == Some(&b'9') => b"\x1b]99;",
+                Some(b'9') if cfg!(windows) && bytes.next() == Some(&b'9') => b"\x1b]9;9;",
                 Some(b'9') => b"\x1b]9;4;",
                 Some(b'7') if second != Some(&b';') => b"\x1b]7501;",
                 Some(b'7') if cfg!(any(target_os = "macos", test)) => b"\x1b]7;",
@@ -519,13 +521,12 @@ impl Terminal {
         }
         let mut head = match self.parser.state {
             State::Ground if bytes.first() == Some(&0x1b) && self.parser.utf8_need == 0 => {
-                status(bytes.get(2), bytes.get(3))
+                status(bytes.iter().skip(2))
             }
-            State::Escape => &status(bytes.get(1), bytes.get(2))[1..],
+            State::Escape => &status(bytes.iter().skip(1))[1..],
             State::Osc if !self.parser.osc_overflow => {
                 let seen = &self.parser.osc;
-                let mut tag = seen.iter().chain(bytes);
-                let prefix = status(tag.next(), tag.next());
+                let prefix = status(seen.iter().chain(bytes));
                 if seen.starts_with(&prefix[2..]) {
                     &[]
                 } else if prefix[2..].starts_with(seen) {
@@ -538,13 +539,13 @@ impl Terminal {
                 if self
                     .parser
                     .osc
-                    .starts_with(&status(self.parser.osc.first(), self.parser.osc.get(1))[2..]) =>
+                    .starts_with(&status(self.parser.osc.iter())[2..]) =>
             {
                 let Some(rest) = bytes.strip_prefix(b"\\") else {
                     return false;
                 };
                 bytes = rest;
-                status(bytes.get(2), bytes.get(3))
+                status(bytes.iter().skip(2))
             }
             _ => return false,
         };
@@ -560,7 +561,7 @@ impl Terminal {
                 [27] => return true,
                 _ => return false,
             };
-            head = status(bytes.get(2), bytes.get(3));
+            head = status(bytes.iter().skip(2));
         }
         true
     }
@@ -1521,6 +1522,14 @@ impl Terminal {
             }
             8 => self.osc_link(rest),
             9 if prefix == b"9" && rest.starts_with(b"4;") => self.osc_progress(&rest[2..]),
+            #[cfg(windows)]
+            9 if prefix == b"9" && rest.starts_with(b"9;") => {
+                if self.pext.osc_control {
+                    Outcome::Malformed
+                } else {
+                    self.osc_windows_directory(&rest[2..])
+                }
+            }
             9 | 777 if prefix.iter().all(u8::is_ascii_digit) => self.osc_notification(number, rest),
             9 | 777 => Outcome::Malformed,
             99 if prefix == b"99" && !self.pext.osc_control => self.osc_kitty_notification(rest),

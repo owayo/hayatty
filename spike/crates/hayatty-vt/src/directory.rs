@@ -1,10 +1,10 @@
-//! OSC 7 reports a location, not a prompt or permission to use a path.
+//! OSC 7 and OSC 9;9 report locations independently of the prompt and launch checks.
 use crate::{Outcome, Terminal};
 
 pub struct DirectoryReport {
-    uri: Box<str>,
+    raw: Box<str>,
     host: std::ops::Range<usize>,
-    // Literal paths already live in the URI kept for detecting repeats.
+    // Literal paths already live in the report kept for detecting repeats.
     decoded: Option<Box<str>>,
 }
 
@@ -12,11 +12,12 @@ impl DirectoryReport {
     pub fn path(&self) -> &str {
         self.decoded
             .as_deref()
-            .unwrap_or(&self.uri[self.host.end..])
+            .unwrap_or(&self.raw[self.host.end..])
     }
 
+    /// Checks only the host. The launch worker still verifies the volume and path.
     pub fn is_local(&self, hostname: &str) -> bool {
-        let host = &self.uri[self.host.clone()];
+        let host = &self.raw[self.host.clone()];
         host.is_empty()
             || host.eq_ignore_ascii_case("localhost")
             || host.eq_ignore_ascii_case(hostname)
@@ -36,6 +37,29 @@ impl Terminal {
         self.pext.directory_changed |= self.pext.directory.take().is_some();
     }
 
+    #[cfg(windows)]
+    pub(crate) fn osc_windows_directory(&mut self, bytes: &[u8]) -> Outcome {
+        if self
+            .directory_report()
+            .is_some_and(|d| d.raw.as_bytes() == bytes)
+        {
+            return Outcome::Executed;
+        }
+        let Ok(path) = std::str::from_utf8(bytes) else {
+            return Outcome::Malformed;
+        };
+        if !windows_path(path) {
+            return Outcome::Malformed;
+        }
+        self.pext.directory = Some(Box::new(DirectoryReport {
+            raw: path.into(),
+            host: 0..0,
+            decoded: None,
+        }));
+        self.pext.directory_changed = true;
+        Outcome::Executed
+    }
+
     pub(crate) fn osc_directory(&mut self, bytes: &[u8]) -> Outcome {
         if bytes.is_empty() {
             self.clear_directory_report();
@@ -43,7 +67,7 @@ impl Terminal {
         }
         if self
             .directory_report()
-            .is_some_and(|d| d.uri.as_bytes() == bytes)
+            .is_some_and(|d| d.raw.as_bytes() == bytes)
         {
             return Outcome::Executed;
         }
@@ -86,7 +110,7 @@ impl Terminal {
         }
         let start = uri.len() - rest.len();
         self.pext.directory = Some(Box::new(DirectoryReport {
-            uri: uri.into(),
+            raw: uri.into(),
             host: start..start + slash,
             decoded,
         }));
@@ -95,9 +119,134 @@ impl Terminal {
     }
 }
 
+// Accept only drive-absolute syntax. The launch worker checks the drive and
+// each component on disk. Never consult a filesystem on the output path.
+#[cfg(any(windows, test))]
+fn windows_path(path: &str) -> bool {
+    let [drive, b':', b'\\' | b'/', ..] = path.as_bytes() else {
+        return false;
+    };
+    if !drive.is_ascii_alphabetic() || crate::title::unsafe_label(path) {
+        return false;
+    }
+    let mut parts = path[3..].split(['\\', '/']).peekable();
+    while let Some(part) = parts.next() {
+        if part.is_empty() {
+            return parts.peek().is_none();
+        }
+        if part.ends_with(['.', ' ']) || part.contains([':', '*', '?', '"', '<', '>', '|']) {
+            return false;
+        }
+        // Windows also treats device names with an extension as devices.
+        let stem = part.split('.').next().unwrap().trim_end_matches(' ');
+        if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"]
+            .iter()
+            .any(|s| stem.eq_ignore_ascii_case(s))
+        {
+            return false;
+        }
+        if let Some((prefix, number)) = stem.split_at_checked(3)
+            && (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+            && (matches!(number.as_bytes(), [b'0'..=b'9']) || matches!(number, "¹" | "²" | "³"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use crate::Terminal;
+
+    #[test]
+    fn windows_reports_require_an_unambiguous_drive_path() {
+        for path in [r"C:\", r"d:/猫 次/%20", r"D:\src\a;b\", r"E:\conifer\com11"] {
+            assert!(super::windows_path(path), "{path:?}");
+        }
+        for path in [
+            "",
+            "relative",
+            r"C:relative",
+            r"\root",
+            r"\\host\share",
+            r"\\?\C:\dir",
+            r"\\.\PhysicalDrive0",
+            r"C:\a\..\b",
+            r"C:\a\\b",
+            r"C:\a:stream",
+            r"C:\a.",
+            r"C:\NUL.txt",
+            r"C:\conin$",
+            r"C:\com1\x",
+            r"C:\LPT²",
+            "D:\\x\u{202e}y",
+            "D:\\x\u{85}y",
+        ] {
+            assert!(!super::windows_path(path), "{path:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conemu_directory_reports_survive_splits_and_leave_notifications_alone() {
+        for end in ["\x07", "\x1b\\"] {
+            let path = r"C:\demo\猫 next%20dir";
+            let report = format!("\x1b]9;9;{path}{end}");
+            for i in 0..=report.len() {
+                let mut t = Terminal::new(20, 3, Default::default());
+                t.feed(b"\x1b]9;Done\x07\x1b]9;4;1;42\x07");
+                let (head, tail) = report.as_bytes().split_at(i);
+                for part in [head, tail] {
+                    assert!(part.is_empty() || t.is_tab_status_run(part), "{i}");
+                    t.feed(part);
+                }
+                assert!(t.take_directory_change());
+                assert_eq!(t.directory_report().unwrap().path(), path);
+                t.feed(report.as_bytes());
+                assert!(!t.take_directory_change());
+                assert_eq!(t.progress(), Some(crate::Progress::Running(42)));
+                assert_eq!(t.take_notification().unwrap().body, "Done");
+                assert!(!t.has_bell());
+                assert!(t.commands().is_empty());
+                assert_eq!(t.shell_directory(), ("", 0));
+                t.feed(b"\x1b]133;A;cwd=D:\\new\x07");
+                assert_eq!(t.shell_directory(), (r"D:\new", 1));
+                assert!(t.take_directory_change());
+                assert!(t.directory_report().is_none());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn invalid_conemu_reports_preserve_the_last_good_path() {
+        let mut t = Terminal::new(20, 3, Default::default());
+        t.feed(b"\x1b]9;9;C:\\old\x07\x1b]9;9;D:\\ok\x07");
+        assert!(t.take_directory_change());
+        for invalid in [
+            b"\x1b]9;9;\x07".as_slice(),
+            b"\x1b]9;9;C:\\a\nb\x07",
+            b"\x1b]9;9;D:\\bad\xff\x1b\\",
+            b"\x1b]9;9;D:\\bad\x18",
+            b"\x1b]9;9;\\\\other\\share\x07",
+            format!("\x1b]9;9;D:\\{}\x07", "a".repeat(crate::OSC_MAX_BYTES)).as_bytes(),
+        ] {
+            t.feed(invalid);
+            assert!(!t.take_directory_change());
+            assert!(t.take_notification().is_none());
+            assert_eq!(t.directory_report().unwrap().path(), r"D:\ok");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn conemu_reports_are_not_directory_hints_or_notifications() {
+        let mut t = Terminal::new(20, 3, Default::default());
+        t.feed(b"\x1b]9;9;C:\\demo\x07");
+        assert!(t.take_notification().is_none());
+        assert!(t.directory_report().is_none());
+    }
 
     #[test]
     fn directory_reports_do_not_start_commands_or_prompts() {

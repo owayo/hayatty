@@ -16,6 +16,8 @@ Split the current pane to the right or below to keep a log in view while you typ
 
 New tabs open in the working directory of the selected tab in that workspace. After `cd`, Hayatty uses the latest directory reported by PowerShell or zsh. If the directory has been deleted, the new shell starts in its default directory.
 
+On Windows, the sidebar also shows the folder name when a shell sends only OSC 9;9. When you open a tab, Hayatty checks that the folder exists on a local disk. It keeps the previous starting directory if the check fails, including for network drives, paths through links and deleted folders.
+
 On Mac, the sidebar can also show the folder name from shells that send only OSC 7. When you open a tab, Hayatty checks that the directory exists on this Mac. A different host, a network share or a deleted directory sends the new shell to your home directory. Hayatty keeps the reported path out of Git lookups. An explicit folder in AppleScript takes precedence.
 
 In OSC 7 reports, `file://` treats `%20` as a space. With `kitty-shell-cwd://`, the three characters `%20` are part of the folder name. An empty directory report clears the previous one.

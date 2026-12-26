@@ -24,12 +24,28 @@ fn collect(shell: &Shell) -> (Vec<u8>, String) {
         match shell.recv_output(TIMEOUT).unwrap() {
             Output::Data(bytes) => data.extend_from_slice(bytes.as_slice()),
             Output::End(status) => return (data, status),
-            #[cfg(target_os = "macos")]
             Output::Directory(_) => panic!("unexpected directory in log"),
             #[cfg(windows)]
             Output::ReviewPaste(_) => panic!("unexpected paste in read-only log"),
         }
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn log_output_never_supplies_a_launch_directory() {
+    use crate::app::tests::{app, connect_output};
+
+    let mut a = app();
+    let tx = connect_output(a.tab_mut());
+    a.tab_mut().shell.as_mut().unwrap().input =
+        Destination::Log(Control(Arc::new(Mutex::new(State::Starting))));
+    let folder = a.tab().display_folder().to_owned();
+    tx.send(Output::from_bytes(b"\x1b]9;9;C:\\demo\\log\x07"))
+        .unwrap();
+    a.sync_output();
+    assert_eq!(a.tab().display_folder(), folder);
+    assert!(a.tab().shell_launch().reported_dir.is_none());
 }
 
 #[test]

@@ -86,7 +86,7 @@ Open **System Settings** → [**Privacy & Security**](https://support.apple.com/
 | Feature | How it works |
 |---|---|
 | Workspaces | Group tabs by project. Give each workspace a name and an emoji. |
-| Working directory | New tabs inherit the selected tab’s working directory. Mac also supports shells that send OSC 7. |
+| Working directory | New tabs inherit the selected tab’s working directory. Hayatty also supports shells that send OSC 9;9 on Windows or OSC 7 on Mac. |
 | Line drawing | Table borders drawn with DEC Special Graphics stay intact when you copy them. |
 | Cursor | Blinks while waiting and lights up as soon as you press a key or output arrives. Editors can select a block, underline or bar, blinking or steady, with DECSCUSR. |
 | [Image previews](docs/usage.md#see-images-you-paste-into-claude-code) | Click an image thumbnail in Claude Code to view it at native size. Windows requires bundled ConPTY, the default. |
