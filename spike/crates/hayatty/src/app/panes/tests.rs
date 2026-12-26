@@ -252,6 +252,55 @@ fn draw_places_visible_text_and_preedit_in_their_own_panes() {
 }
 
 #[test]
+fn split_mouse_status_changes_request_a_full_repaint() {
+    let mut a = app();
+    a.mouse_enabled = true;
+    grid(&mut a, 120, 36);
+    a.pane_key('d', false);
+    let active = connect_output(a.tab_mut());
+    let mut damage = OutputDamage::default();
+    damage.presented(&mut a, 1.);
+    assert_eq!(a.mouse_status(), None);
+    assert!(a.pane_changes().unwrap().is_empty());
+
+    for (mode, label) in [
+        (b"\x1b[?1000h", Some("マウス送信中")),
+        (b"\x1b[?1000l", None),
+    ] {
+        active.send(Output::Data(PtyBytes::copy(mode))).unwrap();
+        assert!(a.handle_wake());
+        assert_eq!(a.mouse_status(), label);
+        assert!(a.pane_changes().is_none());
+        damage.presented(&mut a, 1.);
+
+        active.send(Output::Data(PtyBytes::copy(mode))).unwrap();
+        a.sync_output();
+        assert_eq!(a.mouse_status(), label);
+        assert!(a.pane_changes().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn unchanged_split_mouse_status_keeps_partial_repaints() {
+    let mut a = app();
+    a.mouse_enabled = true;
+    a.mouse_motion_enabled = true;
+    grid(&mut a, 120, 36);
+    a.pane_key('d', false);
+    let active = connect_output(a.tab_mut());
+    let other = connect_output(&mut a.spaces[0].tabs[1]);
+    a.tab_mut().term.feed(b"\x1b[?1000h");
+    OutputDamage::default().presented(&mut a, 1.);
+
+    for (tx, mode) in [(active, b"\x1b[?1002h"), (other, b"\x1b[?1003h")] {
+        tx.send(Output::Data(PtyBytes::copy(mode))).unwrap();
+        a.sync_output();
+        assert_eq!(a.mouse_status(), Some("マウス送信中"));
+        assert!(a.pane_changes().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn only_visible_changed_rows_request_paint() {
     let mut a = app();
     grid(&mut a, 120, 36);
