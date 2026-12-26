@@ -78,16 +78,40 @@ pub struct TextPos {
     pub cell: u32,
 }
 
-/// G0 と G1 それぞれの文字集合と、SI・SO による選択。初期値は両方 ASCII で G0 を使う。
+/// 印字時には選択中の集合のビットをそのまま調べる。
+#[derive(Clone, Copy, Default)]
+pub(crate) enum Charset {
+    #[default]
+    G0 = 1,
+    G1 = 2,
+    G2 = 4,
+    G3 = 8,
+}
+
+/// G0〜G3 の各ビットが 1 なら DEC 特殊図形、0 なら ASCII。初期値はすべて ASCII。
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Charsets {
-    pub(crate) dec_special: [bool; 2],
-    pub(crate) use_g1: bool,
+    dec_special: u8,
+    pub(crate) active: Charset,
+    pub(crate) single_shift: Option<Charset>,
 }
 
 impl Charsets {
+    pub(crate) fn designate(&mut self, slot: u8, graphics: bool) {
+        let mask = 1u8 << slot;
+        if graphics {
+            self.dec_special |= mask;
+        } else {
+            self.dec_special &= !mask;
+        }
+    }
+
     pub(crate) fn graphics(self) -> bool {
-        self.dec_special[usize::from(self.use_g1)]
+        self.graphics_for(self.active)
+    }
+
+    fn graphics_for(self, slot: Charset) -> bool {
+        self.dec_special & slot as u8 != 0
     }
 }
 
@@ -1045,11 +1069,26 @@ impl Terminal {
     /// 出力のほとんどが通る。呼び出し元（`feed`）がどれだけ大きくなっても、必ずその中に展開させる。
     /// 展開されるかどうかをコンパイラに任せると、関係のない所を変えただけで、速さが数 % 変わる。
     #[inline(always)]
-    pub(crate) fn print_ascii(&mut self, s: &[u8]) {
+    pub(crate) fn print_ascii(&mut self, mut s: &[u8]) {
+        if let Some(slot) = self.charsets.single_shift {
+            self.charsets.single_shift = None;
+            self.print_single_shift(slot, s[0]);
+            s = &s[1..];
+        }
         if self.charsets.graphics() {
             self.print_dec_special(s);
         } else {
             self.write_narrow_run::<false>(s);
+        }
+    }
+
+    // SS2・SS3 は先頭の 1 文字だけに適用し、残りは通常の一括書き込みに戻す。
+    #[inline(never)]
+    fn print_single_shift(&mut self, slot: Charset, b: u8) {
+        if self.charsets.graphics_for(slot) {
+            self.print_dec_special(&[b]);
+        } else {
+            self.write_narrow_run::<false>(&[b]);
         }
     }
 

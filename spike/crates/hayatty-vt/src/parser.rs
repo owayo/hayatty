@@ -17,7 +17,7 @@ use crate::palette::{FOREGROUND, parse_color};
 use crate::row::row_flag;
 use crate::scan;
 use crate::style::{Color, Style, Underline, attr};
-use crate::term::{MouseEncoding, MouseTracking, SizeReports, Terminal};
+use crate::term::{Charset, MouseEncoding, MouseTracking, SizeReports, Terminal};
 
 fn mouse_tracking_mode(mode: u16) -> Option<MouseTracking> {
     match mode {
@@ -583,7 +583,7 @@ impl Terminal {
             }
             // SO で G1、SI で G0 を選ぶ。各文字集合の指定は保つ。
             0x0E | 0x0F => {
-                self.charsets.use_g1 = b == 0x0E;
+                self.charsets.active = if b == 0x0E { Charset::G1 } else { Charset::G0 };
                 self.note(Outcome::Executed, || SeqKey::c0(b));
             }
             // NUL など。件数だけを数える。
@@ -595,6 +595,8 @@ impl Terminal {
 
     /// 0x80 以上のバイトで始まる部分を処理する。返り値は消費したバイト数。
     fn print_utf8(&mut self, input: &[u8]) -> usize {
+        // UTF-8 は変換しない。結合文字や分割された文字でも次の ASCII に一時指定を残さない。
+        self.charsets.single_shift = None;
         let mut i = 0;
         while i < input.len() && input[i] >= 0x80 {
             // 3 バイトの文字（日本語の大半）が丸ごと届いていれば、いまの行に収まるぶんをまとめて書く。
@@ -1795,7 +1797,16 @@ impl Terminal {
                 self.set_tab_stop(true);
                 Outcome::Executed
             }
-            // 1 文字だけの文字集合の切り替え（SS2、SS3）など。
+            // SS2・SS3 は次の 1 文字だけ、LS2・LS3 は次に切り替えるまで使う。
+            b'N' | b'O' => {
+                self.charsets.single_shift =
+                    Some(if b == b'N' { Charset::G2 } else { Charset::G3 });
+                Outcome::Executed
+            }
+            b'n' | b'o' => {
+                self.charsets.active = if b == b'n' { Charset::G2 } else { Charset::G3 };
+                Outcome::Executed
+            }
             _ => Outcome::Unsupported,
         };
         self.note(outcome, || SeqKey::esc([0; 2], b));
@@ -1806,13 +1817,11 @@ impl Terminal {
         let (interm, n) = (self.intermediates(), self.parser.ninterm);
         let outcome = match (n, interm[0], b) {
             (3.., _, _) => Outcome::Malformed,
-            // G0 または G1 に DEC 特殊図形（0）か ASCII（B）を指定する。
-            (1, b'(' | b')', b'0' | b'B') => {
-                let slot = usize::from(interm[0] == b')');
-                self.charsets.dec_special[slot] = b == b'0';
+            // ( ) * + は順に G0〜G3。DEC 特殊図形（0）か ASCII（B）を指定する。
+            (1, b'('..=b'+', b'0' | b'B') => {
+                self.charsets.designate(interm[0] - b'(', b == b'0');
                 Outcome::Executed
             }
-            (1, b'*' | b'+', b'B') => Outcome::Ignored,
             // 7 ビットと 8 ビットの制御文字の切り替えと、UTF-8 への切り替え。
             (1, b' ', b'F' | b'G') | (1, b'%', b'G') => Outcome::Ignored,
             _ => Outcome::Unsupported,
