@@ -42,6 +42,8 @@ function global:prompt {
     # Keep the OSC payload ASCII across ConPTY, including for non-ASCII folder names.
     $cwd = [Uri]::EscapeDataString($ExecutionContext.SessionState.Path.CurrentFileSystemLocation.Path)
     [Console]::Write("$esc]133;D;$code$bel$esc]133;A;cwd-uri=$cwd$bel")
+    # Writing the marks sets $? to true. Restore a failure without output or an entry in $Error.
+    if (!$ok) { Microsoft.PowerShell.Utility\Write-Error 'Previous command failed' -ErrorAction Ignore }
     $p = & $global:HayattyPrompt
     "$p$esc]133;B$bel"
 }

@@ -1018,6 +1018,69 @@ mod tests {
         check(b"Get-ChildIte\t", "Get-ChildItem", 13);
     }
 
+    fn powershell_commands(script: &str) -> impl Iterator<Item = std::process::Command> {
+        let inbox = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let mut shells = vec![inbox, Launch::shell().command];
+        shells.dedup();
+        shells.into_iter().map(move |exe| {
+            let mut command = std::process::Command::new(exe);
+            command.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ]);
+            command
+        })
+    }
+
+    #[test]
+    fn powershell_prompt_sees_the_previous_command_status() {
+        let script = concat!(
+            r#"
+            $ErrorActionPreference='Stop'
+            function global:prompt {
+                if ($?) { Write-Host -NoNewline 'ok' } else { Write-Host -NoNewline 'fail' }
+                "[$LASTEXITCODE/$($Error.Count)]> "
+            }
+            "#,
+            include_str!("integration.ps1"),
+            r#"
+            $Error.Clear()
+            cmd.exe /d /c 'exit 7'
+            $result = prompt
+            [Console]::Write($result)
+            cmd.exe /d /c 'exit 0'
+            $result = prompt
+            [Console]::Write($result)
+            Write-Error 'synthetic failure' -ErrorAction SilentlyContinue
+            $result = prompt
+            [Console]::Write($result)
+            if ($LASTEXITCODE -ne 0 -or $Error.Count -ne 1 -or $Error[0].Exception.Message -ne 'synthetic failure') {
+                throw 'prompt changed the exit code or error history'
+            }
+            "#,
+        );
+        for mut command in powershell_commands(script) {
+            let output = command.output().unwrap();
+            let exe = command.get_program();
+            assert!(
+                output.status.success() && output.stderr.is_empty(),
+                "{exe:?}: {output:?}"
+            );
+            let text = String::from_utf8(output.stdout).unwrap();
+            let mut marks = text.split('\x07');
+            for (code, prompt) in [(7, "fail[7/0]> "), (0, "ok[0/0]> "), (1, "fail[0/1]> ")] {
+                assert_eq!(marks.next().unwrap(), format!("\x1b]133;D;{code}"));
+                assert!(marks.next().unwrap().starts_with("\x1b]133;A;cwd-uri="));
+                assert_eq!(marks.next().unwrap(), format!("{prompt}\x1b]133;B"));
+            }
+            assert!(marks.eq([""]), "{exe:?}: {text:?}");
+        }
+    }
+
     #[test]
     fn powershell_sends_each_command_with_its_mark() {
         use crate::blocks::{Part, extract};
@@ -1044,19 +1107,8 @@ mod tests {
             }
             "#,
         );
-        let inbox = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-        let mut shells = vec![inbox, Launch::shell().command];
-        shells.dedup();
-        for exe in shells {
-            let output = std::process::Command::new(&exe)
-                .args([
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    script,
-                ])
+        for mut command in powershell_commands(script) {
+            let output = command
                 .envs((0..).map(|i| format!("HAYATTY_TEST_LINE{i}")).zip(lines))
                 .output()
                 .unwrap();
