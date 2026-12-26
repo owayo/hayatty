@@ -261,6 +261,23 @@ impl Node {
         }
     }
 
+    // Preview a resize without changing the live panes, dividers or paint state.
+    fn area_for(&self, id: usize, area: Area, cell: (i32, i32)) -> Option<Area> {
+        match self {
+            Self::Leaf { selected, .. } => (*selected == id).then_some(area),
+            Self::Split {
+                axis,
+                ratio,
+                children,
+            } => {
+                let (first, _, last) = axis.partition(area, cell, *ratio, children);
+                children[0]
+                    .area_for(id, first, cell)
+                    .or_else(|| children[1].area_for(id, last, cell))
+            }
+        }
+    }
+
     // Vertical boundaries use whole rows so a shared RowGrid works at fractional DPI.
     fn arrange(
         &self,
@@ -420,11 +437,15 @@ impl Splits {
         self.visible_area(selected)
     }
 
+    fn fits(&self, area: Area, cell: (i32, i32)) -> bool {
+        let (w, h) = self.root.minimum(cell);
+        !self.zoom && area.width >= w && area.height >= h
+    }
+
     fn layout(&mut self, active: usize, area: Area, cell: (i32, i32)) {
         self.panes.clear();
         self.dividers.clear();
-        let (w, h) = self.root.minimum(cell);
-        if self.zoom || area.width < w || area.height < h {
+        if !self.fits(area, cell) {
             self.panes.push(Pane {
                 id: active,
                 area,
@@ -481,12 +502,28 @@ impl App {
     }
 
     pub(super) fn whole_area(&self) -> Area {
+        self.whole_area_for(self.width, self.height)
+    }
+
+    fn whole_area_for(&self, width: i32, height: i32) -> Area {
         Area {
             left: self.left(),
             top: TOP,
-            width: self.width - self.left(),
-            height: self.grid_for(self.width, self.height).1 as i32 * self.font.line_height(),
+            width: width - self.left(),
+            height: self.grid_for(width, height).1 as i32 * self.font.line_height(),
         }
+    }
+
+    pub(super) fn split_grid_for(&self, width: i32, height: i32) -> Option<(usize, usize)> {
+        let ws = self.workspace();
+        let splits = ws.splits.as_ref()?;
+        let area = self.whole_area_for(width, height);
+        let cell = (self.font.cell_width(), self.font.line_height());
+        if !splits.fits(area, cell) {
+            return None;
+        }
+        let pane = splits.root.area_for(ws.tab().id, area, cell)?;
+        Some(pane.size(cell.0, cell.1))
     }
 
     pub(crate) fn pane_area(&self) -> Area {

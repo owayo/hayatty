@@ -304,6 +304,29 @@ impl Picker {
     }
 }
 
+// With a fixed split tree, each pane grows monotonically along each axis.
+// Keep any partial cell on an unchanged axis instead of snapping the divider.
+fn fit_axis(
+    mut low: i32,
+    mut high: i32,
+    current: i32,
+    target: usize,
+    cells: impl Fn(i32) -> usize,
+) -> i32 {
+    if (low..=high).contains(&current) && cells(current) == target {
+        return current;
+    }
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if cells(mid) < target {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
 impl App {
     pub(super) fn open_grid_picker(&mut self) {
         self.stop_mouse();
@@ -379,13 +402,40 @@ impl App {
         minimum: (i32, i32),
         maximum: (i32, i32),
     ) -> Result<(i32, i32), &'static str> {
-        let width = (self.left() + 2 * PAD + cols * self.font.cell_width()).max(minimum.0);
+        let target = (cols as usize, rows as usize);
+        let mut width = (self.left() + 2 * PAD + cols * self.font.cell_width()).max(minimum.0);
         let bottom = self.row_grid().bottom_of(rows);
-        let height = (bottom + BOTTOM + BOTTOM_PADDING).max(minimum.1);
-        if self.grid_for(width, height) != (cols as usize, rows as usize) {
+        let mut height = (bottom + BOTTOM + BOTTOM_PADDING).max(minimum.1);
+
+        if self.split_view()
+            && (width..=maximum.0).contains(&self.width)
+            && (height..=maximum.1).contains(&self.height)
+            && self.size() == target
+        {
+            return Ok((self.width, self.height));
+        }
+
+        // A zoomed or narrow window can show just one pane. Allow that only
+        // while it stays that way, and never hide a visible split to make it fit.
+        let actual = if self.split_view()
+            && (self.dividers().next().is_some() || self.split_grid_for(width, height).is_some())
+        {
+            let grid = |w, h| self.split_grid_for(w, h).unwrap_or_default();
+            width = fit_axis(width, maximum.0, self.width, target.0, |w| {
+                grid(w, maximum.1).0
+            });
+            height = fit_axis(height, maximum.1, self.height, target.1, |h| {
+                grid(width, h).1
+            });
+            grid(width, height)
+        } else {
+            self.grid_for(width, height)
+        };
+
+        if actual.0 > target.0 || actual.1 > target.1 {
             return Err(tr!("最小サイズを下回ります", "Below minimum size"));
         }
-        if width > maximum.0 || height > maximum.1 {
+        if width > maximum.0 || height > maximum.1 || actual != target {
             return Err(tr!("画面に収まりません", "Too large for screen"));
         }
         Ok((width, height))
@@ -438,6 +488,113 @@ mod tests {
                 assert!(a.grid_window_size(100, 30, (0, 0), (w, h - 1)).is_err());
             }
         }
+    }
+
+    const SCREEN: (i32, i32) = (4000, 3000);
+
+    fn apply_size(a: &mut App, cols: i32, rows: i32) {
+        assert_eq!(a.grid_click(Control::Apply), Action::Resize(cols, rows));
+        let (w, h) = a.grid_window_size(cols, rows, (0, 0), SCREEN).unwrap();
+        a.resize(w, h);
+        a.grid_resized(Ok(()));
+        assert_eq!(a.size(), (cols as usize, rows as usize));
+        assert_eq!((a.tab().term.cols(), a.tab().term.rows()), a.size());
+    }
+
+    #[test]
+    fn applying_the_picker_sizes_the_active_terminal_and_pty() {
+        for split in [None, Some(false), Some(true)] {
+            let mut a = app();
+            a.font = preferences::Fonts::defaults();
+            let (w, h) = a.grid_window_size(160, 40, (0, 0), SCREEN).unwrap();
+            a.resize(w, h);
+            if let Some(down) = split {
+                assert!(a.pane_key('d', down));
+                assert_eq!(a.panes().count(), 2);
+            }
+            let (tx, input) = mpsc::channel();
+            a.tab_mut().shell = Some(Shell::mock(tx, mpsc::channel().1));
+            let (cols, rows) = a.size();
+            a.open_grid_picker();
+            apply_size(&mut a, cols as i32, rows as i32);
+            assert_eq!((a.width, a.height), (w, h));
+            assert!(input.try_recv().is_err());
+
+            a.open_grid_picker();
+            a.write(b"92");
+            a.grid_click(Control::Field(1));
+            a.write(b"25");
+            apply_size(&mut a, 92, 25);
+            assert!(matches!(input.try_recv(), Ok(Input::Resize(92, 25))));
+            assert!(input.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn nested_splits_keep_their_ratios_and_respect_window_limits() {
+        let mut a = app();
+        a.font = preferences::Fonts::defaults();
+        a.font.terminal_size = 12;
+        a.set_display_scale(1.25);
+        let (w, h) = a.grid_window_size(160, 40, (0, 0), SCREEN).unwrap();
+        a.resize(w + 3, h + 5);
+        a.pane_key('d', false);
+        let bar = a.dividers().next().unwrap();
+        assert!(a.begin_divider(bar.left + 1, bar.top));
+        assert!(a.drag_divider(bar.left - 90, bar.top));
+        a.stop_divider();
+        a.pane_key('←', false);
+        a.pane_key('d', true);
+        a.pane_key('↑', false);
+        assert_eq!(a.panes().count(), 3);
+        let before = a.pane_area();
+        let (cols, rows) = a.size();
+        a.open_grid_picker();
+        apply_size(&mut a, cols as i32, rows as i32);
+        assert_eq!((a.width, a.height), (w + 3, h + 5));
+        assert_eq!(a.pane_area(), before);
+
+        let (width, height) = a.grid_window_size(80, 30, (0, 0), SCREEN).unwrap();
+        assert_eq!(
+            a.grid_window_size(80, 30, (0, 0), (width - 1, height)),
+            Err(tr!("画面に収まりません", "Too large for screen"))
+        );
+        assert_eq!(
+            a.grid_window_size(80, 30, (0, 0), (width, height - 1)),
+            Err(tr!("画面に収まりません", "Too large for screen"))
+        );
+        assert_eq!(
+            a.grid_window_size(79, 29, (width, height), SCREEN),
+            Err(tr!("最小サイズを下回ります", "Below minimum size"))
+        );
+        assert_eq!(a.pane_area(), before);
+        a.resize(width, height);
+        assert_eq!(a.size(), (80, 30));
+        assert_eq!(a.panes().count(), 3);
+    }
+
+    #[test]
+    fn resizing_from_a_single_visible_pane_accounts_for_splits_that_reappear() {
+        let mut a = app();
+        a.font = preferences::Fonts::defaults();
+        let (w, h) = a.grid_window_size(96, 30, (0, 0), SCREEN).unwrap();
+        let (narrow, _) = a.grid_window_size(16, 30, (0, 0), SCREEN).unwrap();
+        a.resize(w, h);
+        a.pane_key('d', false);
+        a.pane_key('z', false);
+        assert_eq!(
+            a.grid_window_size(80, 24, (0, 0), SCREEN)
+                .map(|(w, h)| a.grid_for(w, h)),
+            Ok((80, 24))
+        );
+        a.pane_key('z', false);
+        a.resize(narrow, h);
+        assert_eq!(a.panes().count(), 1);
+        assert_eq!(a.grid_window_size(16, 30, (0, 0), SCREEN), Ok((narrow, h)));
+        let (w, h) = a.grid_window_size(80, 24, (0, 0), SCREEN).unwrap();
+        a.resize(w, h);
+        assert_eq!(a.panes().count(), 2);
+        assert_eq!(a.size(), (80, 24));
     }
 
     #[test]
