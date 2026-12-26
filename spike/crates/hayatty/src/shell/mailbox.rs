@@ -236,6 +236,54 @@ mod tests {
     }
 
     #[test]
+    fn short_reads_stay_inline_until_the_combined_bytes_no_longer_fit() {
+        let input: Vec<u8> = (0..=255).rev().collect();
+        for foreground in [true, false] {
+            let mailbox = Mailbox::new(foreground);
+            for total in [14, 15, 16] {
+                for split in 1..total {
+                    assert!(!mailbox.push(&input[..split]));
+                    assert!(!mailbox.push(&input[split..total]));
+                    let taken = mailbox.take().unwrap();
+                    let Output::Data(bytes) = taken.event else {
+                        panic!("output is missing")
+                    };
+                    assert_eq!(bytes.as_slice(), &input[..total]);
+                    assert_eq!(matches!(bytes, PtyBytes::Inline { .. }), total <= 15);
+                    assert!(!taken.more && !taken.resume);
+                }
+            }
+            for byte in input.chunks(1) {
+                assert!(!mailbox.push(byte));
+            }
+            assert_eq!(data(mailbox.take()), (input.clone(), false));
+            assert_eq!(mailbox.lock().bytes, 0);
+        }
+    }
+
+    #[test]
+    fn only_reads_up_to_eight_kib_join_the_previous_piece() {
+        for foreground in [true, false] {
+            let mailbox = Mailbox::new(foreground);
+            let bytes = vec![b'x'; 8 * 1024 + 1];
+            mailbox.push(b"a");
+            mailbox.push(&bytes[..8 * 1024]);
+            mailbox.send(Output::End("Exit 0".into()));
+            mailbox.push(b"b");
+            mailbox.push(&bytes);
+
+            let (joined, more) = data(mailbox.take());
+            assert!(more);
+            assert_eq!(joined[0], b'a');
+            assert_eq!(&joined[1..], &bytes[..8 * 1024]);
+            assert!(matches!(mailbox.take().unwrap().event, Output::End(_)));
+            assert_eq!(data(mailbox.take()), (b"b".into(), true));
+            assert_eq!(data(mailbox.take()), (bytes, false));
+            assert_eq!(mailbox.lock().bytes, 0);
+        }
+    }
+
+    #[test]
     fn small_reads_join_and_long_reads_are_split() {
         for (foreground, longest) in [(true, SELECTED), (false, PIECE)] {
             let mailbox = Mailbox::new(foreground);
