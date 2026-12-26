@@ -39,9 +39,8 @@ struct Scan {
 // Why a scan does not go on to the next line.
 enum Stop {
     Match(Hit),
-    // The line goes on under the next number, so a match can end there. Also what has been found
-    // in the line itself.
-    Split(Option<Hit>),
+    // Check the last grapheme with the continuation before accepting an earlier match.
+    Split(Option<Hit>, Range<u32>),
     End,
     Deadline,
 }
@@ -250,14 +249,26 @@ impl Scan {
         &mut self,
         (text, ascii, clusters): (&str, bool, Clusters<'_>),
         first: u32,
-        split: bool,
+        (continued, split): (bool, bool),
         matcher: &mut Matcher,
         missed: &Range<u64>,
         clock: &mut Clock,
     ) -> ControlFlow<Stop> {
         #[cfg(test)]
         tests::LINES_READ.set(tests::LINES_READ.get() + u64::from(!matcher.partial()));
-        let starts = self.starts();
+        let mut starts = self.starts();
+        // A half-width voiced mark extends the preceding grapheme. Only the scan
+        // starting on that side of the split sees the whole grapheme.
+        if continued && self.line > self.first && text.starts_with(['ﾞ', 'ﾟ']) {
+            starts.start = starts.start.max(1);
+        }
+        // Leave the last grapheme to the joined text. An apparent match there
+        // must not displace an earlier one when searching backwards.
+        let text = if split && let Some((end, _)) = text.grapheme_indices(true).next_back() {
+            &text[..end]
+        } else {
+            text
+        };
         let found = matcher.line(
             text,
             ascii,
@@ -275,9 +286,8 @@ impl Scan {
             cell: first + cell,
         };
         let found = found.map(|(start, end)| (pos(start), pos(end)));
-        // A match that ends in the next line comes after all the others.
         if split && (self.previous || found.is_none()) {
-            return ControlFlow::Break(Stop::Split(found));
+            return ControlFlow::Break(Stop::Split(found, starts));
         }
         if let Some(hit) = found {
             return ControlFlow::Break(Stop::Match(hit));
@@ -291,9 +301,14 @@ impl Scan {
         ControlFlow::Continue(())
     }
 
-    // Look for a match that starts in the current line and ends in one that continues it. Only the
-    // text around the split matters. Join it first, because a voiced mark can be on the other side.
-    fn across(&self, term: &mut Terminal, blocks: &mut Blocks, matcher: &Matcher) -> Option<Hit> {
+    // Match through the last grapheme or into the continuation, joining before folding.
+    fn across(
+        &self,
+        term: &mut Terminal,
+        blocks: &mut Blocks,
+        matcher: &Matcher,
+        starts: Range<u32>,
+    ) -> Option<Hit> {
         let pattern = matcher.pattern();
         if pattern.is_empty() {
             return None;
@@ -343,11 +358,10 @@ impl Scan {
                 })
             })?
         };
-        let starts = self.starts();
         let mut hits = chars.windows(pattern.len()).filter_map(|chars| {
             let bytes = chars[0].1.start..chars[chars.len() - 1].1.end;
             let same = || chars.iter().map(|c| c.0).eq(pattern.iter().copied());
-            if bytes.start >= split || bytes.end <= split || !same() {
+            if bytes.start >= split || bytes.end < split || !same() {
                 return None;
             }
             let hit = (cell(bytes.start)?.0, cell(bytes.end - 1)?.1);
@@ -369,6 +383,8 @@ pub(super) struct HistorySearch {
     matcher: Matcher,
     scan: Option<Scan>,
     hit: Option<Hit>,
+    // A mark on the next line can still change the final grapheme.
+    hit_at_split: bool,
     // The user asked for this result and has not seen it yet. A scan caused by
     // output leaves the page where the user is reading.
     reveal: bool,
@@ -411,6 +427,7 @@ impl HistorySearch {
         self.settled = self.blocks.settled(term, self.matcher.pattern().len());
         self.kept = Some(term.history().first_pos());
         self.hit = None;
+        self.hit_at_split = false;
         self.scan = (!self.query.is_empty())
             .then(|| Scan::new(term, self.settled, previous, origin, &self.missed));
     }
@@ -449,7 +466,7 @@ impl HistorySearch {
         if let Some((start, end)) = self.hit {
             if start < kept {
                 self.restart(term, true, None);
-            } else if end.line >= changed {
+            } else if end.line >= changed || (self.hit_at_split && end.line + 1 == changed) {
                 // The screen is mutable. Check the same position first, then
                 // look for an earlier match if the terminal overwrote it.
                 self.restart(
@@ -502,7 +519,7 @@ impl HistorySearch {
                     let lines = first..screen.min(first + block.lines.len() as u64);
                     while lines.contains(&scan.line) {
                         let line = block.line((scan.line - first) as usize);
-                        let split = line.is_split();
+                        let split = (line.continues_previous(), line.is_split());
                         let line = (line.text, line.is_ascii(), line.clusters);
                         let cell = first_cell(scan.line);
                         scan.visit(line, cell, split, matcher, missed, &mut clock)?;
@@ -510,7 +527,13 @@ impl HistorySearch {
                     ControlFlow::Continue(())
                 })
             } else {
-                let split = term.line_continues_previous(scan.line + 1);
+                // Only a query beginning with a folded mark can match a leading
+                // voiced mark. Avoid a second walk over the screen otherwise.
+                let continued = matches!(
+                    matcher.pattern().first().copied(),
+                    Some('\u{3099}' | '\u{309a}')
+                ) && term.line_continues_previous(scan.line);
+                let split = (continued, term.line_continues_previous(scan.line + 1));
                 let cell = first_cell(scan.line);
                 term.with_logical_line(scan.line, |text, ascii, clusters| {
                     let line = (text, ascii, clusters);
@@ -518,8 +541,10 @@ impl HistorySearch {
                 })
             };
             let stop = match read {
-                Some(ControlFlow::Break(Stop::Split(found))) => {
-                    match scan.across(term, &mut self.blocks, matcher).or(found) {
+                Some(ControlFlow::Break(Stop::Split(found, starts))) => {
+                    let joined = scan.across(term, &mut self.blocks, matcher, starts);
+                    self.hit_at_split = joined.is_some_and(|(_, end)| end.line == scan.line);
+                    match joined.or(found) {
                         Some(hit) => Some(Stop::Match(hit)),
                         None => (!scan.advance(missed)).then_some(Stop::End),
                     }
@@ -538,7 +563,7 @@ impl HistorySearch {
                 }
                 Some(Stop::End) => self.finish(term),
                 Some(Stop::Deadline) => return,
-                Some(Stop::Split(_)) | None => {}
+                Some(Stop::Split(..)) | None => {}
             }
             // Unpacking a block takes longer than reading the clock.
             if Instant::now() >= deadline {
