@@ -104,6 +104,20 @@ fn mouse_modifiers(event: &NSEvent) -> MouseModifiers {
     }
 }
 
+pub(crate) fn middle_mouse_down(
+    app: &RefCell<App>,
+    pointer: Pointer,
+    mods: MouseModifiers,
+    redraw: impl FnOnce(),
+) {
+    let (x, y) = pointer.logical;
+    if app.borrow_mut().focus_pane(x, y) {
+        redraw();
+    }
+    app.borrow_mut()
+        .mouse_down_at(pointer, MouseButton::Middle, mods);
+}
+
 define_class!(
     #[unsafe(super(NSScriptCommand))]
     #[name = "HayattyScriptCommand"]
@@ -2642,7 +2656,7 @@ define_class!(
         fn middle(&self,event:&NSEvent){
             if event.buttonNumber()==2 {
                 let pointer=self.coords(event);
-                self.ivars().borrow_mut().mouse_down_at(pointer,MouseButton::Middle,mouse_modifiers(event));
+                middle_mouse_down(self.ivars(), pointer, mouse_modifiers(event), || self.setNeedsDisplay(true));
             }
         }
         #[unsafe(method(otherMouseUp:))]
