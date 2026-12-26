@@ -253,6 +253,8 @@ By default, moving the pointer without pressing a button sends nothing. If an ap
 
 When an app requests pointer movement, the indicator changes to **All motion**. Hayatty normally sends the row and column when the pointer enters a different cell. Apps that request pixel coordinates (mode 1016) also receive movement within a cell. Over SSH, the remote host receives this information too. Click the indicator to pause all mouse reporting for the tab.
 
+The original mouse protocol can only report clicks in the first 223 rows and columns. Apps that select UTF-8 (mode 1005), urxvt (1015) or SGR (1006) can receive clicks beyond that range. UTF-8 supports rows and columns up to 2015.
+
 ## Find text in a tab
 
 Press `Ctrl` + `Shift` + `F` on Windows or `⌘` + `F` on Mac. On the primary screen, Hayatty searches the current tab from the newest output back through scrollback. Even with a command selected, you can find earlier output and logs without prompt markers.

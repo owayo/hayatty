@@ -392,7 +392,9 @@ fn mode_reports_tell_what_the_core_really_tracks() {
     assert_eq!(ask(&mut t, "\x1b[?25$p"), "\x1b[?25;1$y");
     assert_eq!(ask(&mut t, "\x1b[?1004$p"), "\x1b[?1004;2$y");
     assert_eq!(ask(&mut t, "\x1b[?1000$p"), "\x1b[?1000;2$y");
+    assert_eq!(ask(&mut t, "\x1b[?1005$p"), "\x1b[?1005;2$y");
     assert_eq!(ask(&mut t, "\x1b[?1006$p"), "\x1b[?1006;2$y");
+    assert_eq!(ask(&mut t, "\x1b[?1015$p"), "\x1b[?1015;2$y");
     assert_eq!(ask(&mut t, "\x1b[?1016$p"), "\x1b[?1016;2$y");
     assert_eq!(ask(&mut t, "\x1b[?2004$p"), "\x1b[?2004;2$y");
     assert_eq!(ask(&mut t, "\x1b[?2026$p"), "\x1b[?2026;2$y");
@@ -412,7 +414,6 @@ fn mode_reports_tell_what_the_core_really_tracks() {
     assert_eq!(ask(&mut t, "\x1b[?1049$p"), "\x1b[?1049;1$y");
     // 持っていないモードには、0（知らない）を答える。2 と答えると、設定できると言ったことになる。
     assert_eq!(ask(&mut t, "\x1b[?9001$p"), "\x1b[?9001;0$y");
-    assert_eq!(ask(&mut t, "\x1b[?1005$p"), "\x1b[?1005;0$y");
     assert_eq!(ask(&mut t, "\x1b[?12345$p"), "\x1b[?12345;0$y");
     assert_eq!(ask(&mut t, "\x1b[?2027$p"), "\x1b[?2027;1$y");
     assert_eq!(ask(&mut t, "\x1b[?9999$p"), "\x1b[?9999;0$y");
@@ -475,6 +476,38 @@ fn mouse_tracking_is_exclusive_and_encoding_is_independent() {
         assert_eq!(t.mouse_mode().tracking, Off);
         assert_eq!(t.mouse_mode().encoding, hayatty_vt::MouseEncoding::Legacy);
         assert_eq!(*t.modes(), Modes::default());
+    }
+}
+
+#[test]
+fn extended_cell_encodings_are_exclusive_and_independent_of_tracking() {
+    use hayatty_vt::{MouseEncoding::Legacy, MouseTracking};
+
+    for (mode, other) in [(1005, 1015), (1015, 1005)] {
+        let mut t = term();
+        for byte in format!("\x1b[?1006;1016;{other};{mode}h").bytes() {
+            t.feed(&[byte]);
+        }
+        let selected = t.mouse_mode();
+        assert_eq!(selected.tracking, MouseTracking::Off);
+        assert_eq!(
+            ask(
+                &mut t,
+                &format!("\x1b[?{mode}$p\x1b[?{other}$p\x1b[?1006$p\x1b[?1016$p")
+            ),
+            format!("\x1b[?{mode};1$y\x1b[?{other};2$y\x1b[?1006;2$y\x1b[?1016;2$y")
+        );
+        t.feed(format!("\x1b[?{mode}h\x1b[?{other};1006;1016l").as_bytes());
+        assert_eq!(t.mouse_mode(), selected);
+        t.feed(b"\x1b[?1002h\x1b[?1005;1015s\x1b[?1016h\x1b[?1005;1015r");
+        assert_eq!(t.mouse_mode().encoding, selected.encoding);
+        assert_eq!(t.mouse_mode().tracking, MouseTracking::Drag);
+        t.feed(format!("\x1b[?{mode}l").as_bytes());
+        assert_eq!(t.mouse_mode().encoding, Legacy);
+        assert_eq!(t.mouse_mode().tracking, MouseTracking::Drag);
+        t.feed(b"\x1b[?1005;1015r\x1bc\x1b[?1005;1015r");
+        assert_eq!(t.mouse_mode().encoding, Legacy);
+        assert_eq!(t.mouse_mode().tracking, MouseTracking::Off);
     }
 }
 
@@ -1080,12 +1113,12 @@ fn sequences_that_are_not_executed_are_counted() {
     assert_eq!(c(SeqKey::mode(b'?', 9999, false), Outcome::Unsupported), 1);
     assert_eq!(c(SeqKey::mode(b'?', 1000, true), Outcome::Ignored), 0);
     assert_eq!(c(SeqKey::mode(b'?', 1006, true), Outcome::Ignored), 0);
-    assert_eq!(c(SeqKey::mode(b'?', 1005, true), Outcome::Ignored), 1);
-    assert_eq!(c(SeqKey::mode(b'?', 1015, true), Outcome::Ignored), 1);
+    assert_eq!(c(SeqKey::mode(b'?', 1005, true), Outcome::Ignored), 0);
+    assert_eq!(c(SeqKey::mode(b'?', 1015, true), Outcome::Ignored), 0);
     assert_eq!(c(SeqKey::mode(b'?', 1016, true), Outcome::Ignored), 0);
     assert_eq!(c(SeqKey::mode(0, 9999, true), Outcome::Unsupported), 1);
     assert_eq!(c(csi(b'?', [0; 2], b'h'), Outcome::Partly), 1);
-    assert_eq!(c(csi(b'?', [0; 2], b'h'), Outcome::Ignored), 1);
+    assert_eq!(c(csi(b'?', [0; 2], b'h'), Outcome::Ignored), 0);
     assert_eq!(c(csi(b'?', [0; 2], b'l'), Outcome::Unsupported), 1);
     assert_eq!(c(csi(0, [0; 2], b'h'), Outcome::Unsupported), 1);
 
