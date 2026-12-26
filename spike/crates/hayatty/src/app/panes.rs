@@ -408,12 +408,16 @@ impl Splits {
     }
 
     pub(super) fn selected(&self, id: usize) -> bool {
-        self.panes.iter().any(|p| p.id == id)
+        self.visible_area(id).is_some()
+    }
+
+    pub(super) fn visible_area(&self, id: usize) -> Option<Area> {
+        self.panes.iter().find(|p| p.id == id).map(|p| p.area)
     }
 
     pub(super) fn area(&self, id: usize) -> Option<Area> {
         let (_, selected) = self.root.leaf(id)?;
-        self.panes.iter().find(|p| p.id == selected).map(|p| p.area)
+        self.visible_area(selected)
     }
 
     fn layout(&mut self, active: usize, area: Area, cell: (i32, i32)) {
@@ -508,6 +512,7 @@ impl App {
                 s.layout(ws.tabs[ws.active].id, area, cell);
             }
         }
+        self.prune_pane_frames();
     }
 
     pub(super) fn select_pane_tab(&mut self, index: usize) {
@@ -745,7 +750,6 @@ impl App {
             {
                 return None;
             }
-            let active = index == ws.active;
             let full = before.scroll != now.scroll
                 || before.images != now.images
                 || before.alternate != now.alternate
@@ -759,11 +763,7 @@ impl App {
                             .into_iter()
                             .flatten()
                             .any(|c| c.0 == row))
-                        || if active {
-                            self.display_dirty(row)
-                        } else {
-                            tab.term.row_meta(row).is_dirty()
-                        }
+                        || self.pane_dirty(index, row)
                 },
                 |rows| {
                     bands.push(Band {
@@ -780,7 +780,6 @@ impl App {
     fn painted_pane(&self, index: usize) -> Painted {
         let tab = &self.workspace().tabs[index];
         let active = self.workspace().active == index;
-        let term = &tab.term;
         let cursor = if active && tab.shell.is_some() {
             let ((row, col), shape) = self.display_cursor();
             if self.marked.is_empty() {
@@ -791,27 +790,13 @@ impl App {
         } else {
             None
         };
-        let palette = if active {
-            self.display_palette()
-        } else {
-            term.palette()
-        };
-        let images = if active {
-            self.display_images()
-        } else {
-            term.images()
-        };
         Painted {
-            scroll: if active {
-                self.display_scroll()
-            } else {
-                term.scroll_generation()
-            },
-            palette: palette.generation(),
+            scroll: self.pane_scroll(index),
+            palette: self.pane_palette(index).generation(),
             reverse_video: self.pane_reverse_video(index),
-            images: images.map_or(0, |i| i.version()),
-            alternate: term.alternate_screen(),
-            command: tab.command_range(),
+            images: self.pane_images(index).map_or(0, |i| i.version()),
+            alternate: self.pane_alternate(index),
+            command: self.pane_commands(index),
             cursor,
             overlay: !tab.history.rows.is_empty()
                 || active
@@ -840,7 +825,7 @@ impl App {
             let ws = &mut self.spaces[self.current];
             ws.splits.as_mut().unwrap().panes[i].painted = Some(painted);
             if index != ws.active {
-                ws.tabs[index].term.clear_dirty_rows();
+                self.clear_displayed_marks(index);
             }
         }
     }

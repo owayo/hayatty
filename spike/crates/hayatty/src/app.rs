@@ -379,7 +379,10 @@ impl Tab {
         pending: Option<&resize::Layout>,
         muted: u32,
     ) -> TabUpdate {
-        let active = display.is_some();
+        // 入力先でなくても可視ペインは同期出力を保留する。入力の優先度は変えない。
+        let active = display
+            .as_ref()
+            .is_some_and(|screen| screen.active(self.id));
         if let Some(shell) = &self.shell {
             shell.set_foreground(active);
         }
@@ -465,7 +468,7 @@ impl Tab {
                     update.repaint |= active;
                     update.share_changed |= self.share.is_some();
                     if let Some(screen) = &mut display {
-                        screen.clear();
+                        screen.finish(self);
                     }
                     if self.shell.as_ref().is_some_and(Shell::is_log) {
                         self.term.cancel_sync_output();
@@ -539,7 +542,9 @@ impl Tab {
             if share.phase() == crate::mcp::Phase::Closed {
                 update.share_changed = true;
             } else {
-                let held = display.as_ref().is_some_and(|screen| screen.held());
+                let held = display
+                    .as_ref()
+                    .is_some_and(|screen| screen.holding(self.id));
                 share.service(|operation| {
                     if let Some(layout) = pending {
                         update.history_changed |= layout.apply(self, false);
@@ -1508,10 +1513,12 @@ impl App {
             return;
         }
         self.close_search();
-        self.presentation.clear();
+        let ws = &self.spaces[self.current];
+        self.presentation.focus(ws.id, ws.tabs[i].id);
         self.select_pane_tab(i);
         self.start_restored_shell(self.current, i);
         self.spaces[self.current].active = i;
+        self.prune_pane_frames();
         self.sync_tab_size(self.current, i);
         let ws = &mut self.spaces[self.current];
         if let Some(shell) = &ws.tabs[i].shell {
@@ -1519,7 +1526,9 @@ impl App {
         }
         self.input_wakes_left = 0;
         self.follow_until = None;
-        ws.tabs[i].term.cancel_sync_output();
+        if !self.presentation.held() {
+            ws.tabs[i].term.cancel_sync_output();
+        }
         self.grid_picker = None;
         self.mcp_panel = None;
         ws.tabs[i].unread = false;
@@ -1572,6 +1581,7 @@ impl App {
         self.read_visible_notification();
         self.presentation.clear();
         if !self.spaces.is_empty() {
+            self.clear_pane_frames();
             self.tab_mut().term.cancel_sync_output();
             if hidden {
                 self.tab_mut().term.set_clipboard_writes(false);
@@ -1854,7 +1864,9 @@ impl App {
             // キューを読む前に解除し、処理中に届いた出力にも次の通知を保証する。
             self.wake_pending.swap(false, Ordering::Acquire);
         }
-        let expired = self.presentation.held() && self.expire_frame(Instant::now());
+        let ws = &self.spaces[self.current];
+        self.presentation.focus(ws.id, ws.tab().id);
+        let expired = self.presentation.any_held() && self.expire_frame(Instant::now());
         let filter_rows = self.filtering().then(|| self.filter_rows());
         let muted = self.appearance.selected.muted;
         let ws = &mut self.spaces[self.current];
@@ -1992,13 +2004,20 @@ impl App {
                 }
                 t.term.set_clipboard_writes(false);
                 let shown = space == visible_space && show_panes && pane;
-                let mut background = t.update(None, limit, &mut budget, pending.as_ref(), muted);
+                let mut background = t.update(
+                    shown.then_some(&mut self.presentation),
+                    limit,
+                    &mut budget,
+                    pending.as_ref(),
+                    muted,
+                );
                 if shown {
                     t.unread = false;
                     if background.received {
                         t.restore_history();
                     }
-                    repaint |= background.received || background.repaint;
+                    repaint |= background.repaint
+                        || (background.received && !self.presentation.holding(t.id));
                     background.repaint = background.directory_changed;
                 }
                 if background.directory_changed
@@ -3443,6 +3462,7 @@ impl App {
         let b = blocks[i].clone();
         tab.selected = Some(b.prompt);
         tab.filter = Some(Box::new(Filter::new(&mut tab.term, &b, case, cols)));
+        self.clear_pane_frames();
         self.menu = None;
         self.selection = None;
     }
@@ -3456,6 +3476,7 @@ impl App {
         }
         if let Some(b) = self.block().cloned() {
             self.release_frame();
+            self.clear_pane_frames();
             let case = self.case_sensitive;
             let cols = self.size().0;
             let tab = self.tab_mut();

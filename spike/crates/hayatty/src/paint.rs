@@ -1369,12 +1369,7 @@ pub(crate) fn pane_rows(
     let y = area.top + rows.start as i32 * lh;
     let height = rows.len() as i32 * lh;
     let active = app.workspace().active == index;
-    let bg = if active {
-        app.terminal_background()
-    } else {
-        app.pane_colors(index, app.workspace().tabs[index].term.palette())
-            .1
-    };
+    let bg = app.pane_colors(index, app.pane_palette(index)).1;
     c.rows(Some(lh));
     c.rect(area.left, y, area.width, height, 0, bg);
     c.clipped([area.left, y, area.width, height], |c| {
@@ -1396,19 +1391,11 @@ fn draw_rows<C: Canvas>(
 ) {
     let active = index == app.workspace().active;
     let tab = &app.workspace().tabs[index];
-    let palette = if active {
-        app.display_palette()
-    } else {
-        tab.term.palette()
-    };
+    let palette = app.pane_palette(index);
     let mut ui = *app.colors();
     (ui.fg, ui.base) = app.pane_colors(index, palette);
     let (w, left) = (area.left + area.width, area.left);
-    let styles = if active {
-        app.display_styles()
-    } else {
-        tab.term.styles().entries()
-    };
+    let styles = app.pane_styles(index);
     let link = app.hovered_link().filter(|_| active);
     let x0 = left + PAD;
     let selection = if active {
@@ -1846,11 +1833,7 @@ fn terminal_images(
 ) {
     let tab = &app.workspace().tabs[index];
     let all = rows.len() == tab.term.rows();
-    let images = if index == app.workspace().active {
-        app.display_images()
-    } else {
-        tab.term.images()
-    };
+    let images = app.pane_images(index);
     let Some(images) = images else {
         if all && !app.split_view() {
             app.images.borrow_mut().trim_unseen();
@@ -1967,11 +1950,7 @@ fn image_cells(app: &App, index: usize, row: usize, mut visit: impl FnMut(usize,
     if let Some(row) = row.checked_sub(tab.history.rows.len()) {
         let (cells, used, extra) = app.pane_row(index, row);
         let cells = &cells[..used.min(cells.len())];
-        let styles = if index == app.workspace().active {
-            app.display_styles()
-        } else {
-            tab.term.styles().entries()
-        };
+        let styles = app.pane_styles(index);
         Placeholder::in_cells(cells, extra, styles, visit);
     } else if tab.history.row_text(row).contains(Placeholder::CHAR) {
         let mut left: Option<(usize, Placeholder)> = None;
@@ -4331,6 +4310,34 @@ mod tests {
                 .iter()
                 .any(|g| g.4 == "B" && g.3 == a.colors().fg)
         );
+    }
+
+    #[test]
+    fn split_sync_repaint_uses_the_same_cells_styles_and_palette_until_release() {
+        let mut a = crate::app::tests::app();
+        a.pane_key('d', false);
+        let left = &mut a.spaces[0].tabs[1];
+        let tx = crate::app::tests::connect_output(left);
+        left.term.feed("\x1b[31me\u{301}".as_bytes());
+        let draw = |a: &App| {
+            let mut grid = Grid::default();
+            terminal(a, &mut grid);
+            (grid.glyphs, grid.rects)
+        };
+        let before = draw(&a);
+        assert!(before.0.iter().any(|g| g.4 == "e\u{301}"));
+        tx.send(crate::shell::Output::from_bytes(
+            b"\x1b[?2026h\x1b[?1049h\x1b]4;1;#010203\x07\x1b]11;#123456\x07\x1b[31mB",
+        ))
+        .unwrap();
+        a.output_event(false, |_| true);
+        assert_eq!(draw(&a), before);
+        tx.send(crate::shell::Output::from_bytes(b"\x1b[?2026l"))
+            .unwrap();
+        a.output_event(false, |_| panic!("duplicate timer"));
+        let after = draw(&a);
+        assert!(after.0.iter().any(|g| g.4 == "B" && g.3 == 0x010203));
+        assert!(after.1.iter().any(|r| r.4 == 0x123456));
     }
 
     #[test]
