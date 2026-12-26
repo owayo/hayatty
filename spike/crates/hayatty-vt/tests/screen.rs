@@ -170,6 +170,86 @@ fn dec_special_graphics_switch_between_g0_and_g1() {
 }
 
 #[test]
+fn dec_special_graphics_in_g2_and_g3_survive_every_split() {
+    for (input, expected) in [
+        ("\x1b*0\x1bNqq", "─q"),
+        ("\x1b+0\x1bOxx", "│x"),
+        ("\x1b*0\x1bnlqk\x0eq\x0fq", "┌─┐qq"),
+        ("\x1b+0\x1bolqk\x0f!", "┌─┐!"),
+        ("\x1b*0\x1bnq\x1bOqq\x1b*Bq", "─q─q"),
+        ("\x1b+0\x1boq\x1bNqq\x1b+Bq", "─q─q"),
+        ("\x1b)0\x0e\x1bNqq\x0fq", "q─q"),
+        ("\x1b*0\x1bN\x1b[31mq\x1b[2bq", "───q"),
+        ("\x1b*0\x1bN\x1bOqq", "qq"),
+    ] {
+        let bytes = input.as_bytes();
+        for split in 0..=bytes.len() {
+            let mut t = term(20, 2);
+            t.feed(&bytes[..split]);
+            t.feed(&bytes[split..]);
+            assert_eq!(t.row_text(0), expected, "{input:?} at {split}");
+            assert_eq!(t.cursor(), (0, expected.chars().count()));
+            assert_eq!(t.unhandled().iter().count(), 0);
+        }
+    }
+}
+
+#[test]
+fn utf8_consumes_the_single_shift_even_for_combining_marks() {
+    for text in ["é", "日本", "👩", "\u{301}", "\u{3099}"] {
+        let input = format!("\x1b*0a\x1bN{text}q\x1bn\x1bO{text}q");
+        for split in 0..=input.len() {
+            let mut t = term(20, 2);
+            t.feed(&input.as_bytes()[..split]);
+            t.feed(&input.as_bytes()[split..]);
+            assert_eq!(
+                t.row_text(0),
+                format!("a{text}q{text}─"),
+                "{text:?} at {split}"
+            );
+        }
+    }
+}
+
+#[test]
+fn g2_and_g3_restore_with_the_cursor_and_reset_to_ascii() {
+    let mut t = term(20, 2);
+    // G2 は罫線、G3 は ASCII。次の 1 文字だけ G3 を使う状態で保存する。
+    t.feed(b"\x1b*0\x1bn\x1bO\x1b7q\x1b*B\x1b+0\x1bo\x1b8qq");
+    assert_eq!(t.row_text(0), "q─");
+    for reset in [b"\x1bc".as_slice(), b"\x1b[!p"] {
+        let mut t = term(20, 2);
+        t.feed(b"\x1b*0\x1b+0\x1bn\x1bO");
+        t.feed(reset);
+        t.feed(b"q\x1bnq\x1boq");
+        assert_eq!(t.row_text(0), "qqq");
+    }
+}
+
+#[test]
+fn dec_special_graphics_keep_their_cells_across_wrap_history_and_copy() {
+    for chunk in [1, usize::MAX] {
+        let mut t = term(4, 2);
+        for bytes in b"\x1b+0\x1bolqqk\x0f\x1bOxx".chunks(chunk) {
+            t.feed(bytes);
+        }
+        assert!(t.row_meta(0).is_wrapped());
+        assert_eq!(t.cursor(), (1, 2));
+        assert!(
+            t.row_cells(0)
+                .iter()
+                .all(|cell| cell.kind() == WidthKind::Narrow)
+        );
+        let start = t.text_pos_of(0, 0);
+        let end = t.text_pos_of(1, 2);
+        assert_eq!(t.extract_text(start, end), "┌──┐│x");
+        t.feed(b"\r\n\r\n");
+        assert_eq!(t.history_mut().line_text(0).as_deref(), Some("┌──┐│x"));
+        assert_eq!(t.extract_text(start, end), "┌──┐│x");
+    }
+}
+
+#[test]
 fn dec_special_graphics_after_two_byte_letters_survive_every_split() {
     let input = "\x1b(0éΩlqkЯx日\x1b(Bélqk".as_bytes();
     for split in 0..=input.len() {
