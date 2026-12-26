@@ -2282,6 +2282,7 @@ impl Terminal {
             // 次に代替画面に入るまで空の画面を持たない。
             self.off = None;
             self.resize_primary(new_cols, new_rows);
+            self.pending_wrap &= self.autowrap;
             return;
         }
 
@@ -2448,7 +2449,8 @@ impl Terminal {
         self.region_bot = new_rows - 1;
         self.row = cursor.0.saturating_sub(overflow).min(new_rows - 1);
         self.col = cursor.1.min(new_cols - 1);
-        self.pending_wrap = cursor.2 && self.autowrap;
+        // 非表示の主画面では再配置後の保留をそのまま保存し、自動折り返しの設定は復元時に見る。
+        self.pending_wrap = cursor.2;
         self.cur_phys = self.phys(self.row);
         for s in [&mut self.saved, &mut self.saved_alt] {
             s.row = s.row.min(new_rows - 1);
