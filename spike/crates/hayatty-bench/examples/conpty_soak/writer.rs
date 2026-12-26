@@ -29,7 +29,7 @@ const FAULTS: [(&str, &str); 10] = [
     ("corrupt", "中身が違う"),
     ("stall", "新しい行が届かない"),
     ("deaf", "入力が一度も処理されない"),
-    ("mute", "往復の応答が無い"),
+    ("mute", "往復の応答が無い（2 回目）"),
     ("quit", "途中で終わった"),
     ("code", "終了コードが違う"),
     ("tail", "終わりぎわの行が欠けた"),
@@ -203,7 +203,8 @@ fn write_lines(lines: Lines, rate: f64, burst: f64, fault: String) -> std::io::R
         }
         while let Some(command) = take_input(&mut typed) {
             match command {
-                Input::Ping(_) if writer.fault == "mute" && writer.next > FAULT_AT => {}
+                // 親は応答を受け取ってから次の番号を送る。出力が先行しても初回には必ず答える。
+                Input::Ping(id) if writer.fault == "mute" && id > 1 => {}
                 Input::Ping(id) if asked.is_none() => {
                     asked = Some(id);
                     // 大きさが変わった後の最初の呼び出しでは、同梱版が端末に位置を尋ねて待つ。
