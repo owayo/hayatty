@@ -50,6 +50,8 @@ Double-click a workspace or tab name to rename it. In the workspace dialog, **Se
 
 Drag an edge or corner to resize the window, or click the dimensions in the status bar (for example, **73 × 14**). Choose a preset or enter the number of columns and rows. Press Tab to switch fields, Enter or **Apply** to apply, or Esc to close without resizing. Hayatty remembers the window size on exit.
 
+In a split view, the dimensions apply to the active pane. The window stays the same size if you apply the current values or if the requested size cannot fit on screen with the panes split.
+
 To save a preset, enter both numbers and click **Add**. Select a preset and edit the numbers to **Update** it, or click **Delete** to remove it. Changes to the list are saved immediately under `window-sizes` in `config.toml`. You can save up to 100 presets. Use **‹** and **›** to browse five at a time.
 
 If the requested size is below the window minimum or exceeds the available screen area, Hayatty explains why and leaves the window unchanged. On Mac, exit full screen before applying a size.
