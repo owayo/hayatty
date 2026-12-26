@@ -240,6 +240,11 @@ impl Terminal {
         }
     }
 
+    /// ログの終了時に、完了や失敗を含むすべての OSC 7501 の報告を破棄する。
+    pub fn clear_programs(&mut self) {
+        self.pext.programs = None;
+    }
+
     pub(crate) fn end_programs(&mut self) {
         self.retain_programs(|r| r.status.state.finished());
     }

@@ -472,6 +472,7 @@ impl Tab {
                     }
                     if self.shell.as_ref().is_some_and(Shell::is_log) {
                         self.term.cancel_sync_output();
+                        self.term.clear_programs();
                         self.term.cancel_clipboard_transfer();
                         self.term.cancel_image_transfer();
                     } else {

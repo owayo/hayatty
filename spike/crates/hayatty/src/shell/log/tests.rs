@@ -33,6 +33,50 @@ fn collect(shell: &Shell) -> (Vec<u8>, String) {
 }
 
 #[test]
+fn log_program_reports_stay_hidden_after_exit() {
+    use crate::app::tests::{app, connect_output};
+
+    for state in ["blocked", "working", "done", "error", "idle"] {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        a.tab_mut().shell.as_mut().unwrap().input =
+            Destination::Log(Control(Arc::new(Mutex::new(State::Starting))));
+
+        let report = format!("\x1b]7501;state={state}\x07");
+        tx.send(Output::from_bytes(report.as_bytes())).unwrap();
+        a.sync_output();
+        assert!(a.tab().term.program_status().is_some(), "{state}");
+        assert_eq!(a.tab().program(), None);
+        assert_eq!(a.workspace().program_state(), None);
+
+        tx.send(Output::End("Exit 0".into())).unwrap();
+        a.sync_output();
+        assert_eq!(a.tab().status.as_deref(), Some("Exit 0"));
+        assert_eq!(a.tab().program(), None, "{state}");
+        assert_eq!(a.workspace().program_state(), None);
+        assert_eq!(a.tab().term.program_status(), None);
+    }
+}
+
+#[test]
+fn interactive_shell_keeps_completed_program_reports_after_exit() {
+    use crate::app::tests::{app, connect_output};
+    use hayatty_vt::ProgramState::{Done, Error};
+
+    for (state, expected) in [("done", Done), ("error", Error)] {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        let report = format!("\x1b]7501;state={state}\x07");
+        tx.send(Output::from_bytes(report.as_bytes())).unwrap();
+        a.sync_output();
+        tx.send(Output::End("Exit 0".into())).unwrap();
+        a.sync_output();
+        assert_eq!(a.tab().program().unwrap().state, expected);
+        assert_eq!(a.workspace().program_state(), Some(expected));
+    }
+}
+
+#[test]
 fn drains_both_streams_in_pipe_order_through_the_unterminated_tail() {
     let dir = std::env::temp_dir().join(format!("hayatty log 日本語 {}", std::process::id()));
     fs::create_dir(&dir).unwrap();
