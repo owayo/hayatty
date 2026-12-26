@@ -191,6 +191,10 @@ impl Presentation {
         self.target = (space, id);
     }
 
+    pub(super) fn target(&self) -> (usize, usize) {
+        self.target
+    }
+
     pub(super) fn active(&self, id: usize) -> bool {
         self.target.1 == id
     }

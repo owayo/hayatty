@@ -516,6 +516,61 @@ fn a_paste_is_dropped_if_another_tab_is_selected_before_the_check_ends() {
 }
 
 #[test]
+fn visibility_queries_round_trip_through_each_console() {
+    const TEST: &str = "shell::conpty_tests::visibility_queries_round_trip_through_each_console";
+    if std::env::var_os(CHILD_MODE).is_some() {
+        std_handle(Std::In)
+            .unwrap()
+            .set_console_mode(ENABLE_VIRTUAL_TERMINAL_INPUT)
+            .unwrap();
+        let out = std_handle(Std::Out).unwrap();
+        out.set_console_mode(OUTPUT_MODE).unwrap();
+        // OS 標準の ConPTY は DECRQM に自分で答えるため、ここでは表示の照会と購読を試す。
+        out.write_all(b"\x1b[?998n\x1b[?2033h").unwrap();
+        assert_eq!(
+            receive(ENABLE_VIRTUAL_TERMINAL_INPUT),
+            b"\x1b[?999;2n\x1b[?999;2n\x1b[?999;1nK"
+        );
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let command = command_line(&[exe.to_str().unwrap(), "--exact", TEST, "--nocapture"]);
+    for backend in backends() {
+        let (wake, wakes) = mpsc::channel();
+        let mut a = app();
+        a.change_visibility(false);
+        a.tab_mut().shell = Some(Shell::command(
+            &backend,
+            command.clone(),
+            &[(CHILD_MODE, "visibility".into())],
+            100,
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        ));
+        let mut shown = false;
+        while a.tab().status.is_none() {
+            wakes
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap_or_else(|e| panic!("{}: {e}", backend.name()));
+            a.sync_output();
+            if !shown && a.tab().term.modes().visibility_updates {
+                shown = true;
+                a.change_visibility(true);
+                a.write("Kx");
+            }
+        }
+        assert!(shown, "{}", backend.name());
+        assert_eq!(
+            a.tab().status.as_deref(),
+            Some("Exit 0"),
+            "{}",
+            backend.name()
+        );
+    }
+}
+
+#[test]
 fn program_status_replies_reach_the_console_before_da1() {
     // ConPTY が自分で答える問い合わせと区別するため、ここではコアに直接問い合わせる。
     if let Ok(mode) = std::env::var(CHILD_MODE) {

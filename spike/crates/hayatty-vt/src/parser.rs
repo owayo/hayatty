@@ -1150,8 +1150,8 @@ impl Terminal {
                         // 副引数を別々のパラメータとして読むと、違う指示を実行してしまう。
                         self.csi_malformed(b);
                     } else {
-                        // 設定・復元した 2048 の個数だけ寸法を返す。通常の CSI では
-                        // 送信を早めない。行列数は最大 4096、画素数は u32。
+                        // 設定・復元した 2033 と 2048 は 1 つずつ報告を返す。
+                        // 長いほうの寸法報告で見積もる。行列数は最大 4096、画素数は u32。
                         const REPORT: usize = b"\x1b[48;4096;4096;4294967295;4294967295t".len();
                         const { assert!(REPORT * MAX_PARAMS <= REPLY_BUFFER_MAX) }
                         let n = usize::from(p.nparams);
@@ -1160,7 +1160,11 @@ impl Terminal {
                             && p.ninterm == 0
                             && matches!(b, b'h' | b'r')
                             && self.replies.len()
-                                + REPORT * p.params[..n].iter().filter(|&&v| v == 2048).count()
+                                + REPORT
+                                    * p.params[..n]
+                                        .iter()
+                                        .filter(|&&v| matches!(v, 2033 | 2048))
+                                        .count()
                                 > REPLY_BUFFER_MAX
                         {
                             drain(self);
@@ -1376,6 +1380,14 @@ impl Terminal {
         self.reply_fmt(format_args!("\x1b[48;{rows};{cols};{h};{w}t"))
     }
 
+    pub(crate) fn reply_visibility(&mut self) -> Outcome {
+        self.reply(if self.visible {
+            b"\x1b[?999;1n"
+        } else {
+            b"\x1b[?999;2n"
+        })
+    }
+
     pub(crate) fn reply_color_scheme(&mut self) -> Outcome {
         self.reply(if self.reply_config.dark {
             b"\x1b[?997;1n"
@@ -1444,6 +1456,7 @@ impl Terminal {
             2026 => flag(self.modes.sync_output),
             2027 => flag(self.modes.graphemes),
             2031 => flag(self.modes.color_scheme_updates),
+            2033 => flag(self.modes.visibility_updates),
             2048 => flag(self.size_reports != SizeReports::Off),
             _ => 0,
         }
@@ -1977,6 +1990,7 @@ impl Terminal {
                 6 => self.reply_cursor_position(true),
                 // 配色の明暗。1 は暗い配色、2 は明るい配色。
                 996 => self.reply_color_scheme(),
+                998 if n == 1 => self.reply_visibility(),
                 _ => Outcome::Unsupported,
             },
             // 応答の CSI ? flags u を問い直さない。
@@ -2098,7 +2112,7 @@ impl Terminal {
     fn save_or_restore_modes(&mut self, params: &[u16], restore: bool) -> Outcome {
         const MODES: &[u16] = &[
             1, 5, 6, 7, 9, 12, 25, 45, 47, 66, 1000, 1002, 1003, 1004, 1005, 1006, 1007, 1015,
-            1016, 1047, 1048, 1049, 2004, 2026, 2027, 2031, 2048,
+            1016, 1047, 1048, 1049, 2004, 2026, 2027, 2031, 2033, 2048,
         ];
         const {
             assert!(MODES.len() * 2 <= u64::BITS as usize);
@@ -2252,6 +2266,12 @@ impl Terminal {
             2026 => self.modes.sync_output = on,
             2027 => self.modes.graphemes = on,
             2031 => self.modes.color_scheme_updates = on,
+            2033 => {
+                self.modes.visibility_updates = on;
+                if on {
+                    return self.reply_visibility();
+                }
+            }
             2048 => {
                 if on {
                     self.size_reports = SizeReports::On;

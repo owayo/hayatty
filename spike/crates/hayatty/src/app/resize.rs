@@ -279,6 +279,99 @@ mod tests {
         assert!(keys.try_recv().is_err());
     }
 
+    fn writes(keys: &Receiver<Input>) -> Vec<u8> {
+        let mut data = Vec::new();
+        for input in keys.try_iter() {
+            if let Input::Write(bytes) = input {
+                data.extend_from_slice(bytes.as_slice());
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn visibility_reports_reach_hidden_tabs_in_input_order_without_focus_events() {
+        let mut a = app();
+        let (keys, output) = connect(&mut a.spaces[0].tabs[0]);
+        let (other, _output) = connect(&mut a.spaces[1].tabs[0]);
+        output
+            .send(Output::from_bytes(b"\x1b[?998n\x1b[?2033h\x1b[?2033$p"))
+            .unwrap();
+        a.sync_output();
+        assert_eq!(writes(&keys), b"\x1b[?999;2n\x1b[?999;2n\x1b[?2033;1$y");
+        a.select_tab(0);
+        a.write("K");
+        a.set_focused(false);
+        a.set_focused(true);
+        a.select_tab(0);
+        a.change_visibility(false);
+        a.change_visibility(false);
+        output
+            .send(Output::from_bytes(b"\x1b[?998n\x1b[5n"))
+            .unwrap();
+        a.sync_output();
+        assert_eq!(
+            writes(&keys),
+            b"\x1b[?999;1nK\x1b[?999;2n\x1b[?999;2n\x1b[0n"
+        );
+        a.select(1);
+        a.change_visibility(true);
+        assert!(writes(&keys).is_empty());
+        assert!(writes(&other).is_empty());
+        a.select(0);
+        a.move_by(crate::app::Target::Tab(0), 1);
+        a.select(1);
+        assert_eq!(writes(&keys), b"\x1b[?999;1n\x1b[?999;2n");
+        output.send(Output::from_bytes(b"\x1b[?2033l")).unwrap();
+        a.sync_output();
+        a.select(0);
+        assert!(writes(&keys).is_empty());
+    }
+
+    #[test]
+    fn visibility_tracks_displayed_panes_during_focus_zoom_and_resize() {
+        let mut a = app();
+        grid(&mut a, 120, 36);
+        let (left, _left_output) = connect(a.tab_mut());
+        a.tab_mut().feed_output(b"\x1b[?2033h");
+        assert!(a.pane_key('d', false));
+        let (right, _right_output) = connect(a.tab_mut());
+        a.tab_mut().feed_output(b"\x1b[?2033h");
+        a.select_tab(1);
+        a.select_tab(2);
+        assert_eq!(writes(&left), b"\x1b[?999;1n");
+        assert_eq!(writes(&right), b"\x1b[?999;1n");
+        assert!(a.pane_key('z', false));
+        assert_eq!(writes(&left), b"\x1b[?999;2n");
+        assert!(writes(&right).is_empty());
+        assert!(a.pane_key('z', false));
+        a.resize(100, 140);
+        grid(&mut a, 120, 36);
+        assert_eq!(writes(&left), b"\x1b[?999;1n\x1b[?999;2n\x1b[?999;1n");
+        assert!(writes(&right).is_empty());
+        a.select_tab(0);
+        assert_eq!(writes(&left), b"\x1b[?999;2n");
+        assert!(writes(&right).is_empty());
+        a.select_tab(1);
+        a.select(1);
+        a.select(0);
+        assert_eq!(writes(&left), b"\x1b[?999;1n\x1b[?999;2n\x1b[?999;1n");
+        assert_eq!(writes(&right), b"\x1b[?999;2n\x1b[?999;1n");
+        a.tab_mut().feed_output(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07done\r\n\x1b]133;D;0\x07",
+        );
+        a.toggle_filter();
+        assert!(a.filtering());
+        assert!(a.escape());
+        assert!(writes(&left).is_empty());
+        assert_eq!(writes(&right), b"\x1b[?999;2n\x1b[?999;1n");
+        a.change_visibility(false);
+        a.change_visibility(true);
+        for keys in [&left, &right] {
+            assert_eq!(writes(keys), b"\x1b[?999;2n\x1b[?999;1n");
+        }
+    }
+
     fn check_report(keys: &Receiver<Input>, tab: &Tab) {
         let (w, h) = tab.term.reply_config().grid_px;
         let (cols, rows) = (tab.term.cols(), tab.term.rows());

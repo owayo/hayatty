@@ -19,6 +19,79 @@ fn ask(t: &mut Terminal, input: &str) -> String {
 }
 
 #[test]
+fn visibility_queries_and_subscriptions_preserve_order_across_reads() {
+    let input = b"\x1b[?998n\x1b[?2033h\x1b[?2033$p";
+    for split in 0..=input.len() {
+        let mut t = term();
+        assert_eq!(ask(&mut t, "\x1b[?2033$p"), "\x1b[?2033;2$y");
+        let mut replies = Vec::new();
+        for bytes in [&input[..split], &input[split..]] {
+            t.feed_with_replies(bytes, |reply| replies.extend(reply));
+        }
+        assert_eq!(replies, b"\x1b[?999;1n\x1b[?999;1n\x1b[?2033;1$y");
+        t.feed(b"\x1b[5n");
+        t.set_visible(true);
+        t.set_visible(false);
+        t.set_visible(false);
+        t.feed(b"\x1b[?998n");
+        t.set_visible(true);
+        assert_eq!(
+            t.take_replies(),
+            b"\x1b[0n\x1b[?999;2n\x1b[?999;2n\x1b[?999;1n"
+        );
+    }
+}
+
+#[test]
+fn visibility_mode_restore_and_reset_keep_the_host_visibility() {
+    let mut t = term();
+    t.set_visible(false);
+    assert!(!t.has_replies());
+    assert_eq!(ask(&mut t, "\x1b[?998n"), "\x1b[?999;2n");
+    assert_eq!(
+        ask(&mut t, "\x1b[?2026;2033h\x1b[?2033s\x1b[?2033l"),
+        "\x1b[?999;2n"
+    );
+    t.set_visible(true);
+    assert_eq!(ask(&mut t, "\x1b[?2033$p"), "\x1b[?2033;2$y");
+    assert_eq!(
+        ask(&mut t, "\x1b[?2033r\x1b[?2033h"),
+        "\x1b[?999;1n\x1b[?999;1n"
+    );
+    assert!(t.modes().sync_output);
+    t.set_visible(false);
+    assert_eq!(
+        ask(&mut t, "\x1bc\x1b[?2033r\x1b[?2033$p\x1b[?998n"),
+        "\x1b[?999;2n\x1b[?2033;2$y\x1b[?999;2n"
+    );
+    t.set_visible(true);
+    assert!(ask(&mut t, "\x1b[998n\x1b[?998;1n\x1b[?999;1n").is_empty());
+}
+
+#[test]
+fn visibility_and_size_reports_share_the_reply_budget() {
+    let mut t = term();
+    t.set_reply_config(ReplyConfig {
+        grid_px: (u32::MAX, u32::MAX),
+        ..*t.reply_config()
+    });
+    let report = ask(&mut t, "\x1b[?2033;2048h");
+    // 各報告は収まっても、同じ CSI の 32 個すべてでは残りを超える。
+    let modes = format!(
+        "\x1b[?{}{}h",
+        "2033;".repeat(22),
+        "2048;".repeat(10).trim_end_matches(';')
+    );
+    t.feed(&b"\x1b[5n".repeat(900));
+    let mut replies = Vec::new();
+    t.feed_with_replies(modes.as_bytes(), |part| replies.extend(part));
+    let (visible, size) = report.split_at(b"\x1b[?999;1n".len());
+    let expected = ["\x1b[0n".repeat(900), visible.repeat(22), size.repeat(10)].concat();
+    assert_eq!(replies, expected.as_bytes());
+    assert_eq!(t.counters().replies_dropped, 0);
+}
+
+#[test]
 fn color_scheme_reports_only_subscribed_transitions_in_reply_order() {
     let mut t = term();
     let dark = *t.reply_config();

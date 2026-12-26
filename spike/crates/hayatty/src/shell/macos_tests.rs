@@ -694,6 +694,44 @@ fn a_shell_that_cannot_be_started_says_why() {
 }
 
 #[test]
+fn visibility_queries_round_trip_through_the_raw_pty() {
+    let query = b"\x1b[?998n\x1b[?2033h\x1b[?2033$p";
+    let expected = b"\x1b[?999;2n\x1b[?999;2n\x1b[?2033;1$y\x1b[?999;1nK";
+    let (shell, _) = start(&format!(
+        r#"stty raw -echo; echo $$; read -r go; printf '\033[?998n\033[?2033h\033[?2033$p'; head -c {}"#,
+        expected.len()
+    ));
+    let mut app = crate::app::tests::app();
+    app.change_visibility(false);
+    app.tab_mut().shell = Some(shell);
+    app.tab().send(Input::Write(PtyBytes::copy(b"go\n")));
+    let mut received = Vec::new();
+    while let Output::Data(data) = app
+        .tab()
+        .shell
+        .as_ref()
+        .unwrap()
+        .recv_output(START_LIMIT)
+        .unwrap()
+    {
+        for &byte in data.as_slice() {
+            if received.len() < query.len() {
+                let tab = app.tab_mut();
+                let shell = tab.shell.as_ref().unwrap();
+                tab.term
+                    .feed_with_replies(&[byte], |bytes| shell.send_reply(bytes));
+            }
+            received.push(byte);
+            if received.len() == query.len() {
+                app.change_visibility(true);
+                app.write("K");
+            }
+        }
+    }
+    assert_eq!(received, [query.as_slice(), expected].concat());
+}
+
+#[test]
 fn program_status_and_da1_round_trip_through_the_pty() {
     let query = b"\x1b]7501;?\x1b\\\x1b[c";
     let expected = b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\\x1b[?62;22c";

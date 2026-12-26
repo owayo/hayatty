@@ -586,12 +586,16 @@ impl App {
         if !self.split_view() {
             return;
         }
+        let show_others = !self.filtering();
         for i in 0..self.workspace().tabs.len() {
             let ws = self.workspace();
-            if ws.splits.as_ref().unwrap().selected(ws.tabs[i].id) {
+            let selected = ws.splits.as_ref().unwrap().selected(ws.tabs[i].id);
+            let visible = selected && !self.presentation.hidden && (i == ws.active || show_others);
+            if selected {
                 self.start_restored_shell(self.current, i);
                 self.spaces[self.current].tabs[i].restore_history();
             }
+            self.spaces[self.current].tabs[i].set_visible(visible);
         }
     }
 

@@ -268,6 +268,8 @@ pub struct Modes {
     pub graphemes: bool,
     /// 端末の配色が明暗を切り替えたときに報告する（DECSET 2031）。
     pub color_scheme_updates: bool,
+    /// ウィンドウやタブの表示状態が変わったら報告する（DECSET 2033）。
+    pub visibility_updates: bool,
 }
 
 impl Default for Modes {
@@ -287,6 +289,7 @@ impl Default for Modes {
             sync_output: false,
             graphemes: true,
             color_scheme_updates: false,
+            visibility_updates: false,
         }
     }
 }
@@ -452,6 +455,8 @@ pub struct Terminal {
     pub(crate) modify_other_keys: u8,
     pub(crate) reply_config: ReplyConfig,
     pub(crate) size_reports: SizeReports,
+    // 表示状態は端末のモードとは独立。RIS で購読を解除しても、隠れている事実は変わらない。
+    pub(crate) visible: bool,
     pub(crate) palette: Palette,
     /// 端末への問い合わせに対する応答。解釈した順にたまる。
     pub(crate) replies: Vec<u8>,
@@ -533,6 +538,7 @@ impl Terminal {
             modify_other_keys: 0,
             reply_config: ReplyConfig::default(),
             size_reports: SizeReports::Off,
+            visible: true,
             palette: Palette::default(),
             replies: Vec::new(),
             unhandled: Unhandled::default(),
@@ -652,6 +658,16 @@ impl Terminal {
     }
 
     // ----- 応答 -----
+
+    /// 隠れていることが分かる場合だけ false を渡す。初期値は表示の可能性あり。
+    /// 購読中の変化を既存の応答の末尾に加えたときだけ true を返す。
+    pub fn set_visible(&mut self, visible: bool) -> bool {
+        if self.visible == visible {
+            return false;
+        }
+        self.visible = visible;
+        self.modes.visibility_updates && self.reply_visibility() == crate::Outcome::Executed
+    }
 
     /// 明暗とグリッド寸法の変更は、購読中なら既存の応答の末尾に加える。
     /// 呼び出し側は take_replies で送る。

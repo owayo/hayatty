@@ -618,7 +618,9 @@ impl App {
         self.selection = None;
         self.marked.clear();
         self.release_frame();
-        self.tab_mut().filter = None;
+        if self.tab_mut().filter.take().is_some() {
+            self.sync_visibility();
+        }
         self.search = Some(Box::new(HistorySearch {
             owner: (self.workspace().id, self.tab().id),
             ..Default::default()
