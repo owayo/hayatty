@@ -7,6 +7,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) fn program_label(state: hayatty_vt::ProgramState) -> &'static str {
+    use hayatty_vt::{BlockReason::*, ProgramState::*};
+    match state {
+        Idle => tr!("待機中", "Idle"),
+        Working => tr!("実行中", "Working"),
+        Done => tr!("完了", "Done"),
+        Error => tr!("失敗", "Failed"),
+        Blocked(Some(Permission)) => tr!("許可待ち", "Needs approval"),
+        Blocked(Some(Question)) => tr!("回答待ち", "Needs an answer"),
+        Blocked(Some(Auth)) => tr!("認証待ち", "Needs sign-in"),
+        Blocked(None) => tr!("操作待ち", "Needs input"),
+    }
+}
+
 type Source = (usize, usize);
 const MAX_NOTICES: usize = 32;
 const ATTENTION_INTERVAL: Duration = Duration::from_secs(2);
@@ -34,17 +48,21 @@ impl Inbox {
         away: bool,
     ) -> bool {
         let message = tab.term.take_notification();
+        let program = tab.term.take_program_notification();
         let source = (space, tab.id);
         let Some(shell) = &tab.shell else {
             return self.retain(|n| n.source != source);
         };
-        let Some(message) = message else {
-            return false;
-        };
         if visible || shell.is_log() {
             return false;
         }
-        self.push(source, *message, away)
+        if let Some((state, mut notice)) = program {
+            if notice.body.trim().is_empty() {
+                program_label(state).clone_into(&mut notice.body);
+            }
+            return self.push(source, notice, away);
+        }
+        message.is_some_and(|message| self.push(source, *message, away))
     }
 
     fn push(&mut self, source: Source, message: Notification, away: bool) -> bool {
@@ -179,6 +197,46 @@ mod tests {
         Output,
         tests::{app, connect_output},
     };
+
+    #[test]
+    fn program_reports_only_notify_in_background_and_repeated_updates_are_quiet() {
+        use hayatty_vt::ProgramState::*;
+        let mut a = app();
+        let fg = connect_output(a.tab_mut());
+        let bg = connect_output(&mut a.spaces[0].tabs[0]);
+        fg.send(Output::from_bytes(b"\x1b]7501;state=done\x07"))
+            .unwrap();
+        bg.send(Output::from_bytes(b"\x1b]7501;state=working\x07"))
+            .unwrap();
+        assert!(a.drain_output(None));
+        assert!(a.notices.latest().is_none());
+        assert_eq!(a.workspace().program_state(), Some(Done));
+        let blocked = b"\x1b]7501;state=blocked:msg=QXNr\x07";
+        bg.send(Output::from_bytes(blocked)).unwrap();
+        assert!(a.drain_output(None));
+        assert_eq!(a.workspace().program_state(), Some(Blocked(None)));
+        assert_eq!(a.notices.latest().unwrap().text.as_ref(), "Ask");
+        bg.send(Output::from_bytes(blocked)).unwrap();
+        assert!(!a.drain_output(None));
+        a.open_latest_notification();
+        assert_eq!(a.tab().id, 1);
+        bg.send(Output::from_bytes(
+            b"\x1b]7501;state=blocked:progress=50\x07",
+        ))
+        .unwrap();
+        a.drain_output(None);
+        assert!(a.notices.latest().is_none());
+        a.select_tab(1);
+        assert!(a.terminal_sent());
+        assert!(a.tab().term.program_status().is_none());
+        bg.send(Output::from_bytes(b"\x1b]7501;state=error\x07"))
+            .unwrap();
+        a.drain_output(None);
+        assert_eq!(
+            a.notices.latest().unwrap().text.as_ref(),
+            program_label(Error)
+        );
+    }
 
     #[test]
     fn background_notification_can_be_opened_after_a_tab_is_removed() {

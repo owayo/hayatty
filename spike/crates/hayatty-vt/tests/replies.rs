@@ -1012,15 +1012,35 @@ fn charset_designations_and_shifts_are_audited_as_executed() {
 }
 
 #[test]
+fn program_status_replies_precede_da1_at_every_split() {
+    for end in ["\x07", "\x1b\\"] {
+        let input = format!("\x1b]7501;?{end}\x1b]7501;state=blocked:kind=permission{end}\x1b[c");
+        for i in 0..=input.len() {
+            let mut t = term();
+            let mut replies = Vec::new();
+            for mut part in [&input.as_bytes()[..i], &input.as_bytes()[i..]] {
+                while !part.is_empty() {
+                    let n = t.feed_display_segment_with_replies(part, |b| replies.extend(b));
+                    assert_ne!(n, 0);
+                    part = &part[n..];
+                }
+            }
+            assert_eq!(replies, format!("\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth{end}\x1b[?62;22c").as_bytes(), "{i}");
+            assert_eq!(t.row_text(0), "");
+            assert!(!t.has_bell());
+        }
+    }
+}
+
+#[test]
 fn sequences_seen_in_agent_cli_sessions_are_recognised() {
-    // OSC 7501 は無視し、代替スクロールの設定だけを反映する。
     let mut t = term();
     t.feed(b"\x1b]7501;state=working:app=codex\x07\x1b]7501;state=idle:app=codex\x1b\\");
     t.feed(b"\x1b[?1007l\x1b[?1007h");
     let u = t.unhandled();
-    assert_eq!(u.count(SeqKey::osc(7501), Outcome::Ignored), 2);
+    assert_eq!(u.count(SeqKey::osc(7501), Outcome::Ignored), 0);
     assert_eq!(u.count(SeqKey::osc(7501), Outcome::Unsupported), 0);
-    assert_eq!(u.sequences(), 2);
+    assert_eq!(u.sequences(), 0);
     assert_eq!(ask(&mut t, "\x1b[?1007$p"), "\x1b[?1007;1$y");
     assert_eq!(t.row_text(0), "");
 }

@@ -116,6 +116,10 @@ fn send_through(
         };
         out.extend_from_slice(bytes.as_slice());
     }
+    // 同梱版の起動時の DA1 に先に答える。読み捨てると、次に子が求めた応答を
+    // ConPTY が受け取ってしまう。試験で使う画面に起動時の表示は残さない。
+    hayatty_vt::Terminal::new(120, 24, Default::default())
+        .feed_with_replies(&out, |bytes| shell.send_reply(bytes));
     let mut a = app();
     a.spaces[0].tabs[1].shell = Some(shell);
     input(&mut a);
@@ -444,4 +448,29 @@ fn a_paste_is_dropped_if_another_tab_is_selected_before_the_check_ends() {
         },
     );
     assert!(written.try_recv().is_err());
+}
+
+#[test]
+fn program_status_replies_reach_the_console_before_da1() {
+    // ConPTY が自分で答える問い合わせと区別するため、ここではコアに直接問い合わせる。
+    if let Ok(mode) = std::env::var(CHILD_MODE) {
+        let bytes = receive(mode.parse().unwrap());
+        assert_eq!(
+            String::from_utf8_lossy(&bytes),
+            "\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\\x1b[?62;22c"
+        );
+        return;
+    }
+    send(
+        "shell::conpty_tests::program_status_replies_reach_the_console_before_da1",
+        ENABLE_VIRTUAL_TERMINAL_INPUT,
+        |a| {
+            let tab = &mut a.spaces[0].tabs[1];
+            let shell = tab.shell.as_ref().unwrap();
+            for b in b"\x1b]7501;?\x1b\\\x1b[c" {
+                tab.term
+                    .feed_with_replies(&[*b], |bytes| shell.send_reply(bytes));
+            }
+        },
+    );
 }

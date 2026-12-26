@@ -527,17 +527,15 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
             if bell {
                 draw_bell(c, left - 54, y + 8, ui.warning);
             }
-            c.text(
-                48,
-                y + 28,
-                Font::Small,
-                if preview.is_some() {
-                    ui.warning
-                } else {
-                    ui.muted
-                },
-                &truncate_cells(preview.unwrap_or_else(|| space.tab().display_folder()), 20),
-            );
+            let state = space.program_state();
+            let (detail, ink) = if let Some(state) = state {
+                (program_label(state), program_color(app, state))
+            } else if let Some(message) = preview {
+                (message, ui.warning)
+            } else {
+                (space.tab().display_folder(), ui.muted)
+            };
+            c.text(48, y + 28, Font::Small, ink, &truncate_cells(detail, 20));
             if hover || active {
                 c.text(
                     left - 35,
@@ -615,6 +613,18 @@ pub(crate) fn headers(app: &App, c: &mut impl Canvas, slots: std::ops::Range<usi
     }
 }
 
+fn program_color(app: &App, state: hayatty_vt::ProgramState) -> u32 {
+    use hayatty_vt::ProgramState::*;
+    let ui = app.colors();
+    match state {
+        Idle => ui.muted,
+        Working => ui.accent,
+        Done => ui.positive,
+        Error => ui.negative,
+        Blocked(_) => ui.warning,
+    }
+}
+
 fn draw_tabs(
     app: &App,
     c: &mut impl Canvas,
@@ -650,6 +660,7 @@ fn draw_tabs(
             c.rect(x, BAR, width, 2, 0, ui.accent);
         }
         let progress = t.progress();
+        let program = t.program();
         if let Some(share) = &t.share {
             use crate::mcp::{Phase, room::Notice};
             let (phase, notice) = share.phase_with_notice();
@@ -673,7 +684,7 @@ fn draw_tabs(
                 Phase::Verify => c.text(x + 15, BAR + 9, Font::Strong, ui.warning, "?"),
                 Phase::Closed => {}
             }
-        } else if progress.is_none() {
+        } else if progress.is_none() && program.is_none() {
             c.text(
                 x + 11,
                 BAR + 9,
@@ -683,14 +694,27 @@ fn draw_tabs(
             );
         }
         let mut name_left = 38;
-        if let Some(progress) = progress {
+        if progress.is_some() || program.is_some() {
             use hayatty_vt::Progress;
             use std::fmt::Write;
-            let (symbol, value, ink) = match progress {
-                Progress::Running(n) => ("", Some(n), ui.accent),
-                Progress::Error(n) => ("!", n, ui.negative),
-                Progress::Indeterminate => ("…", None, ui.accent),
-                Progress::Paused(n) => ("Ⅱ", n, ui.warning),
+            let (symbol, value, ink) = if let Some(p) = program {
+                use hayatty_vt::ProgramState::*;
+                let symbol = match p.state {
+                    Idle => "·",
+                    Working if p.progress.is_some() => "",
+                    Working => "…",
+                    Done => "✓",
+                    Error => "!",
+                    Blocked(_) => "?",
+                };
+                (symbol, p.progress, program_color(app, p.state))
+            } else {
+                match progress.unwrap() {
+                    Progress::Running(n) => ("", Some(n), ui.accent),
+                    Progress::Error(n) => ("!", n, ui.negative),
+                    Progress::Indeterminate => ("…", None, ui.accent),
+                    Progress::Paused(n) => ("Ⅱ", n, ui.warning),
+                }
             };
             let start = if t.share.is_some() { 38 } else { 11 };
             let text = &mut names.candidate;

@@ -692,3 +692,25 @@ fn a_shell_that_cannot_be_started_says_why() {
     };
     assert!(reason.contains("No such file"), "{reason}");
 }
+
+#[test]
+fn program_status_and_da1_round_trip_through_the_pty() {
+    let query = b"\x1b]7501;?\x1b\\\x1b[c";
+    let expected = b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\\x1b[?62;22c";
+    let (shell, _) = start(&format!(
+        r#"stty raw -echo; echo $$; read -r go; printf '\033]7501;?\033\\\033[c'; head -c {}"#,
+        expected.len()
+    ));
+    shell.send(Input::Write(PtyBytes::copy(b"go\n"))).unwrap();
+    let mut received = Vec::new();
+    let mut term = hayatty_vt::Terminal::new(80, 24, Default::default());
+    while let Output::Data(data) = shell.recv_output(START_LIMIT).unwrap() {
+        for &b in data.as_slice() {
+            if received.len() < query.len() {
+                term.feed_with_replies(&[b], |bytes| shell.send_reply(bytes));
+            }
+            received.push(b);
+        }
+    }
+    assert_eq!(received, [query.as_slice(), expected].concat());
+}

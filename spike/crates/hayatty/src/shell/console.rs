@@ -492,12 +492,12 @@ impl Client for Terminal {
 const ESC: &[u8] = b"\x1b[0;0;27;1;0;1_";
 
 pub(super) fn reply(data: Vec<u8>) -> Vec<u8> {
-    // The system ConPTY consumes OSC 4 responses as console commands. Send
+    // The system ConPTY can consume OSC responses as console commands. Send
     // the opening ESC as a key event and keep BEL/ST and adjacent replies intact.
     let mut start = 0;
     let mut encoded = Vec::new();
     for (i, seq) in data.windows(4).enumerate() {
-        if seq == b"\x1b]4;" {
+        if seq == b"\x1b]4;" || (seq == b"\x1b]75" && data[i..].starts_with(b"\x1b]7501;")) {
             if start == 0 {
                 encoded.reserve(data.len() + ESC.len());
             }
