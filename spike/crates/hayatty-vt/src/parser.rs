@@ -202,6 +202,8 @@ pub(crate) struct ParserExt {
     pub(crate) clipboard: crate::clipboard::Clipboard,
     pub(crate) notification: Option<Box<crate::Notification>>,
     pub(crate) title: Option<Box<crate::title::Title>>,
+    pub(crate) programs: Option<Box<crate::program::Programs>>,
+    pub(crate) program_seen: bool,
     pub(crate) progress: Option<crate::Progress>,
     pub(crate) directory: Option<Box<crate::DirectoryReport>>,
     pub(crate) directory_changed: bool,
@@ -225,6 +227,8 @@ impl ParserExt {
             clipboard: Default::default(),
             notification: None,
             title: None,
+            programs: None,
+            program_seen: false,
             progress: None,
             directory: None,
             directory_changed: false,
@@ -479,22 +483,24 @@ impl Terminal {
     /// 続いたときは、受信全体を通常の描画経路へ戻す。
     pub fn is_tab_status_run(&self, mut bytes: &[u8]) -> bool {
         // タイトルと進捗が同じ受信に混在する場合も、各 OSC の先頭で見分ける。
-        fn status(tag: Option<&u8>) -> &'static [u8] {
+        fn status(tag: Option<&u8>, second: Option<&u8>) -> &'static [u8] {
             match tag {
                 Some(b'2') => b"\x1b]2;",
                 Some(b'9') => b"\x1b]9;4;",
+                Some(b'7') if second != Some(&b';') => b"\x1b]7501;",
                 Some(b'7') if cfg!(any(target_os = "macos", test)) => b"\x1b]7;",
                 _ => b"\x1b]0;",
             }
         }
         let mut head = match self.parser.state {
             State::Ground if bytes.first() == Some(&0x1b) && self.parser.utf8_need == 0 => {
-                status(bytes.get(2))
+                status(bytes.get(2), bytes.get(3))
             }
-            State::Escape => &status(bytes.get(1))[1..],
+            State::Escape => &status(bytes.get(1), bytes.get(2))[1..],
             State::Osc if !self.parser.osc_overflow => {
                 let seen = &self.parser.osc;
-                let prefix = status(seen.first().or(bytes.first()));
+                let mut tag = seen.iter().chain(bytes);
+                let prefix = status(tag.next(), tag.next());
                 if seen.starts_with(&prefix[2..]) {
                     &[]
                 } else if prefix[2..].starts_with(seen) {
@@ -507,13 +513,13 @@ impl Terminal {
                 if self
                     .parser
                     .osc
-                    .starts_with(&status(self.parser.osc.first())[2..]) =>
+                    .starts_with(&status(self.parser.osc.first(), self.parser.osc.get(1))[2..]) =>
             {
                 let Some(rest) = bytes.strip_prefix(b"\\") else {
                     return false;
                 };
                 bytes = rest;
-                status(bytes.get(2))
+                status(bytes.get(2), bytes.get(3))
             }
             _ => return false,
         };
@@ -529,7 +535,7 @@ impl Terminal {
                 [27] => return true,
                 _ => return false,
             };
-            head = status(bytes.get(2));
+            head = status(bytes.get(2), bytes.get(3));
         }
         true
     }
@@ -1451,6 +1457,8 @@ impl Terminal {
             9 if prefix == b"9" && rest.starts_with(b"4;") => self.osc_progress(&rest[2..]),
             9 | 777 if prefix.iter().all(u8::is_ascii_digit) => self.osc_notification(number, rest),
             9 | 777 => Outcome::Malformed,
+            7501 if prefix == b"7501" && !self.pext.osc_control => self.osc_program(rest, bel),
+            7501 => Outcome::Malformed,
             133 | 633 if self.shell_mark(rest) => Outcome::Executed,
             4 | 10..=12 | 104 | 110..=112 => {
                 if prefix.iter().all(u8::is_ascii_digit) {
@@ -1459,10 +1467,9 @@ impl Terminal {
                     Outcome::Malformed
                 }
             }
-            // アイコン名、作業ディレクトリ、色の設定と初期化、クリップボードへの書き込み、プロンプトの印、
-            // エージェントの状態の通知（7501。Codex が、待機中・作業中・完了を知らせる）。
+            // アイコン名、作業ディレクトリ、色の設定と初期化、クリップボードへの書き込み、プロンプトの印。
             // 画面の文字にも応答にも影響しない。クリップボードの読み出しには、決して答えない。
-            1 | 7 | 13..=19 | 52 | 113..=119 | 133 | 633 | 7501 => Outcome::Ignored,
+            1 | 7 | 13..=19 | 52 | 113..=119 | 133 | 633 => Outcome::Ignored,
             _ => Outcome::Unsupported,
         };
         self.parser.osc = osc;

@@ -378,6 +378,7 @@ impl Terminal {
         }
         if matches!(mark, "A" | "D") {
             self.pext.progress = None;
+            self.end_programs();
         }
         // プロンプトと出力は、行頭から始まるなら、上の行の続きではない。zsh は、改行で終わらない出力の
         // 後ろを空白で埋めて、折り返して次の行へ移る。

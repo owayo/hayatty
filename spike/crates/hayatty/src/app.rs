@@ -9,6 +9,7 @@ mod links;
 mod mcp_panel;
 mod mouse;
 mod notifications;
+pub(crate) use notifications::program_label;
 mod path_drop;
 mod reorder;
 mod repaint;
@@ -106,6 +107,7 @@ struct TabUpdate {
     paste: Option<crate::shell::paste_mode::Review>,
     bell_changed: bool,
     progress_changed: bool,
+    program_changed: bool,
     title_changed: bool,
     history_changed: bool,
     images_grew: bool,
@@ -287,6 +289,11 @@ impl GridMetrics {
 }
 
 impl Tab {
+    pub(crate) fn program(&self) -> Option<hayatty_vt::ProgramStatus> {
+        let status = self.term.program_status()?;
+        (!self.shell.as_ref().is_some_and(Shell::is_log)).then_some(status)
+    }
+
     pub(crate) fn progress(&self) -> Option<hayatty_vt::Progress> {
         self.shell.as_ref()?;
         self.term.progress()
@@ -372,6 +379,7 @@ impl Tab {
         }
         let had_bell = self.term.has_bell();
         let progress = self.progress();
+        let program = self.program();
         let images = self.term.image_bytes();
         let installed = self.term.history_mut().install_ready();
         let mut update = TabUpdate::default();
@@ -480,7 +488,9 @@ impl Tab {
             update.repaint = true;
         }
         update.bell_changed = had_bell != self.term.has_bell();
-        update.progress_changed = progress != self.progress();
+        let current = self.program();
+        update.progress_changed = progress != self.progress() || program != current;
+        update.program_changed = program.map(|p| p.state) != current.map(|p| p.state);
         update.images_grew = self.term.image_bytes() > images;
         if update.received
             && let Some(click) = &mut self.image_click
@@ -962,6 +972,14 @@ impl Workspace {
     }
     pub fn tab(&self) -> &Tab {
         &self.tabs[self.active]
+    }
+
+    pub(crate) fn program_state(&self) -> Option<hayatty_vt::ProgramState> {
+        self.tabs
+            .iter()
+            .filter_map(Tab::program)
+            .map(|p| p.state)
+            .max_by_key(|state| state.priority())
     }
 
     // Only the first tab can supply the workspace emoji, even when it is in the background.
@@ -1851,6 +1869,7 @@ impl App {
         let title = foreground.title_changed && tab.title_repaint(!self.presentation.hidden, true);
         let status = foreground.progress_changed || foreground.share_changed;
         let header = foreground.bell_changed || status || title || notice;
+        self.chrome_dirty |= self.sidebar && foreground.program_changed;
         self.chrome_dirty |= foreground.bell_changed || notice || foreground.directory_changed;
         // 通知を出したタブの名前は、ステータスバーにも出る。
         self.status_dirty |= sender && title;
@@ -1929,7 +1948,10 @@ impl App {
                         .is_some_and(|n| n.source == (space, t.id));
                 let title = background.title_changed
                     && t.title_repaint(!self.presentation.hidden && (visible || sender), false);
-                let changed = background.repaint || background.bell_changed || notice;
+                let changed = background.repaint
+                    || background.bell_changed
+                    || notice
+                    || (self.sidebar && background.program_changed);
                 self.chrome_dirty |= changed;
                 let named = title && sender;
                 self.status_dirty |= named;
@@ -2057,6 +2079,9 @@ impl App {
         self.terminal_sent()
     }
     fn terminal_sent(&mut self) -> bool {
+        let acknowledged =
+            self.focused && !self.presentation.hidden && self.tab_mut().term.acknowledge_programs();
+        self.chrome_dirty |= acknowledged;
         let tab = self.tab_mut();
         let block = tab.selected.take().is_some();
         let moved = tab.latest();
@@ -2069,7 +2094,7 @@ impl App {
         if moved {
             self.refresh_pinned();
         }
-        moved || block || selection
+        acknowledged || moved || block || selection
     }
     fn terminal_input_active(&self) -> bool {
         !self.filtering()

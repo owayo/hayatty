@@ -1627,6 +1627,8 @@ impl Terminal {
         self.pext.saved_modes = 0;
         self.commands = Default::default();
         self.pext.notification = None;
+        self.pext.programs = None;
+        self.pext.program_seen = false;
         self.pext.progress = None;
         self.clear_directory_report();
         self.clear_title();

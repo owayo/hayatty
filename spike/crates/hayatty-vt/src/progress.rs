@@ -16,6 +16,9 @@ impl Terminal {
     }
 
     pub(crate) fn osc_progress(&mut self, payload: &[u8]) -> Outcome {
+        if self.pext.program_seen {
+            return Outcome::Ignored;
+        }
         let mut fields = payload.split(|&byte| byte == b';');
         let state = fields.next().unwrap_or_default();
         let value = match fields.next() {
