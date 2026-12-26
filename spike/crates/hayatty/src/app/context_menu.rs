@@ -1,9 +1,10 @@
 //! 右クリックしたワークスペース、タブ、コマンドを記録する。出力本文は操作が決まるまで読まない。
-use super::{Action, App, BAR, CloseScope, OverlayKey, Part, Target, TextPos};
+use super::{Action, App, BAR, CloseScope, OverlayKey, Part, Target, TextPos, links::MenuLink};
 use crate::paint::{Canvas, Font};
 
 #[derive(Clone, Copy)]
 enum Item {
+    CopyLink,
     Copy(Part),
     Filter,
     Preview,
@@ -58,6 +59,10 @@ const TAB_ITEMS: &[(crate::language::Label, Item)] = &[
 ];
 const OUTPUT_ITEMS: &[(crate::language::Label, Item)] = &[
     (
+        label!("リンク先をコピー", "Copy link address"),
+        Item::CopyLink,
+    ),
+    (
         label!("コマンドをコピー", "Copy command"),
         Item::Copy(Part::Command),
     ),
@@ -91,7 +96,9 @@ enum Subject {
         index: usize,
         id: usize,
     },
+    Link(MenuLink),
     Output {
+        link: Option<MenuLink>,
         prompt: TextPos,
         generation: u64,
         visible: Option<(TextPos, TextPos)>,
@@ -121,6 +128,8 @@ impl ContextMenu {
 
     fn items(&self) -> &'static [(crate::language::Label, Item)] {
         match self.subject {
+            Subject::Link(_) => &OUTPUT_ITEMS[..1],
+            Subject::Output { link: None, .. } => &OUTPUT_ITEMS[1..],
             Subject::Output { .. } => OUTPUT_ITEMS,
             Subject::Tab { .. } => TAB_ITEMS,
             Subject::Workspace { .. } => WORKSPACE_ITEMS,
@@ -158,6 +167,7 @@ impl ContextMenu {
                 let ws = app.workspace();
                 ws.id == workspace && ws.tabs.get(index).is_some_and(|t| t.id == id)
             }
+            Subject::Link(ref link) => link.same_screen(app),
             Subject::Output {
                 prompt, generation, ..
             } => {
@@ -272,6 +282,7 @@ impl App {
                 BAR,
                 pin.prompt,
                 tr!("画面上端のコマンド", "Command at top"),
+                None,
             );
         } else {
             let prompt = self.visible_blocks().flatten().last().map(|b| b.prompt);
@@ -281,8 +292,31 @@ impl App {
                     BAR,
                     prompt,
                     tr!("画面内の最後のコマンド", "Last visible command"),
+                    None,
                 );
             }
+        }
+    }
+
+    pub(super) fn show_cell_menu(&mut self, x: i32, y: i32) {
+        let link = self.menu_link(x, y);
+        let row = self.point(x, y).0;
+        if let Some(prompt) = self.block_at(row).map(|b| b.prompt) {
+            self.show_output_menu(
+                x,
+                y,
+                prompt,
+                tr!("選んだコマンド", "Selected command"),
+                link,
+            );
+        } else if let Some(link) = link {
+            self.menu = Some(Box::new(ContextMenu {
+                x,
+                y: self.window_y(y),
+                title: tr!("リンク", "Link"),
+                subject: Subject::Link(link),
+            }));
+            self.hover = Target::None;
         }
     }
 
@@ -292,6 +326,7 @@ impl App {
         y: i32,
         prompt: TextPos,
         title: &'static str,
+        link: Option<MenuLink>,
     ) {
         let tab = self.tab();
         let Some(block) = self.command_at_prompt(prompt) else {
@@ -313,6 +348,7 @@ impl App {
             y: self.window_y(y),
             title,
             subject: Subject::Output {
+                link,
                 prompt,
                 visible,
                 generation: tab.term.shell_directory().1,
@@ -363,6 +399,15 @@ impl App {
             && menu.enabled(self, item)
         {
             match (menu.subject, item) {
+                (
+                    Subject::Link(link)
+                    | Subject::Output {
+                        link: Some(link), ..
+                    },
+                    Item::CopyLink,
+                ) => {
+                    return link.into_url(self).map_or(Action::None, Action::CopyLink);
+                }
                 (Subject::Output { .. }, Item::Copy(part)) => return Action::Copy(part),
                 (Subject::Output { .. }, Item::Filter) => self.toggle_filter(),
                 (Subject::Output { visible, .. }, Item::Preview) => self.preview_output(visible),
@@ -891,6 +936,151 @@ mod tests {
         app.sync_output();
     }
 
+    const WEB_LINK: &str = "\x1b]8;;https://example.invalid/a%20b\x1b\\資料\x1b]8;;\x1b\\";
+    const URL: &str = "https://example.invalid/a%20b";
+
+    fn shift_right_click(a: &mut App, row: i32, col: i32) {
+        let x = a.pane_area().left + PAD + (col + 1) * a.font.cell_width() - 1;
+        let y = a.pane_area().top + row * a.font.line_height() + 1;
+        let mods = MouseModifiers {
+            local: true,
+            ..Default::default()
+        };
+        assert!(!a.mouse_down(x, y, MouseButton::Right, mods));
+        assert_eq!(a.local_right_click(x, y, mods), Action::None);
+        assert!(!a.mouse_up(x, y, MouseButton::Right));
+    }
+
+    #[test]
+    fn link_menu_copies_the_uri_without_changing_selection_paste_or_mouse_reports() {
+        let mut a = app();
+        let (input, keys) = mpsc::channel();
+        let (_tx, output) = mpsc::channel();
+        a.tab_mut().shell = Some(Shell::mock(input, output));
+        a.tab_mut().term.feed(WEB_LINK.as_bytes());
+        let x = a.left() + PAD;
+        a.click_count(x, TOP, 2);
+        a.finish_selection();
+        assert_eq!(a.copy(), "資料");
+        let mods = MouseModifiers::default();
+        assert_eq!(a.local_right_click(x, TOP, mods), Action::Paste);
+        a.mouse_enabled = true;
+        a.tab_mut().term.feed(b"\x1b[?1000;1006h");
+        shift_right_click(&mut a, 0, 3);
+        assert_eq!(a.menu.as_ref().unwrap().items().len(), 1);
+        assert_eq!(
+            choose(&mut a, "リンク先をコピー"),
+            Action::CopyLink(URL.into())
+        );
+        assert!(a.menu.is_none());
+        assert_eq!(a.copy(), "資料");
+        assert!(keys.try_recv().is_err());
+        assert!(a.mouse_down(x, TOP, MouseButton::Right, mods));
+        assert!(a.mouse_up(x, TOP, MouseButton::Right));
+        assert!(keys.try_recv().is_ok());
+    }
+
+    #[test]
+    fn link_menu_resolves_wrapped_wide_cells_in_live_rows_and_scrollback() {
+        let mut a = app();
+        a.tab_mut().term = hayatty_vt::Terminal::new(12, 3, Default::default());
+        a.tab_mut()
+            .term
+            .feed(format!("0123456789{WEB_LINK}").as_bytes());
+        for history in [false, true] {
+            if history {
+                a.tab_mut().term.feed(b"\r\nx\r\ny\r\nz");
+                a.scroll(false, 2);
+                assert_eq!(a.tab().history.rows.len(), 2);
+            }
+            for (row, col) in [(0, 11), (1, 1)] {
+                shift_right_click(&mut a, row, col);
+                a.overlay_key(Home, false);
+                assert_eq!(a.overlay_key(Activate, false), Action::CopyLink(URL.into()));
+            }
+        }
+    }
+
+    #[test]
+    fn link_menu_shares_command_actions_in_the_clicked_pane() {
+        let mut a = app();
+        crate::app::tests::grid(&mut a, 150, 40);
+        assert!(a.pane_key('d', false));
+        let right = a.pane_area();
+        feed(&mut a, "show", WEB_LINK);
+        assert!(a.focus_pane(a.left() + PAD, TOP));
+        assert!(a.focus_pane(right.left + PAD, right.top));
+        shift_right_click(&mut a, 1, 1);
+        assert_eq!(
+            choose(&mut a, "コマンドをコピー"),
+            Action::Copy(Part::Command)
+        );
+        assert_eq!(a.copy_part(Part::Command), "$ show");
+        shift_right_click(&mut a, 1, 1);
+        assert_eq!(
+            choose(&mut a, "リンク先をコピー"),
+            Action::CopyLink(URL.into())
+        );
+    }
+
+    #[test]
+    fn link_menu_rejects_replacement_reset_and_expired_ids() {
+        use crate::shell::Output;
+
+        for change in [b"\r".as_slice(), b"\x1bc"] {
+            let mut a = app();
+            let tx = connect_output(a.tab_mut());
+            a.tab_mut().term.feed(WEB_LINK.as_bytes());
+            shift_right_click(&mut a, 0, 0);
+            a.overlay_key(Home, false);
+            let other = b"\x1b]8;;https://example.invalid/other\x07new\x1b]8;;\x07";
+            tx.send(Output::from_bytes(&[change, other].concat()))
+                .unwrap();
+            a.handle_wake();
+            assert_eq!(a.overlay_key(Activate, false), Action::None);
+            assert!(a.menu.is_none());
+        }
+
+        let mut a = app();
+        a.tab_mut().term.feed(WEB_LINK.as_bytes());
+        shift_right_click(&mut a, 0, 0);
+        a.overlay_key(Home, false);
+        let id = a.tab().term.style_of(a.tab().term.row_cells(0)[0]).link;
+        for i in 0..4096 {
+            a.tab_mut()
+                .term
+                .feed(format!("\x1b]8;;https://example.invalid/{i}\x07").as_bytes());
+        }
+        assert!(a.tab().term.hyperlink(id).is_none());
+        assert_eq!(a.overlay_key(Activate, false), Action::None);
+        shift_right_click(&mut a, 0, 0);
+        assert!(a.menu.is_none());
+    }
+
+    #[test]
+    fn link_menu_closes_with_the_tab_and_ignores_hidden_or_unsupported_targets() {
+        let mut a = app();
+        a.tab_mut().term.feed(WEB_LINK.as_bytes());
+        shift_right_click(&mut a, 0, 0);
+        a.overlay_key(Home, false);
+        a.select_tab(0);
+        a.tab_mut().term.feed(WEB_LINK.as_bytes());
+        assert!(a.menu.is_none());
+        assert_eq!(a.overlay_key(Activate, false), Action::None);
+
+        for text in [
+            "https://example.invalid/plain",
+            "\x1b]8;;file:///C:/example.txt\x07file",
+            "\x1b]8;;javascript:alert(1)\x07script",
+            "\x1b]8;;https://example.invalid/hidden\x07\x1b[8mhidden",
+        ] {
+            let mut a = app();
+            a.tab_mut().term.feed(text.as_bytes());
+            shift_right_click(&mut a, 0, 0);
+            assert!(a.menu.is_none());
+        }
+    }
+
     #[test]
     fn keyboard_menu_prefers_the_pinned_output_and_keeps_repeats_out_of_the_shell() {
         let mut a = app();
@@ -906,7 +1096,8 @@ mod tests {
         a.write("ignored");
         a.paste("ignored");
         a.overlay_key(Scroll(1), false);
-        assert_eq!(a.hover, Target::Menu(OUTPUT_ITEMS.len() - 1));
+        let items = a.menu.as_ref().unwrap().items();
+        assert_eq!(a.hover, Target::Menu(items.len() - 1));
         a.overlay_key(Tab { reverse: false }, false);
         assert_eq!(a.hover, Target::Menu(0));
         a.overlay_key(Scroll(-1), false);
@@ -946,7 +1137,7 @@ mod tests {
         let menu = a.menu.as_ref().unwrap();
         let (x, y, w) = menu.bounds(&a);
         assert!(x > 0 && x + w < a.width && y > 0 && y + menu.height() < a.height);
-        for i in 0..OUTPUT_ITEMS.len() {
+        for i in 0..menu.items().len() {
             assert_eq!(a.hit(x + 5, y + HEADER + ROW * i as i32), Target::Menu(i));
         }
         let point = (x + 5, y + HEADER + ROW);
