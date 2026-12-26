@@ -93,7 +93,19 @@ impl PtyBytes {
     fn append(&mut self, more: &[u8]) {
         match self {
             Self::Owned(data) => data.extend_from_slice(more),
-            Self::Inline { .. } => *self = Self::copy(&[self.as_slice(), more].concat()),
+            Self::Inline { len, bytes } => {
+                let used = usize::from(*len);
+                let total = used + more.len();
+                if total <= INLINE {
+                    bytes[used..total].copy_from_slice(more);
+                    *len = total as u8;
+                } else {
+                    let mut data = Vec::with_capacity(total);
+                    data.extend_from_slice(&bytes[..used]);
+                    data.extend_from_slice(more);
+                    *self = Self::Owned(data);
+                }
+            }
         }
     }
 }
