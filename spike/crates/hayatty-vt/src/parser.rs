@@ -1381,6 +1381,7 @@ impl Terminal {
         }
         match mode {
             1 => flag(self.modes.app_cursor_keys),
+            5 => flag(self.modes.reverse_video),
             6 => flag(self.modes.origin),
             7 => flag(self.autowrap),
             // Vim はこの値を読み、終了時に同じ状態へ戻す。要求の有無ではなく見えている状態を返す。
@@ -2024,7 +2025,7 @@ impl Terminal {
     /// XTSAVE / XTRESTORE。保存先はモード番号の大きさにかかわらず一定にする。
     fn save_or_restore_modes(&mut self, params: &[u16], restore: bool) -> Outcome {
         const MODES: &[u16] = &[
-            1, 6, 7, 12, 25, 45, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1016, 1047, 1048,
+            1, 5, 6, 7, 12, 25, 45, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1016, 1047, 1048,
             1049, 2004, 2026, 2027, 2031,
         ];
         const {
@@ -2100,6 +2101,7 @@ impl Terminal {
         }
         match mode {
             1 => self.modes.app_cursor_keys = on,
+            5 => self.modes.reverse_video = on,
             6 => {
                 self.modes.origin = on;
                 self.cursor_address(0, 0);
@@ -2191,7 +2193,6 @@ impl Terminal {
             1005 | 1015 | 9001 => {
                 return Outcome::Ignored;
             }
-            // 画面の反転など。
             _ => return Outcome::Unsupported,
         }
         Outcome::Executed

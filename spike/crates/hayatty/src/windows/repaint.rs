@@ -186,7 +186,11 @@ impl Band {
             left: px(app.left()),
             top: grid.device(y.start),
             right: px(app.width),
-            bottom: grid.device(y.end),
+            bottom: if rows.start == 0 && rows.end == app.grid_rows() {
+                grid.device(y.end).max(px(app.height - BOTTOM))
+            } else {
+                grid.device(y.end)
+            },
         };
         Self {
             rows,
@@ -495,6 +499,10 @@ impl Repaint {
         apply: impl FnOnce(&Slide) -> bool,
         mut visit: impl FnMut(Range<usize>),
     ) -> Option<Slide> {
+        if self.damage.reverse_video_changed(app) {
+            visit(band.rows.clone());
+            return None;
+        }
         let term = &app.tab().term;
         let mut old_cursor = self.damage.cursor;
         let guides = self.commands.changed_from(app);
@@ -1057,6 +1065,20 @@ fn draw_surface(
         } else if let Some(band) = band {
             canvas.origin = (band.rect.left, band.rect.top);
             let height = app.font.line_height();
+            // 既定色を切り替えると、最終行とステータスバーの間の余白も変わる。
+            if band.rows.start == 0 && band.rows.end == app.grid_rows() {
+                let end = TOP + band.rows.end as i32 * height;
+                if end < app.height - BOTTOM {
+                    canvas.rect(
+                        app.left(),
+                        end,
+                        app.width - app.left(),
+                        app.height - BOTTOM - end,
+                        0,
+                        app.terminal_background(),
+                    );
+                }
+            }
             canvas.rows(Some(height));
             canvas.rect(
                 app.left(),
@@ -3823,6 +3845,32 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn reverse_video_paints_through_the_space_below_the_last_row() {
+        for dpi in [1., 1.25, 1.5] {
+            let mut a = app();
+            a.set_display_scale(dpi);
+            a.resize(850, 419);
+            a.tab_mut().term.feed(b"abc");
+            let mut repaint = Repaint::default();
+            for mode in [b"\x1b[?5h", b"\x1b[?5l"] {
+                repaint.presented(&mut a, dpi);
+                a.tab_mut().term.feed(mode);
+                let band = repaint.band(&a, dpi).unwrap();
+                let r = band.rect;
+                assert_eq!(r.bottom, ((a.height - BOTTOM) as f32 * dpi).round() as i32);
+                let full = pixels(&a, dpi, None);
+                let strip = pixels(&a, dpi, Some(&band));
+                let expected = full
+                    .chunks(r.right as usize)
+                    .take(r.bottom as usize)
+                    .skip(r.top as usize)
+                    .flat_map(|row| &row[r.left as usize..]);
+                assert!(expected.eq(&strip), "dpi {dpi}");
+            }
+        }
     }
 
     #[test]

@@ -48,6 +48,7 @@ struct Frame {
     styles: Vec<Style>,
     style_generation: u64,
     palette: Palette,
+    reverse_video: bool,
     // 表だけを写す。画像のデータは端末と共有する。
     images: Option<Arc<Images>>,
 }
@@ -101,6 +102,7 @@ impl Frame {
             styles: styles.to_vec(),
             style_generation: t.style_generation(),
             palette: t.palette().clone(),
+            reverse_video: t.modes().reverse_video,
             images: t.images().cloned(),
         }))
     }
@@ -340,8 +342,30 @@ impl App {
         }
     }
 
+    pub(crate) fn pane_reverse_video(&self, index: usize) -> bool {
+        if index == self.workspace().active
+            && let Some(frame) = &self.presentation.frame
+        {
+            return frame.reverse_video;
+        }
+        self.workspace().tabs[index].term.modes().reverse_video
+    }
+
+    // OSC の応答は元のパレットを使う。明示色とセル単位の SGR 7 はこの後で解決する。
+    pub(crate) fn pane_colors(&self, index: usize, palette: &Palette) -> (u32, u32) {
+        let ui = self.colors();
+        let fg = palette.foreground(ui.fg);
+        let bg = palette.background(ui.base);
+        if self.pane_reverse_video(index) {
+            (bg, fg)
+        } else {
+            (fg, bg)
+        }
+    }
+
     pub(crate) fn terminal_background(&self) -> u32 {
-        self.display_palette().background(self.colors().base)
+        self.pane_colors(self.workspace().active, self.display_palette())
+            .1
     }
 
     pub(crate) fn display_styles(&self) -> &[Style] {
@@ -571,6 +595,20 @@ mod tests {
         assert_eq!(actual, expected);
         assert!(writes < 32, "{writes} writes");
         assert_eq!(a.tab().term.row_text(0), "xy");
+    }
+
+    #[test]
+    fn reverse_video_waits_for_the_end_of_synchronized_output() {
+        let mut a = app();
+        let tx = crate::app::tests::connect_output(a.tab_mut());
+        tx.send(Output::from_bytes(b"A\x1b[?2026h\x1b[?5h"))
+            .unwrap();
+        assert!(a.output_event(false, |_| true));
+        assert!(a.tab().term.modes().reverse_video);
+        assert_eq!(a.terminal_background(), a.colors().base);
+        tx.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
+        assert!(a.output_event(false, |_| panic!()));
+        assert_eq!(a.terminal_background(), a.colors().fg);
     }
 
     #[test]

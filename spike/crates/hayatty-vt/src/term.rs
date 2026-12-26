@@ -234,6 +234,8 @@ pub enum CursorShape {
 pub struct Modes {
     /// 行指定と位置報告の原点をスクロール領域の上端にする（DECOM）。
     pub origin: bool,
+    /// 表示するときだけ既定の文字色と背景色を入れ替える（DECSCNM）。
+    pub reverse_video: bool,
     pub cursor_shape: CursorShape,
     /// DECSCUSR で選んだ点滅。既定の形に戻すと `None` になり、利用者の設定に従う。
     pub cursor_blink: Option<bool>,
@@ -266,6 +268,7 @@ impl Default for Modes {
     fn default() -> Self {
         Modes {
             origin: false,
+            reverse_video: false,
             cursor_shape: CursorShape::default(),
             cursor_blink: None,
             blink_requested: false,

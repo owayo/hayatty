@@ -61,6 +61,7 @@ struct Divider {
 struct Painted {
     scroll: u64,
     palette: u64,
+    reverse_video: bool,
     images: u64,
     alternate: bool,
     command: (Option<hayatty_vt::TextPos>, Option<CommandState>),
@@ -659,6 +660,7 @@ impl App {
             let full = before.scroll != now.scroll
                 || before.images != now.images
                 || before.alternate != now.alternate
+                || before.reverse_video != now.reverse_video
                 || before.palette != now.palette;
             super::runs(
                 0..tab.term.rows(),
@@ -717,6 +719,7 @@ impl App {
                 term.scroll_generation()
             },
             palette: palette.generation(),
+            reverse_video: self.pane_reverse_video(index),
             images: images.map_or(0, |i| i.version()),
             alternate: term.alternate_screen(),
             command: tab.command_range(),
