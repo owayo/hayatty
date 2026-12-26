@@ -34,6 +34,8 @@ struct Row {
     // Changed before the hold and not painted yet.
     dirty: bool,
     id: u16,
+    // Only used during release. rows[id].saved_row gives the position of that physical row.
+    saved_row: u16,
 }
 
 struct Frame {
@@ -87,6 +89,7 @@ impl Frame {
                 guide,
                 dirty: t.row_meta(row).is_dirty(),
                 id: t.row_id(row),
+                saved_row: 0,
             });
         }
         Some(Box::new(Self {
@@ -117,18 +120,38 @@ impl Frame {
     // Applications often erase and rewrite every line to change one of them.
     // The window still shows this frame, so rows that match it stay as they are.
     // Rows are paired by their number in the grid, as the renderer moves pixels.
-    fn settle(&self, term: &mut Terminal) {
-        if self.rows.len() != term.rows() {
+    fn settle(&mut self, term: &mut Terminal) {
+        if self.rows.len() != term.rows()
+            || self.cols != term.cols()
+            || self.alternate != term.alternate_screen()
+        {
             return;
         }
         // Compacting the table renumbers the styles in the cells.
         let comparable = term.styles().entries().starts_with(&self.styles);
+        let saved_id = |r: &Row| {
+            #[cfg(test)]
+            tests::SAVED_ID_READS.set(tests::SAVED_ID_READS.get() + 1);
+            r.id
+        };
+        let mut indexed = false;
         for row in 0..term.rows() {
             let id = term.row_id(row);
-            let mut candidates = std::iter::once(&self.rows[row]).chain(&self.rows);
-            let Some(shown) = candidates.find(|shown| shown.id == id) else {
-                continue;
+            if !indexed && saved_id(&self.rows[row]) != id {
+                // IDs are a permutation of 0..rows. Build the inverse only on the first move,
+                // using padding in the saved rows instead of allocating another table.
+                for pos in 0..self.rows.len() {
+                    let physical = usize::from(saved_id(&self.rows[pos]));
+                    self.rows[physical].saved_row = pos as u16;
+                }
+                indexed = true;
+            }
+            let pos = if indexed {
+                usize::from(self.rows[usize::from(id)].saved_row)
+            } else {
+                row
             };
+            let shown = &self.rows[pos];
             if shown.dirty {
                 term.set_row_dirty(row, true);
             } else if comparable && term.row_meta(row).is_dirty() {
@@ -227,7 +250,7 @@ impl Presentation {
         } else {
             self.panes.remove(&tab.id)
         };
-        let Some(frame) = frame else {
+        let Some(mut frame) = frame else {
             return false;
         };
         frame.settle(&mut tab.term);
@@ -647,6 +670,122 @@ mod tests {
         },
         shell::{Input, Output, Shell},
     };
+
+    thread_local! {
+        pub(super) static SAVED_ID_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn settling_indexes_moved_rows_once_without_growing_the_held_frame() {
+        type OriginalRow = (
+            Range<usize>,
+            Option<Box<RowExtra>>,
+            Option<Guide>,
+            bool,
+            u16,
+        );
+        assert_eq!(size_of::<Row>(), size_of::<OriginalRow>());
+        let mut a = app();
+        let tab = a.tab_mut();
+        let mut display = Presentation::default();
+        display.focus(1, tab.id);
+        for rows in [40, 120, hayatty_vt::MAX_ROWS] {
+            tab.term = Terminal::new(16, rows, Default::default());
+            for (change, reads) in [
+                ("x", rows),
+                ("\x1b[1S", rows + 1),
+                ("\x1b[3;8r\x1b[1T", rows + 3),
+            ] {
+                SAVED_ID_READS.set(0);
+                assert!(!display.feed(tab, b"\x1b[?2026h"));
+                assert!(display.held());
+                assert!(display.feed(tab, format!("{change}\x1b[?2026l").as_bytes()));
+                assert!(!display.held());
+                assert_eq!(SAVED_ID_READS.get(), reads, "{rows} rows, {change:?}");
+            }
+        }
+
+        SAVED_ID_READS.set(0);
+        assert!(display.feed(tab, b"\x1b[?2026h\x1b[1S\x1b[?2026l"));
+        display.hidden = true;
+        assert!(!display.feed(tab, b"\x1b[?2026h"));
+        assert!(!display.feed(tab, b"\x1b[1S\x1b[?2026l"));
+        assert!(!display.any_held());
+        assert_eq!(SAVED_ID_READS.get(), 0);
+    }
+
+    #[test]
+    fn settling_follows_unpainted_rows_through_scrolls_inserts_and_deletes() {
+        let mut a = app();
+        let tab = a.tab_mut();
+        let mut display = Presentation::default();
+        display.focus(1, tab.id);
+        for (change, dirty) in [
+            ("\x1b[1S", [2, 7]),
+            ("\x1b[1T", [0, 4]),
+            ("\x1b[2;7r\x1b[1S", [2, 6]),
+            ("\x1b[2;7r\x1b[1T", [1, 4]),
+            ("\x1b[3;1H\x1b[1L", [2, 4]),
+            ("\x1b[3;1H\x1b[1M", [2, 7]),
+        ] {
+            // Start with the physical rows already rotated.
+            tab.term = Terminal::new(16, 8, Default::default());
+            tab.term.feed(b"\x1b[2S");
+            for row in 1..=8 {
+                tab.term.feed(format!("\x1b[{row};1H{row}").as_bytes());
+            }
+            tab.term.clear_dirty_rows();
+            tab.term.set_row_dirty(3, true);
+            assert!(!display.feed(tab, b"\x1b[?2026h"));
+            assert!(display.feed(tab, format!("{change}\x1b[?2026l").as_bytes()));
+            assert_eq!(tab.term.take_dirty_rows(), dirty, "{change:?}");
+        }
+    }
+
+    #[test]
+    fn expiring_scrolled_panes_compares_combining_marks_on_the_moved_rows() {
+        let mut a = app();
+        assert!(a.pane_key('d', false));
+        for tab in &mut a.spaces[0].tabs[1..] {
+            tab.term.feed("first\r\ne\u{301}\r\ne\u{301}".as_bytes());
+            tab.term.clear_dirty_rows();
+            let pushed = tab.term.history().stats().pushed_rows;
+            assert!(!a.presentation.feed(tab, b"\x1b[?2026h"));
+            // Rewrite the first two moved rows. Only the second accent changes.
+            let output = "\x1b[1S\x1b[H\x1b[2Ke\u{301}\x1b[2;1H\x1b[2Ke\u{300}\x1b[5;3H";
+            assert!(!a.presentation.feed(tab, output.as_bytes()));
+            assert_eq!(tab.term.history().stats().pushed_rows, pushed + 1);
+        }
+        assert_eq!(a.presentation.frames().count(), 2);
+        assert_eq!(a.display_cursor().0, (2, 1));
+        assert!(a.expire_frame(Instant::now() + HOLD));
+        assert!(!a.presentation.any_held());
+        assert_eq!(a.display_cursor().0, (4, 2));
+        for tab in &mut a.spaces[0].tabs[1..] {
+            let last = tab.term.rows() - 1;
+            assert_eq!(tab.term.take_dirty_rows(), [1, last]);
+            assert!(!tab.term.modes().sync_output);
+        }
+    }
+
+    #[test]
+    fn settling_does_not_reuse_ids_across_a_resize_or_screen_switch() {
+        let mut a = app();
+        let tab = a.tab_mut();
+        for resize in [true, false] {
+            tab.term = Terminal::new(16, 8, Default::default());
+            tab.term.clear_dirty_rows();
+            let mut frame = Frame::capture(tab, MAX_FRAME_BYTES).unwrap();
+            if resize {
+                tab.term.resize(20, 8);
+            } else {
+                tab.term.feed(b"\x1b[?1049h");
+            }
+            tab.term.set_row_dirty(0, true);
+            frame.settle(&mut tab.term);
+            assert!(tab.term.row_meta(0).is_dirty());
+        }
+    }
 
     #[test]
     fn a_click_keeps_the_command_and_hides_partial_output_without_a_keypress() {
