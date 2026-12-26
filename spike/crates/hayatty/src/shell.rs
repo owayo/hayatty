@@ -1451,7 +1451,9 @@ fn zsh_runs_the_users_startup_files_before_the_integration() {
 export HOME="$PWD" HAYATTY_ZDOTDIR=
 [ ! -e outer ] || HAYATTY_ZDOTDIR="$PWD/dot"
 echo "$ZDOTDIR" >private
-exec /bin/zsh "$@"
+# Keep inherited variables such as the release job's HAYATTY_VERSION out of the cleanup check.
+exec /usr/bin/env -i HOME="$HOME" PATH="$PATH" TERM="$TERM" \
+  ZDOTDIR="$ZDOTDIR" HAYATTY_ZDOTDIR="$HAYATTY_ZDOTDIR" /bin/zsh "$@"
 "#;
     std::fs::write(&command, script).unwrap();
     std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
