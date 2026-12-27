@@ -1103,6 +1103,8 @@ Shift、Alt（macOS では Option）、Ctrl のいずれかを押していると
 
 端末内のアプリから要求があれば、[Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/#progressive-enhancement) のフラグ 1 または [xterm の modifyOtherKeys](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html) のレベル 1、2 を使う。両方が有効なら Kitty を優先する。これにより `Shift` + `Enter` と Enter、`Ctrl` + `I` と Tab などを区別できる。キーを離した通知や全キーの報告には対応を表明しない。IME の確定文字列はどのモードでも UTF-8 で一度だけ送る。
 
+従来のキー入力では、アプリが DECBKM（モード 67）を有効にすると Backspace と Ctrl+Backspace の BS と DEL を入れ替える。Windows では必要なときだけ VK_BACK で処理し、IME の確定文字や Ctrl+H の BS は変更しない。
+
 Kitty のフラグは通常画面と代替画面で別々に 16 段まで保持し、問い合わせには現在の画面の実効値を返す。端末のリセット（RIS）で両画面と modifyOtherKeys の指定を消す。記録ツールでは既存のファイル形式を保ち、キーボード設定の応答を `Other` に分類してバイト列をそのまま記録する。
 
 Windows では、子が VT 入力を無効にすると、OS 標準の ConPTY が Kitty の `CSI … u` と modifyOtherKeys の `CSI 27 ; … ~` を読み捨てる。そこで、この 2 種類だけは送信直前に先頭の ESC を [win32-input-mode の文字イベント](https://github.com/microsoft/terminal/blob/main/src/terminal/parser/InputStateMachineEngine.cpp) に置き換える。子は VT 入力の設定にかかわらず、元の ESC と後続の文字を受け取れる。Enter や修飾付き矢印は従来どおり ConPTY に解釈させる。

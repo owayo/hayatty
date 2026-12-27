@@ -374,11 +374,13 @@ impl ScreenState {
     const ALT_ACTIVE: u8 = 1;
     const REVERSE_WRAP: u8 = 1 << 5;
     const BELL: u8 = 1 << 6;
+    const BACKSPACE: u8 = 1 << 7;
 
     fn mode_bit(mode: u16) -> Option<u8> {
         match mode {
             45 => Some(Self::REVERSE_WRAP),
             47 => Some(1 << 1),
+            67 => Some(Self::BACKSPACE),
             1047 => Some(1 << 2),
             1048 => Some(1 << 3),
             1049 => Some(1 << 4),
@@ -637,6 +639,11 @@ impl Terminal {
     /// xterm の modifyOtherKeys。0 は無効、1 と 2 は修飾キーの報告レベル。
     pub fn modify_other_keys(&self) -> u8 {
         self.modify_other_keys
+    }
+
+    /// DECBKM（?67）では従来の Backspace で DEL の代わりに BS を送る。
+    pub fn backspace_mode(&self) -> bool {
+        self.screen.0 & ScreenState::BACKSPACE != 0
     }
 
     /// LNM では Return が CR と LF を送る。

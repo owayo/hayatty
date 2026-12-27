@@ -2286,6 +2286,15 @@ fn ctrl_v_paste(
     (enabled || history).then_some(first)
 }
 
+// 既定では Windows の文字変換に任せる。DECBKM のときは VK_BACK の段階で
+// Ctrl+H や IME の確定文字と区別し、TranslateMessage を通さずに送る。
+fn backspace_via_char(a: &App, alt: bool) -> bool {
+    let term = &a.tab().term;
+    !alt && !term.disambiguate_keys()
+        && term.modify_other_keys() == 0
+        && (!term.backspace_mode() || a.searching() || a.filtering())
+}
+
 fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
     let hwnd = msg.hwnd;
     let k = msg.wParam as u16;
@@ -2479,14 +2488,7 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
                 *repaint = a.send_key(TerminalKey::Cursor(code), mods);
                 partial = *repaint;
             }
-            // 通常の Backspace は従来どおり ConPTY に WM_CHAR の BS を渡す。
-            VK_BACK
-                if !alt
-                    && !a.tab().term.disambiguate_keys()
-                    && a.tab().term.modify_other_keys() == 0 =>
-            {
-                return None;
-            }
+            VK_BACK if backspace_via_char(a, alt) => return None,
             _ => {
                 let term = &a.tab().term;
                 // テンキーの Enter は VK_RETURN と同じ値で届く。拡張キービットで区別する。
@@ -3850,6 +3852,28 @@ mod tests {
         // SAFETY: a null module selects this executable. Both identifiers are resource IDs.
         let manifest = unsafe { FindResourceW(null_mut(), id, RT_MANIFEST) };
         assert!(!manifest.is_null());
+    }
+
+    #[test]
+    fn decbkm_takes_backspace_out_of_wm_char_only_for_terminal_input() {
+        let mut a = crate::app::tests::app();
+        assert!(backspace_via_char(&a, false));
+        assert!(!backspace_via_char(&a, true));
+        a.tab_mut().term.feed(b"\x1b[?67h");
+        assert!(!backspace_via_char(&a, false));
+        assert!(matches!(
+            special_key(VK_BACK, false),
+            Some(TerminalKey::Backspace)
+        ));
+        a.toggle_history_search();
+        assert!(backspace_via_char(&a, false));
+        a.toggle_history_search();
+        a.tab_mut().term.feed(b"\x1b[?67l");
+        assert!(backspace_via_char(&a, false));
+        a.tab_mut().term.feed(b"\x1b[>1u");
+        assert!(!backspace_via_char(&a, false));
+        a.tab_mut().term.feed(b"\x1b[<u\x1b[>4;2m");
+        assert!(!backspace_via_char(&a, false));
     }
 
     #[test]

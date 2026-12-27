@@ -189,12 +189,11 @@ impl App {
                 if matches!(key, Enter) && term.newline_mode() {
                     return PtyBytes::copy(if mods.alt { b"\x1b\r\n" } else { b"\r\n" });
                 }
-                let ch = if mods.ctrl {
-                    if matches!(key, Backspace) {
-                        '\x08'
-                    } else {
-                        control(ch).map_or(ch, char::from)
-                    }
+                let ch = if matches!(key, Backspace) {
+                    let bs = !kitty && term.modify_other_keys() == 0 && term.backspace_mode();
+                    if bs ^ mods.ctrl { '\x08' } else { '\x7f' }
+                } else if mods.ctrl {
+                    control(ch).map_or(ch, char::from)
                 } else {
                     ch
                 };
@@ -283,6 +282,36 @@ mod tests {
                 (Tab, SHIFT, "\x1b[Z"),
                 (Character('b'), ALT, "\x1bb"),
             ],
+        );
+    }
+
+    #[test]
+    fn decbkm_swaps_only_legacy_backspace_and_ctrl_backspace() {
+        let default = [(Backspace, PLAIN, "\x7f"), (Backspace, CTRL, "\x08")];
+        check(b"", &default);
+        check(
+            b"\x1b[?67h",
+            &[
+                (Backspace, PLAIN, "\x08"),
+                (Backspace, CTRL, "\x7f"),
+                (Backspace, ALT, "\x1b\x08"),
+                (Backspace, KeyModifiers { ctrl: true, ..ALT }, "\x1b\x7f"),
+                (Character('h'), CTRL, "\x08"),
+                (Delete, PLAIN, "\x1b[3~"),
+            ],
+        );
+        check(b"\x1b[?67h\x1b[?67l", &default);
+        check(b"\x1b[?67h\x1b[>4;1m", &default);
+        check(
+            b"\x1b[?67h\x1b[>4;2m",
+            &[
+                (Backspace, PLAIN, "\x7f"),
+                (Backspace, CTRL, "\x1b[27;5;127~"),
+            ],
+        );
+        check(
+            b"\x1b[?67h\x1b[>1u",
+            &[(Backspace, PLAIN, "\x7f"), (Backspace, CTRL, "\x1b[127;5u")],
         );
     }
 
