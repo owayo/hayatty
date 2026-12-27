@@ -1,7 +1,7 @@
 //! Resolve the displayed cell, not the rounded selection boundary. Never scan
 //! output as it arrives, and never pass terminal text to a command interpreter.
-use super::{App, PAD, Point, Target};
-use hayatty_vt::{OSC_MAX_BYTES, style::attr};
+use super::{App, PAD, Point, Tab, Target};
+use hayatty_vt::{OSC_MAX_BYTES, Style, style::attr};
 use std::rc::Rc;
 
 mod target;
@@ -134,34 +134,18 @@ impl App {
         (row < self.tab().term.rows() && col < self.tab().term.cols()).then_some((row, col))
     }
 
-    // Inspect only the clicked cell. A named link needs neither a scan for
-    // bare paths nor the surrounding text used for hover and selection.
+    // The context menu only needs the clicked cell, not the underline range.
     fn hyperlink_at(&self, (row, col): Point) -> Option<(u16, &str)> {
         let tab = self.tab();
         let term = &tab.term;
         if row >= term.rows() || col >= term.cols() {
             return None;
         }
-        let style = if let Some(live) = row.checked_sub(tab.history.rows.len()) {
-            if col >= usize::from(term.row_meta(live).hw) {
-                return None;
-            }
-            term.style_of(term.row_cells(live)[col])
-        } else {
-            let mut end = 0;
-            tab.history
-                .row_spans(row)
-                .iter()
-                .find(|span| {
-                    end += usize::from(span.cells);
-                    col < end
-                })?
-                .style
-        };
-        if style.link == 0 || style.attrs & attr::HIDDEN != 0 {
+        let id = link_span(tab, (row, col))?.id;
+        if id == 0 {
             return None;
         }
-        Some((style.link, term.hyperlink(style.link)?))
+        Some((id, term.hyperlink(id)?))
     }
 
     pub(super) fn menu_link(&self, x: i32, y: i32) -> Option<MenuLink> {
@@ -185,45 +169,78 @@ impl App {
         let tab = self.tab();
         let cols = tab.term.cols();
         let rows = tab.term.rows();
-        let history = &tab.history;
-        let wraps = |r: usize| match history.rows.get(r) {
+        let span = link_span(tab, (row, col))?;
+        let id = span.id;
+        let wraps = |r: usize| match tab.history.rows.get(r) {
             Some(line) => line.wraps,
-            None => tab.term.row_meta(r - history.rows.len()).is_wrapped(),
+            None => tab.term.row_meta(r - tab.history.rows.len()).is_wrapped(),
         };
-        // Only inspect the visible part of a logical line. Bound work even when
-        // the application writes a single unbroken line across the whole screen.
-        let mut first = row;
-        let mut last = row;
-        while first > 0 && wraps(first - 1) && (row - first) * cols < OSC_MAX_BYTES {
-            first -= 1;
-        }
-        while last + 1 < rows && wraps(last) && (last - row) * cols < OSC_MAX_BYTES {
-            last += 1;
-        }
-        let len = (last - first + 1) * cols;
-        // The common single-row case needs no heap buffers.
-        let mut stack_ids = [0u16; 256];
-        let mut stack_chars = [' '; 256];
-        let (mut wide_ids, mut wide_chars);
-        let (ids, chars) = if len <= stack_ids.len() {
-            (&mut stack_ids[..len], &mut stack_chars[..len])
+        // Bound each side by whole rows, even for an unbroken line.
+        let limit = OSC_MAX_BYTES.div_ceil(cols);
+        let mut above = (0..row).rev().take(limit).take_while(|&r| wraps(r));
+        let mut below = (row + 1..rows).take(limit).take_while(|&r| wraps(r - 1));
+        let (start, end, destination) = if id != 0 {
+            let destination = Destination::parse(tab.term.hyperlink(id)?)?;
+            let (first, last) = link_row_range(tab, row, span);
+            let mut start = (row, first);
+            let mut end = (row, last);
+            let adjacent = |r, c| link_span(tab, (r, c)).filter(|s| s.id == id);
+            while start.1 == 0
+                && let Some(r) = above.next()
+                && let Some(prev) = adjacent(r, cols - 1)
+            {
+                start = (r, link_row_range(tab, r, prev).0);
+            }
+            while end.1 == cols - 1
+                && let Some(r) = below.next()
+                && let Some(next) = adjacent(r, 0)
+            {
+                end = (r, link_row_range(tab, r, next).1);
+            }
+            (start, end, destination)
         } else {
-            wide_ids = vec![0u16; len];
+            let first = above.last().unwrap_or(row);
+            let last = below.last().unwrap_or(row);
+            self.bare_link_at((row, col), first, last)?
+        };
+        Some(Link {
+            start,
+            end,
+            destination,
+            workspace: self.workspace().id,
+            tab: tab.id,
+        })
+    }
+
+    fn bare_link_at(
+        &self,
+        (row, col): Point,
+        first: usize,
+        last: usize,
+    ) -> Option<(Point, Point, Destination)> {
+        let tab = self.tab();
+        let history = &tab.history;
+        let cols = tab.term.cols();
+        let len = (last - first + 1) * cols;
+        let mut stack_chars = [' '; 256];
+        let mut wide_chars;
+        let chars = if len <= stack_chars.len() {
+            &mut stack_chars[..len]
+        } else {
+            #[cfg(test)]
+            tests::LINE_BUFFER_CELLS.set(tests::LINE_BUFFER_CELLS.get() + len);
             wide_chars = vec![' '; len];
-            (&mut wide_ids[..], &mut wide_chars[..])
+            &mut wide_chars[..]
         };
         for r in first..=last {
             let offset = (r - first) * cols;
-            let ids = &mut ids[offset..offset + cols];
             let chars = &mut chars[offset..offset + cols];
             if r < history.rows.len() {
                 let mut i = 0;
                 for span in history.row_spans(r) {
                     let end = (i + usize::from(span.cells)).min(cols);
-                    if span.style.attrs & attr::HIDDEN != 0 {
+                    if visible_link(span.style) != Some(0) {
                         chars[i..end].fill('\x01');
-                    } else {
-                        ids[i..end].fill(span.style.link);
                     }
                     i = end;
                 }
@@ -252,10 +269,10 @@ impl App {
                     .enumerate()
                 {
                     let style = tab.term.style_of(cell);
-                    if style.attrs & attr::HIDDEN != 0 {
+                    if visible_link(style) != Some(0) {
+                        chars[i] = '\x01';
                         continue;
                     }
-                    ids[i] = style.link;
                     if cell.kind() == hayatty_vt::WidthKind::WideRight {
                         chars[i] = '\0';
                     } else if !cell.is_cluster() && cell.codepoint() != 0 {
@@ -265,35 +282,94 @@ impl App {
             }
         }
         let at = (row - first) * cols + col;
-        let id = ids[at];
-        let (start, end, destination) = if id != 0 {
-            let destination = Destination::parse(tab.term.hyperlink(id)?)?;
-            let start = ids[..at]
-                .iter()
-                .rposition(|&v| v != id)
-                .map_or(0, |i| i + 1);
-            let end = ids[at..]
-                .iter()
-                .position(|&v| v != id)
-                .map_or(len, |i| at + i);
-            (start, end, destination)
-        } else {
-            for (ch, &id) in chars.iter_mut().zip(ids.iter()) {
-                if id != 0 {
-                    *ch = '\x01';
-                }
-            }
-            bare_target(chars, at, &tab.dir)?
-        };
+        let (start, end, destination) = bare_target(chars, at, &tab.dir)?;
         let point = |i| (first + i / cols, i % cols);
-        Some(Link {
-            start: point(start),
-            end: point(end - 1),
-            destination,
-            workspace: self.workspace().id,
-            tab: tab.id,
-        })
+        Some((point(start), point(end - 1), destination))
     }
+}
+
+// A live cell or the entire history span that contains the pointer. Keep the
+// index so extending a history hit never has to search for that span again.
+struct LinkSpan {
+    id: u16,
+    first: usize,
+    last: usize,
+    index: usize,
+}
+
+fn visible_link(style: Style) -> Option<u16> {
+    #[cfg(test)]
+    tests::STYLE_READS.set(tests::STYLE_READS.get() + 1);
+    (style.attrs & attr::HIDDEN == 0).then_some(style.link)
+}
+
+fn link_span(tab: &Tab, (row, col): Point) -> Option<LinkSpan> {
+    if let Some(live) = row.checked_sub(tab.history.rows.len()) {
+        if col >= usize::from(tab.term.row_meta(live).hw) {
+            return None;
+        }
+        let style = tab.term.style_of(tab.term.row_cells(live)[col]);
+        return Some(LinkSpan {
+            id: visible_link(style)?,
+            first: col,
+            last: col,
+            index: 0,
+        });
+    }
+    let cells = usize::from(tab.history.rows[row].cells);
+    if col >= cells {
+        return None;
+    }
+    let spans = tab.history.row_spans(row);
+    // Entering a previous wrapped row always lands on its last cell.
+    let mut first = 0;
+    let mut index = 0;
+    if col + 1 == cells {
+        first = cells - usize::from(spans.last()?.cells);
+        index = spans.len() - 1;
+    } else {
+        while col >= first + usize::from(spans.get(index)?.cells) {
+            first += usize::from(spans[index].cells);
+            index += 1;
+        }
+    }
+    let span = spans[index];
+    Some(LinkSpan {
+        id: visible_link(span.style)?,
+        first,
+        last: first + usize::from(span.cells) - 1,
+        index,
+    })
+}
+
+fn link_row_range(tab: &Tab, row: usize, span: LinkSpan) -> (usize, usize) {
+    let mut first = span.first;
+    let mut last = span.last;
+    if let Some(live) = row.checked_sub(tab.history.rows.len()) {
+        let cells = &tab.term.row_cells(live)[..usize::from(tab.term.row_meta(live).hw)];
+        let matches = |i: usize| visible_link(tab.term.style_of(cells[i])) == Some(span.id);
+        while first > 0 && matches(first - 1) {
+            first -= 1;
+        }
+        while last + 1 < cells.len() && matches(last + 1) {
+            last += 1;
+        }
+    } else {
+        let spans = tab.history.row_spans(row);
+        for prev in spans[..span.index].iter().rev() {
+            if visible_link(prev.style) != Some(span.id) {
+                break;
+            }
+            first -= usize::from(prev.cells);
+        }
+        for next in &spans[span.index + 1..] {
+            if visible_link(next.style) != Some(span.id) {
+                break;
+            }
+            last += usize::from(next.cells);
+        }
+    }
+    (first, last)
 }
 
 // One character per terminal column; skip the right half of wide characters.
@@ -411,11 +487,52 @@ mod tests {
     use crate::app::tests::app;
     use hayatty_vt::Terminal;
 
+    thread_local! {
+        pub(super) static LINE_BUFFER_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static STYLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     fn point(a: &App, row: i32, col: i32) -> (i32, i32) {
         (
             a.left() + PAD + (col + 1) * a.font.cell_width() - 1,
             crate::app::TOP + row * a.font.line_height() + 1,
         )
+    }
+
+    #[test]
+    fn short_hyperlink_in_long_line_skips_line_buffers() {
+        let mut a = app();
+        a.tab_mut().term = Terminal::new(120, 40, Default::default());
+        let text = format!(
+            "{}\x1b]8;;https://example.invalid/a\x1b\\LINK\x1b]8;;\x1b\\{}",
+            "a".repeat(150),
+            "b".repeat(146)
+        );
+        a.tab_mut().term.feed(text.as_bytes());
+        let (x, y) = point(&a, 1, 29);
+        LINE_BUFFER_CELLS.set(0);
+        assert!(a.link_at(x, y).is_none());
+        assert_eq!(LINE_BUFFER_CELLS.replace(0), 360);
+        for col in 30..34 {
+            let (x, y) = point(&a, 1, col);
+            STYLE_READS.set(0);
+            assert_eq!(a.update_hover(Target::Screen, x, y), col == 30);
+            assert_eq!(STYLE_READS.get(), 6); // The label and its two neighbors.
+            let link = a.hovered_link().unwrap();
+            assert_eq!((link.start, link.end), ((1, 30), (1, 33)));
+            assert_eq!(link.destination.preview(), "https://example.invalid/a");
+        }
+        assert_eq!(LINE_BUFFER_CELLS.get(), 0);
+
+        a.tab_mut().term.feed(&b"\r\n".repeat(40));
+        a.scroll(false, 3);
+        assert_eq!(a.tab().history.rows.len(), 3);
+        let (x, y) = point(&a, 1, 32);
+        STYLE_READS.set(0);
+        let link = a.link_at(x, y).unwrap();
+        assert_eq!((link.start, link.end), ((1, 30), (1, 33)));
+        assert_eq!(STYLE_READS.get(), 3); // One style per span, not per cell.
+        assert_eq!(LINE_BUFFER_CELLS.get(), 0);
     }
 
     #[test]
@@ -448,6 +565,91 @@ mod tests {
         a.refresh_link();
         assert!(a.hovered_link().is_none());
         assert!(a.release_link(x, y, true).is_none());
+    }
+
+    #[test]
+    fn hyperlink_range_stops_at_hidden_cells_other_ids_and_hard_breaks() {
+        let mut a = app();
+        a.tab_mut().term = Terminal::new(12, 3, Default::default());
+        a.tab_mut().term.feed(
+            concat!(
+                "012345\x1b]8;;https://example.invalid/a\x07ab\x1b[8mx\x1b[28mc",
+                "\x1b[31m日\x1b[1mAB\x1b[0mCD",
+                "\x1b]8;;https://example.invalid/b\x07EFGHIJKL\r\nMN\x1b]8;;\x07"
+            )
+            .as_bytes(),
+        );
+        for history in 0..=2 {
+            if history > 0 {
+                a.scroll(false, -1);
+                a.tab_mut().term.feed(b"\r\nz");
+                a.scroll(false, history as i32);
+            }
+            assert_eq!(a.tab().history.rows.len(), history);
+            // A partial history line ends at the live screen unless its
+            // displayed row actually wraps.
+            let ranges: &[_] = if history == 1 {
+                assert!(!a.tab().history.rows[0].wraps);
+                &[(6, 7), (9, 11), (12, 15), (16, 23), (24, 25)]
+            } else {
+                &[(6, 7), (9, 15), (16, 23), (24, 25)]
+            };
+            for &(from, to) in ranges {
+                let pos = |i: usize| (i / 12, i % 12);
+                for i in from..=to {
+                    let (row, col) = pos(i);
+                    let (x, y) = point(&a, row as i32, col as i32);
+                    let link = a.link_at(x, y).unwrap();
+                    assert_eq!(
+                        (link.start, link.end),
+                        (pos(from), pos(to)),
+                        "{history} rows in history, cell {i}"
+                    );
+                }
+            }
+            let (x, y) = point(&a, 0, 8);
+            assert!(a.link_at(x, y).is_none());
+        }
+    }
+
+    #[test]
+    fn hyperlink_range_keeps_the_wrapped_row_limit() {
+        let mut a = app();
+        let cols = 120;
+        let limit = OSC_MAX_BYTES.div_ceil(cols);
+        let row = limit + 1;
+        a.tab_mut().term = Terminal::new(cols, 2 * row + 1, Default::default());
+        a.tab_mut()
+            .term
+            .feed(b"\x1b]8;;https://example.invalid/a\x07");
+        a.tab_mut().term.feed(&vec![b'x'; cols * (2 * row + 1)]);
+        let (x, y) = point(&a, row as i32, 1);
+        let link = a.link_at(x, y).unwrap();
+        assert_eq!(link.start, (row - limit, 0));
+        assert_eq!(link.end, (row + limit, cols - 1));
+    }
+
+    #[test]
+    fn invalid_hyperlinks_never_fall_back_to_the_label() {
+        let mut a = app();
+        a.tab_mut().term.feed(concat!(
+            "\x1b]8;;data:text/plain,test\x07https://example.invalid/bad\r\n",
+            "\x1b]8;;https://example.invalid/a\x07\x1b[8mhttps://example.invalid/hidden\x1b[28m\r\n",
+            "https://example.invalid/expired\x1b]8;;\x07"
+        ).as_bytes());
+        for row in 0..2 {
+            let (x, y) = point(&a, row, 2);
+            assert!(a.link_at(x, y).is_none());
+        }
+        let (x, y) = point(&a, 2, 2);
+        assert!(a.press_link(x, y, true));
+        for i in 0..4096 {
+            a.tab_mut()
+                .term
+                .feed(format!("\x1b]8;;https://example.invalid/{i}\x07").as_bytes());
+        }
+        assert!(a.release_link(x, y, true).is_none());
+        assert!(a.link_at(x, y).is_none());
     }
 
     #[test]
