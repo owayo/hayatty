@@ -24,10 +24,10 @@ fn live_split_line_keeps_the_committed_output() {
         t.feed(&[b'x'; 4096]);
         f.refresh(&mut t, &b, 119);
         assert!(t.history().stats().unpacked - before < 6);
-        let p = f.prefix.as_ref().unwrap();
-        assert!(f.output.end() - p.bytes < 3 * MAX_LINE_CELLS as usize);
-        assert!(f.breaks.len() - p.breaks < 3 * MAX_LINE_CELLS as usize / 119);
-        assert_eq!((f.total, f.matched()), (1, 1));
+        let p = f.buffered().prefix.as_ref().unwrap();
+        assert!(f.buffered().output.end() - p.bytes < 3 * MAX_LINE_CELLS as usize);
+        assert!(f.buffered().breaks.len() - p.breaks < 3 * MAX_LINE_CELLS as usize / 119);
+        assert_eq!((f.total(), f.matched()), (1, 1));
         assert_eq!(f.result().len(), 240_000 + (i + 1) * 4096);
     }
 }
@@ -51,10 +51,10 @@ fn live_match_crosses_a_split_and_survives_reflow_and_pruning() {
         t.feed("KeLVIN日本".as_bytes());
         t.feed(&vec![b'x'; limit + 1000]);
         let mut f = Filter::new(&mut t, &b, false, 41);
-        f.exclude = exclude;
+        f.query.exclude = exclude;
         f.extend_query("kel", 41);
         assert_eq!(
-            f.prefix.as_ref().unwrap().bytes,
+            f.buffered().prefix.as_ref().unwrap().bytes,
             "before\n".len() + limit + 2
         );
         f.extend_query("vin日", 41);
@@ -95,7 +95,7 @@ fn overwriting_the_end_can_hide_or_restore_the_whole_line() {
     let mut f = Filter::new(&mut t, &b, false, 37);
     f.extend_query("hit", 37);
     for exclude in [false, true] {
-        f.exclude = exclude;
+        f.query.exclude = exclude;
         f.apply(37);
         for (step, hit) in [("\rHIT", true), ("\r\x1b[Kmiss", false), ("\rHit", true)] {
             t.feed(step.as_bytes());
@@ -120,7 +120,7 @@ fn split_search_uses_the_word_context_for_final_sigma() {
         let mut f = Filter::new(&mut t, &b, false, 53);
         let expected = extract(&mut t, &b, Part::Output);
         for query in ["ος", "οσ", "ΟΣ", "ΣΑ"] {
-            f.query = query.to_owned();
+            f.query.text = query.to_owned();
             f.apply(53);
             f.refresh(&mut t, &b, 53);
             let found = expected.to_lowercase().contains(&query.to_lowercase());
@@ -144,13 +144,13 @@ fn pruning_a_live_line_keeps_the_visible_text() {
     t.feed(&vec![b'x'; 320_000]);
     let mut f = Filter::new(&mut t, &b, false, 47);
     f.scroll_by(-5000, 4);
-    let top = f.visible_ranges().next().unwrap().start;
+    let top = f.buffered().visible_ranges().next().unwrap().start;
     for _ in 0..10 {
         t.history_mut().discard_oldest_block();
     }
     f.refresh(&mut t, &b, 47);
-    assert!(f.output.head > 64 * 1024);
-    assert!(f.visible_ranges().next().unwrap().contains(&top));
+    assert!(f.buffered().output.head > 64 * 1024);
+    assert!(f.buffered().visible_ranges().next().unwrap().contains(&top));
     assert_like_fresh(&mut t, &b, &f, 47);
     t.resize(53, 7);
     f.reflow(53, 4);

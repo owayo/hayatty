@@ -1346,7 +1346,7 @@ impl App {
             Some((
                 self.left()
                     + 26
-                    + (f.query
+                    + (f.query()
                         .chars()
                         .map(|c| hayatty_vt::width::char_width(c) as i32)
                         .sum::<i32>()
@@ -2227,11 +2227,7 @@ impl App {
         if let Some(f) = &mut tab.filter {
             let bytes = data.as_ref();
             if bytes == b"\x08" || bytes == b"\x7f" {
-                use unicode_segmentation::UnicodeSegmentation;
-                if let Some((i, _)) = f.query.grapheme_indices(true).next_back() {
-                    f.query.truncate(i);
-                    f.apply(tab.term.cols());
-                }
+                f.backspace(tab.term.cols());
             } else if !bytes.starts_with(&[27])
                 && let Ok(text) = std::str::from_utf8(bytes)
             {
@@ -3671,11 +3667,10 @@ impl App {
         let cols = self.size().0;
         if let Some(f) = &mut self.tab_mut().filter {
             if target == Target::Case {
-                f.case = !f.case;
+                f.toggle_case(cols);
             } else {
-                f.exclude = !f.exclude;
+                f.toggle_exclude(cols);
             }
-            f.apply(cols);
             self.wake_filter();
         }
     }
@@ -4464,7 +4459,7 @@ pub(crate) mod tests {
         }
         assert!(!a.filter_work() && !a.wake_pending.load(Ordering::Acquire));
         let f = a.tab().filter.as_ref().unwrap();
-        assert_eq!((f.matched(), f.total), (5000, 10001));
+        assert_eq!((f.matched(), f.total()), (5000, 10001));
         assert_eq!(f.visible_rows(1).next(), Some("one"));
         a.write("more");
         assert!(a.filter_work());
@@ -4689,7 +4684,7 @@ pub(crate) mod tests {
         a.toggle_filter();
         a.paste("a\nb\0👩‍💻");
         a.write(b"\x7f");
-        assert_eq!(a.tab().filter.as_ref().unwrap().query, "ab");
+        assert_eq!(a.tab().filter.as_ref().unwrap().query(), "ab");
         assert!(keys.try_recv().is_err());
     }
 

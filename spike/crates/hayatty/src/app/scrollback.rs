@@ -506,10 +506,9 @@ mod filter_tests {
         let tab = &mut a.spaces[0].tabs[1];
         let cols = tab.term.cols();
         let mut new = Filter::new(&mut tab.term, block, false, cols);
-        new.query = QUERY.into();
-        new.apply(cols);
+        new.extend_query(QUERY, cols);
         let f = tab.filter.as_ref().unwrap();
-        assert_eq!((f.total, f.matched()), (new.total, new.matched()));
+        assert_eq!((f.total(), f.matched()), (new.total(), new.matched()));
         assert_eq!(f.row_count(), new.row_count());
         assert_eq!(f.result(), new.result());
     }
@@ -539,7 +538,7 @@ mod filter_tests {
                         sent += output;
                         a.handle_wake()
                     };
-                    if filter(&a).total == 0 || shared && first_id(&a) == first {
+                    if filter(&a).total() == 0 || shared && first_id(&a) == first {
                         break;
                     }
                     let context = format!("after {after}, output {output}, first {first}");
@@ -577,9 +576,9 @@ mod filter_tests {
         }
         assert!(before >= 3);
         assert!(filter(&a).pending);
-        let (total, count) = (filter(&a).total, unpacked(&a));
+        let (total, count) = (filter(&a).total(), unpacked(&a));
         a.spaces[0].tabs[1].refresh_filter();
-        assert!(!filter(&a).pending && filter(&a).total < total);
+        assert!(!filter(&a).pending && filter(&a).total() < total);
         assert_eq!(unpacked(&a), count);
         assert_like_new(&mut a, &block);
     }
@@ -590,7 +589,7 @@ mod filter_tests {
         let tx = connect_output(a.tab_mut());
         tx.send(Output::from_bytes(b"\x1b[3J")).unwrap();
         assert!(a.handle_wake());
-        assert_eq!((filter(&a).total, a.copy().as_str()), (0, ""));
+        assert_eq!((filter(&a).total(), a.copy().as_str()), (0, ""));
         tx.send(Output::from_bytes(b"next\r\n")).unwrap();
         assert!(!a.handle_wake());
     }
@@ -920,7 +919,7 @@ mod tests {
         t.feed(&b"long-running command\r\n".repeat(1200));
         let command = t.commands()[0].clone();
         a.toggle_filter();
-        let initial = a.tab().filter.as_ref().unwrap().total;
+        let initial = a.tab().filter.as_ref().unwrap().total();
         a.select_tab(0);
         a.scrollback.total = a
             .spaces
@@ -935,7 +934,7 @@ mod tests {
         let tab = a.tab_mut();
         let f = tab.filter.as_ref().unwrap();
         assert!(!f.pending);
-        assert!(f.total < initial);
+        assert!(f.total() < initial);
         assert_eq!(
             f.result(),
             crate::blocks::extract(&mut tab.term, &command, crate::blocks::Part::Output)

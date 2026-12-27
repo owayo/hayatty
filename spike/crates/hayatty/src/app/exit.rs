@@ -332,7 +332,7 @@ mod tests {
             exit(&tx, "Exit 1");
             assert_eq!(a.handle_wake(), tab == 1);
             a.select_tab(tab);
-            assert_eq!(a.tab().filter.as_ref().unwrap().total, lines.len());
+            assert_eq!(a.tab().filter.as_ref().unwrap().total(), lines.len());
             assert_eq!(a.copy(), lines.join("\n"));
         }
     }

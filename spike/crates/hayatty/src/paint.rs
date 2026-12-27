@@ -3068,10 +3068,11 @@ fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
     c.rect(x, TOP + 28, w - x - 128, 32, 6, ui.hover);
     let limit = ((w - x - 148) / app.font.cell_width()).max(0) as usize;
     let (marked, available) = filter_tail(&app.marked, limit);
-    let text = if f.query.len() <= available {
-        f.query.as_str()
+    let query = f.query();
+    let text = if query.len() <= available {
+        query
     } else {
-        filter_tail(&f.query, available).0
+        filter_tail(query, available).0
     };
     if text.is_empty() && app.marked.is_empty() {
         c.text(
@@ -3089,7 +3090,10 @@ fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
     let end = terminal_line(app, c, marked_x, text_y, (ui.accent, ui.hover), marked);
     let caret = if app.focused { end } else { cx };
     c.rect(caret, TOP + 34, 2, 20, 1, ui.accent);
-    for (dx, label, on) in [(118, "Aa", f.case), (70, tr!("除外", "Omit"), f.exclude)] {
+    for (dx, label, on) in [
+        (118, "Aa", f.case_sensitive()),
+        (70, tr!("除外", "Omit"), f.excluding()),
+    ] {
         c.rect(
             w - dx,
             TOP + 28,
@@ -3115,7 +3119,7 @@ fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
             "{} / {}{} 行    Esc で戻る",
             "{} / {}{} lines    Esc Back",
             f.matched(),
-            f.total,
+            f.total(),
             if f.scanning() { "…" } else { "" }
         ),
     );

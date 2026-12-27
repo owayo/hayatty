@@ -1,6 +1,6 @@
 //! 幅変更中は先頭の表示行だけを控え、読む範囲をその場で折り返す。
 //! 出力と一致行の索引は変えない。表示位置は出力内の絶対バイト位置。
-use super::{Filter, Range, Wrap};
+use super::{Buffered, Range, Wrap};
 
 #[derive(Clone, Copy)]
 pub(super) struct Viewport {
@@ -9,14 +9,14 @@ pub(super) struct Viewport {
 }
 
 impl Viewport {
-    fn first(self, f: &Filter) -> usize {
+    fn first(self, f: &Buffered) -> usize {
         f.lines
             .partition_point(|line| line.start <= self.top)
             .saturating_sub(1)
     }
 
     // 元の幅で見ていた文字を含む表示行に合わせる。
-    pub(super) fn align(&mut self, f: &Filter, anchor: usize) {
+    pub(super) fn align(&mut self, f: &Buffered, anchor: usize) {
         self.top = anchor;
         let line = &f.lines[self.first(f)];
         self.top = line.start;
@@ -32,7 +32,7 @@ impl Viewport {
         }
     }
 
-    pub(super) fn ranges(self, f: &Filter) -> impl Iterator<Item = Range<usize>> {
+    pub(super) fn ranges(self, f: &Buffered) -> impl Iterator<Item = Range<usize>> {
         let mut read = f.output.reader();
         f.lines.range(self.first(f)..).flat_map(move |line| {
             let start = line.start.max(self.top);
@@ -51,7 +51,7 @@ impl Viewport {
     }
 
     // end は現在の表示行（含まない）、または最終行の次。通った論理行だけ数える。
-    fn previous(self, f: &Filter, mut rows: usize, end: usize) -> usize {
+    fn previous(self, f: &Buffered, mut rows: usize, end: usize) -> usize {
         let mut read = f.output.reader();
         let through = f.lines.partition_point(|line| line.start < end);
         for line in f.lines.range(..through).rev() {
@@ -71,17 +71,17 @@ impl Viewport {
         f.lines[0].start
     }
 
-    fn last_page(self, f: &Filter, visible: usize) -> usize {
+    fn last_page(self, f: &Buffered, visible: usize) -> usize {
         self.previous(f, visible.max(1), usize::MAX)
     }
 
-    pub(super) fn fit(&mut self, f: &Filter, visible: usize) {
+    pub(super) fn fit(&mut self, f: &Buffered, visible: usize) {
         if f.lines.len() - self.first(f) < visible {
             self.top = self.top.min(self.last_page(f, visible));
         }
     }
 
-    pub(super) fn scroll(&mut self, f: &Filter, lines: i32, visible: usize) {
+    pub(super) fn scroll(&mut self, f: &Buffered, lines: i32, visible: usize) {
         let rows = lines.unsigned_abs() as usize;
         if lines > 0 {
             self.top = self.previous(f, rows, self.top);
@@ -97,7 +97,7 @@ impl Viewport {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::super::Filter;
     use hayatty_vt::Terminal;
 
     #[test]
@@ -114,8 +114,11 @@ mod tests {
         let mut full = Filter::new(&mut t, &b, false, 120);
         let check = |f: &Filter, full: &Filter| {
             assert_eq!(
-                f.visible_ranges().take(35).collect::<Vec<_>>(),
-                full.visible_ranges().take(35).collect::<Vec<_>>()
+                f.buffered().visible_ranges().take(35).collect::<Vec<_>>(),
+                full.buffered()
+                    .visible_ranges()
+                    .take(35)
+                    .collect::<Vec<_>>()
             );
             assert_eq!(f.row_count(), full.row_count());
             assert_eq!(f.result(), full.result());
@@ -133,12 +136,12 @@ mod tests {
             (3, 17),
             (11, 0),
         ] {
-            full.keep_position();
-            full.rebuild_wrapping(cols);
+            full.buffered_mut().keep_position();
+            full.buffered_mut().rebuild_wrapping(cols);
             full.fit(35);
             f.reflow(cols, 35);
-            assert!(f.breaks.is_empty());
-            assert_eq!(f.viewport.is_some(), cols < 120);
+            assert!(f.buffered().breaks.is_empty());
+            assert_eq!(f.buffered().viewport.is_some(), cols < 120);
             check(&f, &full);
             if lines != 0 {
                 f.scroll_by(lines, 35);
@@ -159,7 +162,7 @@ mod tests {
             f.reflow(7, 35);
             full.reflow(7, 35);
             f.extend_query(text, 7);
-            full.query.push_str(text);
+            full.query.text.push_str(text);
             full.apply(7);
             check(&f, &full);
         }

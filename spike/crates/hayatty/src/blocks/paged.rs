@@ -1,6 +1,6 @@
 //! 大きな出力は履歴の位置と区間ごとの件数だけを残す。1 回の通知で
 //! 1 区間を調べる。スクロール先の再読も、未検索部分より優先して同じ枠で行う。
-use super::{Terminal, TextPos, VecDeque, Wrap, line_content, line_matcher};
+use super::{Terminal, TextPos, VecDeque, Wrap, line_content};
 
 pub(super) const LINES: usize = 2048;
 pub(super) const BYTES: usize = 256 * 1024;
@@ -106,6 +106,7 @@ impl Paged {
         self.pages.back().map_or(0, Page::after)
     }
 
+    #[cfg(test)]
     pub(super) fn rows(&self) -> usize {
         (self.last() - self.first()) as usize
     }
@@ -360,9 +361,4 @@ fn summarize(
         }
     }
     page
-}
-
-pub(super) fn predicate(query: &str, case: bool, exclude: bool) -> impl FnMut(&str) -> bool + '_ {
-    let mut matches = line_matcher(query, case);
-    move |line| query.is_empty() || matches(line) != exclude
 }
