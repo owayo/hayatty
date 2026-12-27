@@ -2746,7 +2746,9 @@ define_class!(
             let pointer=self.coords(event);
             let x=pointer.logical.0;
             let mut app=self.ivars().borrow_mut();
-            if app.wheel_at(pointer,event.scrollingDeltaY(),event.hasPreciseScrollingDeltas(),mouse_modifiers(event)) {
+            // AppKit already uses positive deltas for left and up.
+            let delta = (event.scrollingDeltaX(), event.scrollingDeltaY());
+            if app.wheel_at(pointer, delta, event.hasPreciseScrollingDeltas(), mouse_modifiers(event)) {
                 self.update_drag_timer(&mut app);
                 let rows = x >= app.left();
                 drop(app);

@@ -2556,6 +2556,15 @@ fn mouse_position(hwnd: HWND, screen: LPARAM) -> Pointer {
         device: (point.x, point.y),
     }
 }
+fn wheel_delta(msg: u32, w: WPARAM) -> (f64, f64) {
+    let steps = f64::from((w >> 16) as i16) / 120.0;
+    if msg == WM_MOUSEHWHEEL {
+        // Win32 sends positive values for right, terminal button 66 is left.
+        (-steps, 0.0)
+    } else {
+        (0.0, steps)
+    }
+}
 fn mouse_modifiers(w: WPARAM) -> MouseModifiers {
     MouseModifiers {
         local: w & 4 != 0,   // MK_SHIFT
@@ -3100,9 +3109,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
                 return 0;
             }
-            WM_MOUSEWHEEL => {
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 let pointer = mouse_position(hwnd, l);
-                let delta = f64::from((w >> 16) as i16) / 120.0;
+                let delta = wheel_delta(msg, w);
                 if state(|s| {
                     let changed = s.app.wheel_at(pointer, delta, false, mouse_modifiers(w));
                     update_drag_timer(hwnd, &mut s.app);
@@ -3704,6 +3713,16 @@ pub fn fonts(target: FontTarget) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_delta_maps_right_to_negative_x_and_up_to_positive_y() {
+        for ticks in [-120i16, -30, 30, 120] {
+            let w = (usize::from(ticks as u16) << 16) | 8;
+            let steps = f64::from(ticks) / 120.;
+            assert_eq!(wheel_delta(WM_MOUSEHWHEEL, w), (-steps, 0.));
+            assert_eq!(wheel_delta(WM_MOUSEWHEEL, w), (0., steps));
+        }
+    }
 
     #[test]
     fn ctrl_v_pastes_once_unless_the_app_should_receive_it() {

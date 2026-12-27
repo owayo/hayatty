@@ -202,7 +202,7 @@ To copy just a column of a table, hold `Alt` on Windows or `Option` on Mac while
 
 When an app such as Vim captures the mouse, hold `Shift` and drag to copy text. Click **Mouse on** in the bottom right to pause mouse reporting for that tab.
 
-When a pager or another app enables mode 1007 on the alternate screen, the wheel sends up and down arrow keys while mouse tracking is off. On Windows, this works with bundled ConPTY, the default, but not with inbox ConPTY.
+When a pager or another app enables mode 1007 on the alternate screen, vertical scrolling sends up and down arrow keys while mouse tracking is off. On Windows, this works with bundled ConPTY, the default, but not with inbox ConPTY.
 
 Hover over a link in the terminal to see a hand pointer and the destination in the status bar. Hold `⌘` on macOS or `Ctrl` on Windows and click to open it in the default app. Hayatty recognizes labeled links from AI agents (OSC 8), web URLs and paths such as `./README.md`. Hayatty asks for confirmation before opening a local file.
 
