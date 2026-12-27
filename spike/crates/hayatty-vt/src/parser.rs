@@ -1989,6 +1989,8 @@ impl Terminal {
                     }
                     16 => self.reply_fmt(format_args!("\x1b[6;{ch};{cw}t")),
                     18 => self.reply_fmt(format_args!("\x1b[8;{rows};{cols}t")),
+                    // 画面全体の文字数は Ghostty と同じく現在の端末の行列数で答える。
+                    19 if n == 1 => self.reply_fmt(format_args!("\x1b[9;{rows};{cols}t")),
                     // タイトルの出し入れ、ウィンドウの操作。タイトルの報告には答えない。
                     _ => Outcome::Ignored,
                 };

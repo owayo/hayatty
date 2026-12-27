@@ -126,6 +126,36 @@ fn color_scheme_reports_only_subscribed_transitions_in_reply_order() {
 }
 
 #[test]
+fn screen_size_replies_preserve_order_at_every_split() {
+    let input = b"\x1b[18t\x1b[19t\x1b[6n";
+    for split in 0..=input.len() {
+        let mut t = term();
+        t.set_visible(false);
+        t.feed(b"\x1b[?2026h");
+        let mut replies = Vec::new();
+        for bytes in [&input[..split], &input[split..]] {
+            t.feed_with_replies(bytes, |reply| replies.extend(reply));
+        }
+        assert_eq!(
+            replies, b"\x1b[8;24;80t\x1b[9;24;80t\x1b[1;1R",
+            "split {split}"
+        );
+        assert!(t.modes().sync_output);
+    }
+}
+
+#[test]
+fn screen_size_replies_follow_the_current_grid() {
+    let mut t = term();
+    assert_eq!(ask(&mut t, "\x1b[19;1t\x1b[19;t\x1b[19;0t"), "");
+    t.resize(43, 17);
+    assert_eq!(
+        ask(&mut t, "\x1b[18t\x1b[19t"),
+        "\x1b[8;17;43t\x1b[9;17;43t"
+    );
+}
+
+#[test]
 fn in_band_resize_replies_on_every_enable_even_during_sync_output() {
     let input = b"\x1b[?2026;2048h\x1b[?2048$p\x1b[?2048h\x1b[18t";
     for split in 0..=input.len() {
@@ -1147,6 +1177,7 @@ fn formatted_replies_preserve_batch_sizes() {
         ("\x1b[?25$p", "\x1b[?25;1$y", 11),
         ("\x1b[?u", "\x1b[?0u", 6),
         ("\x1b[18t", "\x1b[8;24;80t", 12),
+        ("\x1b[19t", "\x1b[9;24;80t", 12),
         ("\x1b[6n", "\x1b[1;1R", 7),
     ] {
         let mut t = term();
