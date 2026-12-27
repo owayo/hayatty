@@ -1,6 +1,7 @@
 //! Mouse gestures belong either to the terminal application or to Hayatty.
 //! Never forward pointer coordinates from chrome, scrollback or a modal view.
 use super::{Action, App, ITEM, Input, PAD, PtyBytes, Tab, Target};
+use crate::shell::{MotionReport, REPORT_BYTES};
 use hayatty_vt::{MouseEncoding, MouseMode, MouseTracking};
 use std::io::Write;
 
@@ -113,9 +114,6 @@ fn fits((col, row): Cell, mode: MouseMode) -> bool {
     col <= limit && row <= limit
 }
 
-// ESC [ <, three digits, two semicolons, two u32 coordinates and M/m.
-const REPORT_BYTES: usize = 3 + 3 + 2 + 2 * 10 + 1;
-
 fn encode_mouse_report(
     bytes: &mut [u8; REPORT_BYTES],
     (x, y): Coordinates,
@@ -167,7 +165,8 @@ fn report(tab: &Tab, hit: Hit, code: u8, release: bool, count: usize) {
     // Bit 5 identifies motion reports. Button and wheel events keep their place in the queue.
     if code & 32 != 0 {
         if let Some(shell) = &tab.shell {
-            let _ = shell.send_motion(PtyBytes::copy(data));
+            let len = data.len();
+            let _ = shell.send_motion(MotionReport::new(bytes, len));
         }
         return;
     }
@@ -559,14 +558,18 @@ mod tests {
     }
 
     fn check_bytes(keys: &Receiver<Input>, expected: &[u8]) {
-        let bytes = match keys.try_recv().unwrap() {
-            Input::Write(bytes) => bytes,
-            Input::Motion(motion) => motion.take().expect("pending position"),
+        match keys.try_recv().unwrap() {
+            Input::Write(bytes) => {
+                assert_eq!(bytes.as_slice(), expected);
+                if expected.len() <= PtyBytes::INLINE {
+                    assert!(matches!(bytes, PtyBytes::Inline { .. }));
+                }
+            }
+            Input::Motion(motion) => {
+                let report = motion.take().expect("pending position");
+                assert_eq!(report.as_slice(), expected);
+            }
             _ => panic!("unexpected command"),
-        };
-        assert_eq!(bytes.as_slice(), expected);
-        if expected.len() <= 15 {
-            assert!(matches!(bytes, PtyBytes::Inline { .. }));
         }
     }
 
@@ -797,6 +800,42 @@ mod tests {
         check_bytes(&keys, b"k");
         check_bytes(&keys, b"\x1b[<32;2;1M");
         check_bytes(&keys, b"\x1b[<0;2;1m");
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn pixel_drag_keeps_four_digit_reports_inline_before_and_after_coalescing() {
+        let (mut a, keys, _) = mouse_app(b"\x1b[?1002;1006;1016h");
+        a.resize(1600, 1300);
+        assert!(
+            keys.try_iter()
+                .all(|input| matches!(input, Input::Resize(..)))
+        );
+        let x = a.left() + PAD;
+        let y = TOP + 999;
+        let mods = MouseModifiers::default();
+        assert!(a.mouse_down(x, y, Left, mods));
+        check_bytes(&keys, b"\x1b[<0;1;1000M");
+        let check_motion = |expected: &[u8]| {
+            let Input::Motion(motion) = keys.try_recv().unwrap() else {
+                panic!("missing motion");
+            };
+            let report = motion.take().unwrap();
+            assert_eq!(report.as_slice(), expected);
+            let start = std::ptr::from_ref(&report).addr();
+            let storage = start..start + size_of_val(&report);
+            assert!(storage.contains(&report.as_slice().as_ptr().addr()));
+        };
+        a.mouse_moved(x + 998, y, mods);
+        check_motion(b"\x1b[<32;999;1000M");
+        a.mouse_moved(x + 999, y, mods);
+        check_motion(b"\x1b[<32;1000;1000M");
+        a.mouse_moved(x + 998, y, mods);
+        a.mouse_moved(x + 999, y, mods);
+        a.mouse_moved(x + 1000, y, mods);
+        assert!(a.mouse_up(x + 1000, y, Left));
+        check_motion(b"\x1b[<32;1001;1000M");
+        check_bytes(&keys, b"\x1b[<0;1001;1000m");
         assert!(keys.try_recv().is_err());
     }
 

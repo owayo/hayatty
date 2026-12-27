@@ -69,21 +69,50 @@ use pty::{self as terminal, Console};
 
 pub use hayatty_vt::PtyBytes;
 
-// キューの末尾がポインタの移動なら、未処理の位置を最新のセルで置き換える。
+// ESC [ <, three digits, two semicolons, two u32 coordinates and M/m.
+pub const REPORT_BYTES: usize = 3 + 3 + 2 + 2 * 10 + 1;
+
+pub struct MotionReport {
+    bytes: [u8; REPORT_BYTES],
+    len: u8,
+}
+
+impl MotionReport {
+    pub fn new(bytes: [u8; REPORT_BYTES], len: usize) -> Self {
+        assert!(len <= REPORT_BYTES);
+        Self {
+            bytes,
+            len: len as u8,
+        }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+
+    #[cfg(test)]
+    pub fn copy(data: &[u8]) -> Self {
+        let mut bytes = [0; REPORT_BYTES];
+        bytes[..data.len()].copy_from_slice(data);
+        Self::new(bytes, data.len())
+    }
+}
+
+// キューの末尾がポインタの移動なら、未処理の位置を最新の報告で置き換える。
 // 書き込みスレッドは値を取り出してロックを離した後にだけ PTY を呼ぶ。
 #[derive(Clone, Default)]
-pub struct Motion(Arc<Mutex<Option<PtyBytes>>>);
+pub struct Motion(Arc<Mutex<Option<MotionReport>>>);
 
 impl Motion {
-    pub fn take(&self) -> Option<PtyBytes> {
+    pub fn take(&self) -> Option<MotionReport> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
-    fn replace(&self, bytes: PtyBytes) -> bool {
+    fn replace(&self, report: MotionReport) -> bool {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .replace(bytes)
+            .replace(report)
             .is_some()
     }
 }
@@ -168,7 +197,7 @@ fn queued_sizes_do_not_cross_a_key_or_pointer_event() {
     tx.send(Input::Write(PtyBytes::copy(b"x"))).unwrap();
     tx.send(Input::Resize(90, 40)).unwrap();
     let motion = Motion::default();
-    motion.replace(PtyBytes::copy(b"move"));
+    motion.replace(MotionReport::copy(b"move"));
     tx.send(Input::Motion(motion)).unwrap();
     tx.send(Input::Resize(110, 48)).unwrap();
     tx.send(Input::Resize(101, 42)).unwrap();
@@ -198,7 +227,8 @@ fn pending_motion_reuses_storage_without_reordering_other_input() {
     let (tx, rx) = mpsc::channel();
     let (_, output) = mpsc::channel();
     let shell = Shell::mock(tx, output);
-    let send = |b| shell.send_motion(PtyBytes::copy(&[b]));
+    assert!(shell.motion.take().is_none());
+    let send = |b| shell.send_motion(MotionReport::copy(&[b]));
     send(1).unwrap();
     let Input::Motion(first) = rx.try_recv().unwrap() else {
         panic!()
@@ -558,9 +588,9 @@ impl Shell {
         self.enqueue(command)
     }
 
-    pub fn send_motion(&self, bytes: PtyBytes) -> io::Result<()> {
+    pub fn send_motion(&self, report: MotionReport) -> io::Result<()> {
         let motion = self.motion.take().unwrap_or_default();
-        if !motion.replace(bytes) {
+        if !motion.replace(report) {
             self.enqueue(Input::Motion(motion.clone()))?;
         }
         self.motion.set(Some(motion));

@@ -556,7 +556,7 @@ fn encode_input(bytes: &PtyBytes, data: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::Motion;
+    use crate::shell::{Motion, MotionReport};
     use hayatty_pty::hub::Flush;
     use std::sync::mpsc;
 
@@ -792,9 +792,31 @@ mod tests {
     }
 
     #[test]
+    fn motion_writes_preserve_pixel_reports_on_both_sides_of_a_reply() {
+        let (tx, rx) = mpsc::channel();
+        let shell = crate::shell::Shell::mock(tx, mpsc::channel().1);
+        let send = |report| shell.send_motion(MotionReport::copy(report)).unwrap();
+        let first = b"\x1b[<32;999;1000M";
+        let last = b"\x1b[<32;1001;1000M";
+        send(first);
+        shell.send(reply(PtyBytes::copy(b"\x1b[1;1R"))).unwrap();
+        send(b"\x1b[<32;1000;1000M");
+        send(last);
+        let mut terminal = terminal(rx.try_iter().collect(), false);
+        let mut data = Vec::with_capacity(last.len());
+        for expected in [first.as_slice(), b"\x1b[1;1R", last] {
+            data.clear();
+            assert!(matches!(terminal.next(&mut data), Action::Write));
+            assert_eq!(data, expected);
+            assert!(!terminal.typed);
+        }
+        assert!(matches!(terminal.next(&mut data), Action::Wait));
+    }
+
+    #[test]
     fn only_input_of_the_user_is_followed_by_an_echo() {
         let motion = Motion::default();
-        motion.replace(PtyBytes::copy(b"\x1b[<35;1;1M"));
+        motion.replace(MotionReport::copy(b"\x1b[<35;1;1M"));
         for (input, written, echo) in [
             (Input::Write(PtyBytes::copy(b"x")), b"x".as_slice(), true),
             (reply(PtyBytes::copy(b"\x1b[1;1R")), b"\x1b[1;1R", false),
