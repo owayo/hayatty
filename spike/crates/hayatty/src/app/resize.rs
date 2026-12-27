@@ -158,6 +158,7 @@ impl App {
         self.reveal_workspace();
         self.reveal_tab();
         self.search_tick(true);
+        self.wake_filter();
         self.refresh_pinned();
     }
 }

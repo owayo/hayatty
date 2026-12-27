@@ -3112,10 +3112,11 @@ fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
         Font::Small,
         ui.muted,
         &tr_format!(
-            "{} / {} 行    Esc で戻る",
-            "{} / {} lines    Esc Back",
+            "{} / {}{} 行    Esc で戻る",
+            "{} / {}{} lines    Esc Back",
             f.matched(),
-            f.total
+            f.total,
+            if f.scanning() { "…" } else { "" }
         ),
     );
     for (i, line) in f.visible_rows(app.filter_rows()).enumerate() {

@@ -365,6 +365,9 @@ impl Tab {
     }
 
     fn set_visible(&mut self, visible: bool) {
+        if !visible && let Some(filter) = &mut self.filter {
+            filter.hide();
+        }
         if self.term.set_visible(visible) {
             self.flush_replies();
         }
@@ -589,7 +592,7 @@ impl Tab {
             let cols = self.term.cols();
             f.refresh(&mut self.term, &b, cols);
         } else {
-            f.detach();
+            f.detach(&mut self.term);
         }
     }
 
@@ -1591,6 +1594,7 @@ impl App {
         if !self.presentation.hidden {
             ws.tabs[i].restore_history();
             ws.tabs[i].refresh_filter();
+            self.wake_filter();
         }
         self.sync_focus();
         self.selecting = false;
@@ -1652,6 +1656,7 @@ impl App {
             if visible {
                 self.tab_mut().restore_history();
                 self.tab_mut().refresh_filter();
+                self.wake_filter();
                 self.search_tick(true);
                 self.refresh_pinned();
             } else {
@@ -2160,6 +2165,15 @@ impl App {
         if self.searching() {
             repaint |= self.search_tick(foreground.received);
         }
+        if self.filter_work() {
+            let rows = self.filter_rows();
+            let tab = self.tab_mut();
+            let filter = tab.filter.as_mut().unwrap();
+            let before = filter.visible_key(rows);
+            filter.step(&mut tab.term);
+            repaint |= before != filter.visible_key(rows);
+            more |= filter.scanning();
+        }
         if more {
             (self.wake)();
         }
@@ -2223,6 +2237,7 @@ impl App {
             {
                 f.extend_query(text, tab.term.cols());
             }
+            self.wake_filter();
             return true;
         }
         if let Some(log) = tab.shell.as_ref().filter(|shell| shell.is_log()) {
@@ -2323,6 +2338,7 @@ impl App {
         let tab = self.tab_mut();
         if let Some(filter) = &mut tab.filter {
             filter.extend_query(text, tab.term.cols());
+            self.wake_filter();
             return PasteResult::Done;
         }
         if tab.shell.as_ref().is_some_and(Shell::is_log) {
@@ -2434,10 +2450,16 @@ impl App {
             changed |= self.selection.take().is_some();
         }
         let visible = self.filter_rows();
-        if let Some(f) = &mut self.tab_mut().filter {
+        let tab = self.tab_mut();
+        if let Some(f) = &mut tab.filter {
             let before = f.visible_key(visible);
             f.scroll_by(lines, visible);
-            return changed || before != f.visible_key(visible);
+            if f.scanning() && !tab.term.alternate_screen() {
+                f.step(&mut tab.term);
+            }
+            changed |= before != f.visible_key(visible);
+            self.wake_filter();
+            return changed;
         }
         changed |= self.release_frame();
         let top = self.tab().history_anchor;
@@ -3543,6 +3565,7 @@ impl App {
         let b = blocks[i].clone();
         tab.selected = Some(b.prompt);
         tab.filter = Some(Box::new(Filter::new(&mut tab.term, &b, case, cols)));
+        self.wake_filter();
         self.sync_visibility();
         self.clear_pane_frames();
         self.menu = None;
@@ -3565,6 +3588,7 @@ impl App {
             let tab = self.tab_mut();
             tab.selected = Some(b.prompt);
             tab.filter = Some(Box::new(Filter::new(&mut tab.term, &b, case, cols)));
+            self.wake_filter();
             self.sync_visibility();
             self.selection = None;
         }
@@ -3623,10 +3647,11 @@ impl App {
         true
     }
     pub fn copy_part(&mut self, part: Part) -> String {
-        if let Some(f) = &self.tab().filter
+        let tab = self.tab_mut();
+        if let Some(f) = &tab.filter
             && part == Part::Output
         {
-            return f.result();
+            return f.copy_result(&mut tab.term);
         }
         let Some(b) = self.block().cloned() else {
             return String::new();
@@ -3651,6 +3676,17 @@ impl App {
                 f.exclude = !f.exclude;
             }
             f.apply(cols);
+            self.wake_filter();
+        }
+    }
+    fn filter_work(&self) -> bool {
+        !self.presentation.hidden
+            && self.tab().filter.as_ref().is_some_and(|f| f.scanning())
+            && !self.tab().term.alternate_screen()
+    }
+    fn wake_filter(&self) {
+        if self.filter_work() {
+            (self.wake)();
         }
     }
     pub fn filtering(&self) -> bool {
@@ -4401,6 +4437,44 @@ pub(crate) mod tests {
         assert!(!a.tab().term.modes().sync_output);
         assert_eq!(a.pinned_name(), Some("show"));
         assert_eq!(a.tab().term.row_text(2), "four");
+    }
+
+    #[test]
+    fn large_filter_wakes_only_until_the_visible_search_finishes() {
+        let mut a = app();
+        let t = &mut a.tab_mut().term;
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07");
+        t.feed(&b"one\r\ntwo\r\n".repeat(5000));
+        t.feed(b"last\r\n\x1b]133;D;0\x07");
+        a.toggle_filter();
+        assert!(a.filter_work() && a.wake_pending.load(Ordering::Acquire));
+        a.write("o");
+        a.handle_wake();
+        a.write("ne");
+        assert_eq!(a.copy(), vec!["one"; 5000].join("\n"));
+        a.select_tab(0);
+        a.handle_wake();
+        assert!(!a.wake_pending.load(Ordering::Acquire));
+        a.select_tab(1);
+        for _ in 0..16 {
+            if !a.wake_pending.load(Ordering::Acquire) {
+                break;
+            }
+            a.handle_wake();
+        }
+        assert!(!a.filter_work() && !a.wake_pending.load(Ordering::Acquire));
+        let f = a.tab().filter.as_ref().unwrap();
+        assert_eq!((f.matched(), f.total), (5000, 10001));
+        assert_eq!(f.visible_rows(1).next(), Some("one"));
+        a.write("more");
+        assert!(a.filter_work());
+        assert!(a.escape());
+        a.handle_wake();
+        assert!(!a.filtering() && !a.wake_pending.load(Ordering::Acquire));
+        assert_eq!(
+            a.copy_part(Part::Output),
+            "one\ntwo\n".repeat(5000) + "last"
+        );
     }
 
     #[test]
