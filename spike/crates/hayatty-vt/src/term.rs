@@ -832,6 +832,12 @@ impl Terminal {
         usize::from(self.row_id(row))
     }
 
+    /// 行番号の輪で先頭を指す位置。全画面スクロールでだけ進退し、部分スクロールでは動かない。
+    /// 同じ大きさの同じ画面に限り、[Self::scroll_generation] の差と照合して使う。
+    pub fn row_ring_origin(&self) -> u16 {
+        self.top as u16
+    }
+
     /// 表示行に対応する物理行の番号。スクロールで動いた行の追跡に使う。
     /// 画面の切り替えやリサイズをまたいで比較せず、内容の変更は別に確認する。
     #[inline]

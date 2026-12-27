@@ -324,6 +324,181 @@ fn draw_places_visible_text_and_preedit_in_their_own_panes() {
     }
 }
 
+fn fill_log(a: &mut App) {
+    let t = &mut a.tab_mut().term;
+    t.feed(b"\x1b[?25l");
+    for row in 1..=t.rows() {
+        t.feed(format!("\x1b[{row};1H{row:03} :: build \x1b[32m日本語\x1b[0m done").as_bytes());
+    }
+}
+
+#[test]
+fn pane_scroll_only_redraws_the_line_appended_to_a_log() {
+    for height in [40, 80] {
+        let mut a = app();
+        grid(&mut a, 160, height);
+        assert!(a.pane_key('d', false));
+        a.select_tab(1);
+        fill_log(&mut a);
+        let mut damage = OutputDamage::default();
+        damage.presented(&mut a, 1.);
+        let rows = height as usize;
+        for i in 0..100 {
+            let line = format!("\x1b[{height};1H\r\n{i:03} :: build \x1b[32m日本語\x1b[0m done");
+            a.tab_mut().term.feed(line.as_bytes());
+            let parts = a.pane_changes(&damage).unwrap();
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].index, 1);
+            assert_eq!(parts[0].rows, rows - 1..rows);
+            assert_eq!(parts[0].shift, -1);
+            damage.presented(&mut a, 1.);
+        }
+        for i in 0..100 {
+            a.tab_mut().term.feed(if i % 2 == 0 {
+                b"\x1b[3;5H0"
+            } else {
+                b"\x1b[3;5H1"
+            });
+            let parts = a.pane_updates(&damage, 1., |_, _| unreachable!()).unwrap();
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].rows, 2..3);
+            damage.presented(&mut a, 1.);
+        }
+    }
+}
+
+#[test]
+fn pane_scroll_rejects_stale_pixels_and_keeps_independent_panes_separate() {
+    let mut a = app();
+    grid(&mut a, 160, 40);
+    assert!(a.pane_key('d', false));
+    a.tab_mut().term.feed(b"\x1b[?25l");
+    let mut damage = OutputDamage::default();
+    damage.presented(&mut a, 1.);
+    a.spaces[0].tabs[1].term.feed(b"\x1b[S\x1b[7;1HX");
+    a.spaces[0].tabs[2].term.feed(b"\x1b[2T");
+    assert!(
+        a.pane_updates(&damage, 1.25, |_, _| unreachable!())
+            .is_none()
+    );
+    let mut attempts = vec![];
+    let parts = a
+        .pane_updates(&damage, 1., |part, dy| {
+            attempts.push((part.index, dy));
+            part.index == 2
+        })
+        .unwrap();
+    assert_eq!(attempts, [(1, -1), (2, 2)]);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].rows, 0..40);
+    assert_eq!(parts[1].rows, 0..2);
+    damage.presented(&mut a, 1.);
+    a.tab_mut().term.feed(b"\x1b[20S");
+    let parts = a.pane_updates(&damage, 1., |_, _| unreachable!()).unwrap();
+    assert_eq!(parts[0].rows, 0..40);
+    damage.presented(&mut a, 1.);
+    a.tab_mut().term.feed(b"\x1b[S");
+    a.set_display_scale(1.25);
+    assert!(
+        a.pane_updates(&damage, 1.25, |_, _| unreachable!())
+            .is_none()
+    );
+}
+
+// Scroll the lower right pane. Compare the whole window, including both neighbours and dividers.
+pub(crate) fn exercise_pane_scroll(
+    scale: f32,
+    mut present: impl FnMut(&mut App, &str, bool) -> Option<usize>,
+) {
+    let mut a = app();
+    a.font = crate::preferences::Fonts::defaults();
+    a.set_display_scale(scale);
+    grid(&mut a, 100, 25);
+    assert!(a.pane_key('d', false));
+    assert!(a.pane_key('d', true));
+    let _tx = connect_output(a.tab_mut());
+    for tab in &mut a.spaces[0].tabs[1..3] {
+        tab.term.feed(b"neighbour\r\n\x1b[44m protected \x1b[0m");
+    }
+    fill_log(&mut a);
+    let n = a.tab().term.rows();
+    assert_eq!(present(&mut a, "initial", true), None);
+    let mut check = |a: &mut App, label: &str, bytes: &[u8], expected| {
+        a.tab_mut().term.feed(bytes);
+        assert_eq!(present(a, label, true), expected, "{label}");
+    };
+    check(&mut a, "append", b"\r\nnext", Some(1));
+    // The text from row four is now in row three and will move again.
+    check(
+        &mut a,
+        "rewrite while scrolling",
+        b"\x1b[3;1H004\x1b[S",
+        Some(1),
+    );
+    check(&mut a, "rewrite moved row", b"\x1b[2;1H004", Some(0));
+    check(&mut a, "edit moved row", b"\x1b[2;1H005", Some(1));
+    check(
+        &mut a,
+        "before and after",
+        b"\x1b[6;1Hprev\x1b[2S\x1b[8;4Hnow",
+        Some(4),
+    );
+    check(&mut a, "reverse", b"\x1b[2T", Some(2));
+    check(&mut a, "partial", b"\x1b[2;8r\x1b[S\x1b[r", Some(n));
+    check(&mut a, "mixed", b"\x1b[S\x1b[3;7r\x1b[T\x1b[r", Some(n));
+    check(&mut a, "directions", b"\x1b[2S\x1b[T", Some(n));
+    check(&mut a, "show cursor", b"\x1b[?25h\x1b[6;1H", Some(1));
+    check(&mut a, "cursor", b"\x1b[S", Some(3));
+    a.selection = Some(crate::app::Selection::Drag((2, 0), (2, 4)));
+    check(&mut a, "selection", b"\x1b[S", Some(4));
+    a.selection = None;
+    a.marked = "変換中".into();
+    check(&mut a, "preedit", b"", None);
+    check(&mut a, "move under preedit", b"\x1b[S", Some(n));
+    a.marked.clear();
+    check(&mut a, "clear preedit", b"\x1b[?25l", None);
+    check(
+        &mut a,
+        "screen round trip",
+        b"\x1b[?1049h\x1b[S\x1b[?1049l",
+        Some(n),
+    );
+    // Feed the presentation directly so a pending title update or the
+    // synchronization timeout cannot change the frame under test.
+    let active = a.workspace().active;
+    a.presentation.feed(
+        &mut a.spaces[0].tabs[active],
+        b"\x1b[7;2HA\x1b[?2026h\x1b[S\x1b[8;1HB",
+    );
+    assert!(a.holding_frame());
+    assert_eq!(a.pane_row(active, 6).0[1].codepoint(), u32::from(b'A'));
+    assert_eq!(a.tab().term.row_cells(7)[0].codepoint(), u32::from(b'B'));
+    check(&mut a, "held", b"", Some(1));
+    a.presentation
+        .feed(&mut a.spaces[0].tabs[active], b"\x1b[?2026l");
+    assert!(!a.holding_frame());
+    assert_eq!(a.pane_row(active, 5).0[1].codepoint(), u32::from(b'A'));
+    assert_eq!(a.pane_row(active, 7).0[0].codepoint(), u32::from(b'B'));
+    check(&mut a, "released", b"", Some(n));
+    assert!(a.scroll(false, 1));
+    check(&mut a, "history", b"", None);
+    check(&mut a, "scroll with history", b"\x1b[S", Some(n));
+    assert!(a.scroll(false, -100));
+    check(&mut a, "latest", b"", None);
+    a.tab_mut().term.feed(b"\x1b[S\x1b[4;2Hchanged");
+    assert_eq!(present(&mut a, "transfer failed", false), Some(n));
+    use crate::images::tests::{placeholders, transmit};
+    a.tab_mut()
+        .term
+        .feed(&transmit("i=1,c=2,r=1,f=32,s=1,v=1", &[255, 0, 0, 255]));
+    a.tab_mut().term.feed(placeholders(1, 2, 1).as_bytes());
+    assert_eq!(present(&mut a, "image", true), Some(n));
+    a.tab_mut().term.feed(b"\x1b[S");
+    assert_eq!(present(&mut a, "image moved", true), Some(n));
+    a.tab_mut().term.feed(b"\x1bc");
+    assert_eq!(present(&mut a, "reset", true), Some(n));
+}
+
 // Both native renderers also replay these updates and compare them to a full paint.
 pub(crate) fn exercise_pane_damage(mut present: impl FnMut(&mut App, &str) -> Option<Vec<Band>>) {
     let mut a = app();

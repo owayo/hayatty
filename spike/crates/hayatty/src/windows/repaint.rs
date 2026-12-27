@@ -153,22 +153,40 @@ impl Slide {
 
     fn move_window(&self, hwnd: HWND, app: &App, dpi: f32) -> bool {
         let rect = Band::new(app, dpi, self.area.clone()).rect;
-        // Windows invalidates exposed pixels, including any portion whose
-        // source was obscured. Never read the window DC as a backing store.
-        unsafe {
-            GetUpdateRect(hwnd, null_mut(), 0) == 0
-                && ScrollWindowEx(
-                    hwnd,
-                    0,
-                    self.pixels(app, dpi),
-                    &rect,
-                    &rect,
-                    null_mut(),
-                    null_mut(),
-                    SW_INVALIDATE,
-                ) != 0
-        }
+        (unsafe { GetUpdateRect(hwnd, null_mut(), 0) == 0 })
+            && scroll_window(hwnd, rect, self.pixels(app, dpi))
     }
+}
+
+fn scroll_window(hwnd: HWND, rect: RECT, dy: i32) -> bool {
+    // Windows invalidates exposed pixels, including any portion whose
+    // source was obscured. Never read the window DC as a backing store.
+    unsafe {
+        ScrollWindowEx(
+            hwnd,
+            0,
+            dy,
+            &rect,
+            &rect,
+            null_mut(),
+            null_mut(),
+            SW_INVALIDATE,
+        ) != 0
+    }
+}
+
+fn pane_updates(
+    app: &App,
+    damage: &OutputDamage,
+    dpi: f32,
+    mut transfer: impl FnMut(RECT, i32) -> bool,
+) -> Option<Vec<crate::app::panes::Band>> {
+    app.pane_updates(damage, dpi, |part, shift| {
+        let rows = app.workspace().tabs[part.index].term.rows();
+        let rect = Band::pane(app, dpi, part.index, part.area, 0..rows).rect;
+        let dy = shift * RowGrid::new(app.font.line_height(), dpi).pixels();
+        transfer(rect, dy)
+    })
 }
 
 // 絵文字の位置は DPI の倍率を掛ける前の行の上端で記録する。
@@ -652,8 +670,17 @@ impl Repaint {
     ) -> bool {
         let dpi = scale(hwnd);
         if app.split_view() {
-            self.pending = None;
-            if let Some(parts) = app.pane_changes(&self.damage) {
+            let ready = self.pending.take().is_none();
+            let mut shifted = false;
+            if let Some(parts) = pane_updates(app, &self.damage, dpi, |rect, dy| {
+                // After the first move, the only invalid pixels belong to
+                // earlier, disjoint panes. Never move a pending frame twice.
+                let moved = ready
+                    && (shifted || unsafe { GetUpdateRect(hwnd, null_mut(), 0) == 0 })
+                    && scroll_window(hwnd, rect, dy);
+                shifted |= moved;
+                moved
+            }) {
                 let changed = !parts.is_empty();
                 for part in parts {
                     let band = Band::pane(app, dpi, part.index, part.area, part.rows);
@@ -665,7 +692,7 @@ impl Repaint {
                     self.pending = Some(Pending {
                         band: Band::new(app, dpi, 0..app.grid_rows()),
                         bars: Bars::default(),
-                        shifted: false,
+                        shifted,
                     });
                 }
                 return changed;
@@ -971,6 +998,43 @@ impl Repaint {
 
 #[cfg(any(test, feature = "measure-ui"))]
 impl Repaint {
+    fn draw_pane_updates(
+        &mut self,
+        dst: HDC,
+        app: &App,
+        resources: &mut RenderResources,
+        dpi: f32,
+        available: bool,
+    ) -> Option<usize> {
+        let parts = pane_updates(app, &self.damage, dpi, |r, dy| {
+            if !available {
+                return false;
+            }
+            let top = r.top + dy.max(0);
+            // SAFETY: the source and destination overlap inside the same pane.
+            unsafe {
+                BitBlt(
+                    dst,
+                    r.left,
+                    top,
+                    r.right - r.left,
+                    r.bottom - r.top - dy.abs(),
+                    dst,
+                    r.left,
+                    top - dy,
+                    SRCCOPY,
+                ) != 0
+            }
+        })?;
+        let mut count = 0;
+        for part in parts {
+            count += part.rows.len();
+            let strip = Band::pane(app, dpi, part.index, part.area, part.rows);
+            self.copy(dst, resources, app, dpi, strip.rect, Some(&strip));
+        }
+        Some(count)
+    }
+
     /// Paint the changes as `invalidate` and `paint` do, with a bitmap in place
     /// of the window. Return the number of rows, or `None` after a full paint.
     pub(super) fn draw_update(
@@ -980,6 +1044,13 @@ impl Repaint {
         resources: &mut RenderResources,
     ) -> Option<usize> {
         let dpi = 1.;
+        if app.split_view()
+            && let Some(count) = self.draw_pane_updates(dst, app, resources, dpi, true)
+        {
+            self.presented_rows(app, dpi, std::iter::empty());
+            self.trim(Instant::now());
+            return Some(count);
+        }
         let mut parts = Vec::new();
         let band = self.band(app, dpi);
         if let Some(band) = &band {
@@ -1292,6 +1363,39 @@ mod tests {
     fn apply_strips(a: &App, dpi: f32, screen: &mut [u32], width: usize, bars: Bars) {
         for strip in Band::strips(a, dpi, bars) {
             apply_strip(a, dpi, screen, width, &strip);
+        }
+    }
+
+    #[test]
+    fn pane_scroll_matches_full_paint() {
+        for dpi in [1., 1.25] {
+            let mut screen = None;
+            let mut repaint = Repaint::default();
+            let mut resources = RenderResources::default();
+            crate::app::panes::tests::exercise_pane_scroll(dpi, |a, label, success| {
+                let px = |v: i32| (v as f32 * dpi).round() as i32;
+                let (w, h) = (px(a.width), px(a.height));
+                let dst = screen
+                    .get_or_insert_with(|| Buffer::new(null_mut(), w, h).unwrap())
+                    .dc;
+                let count = repaint.draw_pane_updates(dst, a, &mut resources, dpi, success);
+                if count.is_none() {
+                    draw(dst, &mut resources, a, dpi, None);
+                }
+                let actual = capture(w, h, |dc| unsafe {
+                    assert_ne!(BitBlt(dc, 0, 0, w, h, dst, 0, 0, SRCCOPY), 0);
+                });
+                let expected = pixels(a, dpi, None);
+                if let Some(i) = actual.iter().zip(expected).position(|(x, y)| *x != y) {
+                    panic!(
+                        "{label}, dpi {dpi}: ({}, {})",
+                        i % w as usize,
+                        i / w as usize
+                    );
+                }
+                repaint.presented(a, dpi);
+                count
+            });
         }
     }
 

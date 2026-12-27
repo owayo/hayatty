@@ -86,6 +86,7 @@ struct Divider {
 #[derive(Clone, PartialEq)]
 struct Painted {
     scroll: u64,
+    origin: Option<u16>,
     palette: u64,
     reverse_video: bool,
     images: u64,
@@ -504,6 +505,30 @@ pub(crate) struct Band {
     pub index: usize,
     pub area: Area,
     pub rows: Range<usize>,
+    // The first band of a scrolling pane carries its signed displacement in rows.
+    shift: i32,
+}
+
+impl Painted {
+    fn shift_from(&self, before: &Self, rows: usize) -> Option<i32> {
+        let distance = self.scroll.checked_sub(before.scroll)?;
+        // The generation counts every row moved, including partial and reverse
+        // scrolls. Only a whole screen moves the ring origin. Below half a turn,
+        // equality proves that every move was full-height and in one direction.
+        if distance == 0 || distance > ((rows - 1) / 2) as u64 {
+            return None;
+        }
+        let rows = rows as i32;
+        let up = (i32::from(self.origin?) - i32::from(before.origin?)).rem_euclid(rows);
+        let distance = distance as i32;
+        if up == distance {
+            Some(-distance)
+        } else if rows - up == distance {
+            Some(distance)
+        } else {
+            None
+        }
+    }
 }
 
 impl App {
@@ -790,6 +815,33 @@ impl App {
             .filter_map(|p| Some((ws.tabs.iter().position(|t| t.id == p.id)?, p.area)))
     }
 
+    // Validate every pane before moving pixels. Failed transfers replace that
+    // pane's disjoint bands with a single full-height repaint.
+    pub(crate) fn pane_updates(
+        &self,
+        damage: &OutputDamage,
+        scale: f32,
+        mut transfer: impl FnMut(&Band, i32) -> bool,
+    ) -> Option<Vec<Band>> {
+        // Changing the scale also rebuilds the layout and drops all Painted records.
+        if scale != self.display_scale() {
+            return None;
+        }
+        let mut parts = self.pane_changes(damage)?;
+        let mut failed = None;
+        parts.retain_mut(|part| {
+            if failed == Some(part.index) {
+                return false;
+            }
+            if part.shift != 0 && !transfer(part, part.shift) {
+                failed = Some(part.index);
+                part.rows = 0..self.workspace().tabs[part.index].term.rows();
+            }
+            true
+        });
+        Some(parts)
+    }
+
     pub(crate) fn pane_changes(&self, damage: &OutputDamage) -> Option<Vec<Band>> {
         let ws = self.workspace();
         let splits = ws.splits.as_ref()?;
@@ -828,13 +880,63 @@ impl App {
             // Several reads can clear live row marks before a mixed page is painted.
             let full = (active && self.reading_dirty)
                 || before.history != now.history
-                || before.scroll != now.scroll
                 || before.images != now.images
                 || before.alternate != now.alternate
                 || before.reverse_video != now.reverse_video
                 || before.palette != now.palette;
-            let selection = active && highlight != splits.painted_highlight;
+            let rows = 0..tab.term.rows();
+            let start = bands.len();
             let painted = damage.panes.get(slot);
+            let text_changed = |row| {
+                self.pane_dirty(index, row)
+                    && painted.is_none_or(|rows| !rows.matches(self, index, row))
+            };
+            let mut paint = |rows| {
+                bands.push(Band {
+                    index,
+                    area: pane.area,
+                    rows,
+                    shift: 0,
+                })
+            };
+            let scrolled = before.scroll != now.scroll;
+            if scrolled
+                && !full
+                && now.history.is_none()
+                && now.command.0.is_none()
+                && self.pane_images(index).is_none()
+                && (!active || (self.marked.is_empty() && self.hovered_link().is_none()))
+                && let Some(shift) = now.shift_from(before, rows.end)
+            {
+                let target = shift.max(0) as usize..rows.end - (-shift).max(0) as usize;
+                super::runs(
+                    rows.clone(),
+                    |row| {
+                        !target.contains(&row)
+                            || text_changed(row)
+                            || now.cursor.is_some_and(|c| c.0 == row)
+                            || before
+                                .cursor
+                                .is_some_and(|c| c.0 as i32 + shift == row as i32)
+                            || (active
+                                && Highlight::changed(
+                                    splits.painted_highlight,
+                                    highlight,
+                                    row,
+                                    Some((&target, shift as isize)),
+                                ))
+                    },
+                    paint,
+                );
+                // A nonzero shift always exposes at least one row. If the entire
+                // pane was overwritten, including a reset, no copy is necessary.
+                if bands[start].rows != rows {
+                    bands[start].shift = shift;
+                }
+                continue;
+            }
+            let full = full || scrolled;
+            let selection = active && highlight != splits.painted_highlight;
             let changed = |row: usize| {
                 (now.cursor != before.cursor
                     && [now.cursor, before.cursor]
@@ -843,18 +945,7 @@ impl App {
                         .any(|c| c.0 == row))
                     || (selection && Highlight::changed(splits.painted_highlight, highlight, row, None))
                     // The first live row follows the immutable history rows.
-                    || row.checked_sub(tab.history.rows.len()).is_some_and(|r| {
-                        self.pane_dirty(index, r)
-                            && painted.is_none_or(|rows| !rows.matches(self, index, r))
-                    })
-            };
-            let rows = 0..tab.term.rows();
-            let mut paint = |rows| {
-                bands.push(Band {
-                    index,
-                    area: pane.area,
-                    rows,
-                })
+                    || row.checked_sub(tab.history.rows.len()).is_some_and(text_changed)
             };
             // Preedit can wrap onto a changed row below the cursor. Repaint it
             // from the cursor's pane, leaving unrelated panes untouched.
@@ -887,8 +978,11 @@ impl App {
         } else {
             None
         };
+        let scroll = self.pane_scroll(index);
         Painted {
-            scroll: self.pane_scroll(index),
+            scroll,
+            // A synchronized frame can still be displaying the old row order.
+            origin: (scroll == tab.term.scroll_generation()).then_some(tab.term.row_ring_origin()),
             palette: self.pane_palette(index).generation(),
             reverse_video: self.pane_reverse_video(index),
             images: self.pane_images(index).map_or(0, |i| i.version()),

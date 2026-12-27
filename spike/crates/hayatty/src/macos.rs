@@ -2097,14 +2097,39 @@ impl OutputBands {
         !app.font.symbols.maps_ascii()
     }
 
+    #[cfg(test)]
     fn new(app: &App, damage: &MacDamage, scale: f32, fonts: &FontSet) -> Option<Self> {
+        Self::with_scroll(app, damage, scale, fonts, |_, _| false)
+    }
+
+    fn with_scroll(
+        app: &App,
+        damage: &MacDamage,
+        scale: f32,
+        fonts: &FontSet,
+        mut transfer: impl FnMut(NSRect, NSSize) -> bool,
+    ) -> Option<Self> {
         if !Self::eligible(app) {
             return None;
         }
         if app.split_view() {
             let lh = app.font.line_height();
             let bands = app
-                .pane_changes(&damage.output)?
+                .pane_updates(&damage.output, scale, |part, shift| {
+                    // Both source and destination must fit the pane. The flipped
+                    // view uses positive y below the origin, in whole points.
+                    let area = part.area;
+                    let dy = shift * lh;
+                    let source = rect(
+                        area.left,
+                        area.top + (-dy).max(0),
+                        area.width,
+                        area.height - dy.abs(),
+                    );
+                    damage.output.scroll.is_some()
+                        && scale.fract() == 0.
+                        && transfer(source, NSSize::new(0., f64::from(dy)))
+                })?
                 .into_iter()
                 .map(|part| {
                     let area = part.area;
@@ -2273,6 +2298,9 @@ fn request_output_frame(view: &View, request: FrameRequest) {
         // Output may have changed more rows or scrolled since the first wake.
         // Compute the bands only after the frame is due, and release the app
         // borrow before displayIfNeeded reenters drawRect.
+        // Scrolling the view can itself ask AppKit to draw. Collect just the
+        // moves here and release both RefCell borrows before calling AppKit.
+        let mut moves = Vec::new();
         let bands = visible
             .as_ref()
             .filter(|_| !view.needsDisplay())
@@ -2280,9 +2308,23 @@ fn request_output_frame(view: &View, request: FrameRequest) {
                 let app = view.ivars().try_borrow().ok()?;
                 let scale = w.backingScaleFactor() as f32;
                 let fonts = FontSet::current(&app.font);
-                DAMAGE.with_borrow(|damage| OutputBands::new(&app, damage, scale, &fonts))
+                DAMAGE.with_borrow(|damage| {
+                    OutputBands::with_scroll(&app, damage, scale, &fonts, |source, delta| {
+                        moves.push((source, delta));
+                        true
+                    })
+                })
             });
         if let Some(bands) = bands {
+            for (source, delta) in moves {
+                if !scroll_pane(view, source, delta) {
+                    // AppKit needs a wider update. Discard the plan even if
+                    // we already moved an earlier pane.
+                    view.setNeedsDisplay(true);
+                    view.displayIfNeeded();
+                    return;
+                }
+            }
             let mut changed = false;
             for area in bands.regions(&view.ivars().borrow()) {
                 view.setNeedsDisplayInRect(area);
@@ -2307,6 +2349,19 @@ fn request_output_frame(view: &View, request: FrameRequest) {
     if echo && visible.is_some() {
         view.displayIfNeeded();
     }
+}
+
+fn scroll_pane(view: &View, source: NSRect, delta: NSSize) -> bool {
+    if view.needsDisplay() || view.visibleRect() != view.bounds() {
+        return false;
+    }
+    // A pane shares the terminal view with the other panes. Ask AppKit
+    // to move the backing pixels in that view, without adding a scroll view.
+    #[allow(deprecated)]
+    view.scrollRect_by(source, delta);
+    // AppKit can request a repaint instead of copying pixels, or reenter
+    // drawRect for an unrelated invalidation and discard our damage record.
+    !view.needsDisplay() && DAMAGE.with_borrow(|damage| damage.output.scroll.is_some())
 }
 
 fn display_interval(view: &View) -> Duration {
@@ -3648,6 +3703,26 @@ pub fn draw_samples(app: &App) -> (std::time::Duration, Vec<std::time::Duration>
     })
 }
 
+#[cfg(any(test, feature = "measure-ui"))]
+fn move_pane_pixels<T: Copy>(
+    pixels: &mut [T],
+    width: usize,
+    scale: usize,
+    source: NSRect,
+    delta: NSSize,
+) {
+    let x = source.origin.x as usize * scale;
+    let y = source.origin.y as usize * scale;
+    let h = source.size.height as usize * scale;
+    let dy = delta.height as isize * scale as isize;
+    for i in 0..h {
+        let row = y + if dy > 0 { h - 1 - i } else { i };
+        let start = row * width + x;
+        let target = row.checked_add_signed(dy).unwrap() * width + x;
+        pixels.copy_within(start..start + source.size.width as usize * scale, target);
+    }
+}
+
 /// Paint updates into a bitmap that stands for the view.
 #[cfg(feature = "measure-ui")]
 pub fn draw_updates<R>(
@@ -3656,10 +3731,28 @@ pub fn draw_updates<R>(
 ) -> R {
     let fonts = FontSet::current(&app.font);
     let mut damage = MacDamage::default();
-    with_bitmap((app.width, app.height), |cg| {
+    let size = (app.width, app.height);
+    with_bitmap(size, |cg| {
         run(app, &mut |app| {
             autoreleasepool(|_| {
-                let bands = OutputBands::new(app, &damage, 1., &fonts);
+                let bands = OutputBands::with_scroll(app, &damage, 1., &fonts, |source, delta| {
+                    CGContext::flush(Some(cg));
+                    let data = objc2_core_graphics::CGBitmapContextGetData(Some(cg));
+                    if data.is_null() || size != (app.width, app.height) {
+                        return false;
+                    }
+                    // SAFETY: with_bitmap owns a tightly packed four-byte bitmap.
+                    // Flush before borrowing its pixels, and release them before drawing.
+                    let width = app.width as usize;
+                    let pixels = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            data.cast::<u32>(),
+                            width * app.height as usize,
+                        )
+                    };
+                    move_pane_pixels(pixels, width, 1, source, delta);
+                    true
+                });
                 let mut canvas = AppKitSurface::new(&app.font, 1.);
                 canvas.reach = damage.lend(bands.as_ref());
                 match &bands {
@@ -4327,8 +4420,30 @@ mod tests {
 
         // 描いた行を返す。全体を描いたら None。画素も記録も全面描画と同じになることを確かめる。
         fn update(&mut self, a: &mut App, label: &str) -> Option<Vec<Range<usize>>> {
+            self.update_with_scroll(a, label, true)
+        }
+
+        fn update_with_scroll(
+            &mut self,
+            a: &mut App,
+            label: &str,
+            success: bool,
+        ) -> Option<Vec<Range<usize>>> {
             let scale = self.scale;
-            let bands = OutputBands::new(a, &self.damage, scale as f32, &self.fonts);
+            let bands = OutputBands::with_scroll(
+                a,
+                &self.damage,
+                scale as f32,
+                &self.fonts,
+                |source, delta| {
+                    if !success {
+                        return false;
+                    }
+                    let width = a.width as usize * scale;
+                    move_pane_pixels(&mut self.pixels, width, scale, source, delta);
+                    true
+                },
+            );
             let lent = self.damage.lend(bands.as_ref());
             let (image, reach) = self.paint(a, lent, bands.as_ref());
             if let Some(bands) = &bands {
@@ -4355,6 +4470,29 @@ mod tests {
             assert!(near, "{label}");
             bands.map(|bands| bands.rows())
         }
+    }
+
+    #[test]
+    fn pane_scroll_matches_full_paint() {
+        autoreleasepool(|_| {
+            let fonts = test_fonts();
+            for scale in [1, 2] {
+                let mut screen: Option<Screen> = None;
+                crate::app::panes::tests::exercise_pane_scroll(
+                    scale as f32,
+                    |a, label, success| {
+                        if let Some(screen) = &mut screen {
+                            screen
+                                .update_with_scroll(a, label, success)
+                                .map(|rows| rows.iter().map(Range::len).sum())
+                        } else {
+                            screen = Some(Screen::new(a, &fonts, scale));
+                            None
+                        }
+                    },
+                );
+            }
+        });
     }
 
     #[test]
