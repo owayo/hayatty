@@ -743,13 +743,14 @@ impl Terminal {
         i
     }
 
-    /// 3 バイトの文字が続く区間を、いまの行に収まるぶんだけ、まとめて書く。
+    /// 3 バイト文字の列と後続の印字可能な ASCII を、いまの行に収まるぶんだけ、まとめて書く。
     ///
     /// 返り値は消費したバイト数。折り返しが要る文字、幅が 0 の文字、正しくない並びに当たったら、
     /// そこで止まる（その文字は消費しない）。結果は、1 文字ずつ `print_char` で書いた場合と同じである。
     ///
     /// `VOICED` は、分かれた濁点や半濁点の直後に使う。この区間では、続く濁点もその場で付ける。
     /// ふだんの日本語が通る側には、そのための分岐を持たせない。
+    #[inline(never)]
     fn print_three_byte_run<const VOICED: bool>(&mut self, input: &[u8]) -> usize {
         if !self.prepare_utf8_run(VOICED) {
             return 0;
@@ -763,9 +764,9 @@ impl Terminal {
         let mut i = 0;
         loop {
             let row = &mut self.cells[phys * cols..(phys + 1) * cols];
-            while i + 2 < input.len() {
-                let (b0, b1, b2) = (input[i], input[i + 1], input[i + 2]);
-                if b0 & 0xF0 != 0xE0 || b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 {
+            while let [b0 @ 0xe0..=0xef, b1, b2, ..] = input[i..] {
+                // 後続 2 バイトの上位 2 ビットがどちらも 10 かを一度に確かめる。
+                if u16::from_ne_bytes([b1, b2]) & 0xc0c0 != 0x8080 {
                     break;
                 }
                 let cp = (u32::from(b0 & 0x0F) << 12)
@@ -789,7 +790,23 @@ impl Terminal {
                 col += w;
                 i += 3;
             }
-            if !VOICED || col == start || !self.attach_voiced_mark(&input[i..], col) {
+            if !VOICED {
+                // ASCII も同じ行に収まる分だけ既存の一括書き込みを使う。
+                // DEC 特殊図形の変換と行をまたぐ処理は print_ascii に任せる。
+                if col == cols
+                    || !matches!(input.get(i), Some(0x20..=0x7e))
+                    || self.charsets.graphics()
+                {
+                    break;
+                }
+                let rest = &input[i..];
+                let n = scan::printable_run(&rest[..rest.len().min(cols - col)]);
+                crate::bulk::write_ascii(&mut row[col..col + n], &rest[..n], tmpl);
+                col += n;
+                i += n;
+                continue;
+            }
+            if col == start || !self.attach_voiced_mark(&input[i..], col) {
                 break;
             }
             i += 3;
@@ -2593,6 +2610,18 @@ fn ext_color_colon(subs: &[u16]) -> Option<Color> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn three_byte_run_includes_printable_ascii_up_to_a_control() {
+        let mut t = Terminal::new(80, 2, Default::default());
+        let mixed = "字1字ID=42 件12345678数1234567890123456末尾OK";
+        let input = format!("{mixed}\r1234567890123456字");
+        assert_eq!(
+            t.print_three_byte_run::<false>(input.as_bytes()),
+            mixed.len()
+        );
+        assert_eq!(t.row_text(0), mixed);
+    }
 
     #[test]
     fn repeat_sgr_only_needs_one_style_sync() {
