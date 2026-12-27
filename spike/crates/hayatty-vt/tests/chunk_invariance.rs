@@ -427,6 +427,26 @@ fn mixed_two_byte_runs_match_byte_at_a_time() {
         b"\xc3\xa9\x7f\xc2\x91\xc3\xb1\xc0\x80\xce\xbb\xc2\x1b[2b\xc3\xa9\xdf",
         b"\xce\x91\xc3B\xd1\x83\xe2\x80\xd0\x94\xff\xc3\xb1\xc1\xaf\x1b[6n",
     ];
+    check_every_split_against_single_bytes(cases);
+}
+
+#[test]
+fn mixed_three_byte_runs_match_byte_at_a_time() {
+    check_every_split_against_single_bytes(&[
+        "\x1b[1;31m項1件2行\x1b[44m値=42 件\x1b[m\r\n字1字\x1b[2b\r\n末2行\x1b[6n".as_bytes(),
+        "字1234字a字12345字b字123456字c字12345678字".as_bytes(),
+        "字12345678901234567890字a\x1b[3b字12345678901234567Z".as_bytes(),
+        "日本語文\r\x1b[C字1字\r\x1b[4h字2字\x1b[4l".as_bytes(),
+        "\x1b[?7l字12345字6行\x1b[?7h\r\n字1─\x1b[2b".as_bytes(),
+        "\x1b(0字lqk字x字\x1b(B字q字\x1b*0\x1bN字q字".as_bytes(),
+        "字1\u{fe0f}\u{20e3}字a\u{3099}\x1b[2bか\u{3099}字1文".as_bytes(),
+        "字x\u{200d}👩字a\u{093e}字2가字aé字\u{7f}1字".as_bytes(),
+        b"\xe5\xad\x971\xe0\x80\x80\xe5\xad\x97x\xed\xa0\x80\x1b[6n",
+        b"\xe5\xad\x97A\xe3\x81!\xe5\xad\x972\xe3\x1b[2b\xe5\xad\x97B\xe3",
+    ]);
+}
+
+fn check_every_split_against_single_bytes(cases: &[&[u8]]) {
     for &bytes in cases {
         let make = || {
             Terminal::new(

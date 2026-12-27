@@ -305,8 +305,8 @@ impl Tab {
 
     fn segment(&mut self, line: u64, cell: u32, whole: bool) -> Option<Segment> {
         let first = self.term.history().first_cell(line);
-        self.term.with_logical_line(line, |text, _, clusters| {
-            segment(text, clusters, first, cell, whole)
+        self.term.with_logical_line(line, |text, ascii, clusters| {
+            segment(text, ascii, clusters, first, cell, whole)
         })?
     }
 
@@ -395,13 +395,18 @@ struct Segment {
 // The text starts at the cell `first`. u32::MAX asks for the final run of the previous history record.
 fn segment(
     text: &str,
+    ascii: bool,
     clusters: Clusters<'_>,
     first: u32,
     cell: u32,
     whole: bool,
 ) -> Option<Segment> {
     if whole {
-        let cells: u32 = clusters.cells(text).map(|(_, w)| u32::from(w)).sum();
+        let cells = if ascii {
+            text.len() as u32
+        } else {
+            clusters.cells(text).map(|(_, w)| u32::from(w)).sum()
+        };
         return Some(Segment {
             kind: Kind::Line,
             start: first,
@@ -790,6 +795,26 @@ mod tests {
         assert_eq!(a.copy(), "漢字仮名日本語漢字");
         click(&mut a, 0, 3, 3);
         assert_eq!(a.copy(), line);
+    }
+
+    #[test]
+    fn triple_click_keeps_the_cell_offset_after_erasing_scrollback() {
+        // The last column before 漢 is wrap padding. The accent shares a cell with e.
+        for (tail, end_col) in [("ij", 2), ("ij34567漢e\u{301}", 3)] {
+            let mut a = app();
+            a.tab_mut().term = Terminal::new(8, 2, Default::default());
+            a.tab_mut().term.feed(b"dropped!ab  cd  ef  \x1b[3J");
+            a.tab_mut().term.feed(format!("gh  {tail}").as_bytes());
+            let first = a.tab().term.history().first_pos();
+            assert_eq!(first.cell, 8);
+            assert!(a.tab().term.history().open_line_id().is_some());
+
+            click(&mut a, 0, 1, 3);
+            let end = a.tab().term.text_pos_of(1, end_col);
+            assert_eq!(a.text_range(), Some((first, end)));
+            assert_eq!(a.range(), Some(((0, 0), (1, end_col))));
+            assert_eq!(a.copy(), format!("ab  cd  ef  gh  {tail}"));
+        }
     }
 
     #[test]
