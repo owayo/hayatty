@@ -505,6 +505,66 @@ fn horizontal_tabs_use_the_declared_columns_in_every_chunking() {
 }
 
 #[test]
+fn ctc_changes_horizontal_tab_stops_in_every_chunking() {
+    for (command, column, reply) in [
+        ("\x1b[5G\x1b[W", 5, "\x1b[1;6R"),
+        ("\x1b[5G\x1b[0W", 5, "\x1b[1;6R"),
+        ("\x1b[9G\x1b[2W", 17, "\x1b[1;18R"),
+        ("\x1b[5W", 80, "\x1b[1;80R"),
+    ] {
+        let input = format!("{command}\r\tX\x1b[6n");
+        for split in 0..=input.len() {
+            let mut t = term(80, 2);
+            let (first, rest) = input.as_bytes().split_at(split);
+            t.feed(first);
+            t.feed(rest);
+            assert_eq!(t.row_text(0), format!("{:>column$}", "X"));
+            assert_eq!(t.take_replies(), reply.as_bytes());
+            assert_eq!(t.unhandled().iter().count(), 0);
+        }
+    }
+}
+
+#[test]
+fn ctc_rejects_unknown_modes_and_multiple_parameters() {
+    let key = SeqKey::csi(0, [0; 2], b'W');
+    for (params, outcome) in [
+        ("1", Outcome::Unsupported),
+        ("3", Outcome::Unsupported),
+        ("4", Outcome::Unsupported),
+        ("0;2", Outcome::Malformed),
+        ("5;", Outcome::Malformed),
+    ] {
+        let mut t = term(80, 2);
+        t.feed(format!("\x1b[5G\x1b[{params}W\r\tX\x1b[6n").as_bytes());
+        assert_eq!(t.row_text(0), "        X");
+        assert_eq!(t.take_replies(), b"\x1b[1;10R");
+        assert_eq!(t.unhandled().count(key, outcome), 1, "{params}");
+    }
+}
+
+#[test]
+fn ctc_tab_stops_belong_to_each_terminal() {
+    let mut t = term(10, 2);
+    let mut other = term(10, 2);
+    t.feed(b"1234567890\x1b[5W\x1b[W");
+    assert!(t.pending_wrap());
+    assert_eq!(t.row_text(0), "1234567890");
+    other.feed(b"\t");
+    assert_eq!(other.cursor(), (0, 8));
+
+    t.resize(20, 2);
+    t.feed(b"\r\x1b[I");
+    assert_eq!(t.cursor(), (0, 9));
+    t.feed(b"\x1b[I\x1b[Z");
+    assert_eq!(t.cursor(), (0, 9));
+    t.feed(b"\x1b[?5W\r\x1b[2I");
+    assert_eq!(t.cursor(), (0, 16));
+    t.feed(b"\x1b[5W\x1bc\t");
+    assert_eq!(t.cursor(), (0, 8));
+}
+
+#[test]
 fn tab_stops_retain_explicit_positions_across_resize_and_word_boundaries() {
     let mut t = term(130, 2);
     t.feed(b"\x1b[3g\x1b[64G\x1bH\x1b[65G\x1bH\x1b[129G\x1bH\r\x1b[2I");

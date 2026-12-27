@@ -88,7 +88,7 @@ impl Prefix {
 mod tests {
     use super::*;
 
-    const QUERIES: [&[u8]; 18] = [
+    const QUERIES: [&[u8]; 19] = [
         b"\x1b[?998n",
         b"\x1b[?2033h",
         b"\x1b[?2033r",
@@ -98,6 +98,7 @@ mod tests {
         b"\x1b[6n",
         b"\x1b[?6n",
         b"\x1b[18t",
+        b"\x1b[19t",
         b"\x1b[c",
         b"\x1b[>0c",
         b"\x1b[?4m",

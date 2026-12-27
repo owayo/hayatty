@@ -733,10 +733,23 @@ fn visibility_queries_round_trip_through_the_raw_pty() {
 
 #[test]
 fn program_status_and_da1_round_trip_through_the_pty() {
-    let query = b"\x1b]7501;?\x1b\\\x1b[c";
-    let expected = b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\\x1b[?62;22c";
+    assert_pty_round_trip(
+        "\x1b]7501;?\x1b\\\x1b[c",
+        b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\\x1b[?62;22c",
+    );
+}
+
+#[test]
+fn osc21_round_trip_through_the_raw_pty() {
+    assert_pty_round_trip(
+        "\x1b]21;2=#abc;2=?\x07\x1b]21;2=?\x1b\\",
+        b"\x1b]21;2=rgb:aa/bb/cc\x07\x1b]21;2=rgb:aa/bb/cc\x1b\\",
+    );
+}
+
+fn assert_pty_round_trip(query: &str, expected: &[u8]) {
     let (shell, _) = start(&format!(
-        r#"stty raw -echo; echo $$; read -r go; printf '\033]7501;?\033\\\033[c'; head -c {}"#,
+        r#"stty raw -echo; echo $$; read -r go; printf '%s' '{query}'; head -c {}"#,
         expected.len()
     ));
     shell.send(Input::Write(PtyBytes::copy(b"go\n"))).unwrap();
@@ -750,7 +763,7 @@ fn program_status_and_da1_round_trip_through_the_pty() {
             received.push(b);
         }
     }
-    assert_eq!(received, [query.as_slice(), expected].concat());
+    assert_eq!(received, [query.as_bytes(), expected].concat());
 }
 
 #[test]
