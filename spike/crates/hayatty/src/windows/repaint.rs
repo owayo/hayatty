@@ -3161,6 +3161,66 @@ mod tests {
     }
 
     #[test]
+    fn repeated_symbols_query_each_face_once_per_paint() {
+        let mut resources = RenderResources::default();
+        let fonts = crate::preferences::Fonts::defaults();
+        capture(96, 3200, |dc| {
+            // SAFETY: restore the selected fonts before dropping the resources.
+            unsafe {
+                let saved = SaveDC(dc);
+                SetBkMode(dc, TRANSPARENT as i32);
+                for rows in [40, 125] {
+                    let mut counts = |sequential| {
+                        let mut c = Surface::new(dc, 1.25, &fonts, &mut resources);
+                        c.sequential = sequential;
+                        for row in 0..rows {
+                            for (col, text) in ["⏺", "⎿", "✻"].into_iter().enumerate() {
+                                c.text(
+                                    col as i32 * c.cell.0,
+                                    row * c.cell.1,
+                                    Font::Mono,
+                                    0xff0000,
+                                    text,
+                                );
+                            }
+                        }
+                        let queries = c.symbol_queries;
+                        c.text(0, 0, Font::Bold, 0xffff00, "✻");
+                        assert_eq!(c.symbol_queries[0], queries[0] + 1);
+                        queries
+                    };
+                    let cached = counts(false);
+                    assert_eq!(cached[0], 3);
+                    assert_eq!(counts(true), cached.map(|n| n * rows as usize));
+                }
+                RestoreDC(dc, saved);
+            }
+        });
+    }
+
+    #[test]
+    fn repeated_symbols_match_sequential_paint_with_selection_and_cursor() {
+        let mut a = app();
+        let _tx = connect_output(a.tab_mut());
+        a.focused = true;
+        a.resize(860, 320);
+        let term = &mut a.tab_mut().term;
+        let line = "⏺ abcd · ⎿ ━━ ✻ ｶﾅ ✅ \u{f07b} e\u{301} ✻\u{fe0e} ✓\u{fe0e} ✓";
+        for sgr in ["0", "0", "1", "31;44", "3", "1;3", "0"] {
+            term.feed(format!("\x1b[{sgr}m{line} \x1b[3mIf\x1b[0m✻\r\n").as_bytes());
+        }
+        term.feed(b"\x1b[2;1H\x1b[2 q");
+        a.selection = Some(crate::app::Selection::Drag((3, 2), (4, 16)));
+        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+            assert!(
+                pixels(&a, dpi, None) == sequential_pixels(&a, dpi),
+                "dpi {dpi}"
+            );
+        }
+        assert!(a.tab().term.row_text(0).starts_with(line));
+    }
+
+    #[test]
     fn narrow_glyphs_match_individual_cells_across_scales_and_styles() {
         let mut a = app();
         a.resize(1080, 520);
