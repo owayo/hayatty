@@ -35,6 +35,8 @@ impl WindowGuard {
 
     fn acquire(path: PathBuf) -> io::Result<Self> {
         let file = open(&path)?;
+        #[cfg(windows)]
+        let _generation = platform::lock_generation(&path)?;
         file.lock_shared()?;
         Ok(Self { file, path })
     }
@@ -42,9 +44,16 @@ impl WindowGuard {
 
 impl Drop for WindowGuard {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        let Ok(generation) = platform::lock_generation(&self.path) else {
+            return;
+        };
         // Another window still holds a shared lock, or another closer already
         // took the exclusive lock. Neither case needs a second notification.
         if self.file.unlock().is_ok() && self.file.try_lock().is_ok() {
+            #[cfg(windows)]
+            let _ = platform::signal(&self.path, generation);
+            #[cfg(target_os = "macos")]
             let _ = platform::signal(&self.path, &self.file);
         }
     }
@@ -68,22 +77,47 @@ pub fn watch_for_shutdown() -> io::Result<()> {
 mod platform {
     use super::*;
     use hayatty_pty::OwnedHandle;
+    use std::io::{Read, Seek, Write};
     use windows_sys::Win32::{
         Foundation::WAIT_OBJECT_0,
         System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject},
     };
 
+    // Serialize joining a generation with the last-window check and rollover.
+    // A bridge must not take a shared window lock: it could make the last
+    // window's try_lock fail and prevent shutdown altogether.
+    pub(super) fn lock_generation(path: &Path) -> io::Result<File> {
+        let file = open(&path.with_added_extension("generation"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn read_generation(file: &mut File) -> io::Result<u64> {
+        let mut bytes = [0; 8];
+        match file.read_exact(&mut bytes) {
+            Ok(()) => Ok(u64::from_le_bytes(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(0),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(super) struct Watch(OwnedHandle);
 
     impl Watch {
         pub(super) fn new(path: &Path) -> io::Result<Self> {
+            let mut file = lock_generation(path)?;
+            Self::for_generation(path, read_generation(&mut file)?)
+        }
+
+        fn for_generation(path: &Path, generation: u64) -> io::Result<Self> {
             let mut hash = DefaultHasher::new();
             path.hash(&mut hash);
-            let name: Vec<_> = format!("Local\\Hayatty.Mcp.Close.{:016x}\0", hash.finish())
+            let id = hash.finish();
+            let name: Vec<_> = format!("Local\\Hayatty.Mcp.Close.{id:016x}.{generation:016x}\0")
                 .encode_utf16()
                 .collect();
             // SAFETY: the name is NUL-terminated. Each successful call owns
-            // one handle to the manual-reset event shared by all bridges.
+            // one handle to the manual-reset event shared by this generation.
             let handle = unsafe {
                 OwnedHandle::from_raw(CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()))
             };
@@ -100,13 +134,63 @@ mod platform {
         }
     }
 
-    pub(super) fn signal(path: &Path, _: &File) -> io::Result<()> {
-        let event = Watch::new(path)?;
+    pub(super) fn signal(path: &Path, mut file: File) -> io::Result<()> {
+        let generation = read_generation(&mut file)?;
+        let event = Watch::for_generation(path, generation)?;
+        // Advance before waking any waiter. Never reset an event that other
+        // bridges may not have waited on yet.
+        file.rewind()?;
+        file.write_all(&generation.wrapping_add(1).to_le_bytes())?;
         // SAFETY: event owns the handle until SetEvent returns.
         if unsafe { SetEvent(event.0.as_raw()) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    #[test]
+    fn old_bridge_handles_do_not_stop_restarted_bridges() {
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+
+        let path = std::env::temp_dir().join(format!("hayatty-restart-{}", std::process::id()));
+        let watch = || Watch::new(&path).unwrap();
+        let window = || WindowGuard::acquire(path.clone()).unwrap();
+        let status = |watch: &Watch| {
+            // SAFETY: the borrowed watch owns the event during this nonblocking check.
+            unsafe { WaitForSingleObject(watch.0.as_raw(), 0) }
+        };
+
+        let first = window();
+        let old = [watch(), watch()];
+        drop(first);
+        assert_eq!(old.each_ref().map(status), [WAIT_OBJECT_0; 2]);
+
+        // Leave both old handles alive, including one whose waiter may not
+        // have run yet. The new GUI can start before or after its bridge.
+        let second = window();
+        let after_gui = watch();
+        assert_eq!(status(&after_gui), WAIT_TIMEOUT);
+        assert_eq!(old.each_ref().map(status), [WAIT_OBJECT_0; 2]);
+        drop(second);
+        assert_eq!(status(&after_gui), WAIT_OBJECT_0);
+
+        let before_gui = watch();
+        assert_eq!(status(&before_gui), WAIT_TIMEOUT);
+        let third = window();
+        assert_eq!(status(&before_gui), WAIT_TIMEOUT);
+        drop(third);
+        assert_eq!(status(&before_gui), WAIT_OBJECT_0);
+        assert_eq!(status(&after_gui), WAIT_OBJECT_0);
+        assert_eq!(old.each_ref().map(status), [WAIT_OBJECT_0; 2]);
+        drop((old, after_gui, before_gui));
+
+        let restarted = window();
+        let normal = watch();
+        assert_eq!(status(&normal), WAIT_TIMEOUT);
+        drop(restarted);
+        assert_eq!(status(&normal), WAIT_OBJECT_0);
+        std::fs::remove_file(path.with_added_extension("generation")).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 }
 
@@ -266,7 +350,10 @@ mod tests {
         for handle in [first, second, third] {
             handle.join().unwrap();
         }
-        std::fs::remove_file(file).unwrap();
-        std::fs::remove_file(other_file).unwrap();
+        for path in [file, other_file] {
+            #[cfg(windows)]
+            std::fs::remove_file(path.with_added_extension("generation")).unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
     }
 }
