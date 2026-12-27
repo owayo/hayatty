@@ -136,6 +136,15 @@ fn main() -> ExitCode {
             return measure::terminals::child(role.to_str().unwrap_or_default());
         }
         [] => return platform::run(shell::Launch::shell()),
+        [flag] if flag == session::CHILD_FLAG => {
+            let config = preferences::snapshot();
+            if !preferences::read_from(&config, preferences::Setting::Restore)
+                || preferences::read_from(&config, preferences::Setting::SingleWindow)
+            {
+                return ExitCode::SUCCESS;
+            }
+            return platform::run(shell::Launch::shell());
+        }
         [flag] if flag == "--mcp" => return mcp::run(),
         [flag, program, args @ ..] if flag == "--log" => {
             match shell::Launch::log(program.into(), args.to_vec()) {

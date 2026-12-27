@@ -6,9 +6,11 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    io::{self, Read},
+    cell::Cell,
+    fs::{self, File, TryLockError},
+    io::{self, Read, Seek, Write},
     path::PathBuf,
+    process,
 };
 
 const MAX_BYTES: usize = 1024 * 1024;
@@ -195,7 +197,78 @@ pub fn save_size(width: i32, height: i32) {
     }
 }
 const FILE: &str = "workspaces.json";
+
+#[derive(Serialize, Deserialize)]
+struct Window {
+    id: u64,
+    layout: Layout,
+}
+
+#[derive(Default)]
+pub(crate) struct Session {
+    // Keep only the lock and the identity of the saved window while the UI runs.
+    active: Option<File>,
+    // A merged window replaces the original prefix once, leaving later additions intact.
+    owned: Cell<Option<(u64, usize)>>,
+}
+
+fn validate_windows(windows: &[Window]) -> Result<(), LayoutError> {
+    let mut tabs = 0;
+    for (i, window) in windows.iter().enumerate() {
+        window.layout.validate()?;
+        tabs += window
+            .layout
+            .spaces
+            .iter()
+            .map(|s| s.tabs.len())
+            .sum::<usize>();
+        check_tabs(tabs)?;
+        if windows[..i].iter().any(|other| other.id == window.id) {
+            return Err(LayoutError::Invalid);
+        }
+    }
+    Ok(())
+}
+
+fn read_windows() -> Result<Vec<Window>, LayoutError> {
+    let Some(data) = load(FILE)? else {
+        return Ok(Vec::new());
+    };
+    // The original format was a single layout object.
+    let windows: Vec<Window> = if data.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
+        let layout = serde_json::from_slice(&data).map_err(|_| LayoutError::Invalid)?;
+        vec![Window { id: 0, layout }]
+    } else {
+        serde_json::from_slice(&data).map_err(|_| LayoutError::Invalid)?
+    };
+    if windows.is_empty() {
+        return Err(LayoutError::Invalid);
+    }
+    validate_windows(&windows)?;
+    Ok(windows)
+}
+
+fn lock_file(name: &str) -> io::Result<File> {
+    let dir = preferences::settings_dir()?;
+    fs::create_dir_all(&dir)?;
+    File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(name))
+}
+
+// Lock a stable inode across the entire read/modify/rename transaction.
+fn transaction() -> io::Result<File> {
+    let lock = lock_file("workspaces.lock")?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 pub fn forget() -> io::Result<()> {
+    let lock = transaction()?;
+    lock.set_len(0)?;
     match fs::remove_file(preferences::settings_dir()?.join(FILE)) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
@@ -205,24 +278,130 @@ pub fn save(app: &App) -> io::Result<()> {
     if !app.transient && app.restore_error.is_none() && preferences::read(Setting::Restore) {
         check_tabs(app.spaces.iter().map(|s| s.tabs.len()).sum())?;
         let layout = Layout::capture(app);
-        layout.validate()?;
-        let data = serde_json::to_vec_pretty(&layout)?;
+        let _lock = transaction()?;
+        // Disabling restore may have deleted the file while we waited.
+        if !preferences::read(Setting::Restore) {
+            return Ok(());
+        }
+        let mut windows = read_windows()?;
+        let (id, count) = match app.session.owned.get() {
+            Some(owner) => owner,
+            None => (getrandom::u64().map_err(io::Error::other)?, 1),
+        };
+        let window = Window { id, layout };
+        if let Some(index) = windows.iter().position(|w| w.id == id) {
+            if index + count > windows.len() || app.session.owned.get().is_none() {
+                return Err(LayoutError::Invalid.into());
+            }
+            windows.splice(index..index + count, [window]);
+        } else {
+            windows.push(window);
+        }
+        validate_windows(&windows)?;
+        let data = serde_json::to_vec(&windows)?;
         check_size(&data)?;
         // Deep splits can exceed the JSON reader's nesting limit even when they serialize.
-        if layout.spaces.iter().any(|space| space.splits.is_some()) {
-            serde_json::from_slice::<Layout>(&data).map_err(|_| LayoutError::Invalid)?;
+        if windows
+            .iter()
+            .flat_map(|w| &w.layout.spaces)
+            .any(|space| space.splits.is_some())
+        {
+            serde_json::from_slice::<Vec<Window>>(&data).map_err(|_| LayoutError::Invalid)?;
         }
         write(FILE, &data)?;
+        app.session.owned.set(Some((id, 1)));
     }
     Ok(())
 }
 
-fn try_restore(app: &mut App, activate: bool) -> Result<bool, LayoutError> {
-    let Some(data) = load(FILE)? else {
+pub const CHILD_FLAG: &str = "--restore-window";
+
+fn spawn_window() -> io::Result<u32> {
+    #[cfg(target_os = "macos")]
+    return crate::platform::spawn_window(None);
+    #[cfg(windows)]
+    Ok(process::Command::new(std::env::current_exe()?)
+        .arg(CHILD_FLAG)
+        .spawn()?
+        .id())
+}
+
+// Only the first normal launch restores the whole session. Shared locks disappear
+// even on a crash. The transaction serializes the election and child assignments.
+fn join_session() -> io::Result<(File, bool)> {
+    let active = lock_file("workspaces.active")?;
+    let first = match active.try_lock() {
+        Ok(()) => {
+            active.unlock()?;
+            true
+        }
+        Err(TryLockError::WouldBlock) => false,
+        Err(TryLockError::Error(e)) => return Err(e),
+    };
+    active.lock_shared()?;
+    Ok((active, first))
+}
+
+// Each child gets one slot. A new first window invalidates any unclaimed slots
+// before starting its own children, even if the previous parent exited early.
+fn claim(lock: &mut File, pid: u32) -> io::Result<usize> {
+    let mut entry = [0; 4];
+    for index in 1..MAX_TABS {
+        lock.read_exact(&mut entry)?;
+        if u32::from_le_bytes(entry) == pid {
+            lock.seek_relative(-4)?;
+            lock.write_all(&[0; 4])?;
+            return Ok(index);
+        }
+    }
+    Err(io::ErrorKind::InvalidData.into())
+}
+
+fn try_restore(
+    app: &mut App,
+    activate: bool,
+    child: Option<u32>,
+    mut spawn: impl FnMut() -> io::Result<u32>,
+) -> Result<bool, LayoutError> {
+    let mut lock = transaction().map_err(|_| LayoutError::Read)?;
+    let (active, first) = join_session().map_err(|_| LayoutError::Read)?;
+    let index = if let Some(pid) = child {
+        claim(&mut lock, pid).map_err(|_| LayoutError::Read)?
+    } else if first {
+        lock.set_len(0).map_err(|_| LayoutError::Read)?;
+        0
+    } else {
+        app.session.active = Some(active);
         return Ok(false);
     };
-    let layout: Layout = serde_json::from_slice(&data).map_err(|_| LayoutError::Invalid)?;
-    layout.apply(app, activate)?;
+    let mut windows = read_windows()?;
+    if windows.is_empty() && child.is_none() {
+        app.session.active = Some(active);
+        return Ok(false);
+    }
+    if index >= windows.len() {
+        return Err(LayoutError::Invalid);
+    }
+    let mut window = windows.remove(index);
+    let mut count = 1;
+    if child.is_none() && !windows.is_empty() {
+        if preferences::read(Setting::SingleWindow) {
+            count += windows.len();
+            for other in windows {
+                window.layout.spaces.extend(other.layout.spaces);
+            }
+        } else {
+            for _ in windows {
+                let pid = spawn().map_err(|_| LayoutError::Read)?;
+                lock.write_all(&pid.to_le_bytes())
+                    .map_err(|_| LayoutError::Read)?;
+            }
+        }
+    }
+    drop(lock);
+    window.layout.apply(app, activate)?;
+    app.session.active = Some(active);
+    app.session.owned.set(Some((window.id, count)));
     Ok(true)
 }
 
@@ -230,7 +409,11 @@ pub fn restore(app: &mut App, activate: bool) -> bool {
     if app.transient || !preferences::read(Setting::Restore) {
         return false;
     }
-    try_restore(app, activate).unwrap_or_else(|error| {
+    let child = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == CHILD_FLAG)
+        .then(process::id);
+    try_restore(app, activate, child, spawn_window).unwrap_or_else(|error| {
         // A fresh workspace must not replace the one we failed to load on exit.
         app.restore_error = Some(error);
         false
@@ -310,6 +493,95 @@ mod tests {
     }
 
     #[test]
+    fn separate_processes_keep_both_windows_in_either_exit_order() {
+        const ROLE: &str = "HAYATTY_TEST_WINDOW";
+        let command = |role: &str| {
+            let mut cmd = process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", std::thread::current().name().unwrap()])
+                .env(ROLE, role);
+            cmd
+        };
+        if let Ok(role) = std::env::var(ROLE) {
+            let mut app = deferred_app(&[]);
+            if role == "split" {
+                let file = preferences::settings_dir().unwrap().join(FILE);
+                let saved = fs::read(&file).unwrap();
+                assert_eq!(
+                    try_restore(&mut app, false, None, || Err(io::ErrorKind::Other.into())),
+                    Err(LayoutError::Read)
+                );
+                assert!(app.spaces.is_empty());
+                assert_eq!(fs::read(&file).unwrap(), saved);
+                let mut child = None;
+                assert!(
+                    try_restore(&mut app, false, None, || {
+                        assert!(child.is_none());
+                        let process = command("child").spawn()?;
+                        let pid = process.id();
+                        child = Some(process);
+                        Ok(pid)
+                    })
+                    .unwrap()
+                );
+                assert_eq!(app.spaces.len(), 1);
+                assert_eq!(app.workspace().active, 1);
+                assert!(child.unwrap().wait().unwrap().success());
+                save(&app).unwrap();
+            } else if role == "child" {
+                let pid = Some(process::id());
+                assert!(try_restore(&mut app, false, pid, || panic!("recursive launch")).unwrap());
+                assert_eq!(app.spaces.len(), 1);
+                assert_eq!(app.workspace().active, 1);
+                assert!(
+                    try_restore(&mut deferred_app(&[]), false, pid, || unreachable!()).is_err()
+                );
+                let mut extra = deferred_app(&[]);
+                assert!(!restore(&mut extra, false));
+                assert!(extra.restore_error.is_none());
+                app.spaces[0].tabs[1].custom_name = Some("updated".into());
+                save(&app).unwrap();
+            } else if role == "restart" {
+                assert!(restore(&mut app, false));
+                let mut names: Vec<_> = app.spaces.iter().map(|s| s.display_name()).collect();
+                names.sort();
+                assert_eq!(names, ["A", "B"]);
+                assert_eq!(app.spaces[1].tabs[1].display_name(), "updated");
+                save(&app).unwrap();
+                save(&app).unwrap();
+                assert_eq!(read_windows().unwrap().len(), 1);
+            } else {
+                let mut app = deferred_app(&[2]);
+                app.spaces[0].custom_name = Some(role);
+                save(&app).unwrap();
+                save(&app).unwrap();
+            }
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("hayatty-windows-{}", std::process::id()));
+        let dir = root.join("hayatty");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let config = dir.join("config.toml");
+        let start = |role| command(role).env("XDG_CONFIG_HOME", &root).spawn().unwrap();
+        for (a, b, concurrent) in [("A", "B", false), ("B", "A", false), ("A", "B", true)] {
+            fs::write(
+                &config,
+                "restore-workspaces = true\nsingle-window = false\n",
+            )
+            .unwrap();
+            let mut first = start(a);
+            let second = concurrent.then(|| start(b));
+            assert!(first.wait().unwrap().success());
+            assert!(second.unwrap_or_else(|| start(b)).wait().unwrap().success());
+            assert!(start("split").wait().unwrap().success());
+            fs::write(&config, "restore-workspaces = true\nsingle-window = true\n").unwrap();
+            assert!(start("restart").wait().unwrap().success());
+            fs::remove_file(dir.join(FILE)).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn failed_restores_and_rejected_saves_preserve_the_existing_file() {
         // Only the child reads these settings. Other tests may run concurrently.
         const CHILD: &str = "HAYATTY_TEST_SESSION_DIR";
@@ -336,9 +608,31 @@ mod tests {
         let dir = PathBuf::from(dir);
         assert_eq!(preferences::settings_dir().unwrap(), dir);
         let file = dir.join(FILE);
+        let legacy = Layout::capture(&deferred_app(&[1, 2]));
+        fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut migrated = deferred_app(&[]);
+        assert!(restore(&mut migrated, false));
+        assert_eq!((migrated.current, migrated.workspace().active), (1, 1));
+        save(&migrated).unwrap();
+        drop(migrated);
+        assert_eq!(read_windows().unwrap().len(), 1);
+        let saved = fs::read(&file).unwrap();
+        let mut transient = deferred_app(&[]);
+        transient.transient = true;
+        assert!(!restore(&mut transient, false));
+        save(&transient).unwrap();
+        fs::write(dir.join("config.toml"), "restore-workspaces = false\n").unwrap();
+        assert!(!restore(&mut deferred_app(&[]), false));
+        save(&deferred_app(&[1])).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), saved);
+        fs::write(dir.join("config.toml"), "restore-workspaces = true\n").unwrap();
+        assert!(save(&deferred_app(&[MAX_TABS - 2])).is_err());
+        assert_eq!(fs::read(&file).unwrap(), saved);
+        forget().unwrap();
         let mut fresh = deferred_app(&[]);
         assert!(!restore(&mut fresh, false));
         assert!(fresh.restore_error.is_none());
+        drop(fresh);
 
         fs::create_dir(&file).unwrap();
         let mut unreadable = deferred_app(&[]);
@@ -350,6 +644,7 @@ mod tests {
 
         let mut source = deferred_app(&[MAX_TABS - 1, 1]);
         save(&source).unwrap();
+        let mut fresh = deferred_app(&[]);
         assert!(restore(&mut fresh, false));
         assert_eq!(fresh.spaces[0].tabs.len(), MAX_TABS - 1);
         let saved = fs::read(&file).unwrap();
@@ -365,6 +660,7 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), saved);
 
         let mut invalid = Layout::capture(&fresh);
+        drop(fresh);
         invalid.current = invalid.spaces.len();
         for (data, error) in [
             (excess, LayoutError::TooManyTabs),

@@ -3286,7 +3286,7 @@ impl View {
                         let mut launch = Launch::shell();
                         launch.dir = dir;
                         a.new_space(launch);
-                    } else if let Err(err) = spawn_window(dir) {
+                    } else if let Err(err) = spawn_window(Some(dir)) {
                         a.message = Some(err.to_string());
                     }
                 }
@@ -3422,7 +3422,7 @@ pub fn error(message: &str) {
     eprintln!("{message}");
 }
 
-fn spawn_window(dir: std::path::PathBuf) -> std::io::Result<()> {
+pub(crate) fn spawn_window(dir: Option<std::path::PathBuf>) -> std::io::Result<u32> {
     use objc2_foundation::{NSTask, NSURL};
 
     let exe = NSURL::from_file_path(std::env::current_exe()?).ok_or_else(|| {
@@ -3431,21 +3431,27 @@ fn spawn_window(dir: std::path::PathBuf) -> std::io::Result<()> {
             "Cannot find application path."
         ))
     })?;
-    let cwd = NSURL::from_directory_path(dir).ok_or_else(|| {
-        std::io::Error::other(tr!(
-            "作業フォルダを開けません。",
-            "Cannot open the working directory."
-        ))
-    })?;
     let task = NSTask::new();
     task.setExecutableURL(Some(&exe));
-    task.setCurrentDirectoryURL(Some(&cwd));
-    task.setArguments(Some(&NSArray::from_slice(&[
-        ns_string!("--directory"),
-        ns_string!("."),
-    ])));
+    if let Some(dir) = dir {
+        let cwd = NSURL::from_directory_path(dir).ok_or_else(|| {
+            std::io::Error::other(tr!(
+                "作業フォルダを開けません。",
+                "Cannot open the working directory."
+            ))
+        })?;
+        task.setCurrentDirectoryURL(Some(&cwd));
+        task.setArguments(Some(&NSArray::from_slice(&[
+            ns_string!("--directory"),
+            ns_string!("."),
+        ])));
+    } else {
+        let flag = NSString::from_str(crate::session::CHILD_FLAG);
+        task.setArguments(Some(&NSArray::from_slice(&[&*flag])));
+    }
     task.launchAndReturnError()
-        .map_err(|err| std::io::Error::other(err.to_string()))
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    Ok(task.processIdentifier() as u32)
 }
 
 thread_local! {

@@ -260,6 +260,8 @@ Click the app icon on the left of the title bar to check which version of Hayatt
 
 Switch between Japanese and English in **Settings → General → Display language**. The default, **Auto**, follows OS preferences and falls back to English.
 
+Enable session restoration to reopen the layout of each window you closed. Single-window mode combines all saved workspaces in one window.
+
 Open **Settings** to change themes, the cursor color, fonts, automatic copying and session restoration. The [user guide](docs/usage.md) covers shortcuts, Windows Explorer integration and AppleScript on Mac.
 
 In the Microsoft Store edition, open **Settings → Windows** to enable the desktop shortcut and Explorer menu independently. Both start off.
