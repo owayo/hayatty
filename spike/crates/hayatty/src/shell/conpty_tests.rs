@@ -238,6 +238,30 @@ fn palette_replies_reach_the_console_with_both_terminators() {
 }
 
 #[test]
+fn osc21_replies_reach_the_console() {
+    // 子の OSC を ConPTY が転送するかとは独立に、コアから子への経路を確かめる。
+    if let Ok(mode) = std::env::var(CHILD_MODE) {
+        assert_eq!(
+            receive(mode.parse().unwrap()),
+            b"\x1b]21;2=rgb:aa/bb/cc;cursor=rgb:11/22/33\x07\x1b]21;2=rgb:aa/bb/cc\x1b\\"
+        );
+        return;
+    }
+    send(
+        "shell::conpty_tests::osc21_replies_reach_the_console",
+        ENABLE_VIRTUAL_TERMINAL_INPUT,
+        |a| {
+            let tab = &mut a.spaces[0].tabs[1];
+            let shell = tab.shell.as_ref().unwrap();
+            tab.term.feed_with_reply_bytes(
+                b"\x1b]21;2=#abc;cursor=#123;2=?;cursor=?\x07\x1b]21;2=?\x1b\\",
+                |bytes| shell.send_reply(bytes),
+            );
+        },
+    );
+}
+
+#[test]
 fn extended_keys_reach_the_console() {
     if let Ok(mode) = std::env::var(CHILD_MODE) {
         let mode = mode.parse().unwrap();

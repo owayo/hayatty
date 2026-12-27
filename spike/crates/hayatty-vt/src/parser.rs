@@ -86,12 +86,19 @@ pub const OSC_MAX_BYTES: usize = 4096;
 /// 入力（壊れたファイルの表示など）で、際限なく増えないようにする。
 pub const REPLY_BUFFER_MAX: usize = 4096;
 
-/// 1 つの OSC 4 で答える色の数の上限。
+/// 1 つの OSC 4 または OSC 21 で答える色の数の上限。
 const MAX_PALETTE_ANSWERS: usize = 16;
 
 // 通常は OSC 4 の 16 色分を残して PTY に渡す。1 つの CSI で 2048 を繰り返す
 // 場合は、これより長い応答を作り得るため、モードの実行前にも確かめる。
 const REPLY_RESERVE: usize = MAX_PALETTE_ANSWERS * b"\x1b]4;255;rgb:ffff/ffff/ffff\x1b\\".len();
+
+fn palette_index(bytes: &[u8]) -> Option<u8> {
+    if !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
 
 /// 応答を整形しながら、バッファの上限まで直接書き込む。
 struct ReplyWriter<'a>(&'a mut PtyBytes);
@@ -1568,7 +1575,8 @@ impl Terminal {
             7501 if prefix == b"7501" && !self.pext.osc_control => self.osc_program(rest, bel),
             7501 => Outcome::Malformed,
             133 | 633 if self.shell_mark(rest) => Outcome::Executed,
-            4 | 10..=12 | 104 | 110..=112 => {
+            21 if prefix != b"21" || self.pext.osc_control => Outcome::Malformed,
+            4 | 10..=12 | 21 | 104 | 110..=112 => {
                 if prefix.iter().all(u8::is_ascii_digit) {
                     self.osc_colors(number, rest, if bel { "\x07" } else { "\x1b\\" })
                 } else {
@@ -1584,14 +1592,19 @@ impl Terminal {
         outcome
     }
 
+    fn palette_rgb(&self, slot: usize) -> u32 {
+        let rgb = |(r, g, b)| u32::from_be_bytes([0, r, g, b]);
+        let config = &self.reply_config;
+        match slot {
+            0..=255 => self.palette.indexed(slot as u8),
+            FOREGROUND => self.palette.foreground(rgb(config.foreground)),
+            _ if slot == FOREGROUND + 1 => self.palette.background(rgb(config.background)),
+            _ => self.palette.cursor(rgb(config.cursor)),
+        }
+    }
+
     /// 設定と照会を届いた順に処理する。応答数の上限を超えても、後続の設定は受け付ける。
     fn osc_colors(&mut self, number: u32, rest: &[u8], end: &str) -> Outcome {
-        fn index(bytes: &[u8]) -> Option<u8> {
-            if !bytes.iter().all(u8::is_ascii_digit) {
-                return None;
-            }
-            std::str::from_utf8(bytes).ok()?.parse().ok()
-        }
         let mut fields = rest.split(|&b| b == b';');
         let mut seen = Seen::default();
         let mut dropped = false;
@@ -1603,7 +1616,7 @@ impl Terminal {
                         seen.add(Outcome::Malformed);
                         break;
                     };
-                    let Some(i) = index(key) else {
+                    let Some(i) = palette_index(key) else {
                         seen.add(Outcome::Malformed);
                         continue;
                     };
@@ -1633,7 +1646,7 @@ impl Terminal {
             }
             104 => {
                 for field in fields {
-                    if let Some(i) = index(field) {
+                    if let Some(i) = palette_index(field) {
                         self.palette.set(usize::from(i), Color::DEFAULT);
                         seen.add(Outcome::Executed);
                     } else {
@@ -1642,35 +1655,96 @@ impl Terminal {
                 }
             }
             10..=12 => {
-                let rgb = |(r, g, b)| u32::from_be_bytes([0, r, g, b]);
                 for (code, value) in (number..=12).zip(fields) {
+                    let slot = FOREGROUND + (code - 10) as usize;
                     if value == b"?" {
-                        let config = &self.reply_config;
-                        let color = match code {
-                            10 => self.palette.foreground(rgb(config.foreground)),
-                            11 => self.palette.background(rgb(config.background)),
-                            _ => self.palette.cursor(rgb(config.cursor)),
-                        };
-                        let [_, r, g, b] = color.to_be_bytes();
+                        let [_, r, g, b] = self.palette_rgb(slot).to_be_bytes();
                         let result = self.reply_fmt(format_args!(
                             "\x1b]{code};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}{end}"
                         ));
                         dropped |= result == Outcome::Dropped;
                         seen.add(result);
                     } else if let Some(color) = parse_color(value) {
-                        self.palette.set(FOREGROUND + (code - 10) as usize, color);
+                        self.palette.set(slot, color);
                         seen.add(Outcome::Executed);
                     } else {
                         seen.add(Outcome::Malformed);
                     }
                 }
             }
+            21 => return self.osc_kitty_colors(rest, end),
             110..=112 if rest.is_empty() => {
                 self.palette
                     .set(FOREGROUND + (number - 110) as usize, Color::DEFAULT);
                 return Outcome::Executed;
             }
             _ => return Outcome::Malformed,
+        }
+        if dropped {
+            Outcome::Dropped
+        } else {
+            seen.combined()
+        }
+    }
+
+    /// OSC 21 は照会時点の色を質問順に並べ、1 つの応答として渡す。
+    fn osc_kitty_colors(&mut self, rest: &[u8], end: &str) -> Outcome {
+        const NAMES: [&str; 3] = ["foreground", "background", "cursor"];
+        const MAX_REPLY: usize =
+            b"\x1b]21\x1b\\".len() + MAX_PALETTE_ANSWERS * b";foreground=rgb:ff/ff/ff".len();
+        const _: () = assert!(MAX_REPLY <= REPLY_RESERVE);
+
+        let mut seen = Seen::default();
+        let mut answers = 0;
+        let mut dropped = false;
+        let mut bytes = [0; MAX_REPLY];
+        let mut out = io::Cursor::new(bytes.as_mut_slice());
+        for field in rest.split(|&b| b == b';') {
+            let mut pair = field.splitn(2, |&b| b == b'=');
+            let key = pair.next().unwrap_or_default();
+            let Some(value) = pair.next() else {
+                seen.add(Outcome::Malformed);
+                continue;
+            };
+            let slot = if let Some(i) = palette_index(key) {
+                usize::from(i)
+            } else if let Some(i) = NAMES.iter().position(|name| name.as_bytes() == key) {
+                FOREGROUND + i
+            } else {
+                seen.add(Outcome::Unsupported);
+                continue;
+            };
+            if value == b"?" {
+                if answers == MAX_PALETTE_ANSWERS {
+                    dropped = true;
+                    continue;
+                }
+                let prefix = if answers == 0 { "\x1b]21;" } else { ";" };
+                let [_, r, g, b] = self.palette_rgb(slot).to_be_bytes();
+                // 入力のキーを転記せず、色番号か既知の名前から組み立てる。
+                if slot < FOREGROUND {
+                    write!(out, "{prefix}{slot}")
+                } else {
+                    write!(out, "{prefix}{}", NAMES[slot - FOREGROUND])
+                }
+                .and_then(|_| write!(out, "=rgb:{r:02x}/{g:02x}/{b:02x}"))
+                .expect("bounded OSC 21 response");
+                answers += 1;
+            } else if value.is_empty() {
+                self.palette.set(slot, Color::DEFAULT);
+            } else if let Some(color) = parse_color(value) {
+                self.palette.set(slot, color);
+            } else {
+                seen.add(Outcome::Malformed);
+                continue;
+            }
+            seen.add(Outcome::Executed);
+        }
+        if answers != 0 {
+            out.write_all(end.as_bytes())
+                .expect("bounded OSC 21 terminator");
+            let len = out.position() as usize;
+            dropped |= self.reply(&bytes[..len]) == Outcome::Dropped;
         }
         if dropped {
             Outcome::Dropped

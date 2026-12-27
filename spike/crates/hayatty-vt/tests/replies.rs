@@ -1587,6 +1587,131 @@ fn palette_changes_follow_input_order_and_local_resets() {
 }
 
 #[test]
+fn osc21_shares_palette_at_every_split() {
+    let input = b"\x1b]4;2;rgb:01/02/03\x1b\\\x1b]21;2=rgb:aa/bb/cc\x1b\\\
+                  \x1b]21;2=?\x1b\\\x1b]4;2;?\x1b\\";
+    for cut in 0..=input.len() {
+        let mut t = term();
+        t.feed(&input[..cut]);
+        t.feed(&input[cut..]);
+        assert_eq!(
+            t.take_replies(),
+            b"\x1b]21;2=rgb:aa/bb/cc\x1b\\\x1b]4;2;rgb:aaaa/bbbb/cccc\x1b\\",
+            "split {cut}"
+        );
+    }
+
+    let mut t = Terminal::new(8, 2, HistoryConfig::default());
+    t.feed(b"\x1b[32mA\r\nB\r\nC\x1b]4;2;#123\x07\x1b[?2026h");
+    let held = t.palette().clone();
+    assert_eq!(
+        ask(&mut t, "\x1b]21;2=?;2=#abc;2=?\x07"),
+        "\x1b]21;2=rgb:11/22/33;2=rgb:aa/bb/cc\x07"
+    );
+    t.feed(b"\x1b[?2026l");
+    let first = t.history().first_id();
+    let history = t
+        .history_mut()
+        .with_line(first, |l| l.resolved_spans()[0].0)
+        .unwrap();
+    for style in [history, t.style_of(t.row_cells(0)[0])] {
+        assert_eq!(held.resolve(style.fg, 0), 0x112233);
+        assert_eq!(t.palette().resolve(style.fg, 0), 0xaabbcc);
+    }
+    assert_eq!(term().palette().indexed(2), 0x00cd00);
+    assert_eq!(
+        ask(&mut t, "\x1b]21;2=;2=?\x07"),
+        "\x1b]21;2=rgb:00/cd/00\x07"
+    );
+}
+
+#[test]
+fn osc21_keeps_query_order_and_uses_current_defaults() {
+    let mut t = term();
+    let before = t.screen_allocated_bytes();
+    t.feed(b"\x1b]21;foreground=#123;background=#456;cursor=#789;255=#abc\x07");
+    assert_eq!(
+        ask(&mut t, "\x1b]10;?;?;?\x07"),
+        "\x1b]10;rgb:1111/2222/3333\x07\x1b]11;rgb:4444/5555/6666\x07\x1b]12;rgb:7777/8888/9999\x07"
+    );
+    t.set_reply_config(ReplyConfig {
+        foreground: (1, 2, 3),
+        background: (4, 5, 6),
+        cursor: (7, 8, 9),
+        ..ReplyConfig::default()
+    });
+    assert_eq!(
+        ask(
+            &mut t,
+            "\x1b]111\x07\x1b]21;cursor=?;255=?;background=?;foreground=;foreground=?;cursor=;cursor=?\x07"
+        ),
+        "\x1b]21;cursor=rgb:77/88/99;255=rgb:aa/bb/cc;background=rgb:04/05/06;\
+         foreground=rgb:01/02/03;cursor=rgb:07/08/09\x07"
+    );
+    t.feed(b"\x1b]21;255=\x07");
+    assert_eq!(t.screen_allocated_bytes(), before);
+    t.feed(b"\x1b]21;255=#123;cursor=#abc\x07\x1bc");
+    assert_eq!(
+        ask(&mut t, "\x1b]21;255=?;cursor=?\x07"),
+        "\x1b]21;255=rgb:ee/ee/ee;cursor=rgb:07/08/09\x07"
+    );
+}
+
+#[test]
+fn osc21_only_reports_known_keys() {
+    let mut t = term();
+    t.feed(b"\x1b]21;2=#fff;2=?\x18\x1b]21;2=#fff;fore\nground=?\x07");
+    t.feed(b"\x1b]21;unknown=?;256=?;+2=?;-1=?;=?;2;2==;2=#ggg;2=??;002=?;2=?\x07");
+    assert_eq!(
+        t.take_replies(),
+        b"\x1b]21;2=rgb:00/cd/00;2=rgb:00/cd/00\x07"
+    );
+    assert_eq!(t.unhandled().count(SeqKey::osc(21), Outcome::Partly), 1);
+}
+
+#[test]
+fn osc21_limits_answers_but_keeps_later_changes() {
+    let mut t = term();
+    let expected = format!("\x1b]21{}\x1b\\", ";background=rgb:1e/1e/1e".repeat(16));
+    for count in [16, 17] {
+        let query = format!("\x1b]21{};0=#abc\x1b\\", ";background=?".repeat(count));
+        assert_eq!(ask(&mut t, &query), expected);
+        assert_eq!(t.palette().indexed(0), 0xaabbcc);
+        t.feed(b"\x1b]104\x07");
+    }
+    assert_eq!(t.unhandled().count(SeqKey::osc(21), Outcome::Dropped), 1);
+}
+
+#[test]
+fn osc21_drops_whole_oversized_requests_and_replies() {
+    for extra in [0, 1] {
+        let mut t = term();
+        let body = "21;0=#abc;0=?;unknown=";
+        let padding = "x".repeat(OSC_MAX_BYTES - body.len() + extra);
+        t.feed(format!("\x1b]{body}{padding}\x07").as_bytes());
+        assert_eq!(t.counters().osc_dropped, extra as u64);
+        assert_eq!(
+            t.palette().indexed(0),
+            if extra == 0 { 0xaabbcc } else { 0 }
+        );
+        assert_eq!(t.has_replies(), extra == 0);
+    }
+
+    let reply = b"\x1b]21;0=rgb:00/00/00;1=rgb:cd/00/00\x1b\\";
+    let count = (REPLY_BUFFER_MAX - reply.len()) / 4;
+    let mut t = term();
+    t.feed(&b"\x1b[5n".repeat(count));
+    // The first response lacks one byte for ST. The next fits exactly.
+    t.feed(b"\x1b]21;0=?;16=?;2=#abc\x1b\\\x1b]21;0=?;1=?\x1b\\");
+    let mut expected = b"\x1b[0n".repeat(count);
+    expected.extend_from_slice(reply);
+    assert_eq!(expected.len(), REPLY_BUFFER_MAX);
+    assert_eq!(t.counters().replies_dropped, 1);
+    assert_eq!(t.take_replies(), expected);
+    assert_eq!(t.palette().indexed(2), 0xaabbcc);
+}
+
+#[test]
 fn reverse_video_tracks_the_tab_and_preserves_osc_colors() {
     let sequence = b"A\x1b[?5h\x1b[?5$p\x1b[?5l\x1b[?5$p";
     for cut in 0..=sequence.len() {

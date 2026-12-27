@@ -513,7 +513,10 @@ pub(super) fn reply(bytes: PtyBytes) -> Input {
     let mut start = 0;
     let mut encoded = Vec::new();
     for (i, seq) in data.windows(4).enumerate() {
-        if seq == b"\x1b]4;" || (seq == b"\x1b]75" && data[i..].starts_with(b"\x1b]7501;")) {
+        if seq == b"\x1b]4;"
+            || (seq == b"\x1b]21" && data.get(i + 4) == Some(&b';'))
+            || (seq == b"\x1b]75" && data[i..].starts_with(b"\x1b]7501;"))
+        {
             if start == 0 {
                 encoded.reserve(data.len() + ESC.len());
             }
@@ -767,7 +770,8 @@ mod tests {
 
     #[test]
     fn only_palette_and_program_replies_escape_the_opening_byte() {
-        let input = b"\x1b[1;1R\x1b]4;1;rgb:ffff/7373/7f7f\x07\x1b]7501;answer\x1b\\\x1b[?0u";
+        let input = b"\x1b[1;1R\x1b]4;1;rgb:ffff/7373/7f7f\x07\x1b]21;1=rgb:ff/73/7f\x1b\\\
+                      \x1b]210;other\x07\x1b]7501;answer\x1b\\\x1b[?0u";
         let Input::Reply(encoded) = reply(PtyBytes::copy(input)) else {
             panic!()
         };
@@ -776,10 +780,15 @@ mod tests {
             ESC,
             b"]4;1;rgb:ffff/7373/7f7f\x07",
             ESC,
+            b"]21;1=rgb:ff/73/7f\x1b\\\x1b]210;other\x07",
+            ESC,
             b"]7501;answer\x1b\\\x1b[?0u",
         ]
         .concat();
         assert_eq!(&*encoded, expected);
+        let mut data = Vec::new();
+        encode_input(&PtyBytes::copy(input), &mut data);
+        assert_eq!(data, input);
     }
 
     #[test]
