@@ -1943,7 +1943,13 @@ impl Terminal {
             b'b' => self.repeat_previous(arg(0, 1)),
             b'I' => self.tab_forward(arg(0, 1)),
             b'Z' => self.tab_backward(arg(0, 1)),
-            b'g' if n > 1 => return Outcome::Malformed,
+            b'W' | b'g' if n > 1 => return Outcome::Malformed,
+            b'W' => match mode {
+                0 => self.set_tab_stop(true),
+                2 => self.set_tab_stop(false),
+                5 => self.clear_tab_stops(),
+                _ => return Outcome::Unsupported,
+            },
             b'g' => match mode {
                 0 => self.set_tab_stop(false),
                 3 => self.clear_tab_stops(),
