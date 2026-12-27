@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use hayatty_pty::{Backend, EnvPlan, pinned_bundle};
 use hayatty_rec::format::{EventBody, ExitReason, Recording, ReplyKind, completeness};
-use hayatty_rec::record::{RecordOptions, RecordSummary, record_unattended};
+use hayatty_rec::record::{RecordOptions, RecordOutput, RecordSummary, record_unattended};
 use hayatty_rec::script;
 use hayatty_rec::tracker::TrackerKind;
 
@@ -67,7 +67,7 @@ fn record_limited(
         env_name: "product".to_string(),
         script: script_text.map(|t| script::parse(t).expect("台本を読める")),
         label: name.to_string(),
-        out: out.clone(),
+        out: RecordOutput::Explicit(out.clone()),
         idle_timeout: idle_ms.map(Duration::from_millis),
         max_duration,
         clients_timeout: Duration::from_secs(3),

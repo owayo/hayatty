@@ -272,7 +272,7 @@ fn record(args: &[String]) -> Result<ExitCode, String> {
 
     use hayatty_pty::{Backend, EnvPlan, command_line, pinned_bundle};
     use hayatty_rec::record::{
-        RecordOptions, find_program, record_unattended, safe_name, timestamp,
+        RecordOptions, RecordOutput, find_program, record_unattended, safe_name, timestamp,
     };
     use hayatty_rec::script;
     use hayatty_rec::tracker::TrackerKind;
@@ -408,18 +408,21 @@ fn record(args: &[String]) -> Result<ExitCode, String> {
             })
     });
     let out = match out {
-        Some(path) => path,
+        Some(path) => RecordOutput::Explicit(path),
         None => {
             std::fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
             let secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
-            out_dir.join(format!(
-                "{}-{}-{}.hrec",
-                safe_name(&label),
-                backend.name(),
-                timestamp(secs)
-            ))
+            RecordOutput::Default {
+                dir: out_dir,
+                stem: format!(
+                    "{}-{}-{}",
+                    safe_name(&label),
+                    backend.name(),
+                    timestamp(secs)
+                ),
+            }
         }
     };
 
