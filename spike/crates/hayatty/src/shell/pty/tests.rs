@@ -7,7 +7,7 @@ use super::{
     tab::{Phase, Tab, exit_reason},
     *,
 };
-use crate::shell::{PtyBytes, Shell, Worker};
+use crate::shell::{MotionReport, PtyBytes, Shell, Worker};
 use std::{
     fs::File,
     io::{Read, Write},
@@ -816,6 +816,40 @@ fn a_long_paste_gives_way_to_other_tabs() {
     assert_eq!(received(), b"\x1b[1;1R");
     tab.write(&signaled).unwrap();
     assert_eq!(received(), b"next");
+    finish(tab);
+}
+
+#[test]
+fn a_stalled_motion_precedes_new_positions_and_the_next_key() {
+    let (master, mut program) = UnixStream::pair().unwrap();
+    program.set_nonblocking(true).unwrap();
+    let (tx, input) = mpsc::channel();
+    let ui = Shell::mock(tx, mpsc::channel().1);
+    let master = File::from(OwnedFd::from(master));
+    let (mut tab, _console) = lone_tab(master, shell(IDLE), input);
+    tab.start(Ok(())).unwrap();
+    let send = |bytes| ui.send_motion(MotionReport::copy(bytes)).unwrap();
+    let first = b"\x1b[<32;999;1000M";
+    let stalled = b"\x1b[<32;1000;1000M";
+    let latest = b"\x1b[<32;1002;1000M";
+    send(first);
+    ui.send_reply(PtyBytes::copy(b"\x1b[1;1R"));
+    send(stalled);
+    // One write per turn. After the reply the writer has taken the next position.
+    let signaled = AtomicBool::new(true);
+    tab.typed(&signaled).unwrap();
+    tab.write(&signaled).unwrap();
+    send(b"\x1b[<32;1001;1000M");
+    send(latest);
+    type_in(&ui, b"k");
+    tab.typed(&signaled).unwrap();
+    for _ in 0..3 {
+        tab.write(&signaled).unwrap();
+    }
+    let expected = [first.as_slice(), b"\x1b[1;1R", stalled, latest, b"k"].concat();
+    let mut data = vec![0; expected.len()];
+    program.read_exact(&mut data).unwrap();
+    assert_eq!(data, expected);
     finish(tab);
 }
 

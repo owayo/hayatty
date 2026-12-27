@@ -1,7 +1,7 @@
 //! A terminal on the I/O thread, from the start of its shell until that has been reaped.
 //! Nothing here waits. What has to happen later gets a deadline instead.
 use super::{Outbox, hub::event, launch::Started, process::Process, reader::Reader};
-use crate::shell::{Input, Output, PtyBytes, Worker, ZshStartup, latest_queued_size};
+use crate::shell::{Input, MotionReport, Output, PtyBytes, Worker, ZshStartup, latest_queued_size};
 use std::{
     fs::File,
     io::{self, Write},
@@ -28,6 +28,48 @@ const RETRY: Duration = Duration::from_millis(1);
 /// long paste in one call, so write it in pieces.
 const TURN: Duration = Duration::from_micros(250);
 const PIECE: usize = 4 * 1024;
+
+// Keep the larger report on the writer's stack, out of the per-tab pending slot.
+enum WriteData {
+    Bytes(PtyBytes),
+    Motion(MotionReport),
+}
+
+impl WriteData {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Bytes(bytes) => bytes.as_slice(),
+            Self::Motion(report) => report.as_slice(),
+        }
+    }
+
+    fn pending(self, offset: usize) -> (PtyBytes, usize) {
+        match self {
+            Self::Bytes(bytes) => (bytes, offset),
+            Self::Motion(report) => (PtyBytes::copy(&report.as_slice()[offset..]), 0),
+        }
+    }
+}
+
+#[test]
+fn a_partial_motion_write_retains_only_the_unwritten_bytes() {
+    for report in [
+        b"\x1b[<32;999;1000M".as_slice(),
+        b"\x1b[<32;1000;1000M",
+        b"\x1b[<255;4294967295;4294967295M",
+    ] {
+        for written in 0..report.len() {
+            let data = WriteData::Motion(MotionReport::copy(report));
+            let (rest, offset) = data.pending(written);
+            assert_eq!(offset, 0);
+            assert_eq!(rest.as_slice(), &report[written..]);
+            assert_eq!(
+                matches!(rest, PtyBytes::Inline { .. }),
+                report.len() - written <= PtyBytes::INLINE
+            );
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Phase {
@@ -249,14 +291,14 @@ impl Tab {
         let start = Instant::now();
         let mut wrote = false;
         loop {
-            let (data, mut offset) = if let Some(part) = self.pending.take() {
-                part
+            let (data, mut offset) = if let Some((bytes, offset)) = self.pending.take() {
+                (WriteData::Bytes(bytes), offset)
             } else {
                 match self.deferred.take().or_else(|| self.input.try_recv().ok()) {
                     None => return Ok(()),
-                    Some(Input::Write(bytes)) => (bytes, 0),
+                    Some(Input::Write(bytes)) => (WriteData::Bytes(bytes), 0),
                     Some(Input::Motion(motion)) => match motion.take() {
-                        Some(bytes) => (bytes, 0),
+                        Some(report) => (WriteData::Motion(report), 0),
                         None => continue,
                     },
                     Some(Input::Resize(w, h)) => {
@@ -282,12 +324,13 @@ impl Tab {
                 self.read_the_rest();
                 return Ok(());
             }
-            while offset < data.as_slice().len() {
+            let bytes = data.as_slice();
+            while offset < bytes.len() {
                 let result = if wrote && (signaled.load(Relaxed) || start.elapsed() >= TURN) {
                     Err(io::ErrorKind::WouldBlock.into())
                 } else {
-                    let end = data.as_slice().len().min(offset + PIECE);
-                    master.write(&data.as_slice()[offset..end])
+                    let end = bytes.len().min(offset + PIECE);
+                    master.write(&bytes[offset..end])
                 };
                 match result {
                     Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
@@ -297,7 +340,7 @@ impl Tab {
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        self.pending = Some((data, offset));
+                        self.pending = Some(data.pending(offset));
                         self.await_room = true;
                         return Ok(());
                     }

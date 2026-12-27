@@ -158,7 +158,7 @@ mod tests {
     use crate::{
         app::tests::{app, grid},
         blocks::Filter,
-        shell::{Output, PtyBytes},
+        shell::{MotionReport, Output},
     };
     use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -253,7 +253,7 @@ mod tests {
             .shell
             .as_ref()
             .unwrap()
-            .send_motion(PtyBytes::copy(b"old"))
+            .send_motion(MotionReport::copy(b"old"))
             .unwrap();
         a.select_tab(0);
         assert_eq!(a.tab().term.cols(), 100);
@@ -261,7 +261,7 @@ mod tests {
             .shell
             .as_ref()
             .unwrap()
-            .send_motion(PtyBytes::copy(b"new"))
+            .send_motion(MotionReport::copy(b"new"))
             .unwrap();
         a.write("x");
         output.send(Output::from_bytes(b"\x1b[18t")).unwrap();
