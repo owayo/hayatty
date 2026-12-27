@@ -1310,11 +1310,19 @@ mod tests {
                 assert_eq!((&*prompt, &*command), ("> ", typed), "{context}");
                 assert_eq!((&*shown, block.status), (output, Some(0)), "{context}");
             }
-            // Clearing the screen draws the prompt at the top, with nothing above it.
-            assert!(send("\x0c", &drawn).is_none(), "{context}");
+            // Ctrl+L moves the previous output into scrollback. The top of
+            // the screen is no longer the first logical line of the terminal.
+            let top = std::cell::Cell::new(None);
+            let (_, _, previous, output) = send("\x0c", &|raw, term| {
+                top.set(Some(term.text_pos_of(0, 0)));
+                drawn(raw, term)
+            })
+            .expect("the previous command is still in scrollback");
+            assert_eq!(&*previous, "if (1) {\nf\n}", "{context}");
+            assert_eq!(&*output, "日本語", "{context}");
             let (block, prompt, command, _) = send("echo top\r", &ran).unwrap();
             assert_eq!((&*prompt, &*command), ("> ", "echo top"), "{context}");
-            assert_eq!((block.prompt.line, block.prompt.cell), (0, 0), "{context}");
+            assert_eq!(Some(block.prompt), top.get(), "{context}");
             if lines == 1 {
                 let two = "$global:Lines=2; Set-PSReadLineOption -ExtraPromptLineCount 1\r";
                 send(two, &ran);

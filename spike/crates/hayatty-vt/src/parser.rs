@@ -1997,6 +1997,7 @@ impl Terminal {
                 let col = self.cursor().1;
                 self.cursor_address(arg(0, 1) - 1, col);
             }
+            b'J' if n == 1 && mode == 22 => self.scroll_clear(),
             b'J' => {
                 if mode > 3 {
                     return Outcome::Unsupported;

@@ -1316,14 +1316,12 @@ mod tests {
                 let height = shown.lines().count() + 4;
                 assert_eq!(z.guided_rows(&b), (0..height).collect::<Vec<_>>());
 
-                // 前の記録に残るのは、消す前に履歴へ流れた出力だけになる。
+                // 既に履歴にあった行も、画面を消すときに移した行も、前の出力として読める。
+                assert_eq!(z.term().commands().len(), 2);
                 let old = z.term().commands()[0].clone();
-                assert_eq!(z.term().commands().len(), 1 + usize::from(count == 40));
-                if count == 40 {
-                    let kept = b.prompt.line - old.output.line;
-                    let kept = numbers(kept as usize).replace("\r\n", "\n");
-                    assert_eq!(z.copy(&old, Part::Output) + "\n", kept);
-                }
+                assert_eq!(z.copy(&old, Part::Command), "seq");
+                let kept = numbers(count).replace("\r\n", "\n");
+                assert_eq!(z.copy(&old, Part::Output) + "\n", kept);
             }
         }
     }

@@ -194,6 +194,110 @@ fn rewrapping_history_at_any_width_never_changes_stored_data() {
 }
 
 #[test]
+fn seek_back_fetches_each_block_once() {
+    use hayatty_vt::{HistoryConfig, Terminal};
+
+    for cache_blocks in [4, 0] {
+        let cfg = HistoryConfig {
+            cache_blocks,
+            ..HistoryConfig::default()
+        };
+        let mut t = Terminal::new(80, 40, cfg);
+        t.feed(&b"x\r\n".repeat(20_000));
+        let h = t.history_mut();
+        let from = ViewPos { line: 100, row: 0 };
+        // 幅変更で行末を越えた位置の補正も、同じブロックの取得に含める。
+        for start in [from, ViewPos { line: 99, row: 9 }] {
+            h.drop_cache();
+            let before = *h.stats();
+            let top = h.seek_back(start, 80, 40);
+            assert_eq!(top, ViewPos { line: 60, row: 0 });
+            let seek = *h.stats();
+            assert_eq!(seek.unpacked - before.unpacked, 1);
+            assert_eq!(seek.cache_hits - before.cache_hits, 0);
+            let cache = h.memory().cache;
+            assert_eq!(cache > 0, cache_blocks > 0);
+
+            let mut page = ViewRows::new();
+            assert_eq!(h.rows_forward(top, 80, 40, &mut page), from);
+            assert_eq!(page.rows.len(), 40);
+            for (i, row) in page.rows.iter().enumerate() {
+                assert_eq!(
+                    (row.line, row.row, page.row_text(i)),
+                    (60 + i as u64, 0, "x")
+                );
+            }
+            assert_eq!(
+                h.stats().unpacked - seek.unpacked,
+                u64::from(cache_blocks == 0)
+            );
+            assert_eq!(
+                h.stats().cache_hits - seek.cache_hits,
+                u64::from(cache_blocks > 0)
+            );
+            assert_eq!(h.memory().cache, cache);
+        }
+    }
+}
+
+#[test]
+fn seek_back_matches_rewrapped_rows_and_selection() {
+    use hayatty_vt::{HistoryConfig, Terminal, TextPos};
+
+    for cache_blocks in [4, 0] {
+        let cfg = HistoryConfig {
+            block_bytes: 512,
+            cache_blocks,
+            ..HistoryConfig::default()
+        };
+        let mut t = Terminal::new(16, 2, cfg);
+        t.feed("ab界e\u{301}Z\r\n\r\n".repeat(100).as_bytes());
+        t.feed(b"\r\n");
+        t.history_mut().discard_oldest_block();
+        let h = t.history_mut();
+        let first = ViewPos {
+            line: h.first_id(),
+            row: 0,
+        };
+        let end = h.end_pos();
+        assert!(first.line > 0);
+        assert_eq!(h.seek_back(ViewPos { line: 0, row: 0 }, 3, 1), first);
+        let memory = h.memory();
+        assert!(memory.packed_blocks > 1 && memory.raw_blocks > 0);
+        h.drop_cache();
+        let before = *h.stats();
+        assert_eq!(h.seek_back(end, 3, usize::MAX), first);
+        assert_eq!(
+            h.stats().unpacked - before.unpacked,
+            memory.packed_blocks as u64
+        );
+        assert_eq!(h.stats().cache_hits, before.cache_hits);
+
+        for width in [3, 6, 2] {
+            let all = all_rows(&mut t, width);
+            for n in [1, 2, 17, 40, all.rows.len()] {
+                let top = t.history_mut().seek_back(end, width, n);
+                let want = all.rows[all.rows.len() - n];
+                assert_eq!((top.line, top.row), (want.line, want.row));
+            }
+        }
+
+        // 幅 3 の最終 2 組は「ab / 界é / Z / 空行」が 2 回。全角文字から選択する。
+        let mut page = ViewRows::new();
+        let top = t.history_mut().rows_backward(end, 3, 7, &mut page);
+        let start = TextPos {
+            line: top.line,
+            cell: page.rows[0].cell_start,
+        };
+        let stop = TextPos {
+            line: end.line - 2,
+            cell: 6,
+        };
+        assert_eq!(t.extract_text(start, stop), "界e\u{301}Z\n\nab界e\u{301}Z");
+    }
+}
+
+#[test]
 fn styles_survive_rewrapping() {
     use hayatty_vt::{Color, Style};
     let mut t = term_with_small_blocks(20, 3);

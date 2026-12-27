@@ -196,6 +196,8 @@ Hayatty remembers the emoji you save for the first tab’s working directory. Op
 
 Drag to select text and release to copy it. On the primary screen, drag past the top or bottom of the terminal to scroll and extend the selection beyond the visible rows. Right-click in the terminal to paste at the cursor. In PowerShell and zsh, hold `Shift` and right-click a result to copy the command, its output or both.
 
+On the primary screen with shell integration enabled, you can scroll back to read previous output after pressing `Ctrl+L` at a prompt. This works when there’s no output below the prompt and the shell leaves scrollback intact.
+
 To copy just a column of a table, hold `Alt` on Windows or `Option` on Mac while dragging.
 
 When an app such as Vim captures the mouse, hold `Shift` and drag to copy text. Click **Mouse on** in the bottom right to pause mouse reporting for that tab.
