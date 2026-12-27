@@ -5,6 +5,33 @@ use crate::app::{
 };
 use std::sync::mpsc;
 
+// Unequal widths expose accidental use of the focused pane's size. No real PTY is needed.
+pub(crate) fn split_app() -> App {
+    let mut a = app();
+    a.append_tab(a.tab().shell_launch(), true);
+    a.tab_mut().deferred = false;
+    a.spaces[0].splits = Some(Box::new(Splits::new(
+        Node::Split {
+            axis: Axis::Right,
+            ratio: SplitRatio::from_per_mille(375),
+            children: Box::new([
+                Node::Leaf {
+                    tabs: vec![1, 2],
+                    selected: 2,
+                },
+                Node::Leaf {
+                    tabs: vec![3],
+                    selected: 3,
+                },
+            ]),
+        },
+        false,
+    )));
+    grid(&mut a, 120, 40);
+    a.select_tab(2);
+    a
+}
+
 #[test]
 fn nested_panes_keep_their_tabs_directory_and_input_target() {
     let mut a = app();
@@ -298,7 +325,7 @@ fn draw_places_visible_text_and_preedit_in_their_own_panes() {
 }
 
 // Both native renderers also replay these updates and compare them to a full paint.
-pub(crate) fn exercise_pane_damage(mut present: impl FnMut(&mut App, &str)) {
+pub(crate) fn exercise_pane_damage(mut present: impl FnMut(&mut App, &str) -> Option<Vec<Band>>) {
     let mut a = app();
     a.font = crate::preferences::Fonts::defaults();
     grid(&mut a, 120, 40);
@@ -311,14 +338,16 @@ pub(crate) fn exercise_pane_damage(mut present: impl FnMut(&mut App, &str)) {
         .term
         .feed(b"\x1b[?25l\x1b[Hhttps://example.com/");
     let mut check = |a: &mut App, label: &str, expected: Option<(usize, Range<usize>)>| {
-        let actual = a.pane_changes().map(|mut bands| {
+        let actual = present(a, label).map(|mut bands| {
             assert_eq!(bands.len(), 1, "{label}");
             let band = bands.pop().unwrap();
             (band.index, band.rows)
         });
         assert_eq!(actual, expected, "{label}");
-        present(a, label);
-        assert!(a.pane_changes().unwrap().is_empty(), "{label}");
+        assert!(
+            a.pane_changes(&OutputDamage::default()).unwrap().is_empty(),
+            "{label}"
+        );
     };
     let progress = |a: &mut App, text: &[u8]| {
         right.send(Output::from_bytes(text)).unwrap();
@@ -329,6 +358,10 @@ pub(crate) fn exercise_pane_damage(mut present: impl FnMut(&mut App, &str)) {
     check(&mut a, "split", None);
     progress(&mut a, first);
     check(&mut a, "plain", Some((2, 4..5)));
+    progress(&mut a, b"\x1b[5;1H\x1b[2K42%\x1b[9;1H\x1b[32mgreen\x1b[m");
+    check(&mut a, "same text and new row", Some((2, 8..9)));
+    progress(&mut a, b"\x1b[9;1H\x1b[31mgreen\x1b[m");
+    check(&mut a, "style only", Some((2, 8..9)));
 
     let x = a.pane_area().left + PAD + 1;
     let y = TOP + a.font.line_height() + 1;
@@ -383,7 +416,7 @@ pub(crate) fn exercise_pane_damage(mut present: impl FnMut(&mut App, &str)) {
     a.tab_mut().term.feed(b"\x1b[?25l");
     check(&mut a, "hide cursor and preedit", None);
     a.tab_mut().term.feed(b"\x1b[10;3H");
-    assert!(a.pane_changes().unwrap().is_empty());
+    assert!(a.pane_changes(&OutputDamage::default()).unwrap().is_empty());
     progress(&mut a, second);
     check(&mut a, "hidden preedit moved", Some((2, 4..5)));
     a.tab_mut().term.feed(b"\x1b[?25h");
@@ -392,16 +425,68 @@ pub(crate) fn exercise_pane_damage(mut present: impl FnMut(&mut App, &str)) {
     check(&mut a, "visible preedit moved", None);
     a.marked.clear();
     check(&mut a, "end preedit", None);
+    a.tab_mut().term.feed(b"\x1b[10;3H");
+    check(&mut a, "move cursor", Some((1, 9..11)));
+    a.tab_mut().term.feed(b"\x1b[?25l");
+    check(&mut a, "hide cursor", Some((1, 9..10)));
+    progress(&mut a, b"\x1b]4;1;#123456\x07");
+    check(&mut a, "palette", Some((2, 0..40)));
+    use crate::images::tests::{placeholders, transmit};
+    progress(&mut a, placeholders(1, 2, 1).as_bytes());
+    check(&mut a, "image cells", Some((2, 4..5)));
+    progress(&mut a, &transmit("i=1,c=2,r=1,f=24,s=1,v=1", &[255, 0, 0]));
+    check(&mut a, "image arrives", Some((2, 0..40)));
     a.pane_key('d', true);
     check(&mut a, "layout changed", None);
+}
+
+#[test]
+fn split_rewrites_only_repaint_the_changed_row() {
+    for height in [40, 80] {
+        let mut a = app();
+        grid(&mut a, 160, height);
+        assert!(a.pane_key('d', false));
+        let page = |value| -> String {
+            (1..=height)
+                .map(|r| {
+                    let digit = if r == 3 { value } else { 0 };
+                    format!("\x1b[{r};1H\x1b[2K{r:03} {digit} :: build \x1b[32m日本語\x1b[0m done")
+                })
+                .collect()
+        };
+        let pages = [page(0), page(1)];
+        let mut damage = OutputDamage::default();
+        for active in [1, 2] {
+            a.select_tab(active);
+            let left = &mut a.spaces[0].tabs[1].term;
+            assert_eq!(left.rows(), height as usize);
+            left.feed(b"\x1b[?25l");
+            left.feed(pages[0].as_bytes());
+            damage.presented(&mut a, 1.);
+            for updates in [
+                [pages[0].as_str(), pages[1].as_str()],
+                ["\x1b[3;5H0", "\x1b[3;5H1"],
+            ] {
+                for frame in 1..=100 {
+                    a.spaces[0].tabs[1].term.feed(updates[frame % 2].as_bytes());
+                    let bands = a.pane_changes(&damage).unwrap();
+                    assert_eq!(bands.len(), 1);
+                    assert_eq!((bands[0].index, &bands[0].rows), (1, &(2..3)));
+                    damage.presented(&mut a, 1.);
+                }
+            }
+        }
+    }
 }
 
 #[test]
 fn only_changed_pane_rows_are_invalidated_with_stable_overlays() {
     let mut damage = OutputDamage::default();
     exercise_pane_damage(|a, _| {
+        let parts = a.pane_changes(&damage);
         a.reading_dirty = false;
         damage.presented(a, 1.);
+        parts
     });
 }
 
@@ -418,7 +503,7 @@ fn inactive_history_offsets_live_rows_and_moves_when_old_lines_are_lost() {
     let tab = &mut a.spaces[0].tabs[2];
     assert_eq!(tab.history.rows.len(), 3);
     tab.term.feed(b"\x1b[2;1Hnew");
-    let bands = a.pane_changes().unwrap();
+    let bands = a.pane_changes(&damage).unwrap();
     assert_eq!(bands.len(), 1);
     assert_eq!(bands[0].index, 2);
     assert_eq!(bands[0].rows, 4..5);
@@ -427,7 +512,7 @@ fn inactive_history_offsets_live_rows_and_moves_when_old_lines_are_lost() {
     tab.term.feed(b"\x1b[3J");
     tab.refresh_history(true);
     assert!(tab.history.rows.is_empty());
-    let bands = a.pane_changes().unwrap();
+    let bands = a.pane_changes(&damage).unwrap();
     assert_eq!(bands.len(), 1);
     assert_eq!(bands[0].index, 2);
     assert_eq!(bands[0].rows, 0..40);
@@ -443,7 +528,7 @@ fn split_mouse_status_changes_request_a_full_repaint() {
     let mut damage = OutputDamage::default();
     damage.presented(&mut a, 1.);
     assert_eq!(a.mouse_status(), None);
-    assert!(a.pane_changes().unwrap().is_empty());
+    assert!(a.pane_changes(&damage).unwrap().is_empty());
 
     for (mode, label) in [
         (b"\x1b[?1000h", Some("マウス送信中")),
@@ -452,13 +537,13 @@ fn split_mouse_status_changes_request_a_full_repaint() {
         active.send(Output::Data(PtyBytes::copy(mode))).unwrap();
         assert!(a.handle_wake());
         assert_eq!(a.mouse_status(), label);
-        assert!(a.pane_changes().is_none());
+        assert!(a.pane_changes(&damage).is_none());
         damage.presented(&mut a, 1.);
 
         active.send(Output::Data(PtyBytes::copy(mode))).unwrap();
         a.sync_output();
         assert_eq!(a.mouse_status(), label);
-        assert!(a.pane_changes().unwrap().is_empty());
+        assert!(a.pane_changes(&damage).unwrap().is_empty());
     }
 }
 
@@ -472,13 +557,14 @@ fn unchanged_split_mouse_status_keeps_partial_repaints() {
     let active = connect_output(a.tab_mut());
     let other = connect_output(&mut a.spaces[0].tabs[1]);
     a.tab_mut().term.feed(b"\x1b[?1000h");
-    OutputDamage::default().presented(&mut a, 1.);
+    let mut damage = OutputDamage::default();
+    damage.presented(&mut a, 1.);
 
     for (tx, mode) in [(active, b"\x1b[?1002h"), (other, b"\x1b[?1003h")] {
         tx.send(Output::Data(PtyBytes::copy(mode))).unwrap();
         a.sync_output();
         assert_eq!(a.mouse_status(), Some("マウス送信中"));
-        assert!(a.pane_changes().unwrap().is_empty());
+        assert!(a.pane_changes(&damage).unwrap().is_empty());
     }
 }
 
@@ -496,14 +582,14 @@ fn only_visible_changed_rows_request_paint() {
     tx.send(Output::Data(PtyBytes::copy(b"\x1b[4;1HX")))
         .unwrap();
     assert!(a.handle_wake());
-    let ranges = a.pane_changes().unwrap();
+    let ranges = a.pane_changes(&damage).unwrap();
     assert_eq!(ranges.len(), 1);
     assert_eq!(ranges[0].index, 1);
     assert_eq!(ranges[0].rows, 3..4);
     damage.presented(&mut a, 1.);
-    assert!(a.pane_changes().unwrap().is_empty());
+    assert!(a.pane_changes(&damage).unwrap().is_empty());
     a.marked.clear();
-    assert!(a.pane_changes().is_none());
+    assert!(a.pane_changes(&damage).is_none());
     damage.presented(&mut a, 1.);
     hidden
         .send(Output::Data(PtyBytes::copy(b"hidden")))

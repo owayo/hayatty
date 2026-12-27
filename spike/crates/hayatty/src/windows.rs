@@ -260,6 +260,7 @@ struct GdiFonts {
 struct Surface<'a> {
     cells: &'a mut cell_cache::CellCache,
     dib: Option<&'a mut cell_cache::Bitmap>,
+    cache_ascii: bool,
     narrow: Option<[narrow::Glyph; 256]>,
     #[cfg(test)]
     sequential: bool,
@@ -532,6 +533,7 @@ impl<'a> Surface<'a> {
             graphics: &resources.graphics,
             cells: &mut resources.cells,
             dib: None,
+            cache_ascii: false,
             narrow: None,
             marks: &mut resources.marks,
             tiles: &mut resources.tiles,
@@ -1093,6 +1095,11 @@ impl Canvas for Surface<'_> {
                     .is_some()
         };
         if head.iter().all(|c| matches!(c.0, 32..=126)) {
+            if self.cache_ascii && cells.len() >= cell_cache::ASCII_COLUMNS {
+                return self.cached_row(x, y, cells, styles, colors)
+                    || self.plain_row(x, y, cells, colors.fg)
+                    || mixed(self);
+            }
             return self.plain_row(x, y, cells, colors.fg)
                 || self.cached_row(x, y, cells, styles, colors)
                 || mixed(self);
@@ -3575,12 +3582,8 @@ pub fn draw_samples(app: &App) -> (Duration, Vec<Duration>) {
     unsafe {
         let screen = GetDC(null_mut());
         assert!(!screen.is_null());
-        let buffer = repaint::Buffer::create(
-            screen,
-            app.width,
-            app.height,
-            cell_cache::needed(app, 0..app.tab().term.rows()),
-        );
+        let buffer =
+            repaint::Buffer::create(screen, app.width, app.height, cell_cache::needed(app, None));
         ReleaseDC(null_mut(), screen);
         let mut buffer = buffer.expect("offscreen bitmap");
         let mut resources = RenderResources::default();

@@ -407,6 +407,8 @@ pub(crate) struct OutputDamage {
     cursor_state: CursorState,
     pub(crate) scroll: Option<u64>,
     painted: PaintedRows,
+    // 表示中のペインの順。タブやワークスペースには写しを持たせない。
+    pub(super) panes: Vec<PaintedRows>,
 }
 
 impl OutputDamage {
@@ -418,7 +420,8 @@ impl OutputDamage {
     /// 画素を移すか全部の行を描くので、比べずに変更の印だけで決める。
     pub(crate) fn text_changed(&self, app: &App, row: usize) -> bool {
         app.display_dirty(row)
-            && (self.scroll != Some(app.display_scroll()) || !self.painted.matches(app, row))
+            && (self.scroll != Some(app.display_scroll())
+                || !self.painted.matches(app, app.workspace().active, row))
     }
 
     /// カーソルの位置か見た目が、前回の描画から変わった。
@@ -468,21 +471,23 @@ impl OutputDamage {
         dpi: f32,
         rows: impl Iterator<Item = usize>,
     ) {
-        let view = if app.split_view() {
-            app.record_panes();
-            None
+        if app.split_view() {
+            self.painted = PaintedRows::default();
+            app.record_panes(self);
+            self.view = None;
         } else {
-            View::current(app, dpi)
-        };
-        // 履歴とフィルタの行は、端末の行と対応しない。見た目の条件が変われば、同じセルでも画素が違う。
-        let live = view.is_some() && app.tab().history.rows.is_empty();
-        if !live || view != self.view {
-            self.release();
+            self.panes = Vec::new();
+            let view = View::current(app, dpi);
+            // 履歴とフィルタの行は、端末の行と対応しない。見た目の条件が変われば、同じセルでも画素が違う。
+            let live = view.is_some() && app.tab().history.rows.is_empty();
+            if !live || view != self.view {
+                self.painted = PaintedRows::default();
+            }
+            if live {
+                self.painted.record(app, rows);
+            }
+            self.view = view;
         }
-        if live {
-            self.painted.record(app, rows);
-        }
-        self.view = view;
         self.reverse_video = app.pane_reverse_video(app.workspace().active);
         self.cursor = app.display_cursor().0.0;
         self.cursor_state = cursor_state(app);
@@ -498,6 +503,7 @@ impl OutputDamage {
     /// 描いた行の写しを手放す。次の更新では、変更の印が付いた行をすべて描く。
     pub(crate) fn release(&mut self) {
         self.painted = PaintedRows::default();
+        self.panes = Vec::new();
     }
 }
 
@@ -1060,13 +1066,13 @@ mod tests {
         let left = &mut a.spaces[0].tabs[1].term;
         left.feed(b"\x1b[?5h");
         let rows = left.rows();
-        let bands = a.pane_changes().unwrap();
+        let bands = a.pane_changes(&damage).unwrap();
         assert_eq!(bands.len(), 1);
         assert_eq!((bands[0].index, bands[0].rows.clone()), (1, 0..rows));
         assert_eq!(a.terminal_background(), a.colors().base);
         damage.presented(&mut a, 1.);
         a.spaces[0].tabs[1].term.feed(b"\x1b[?5h");
-        assert!(a.pane_changes().unwrap().is_empty());
+        assert!(a.pane_changes(&damage).unwrap().is_empty());
     }
 
     #[test]
@@ -1084,18 +1090,18 @@ mod tests {
             a.output_event(false, |_| true);
             assert!(a.workspace().tabs[1].term.modes().reverse_video);
             assert!(!a.pane_reverse_video(1), "active {active}");
-            assert!(a.pane_changes().unwrap().is_empty());
+            assert!(a.pane_changes(&damage).unwrap().is_empty());
 
             left.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
             assert!(a.output_event(false, |_| panic!("duplicate timer")));
             assert!(a.pane_reverse_video(1));
             assert!(!a.pane_reverse_video(2));
-            let bands = a.pane_changes().unwrap();
+            let bands = a.pane_changes(&damage).unwrap();
             assert_eq!(bands.len(), 1);
             assert_eq!(bands[0].index, 1);
             assert_eq!(bands[0].rows, 0..a.workspace().tabs[1].term.rows());
             damage.presented(&mut a, 1.);
-            assert!(a.pane_changes().unwrap().is_empty());
+            assert!(a.pane_changes(&damage).unwrap().is_empty());
         }
     }
 
@@ -1109,7 +1115,7 @@ mod tests {
         left.send(Output::from_bytes(b"A\x1b[?2026h\x1b[4;1HB"))
             .unwrap();
         assert!(a.output_event(false, |_| true));
-        let bands = a.pane_changes().unwrap();
+        let bands = a.pane_changes(&damage).unwrap();
         assert_eq!(bands.len(), 1);
         assert_eq!(bands[0].rows, 0..1);
         damage.presented(&mut a, 1.);
@@ -1121,7 +1127,7 @@ mod tests {
 
         left.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
         assert!(a.output_event(false, |_| panic!("duplicate timer")));
-        let bands = a.pane_changes().unwrap();
+        let bands = a.pane_changes(&damage).unwrap();
         assert_eq!(bands.len(), 1);
         assert_eq!(bands[0].index, 1);
         assert_eq!(bands[0].rows, 3..4);

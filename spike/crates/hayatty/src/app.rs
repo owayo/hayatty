@@ -1024,19 +1024,16 @@ impl Workspace {
     // Only the first tab can supply the workspace emoji, even when it is in the background.
     fn output_tabs(
         &mut self,
-    ) -> impl Iterator<Item = (usize, &mut Tab, Option<&mut String>, bool)> {
+    ) -> impl Iterator<Item = (usize, &mut Tab, Option<&mut String>, Option<&panes::Splits>)> {
         let splits = self.splits.as_deref();
-        let visible = move |id| splits.is_some_and(|s| s.selected(id));
         let id = self.id;
         let mut tabs = self.tabs.iter_mut();
-        let first = tabs.next().map(|tab| {
-            let shown = visible(tab.id);
-            (id, tab, Some(&mut self.emoji), shown)
-        });
-        first.into_iter().chain(tabs.map(move |tab| {
-            let shown = visible(tab.id);
-            (id, tab, None, shown)
-        }))
+        let first = tabs
+            .next()
+            .map(|tab| (id, tab, Some(&mut self.emoji), splits));
+        first
+            .into_iter()
+            .chain(tabs.map(move |tab| (id, tab, None, splits)))
     }
 }
 
@@ -1566,7 +1563,9 @@ impl App {
         self.start_restored_shell(self.current, i);
         self.spaces[self.current].active = i;
         self.prune_pane_frames();
-        self.sync_tab_size(self.current, i);
+        if self.presentation.hidden {
+            self.sync_tab_size(self.current, i);
+        }
         if !self.split_view() {
             self.sync_visibility();
         }
@@ -1617,6 +1616,13 @@ impl App {
     }
 
     fn sync_visibility(&mut self) {
+        if !self.presentation.hidden {
+            if self.split_view() {
+                self.start_visible_panes();
+                return;
+            }
+            self.sync_tab_size(self.current, self.workspace().active);
+        }
         self.spaces[self.current].set_visible(!self.presentation.hidden);
     }
 
@@ -1924,6 +1930,14 @@ impl App {
         let expired = self.presentation.any_held() && self.expire_frame(Instant::now());
         let filter_rows = self.filtering().then(|| self.filter_rows());
         let muted = self.appearance.selected.muted;
+        let window = self.live_resize.then(|| self.window_layout());
+        // 共有中の背面タブは、許可済みの操作が届いたときだけこの配置を反映する。
+        let pending = |tab: &Tab, splits: Option<&panes::Splits>| {
+            window
+                .as_ref()
+                .filter(|_| tab.share.is_some())
+                .map(|layout| layout.for_tab(splits, tab.id))
+        };
         let ws = &mut self.spaces[self.current];
         let tab = &mut ws.tabs[ws.active];
         let previous = tab.term.mouse_mode();
@@ -1939,11 +1953,12 @@ impl App {
         {
             tab.update_reading(&mut self.presentation, &mut budget, filter_rows, muted)
         } else {
+            let layout = pending(tab, ws.splits.as_deref());
             tab.update(
                 Some(&mut self.presentation),
                 OutputBudget::EVENTS,
                 &mut budget,
-                None,
+                layout.as_ref(),
                 muted,
             )
         };
@@ -2035,13 +2050,11 @@ impl App {
         let ws = self.workspace();
         let base = active - ws.active;
         let visible_tabs = base + ws.first..base + (ws.first + self.capacity()).min(ws.tabs.len());
-        let pending = (self.live_resize && self.spaces.iter().all(|ws| ws.splits.is_none()))
-            .then(|| self.layout());
         let visible_space = ws.id;
         let show_panes = !self.presentation.hidden && !self.filtering();
         let mut budget = self.background_budget(slice, foreground.received, answered);
         'scan: for range in [start..count, 0..start] {
-            for (index, (space, t, emoji, pane)) in self
+            for (index, (space, t, emoji, splits)) in self
                 .spaces
                 .iter_mut()
                 .flat_map(Workspace::output_tabs)
@@ -2058,12 +2071,15 @@ impl App {
                     break 'scan;
                 }
                 t.term.set_clipboard_writes(false);
-                let shown = space == visible_space && show_panes && pane;
+                let shown = space == visible_space
+                    && show_panes
+                    && splits.is_some_and(|s| s.selected(t.id));
+                let layout = pending(t, splits);
                 let mut background = t.update(
                     shown.then_some(&mut self.presentation),
                     limit,
                     &mut budget,
-                    pending.as_ref(),
+                    layout.as_ref(),
                     muted,
                 );
                 if shown {

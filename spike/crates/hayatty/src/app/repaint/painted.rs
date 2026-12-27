@@ -20,7 +20,7 @@ impl Row {
 }
 
 #[derive(Default)]
-pub(super) struct PaintedRows {
+pub(in crate::app) struct PaintedRows {
     /// 端末の行の番号ごと。スクロールで画素を移すと、番号も画素と一緒に動く。
     rows: Vec<Option<Row>>,
     /// セルにある書式の番号が、どの表を指すか。
@@ -29,21 +29,21 @@ pub(super) struct PaintedRows {
 }
 
 /// 描画で使うセルと、結合文字の表。
-fn contents(app: &App, row: usize) -> (&[Cell], Option<&RowExtra>) {
-    let (cells, used, extra) = app.display_row(row);
+fn contents(app: &App, index: usize, row: usize) -> (&[Cell], Option<&RowExtra>) {
+    let (cells, used, extra) = app.pane_row(index, row);
     (&cells[..used.min(cells.len())], extra)
 }
 
 impl PaintedRows {
     /// 表示中の行が、最後に描いたときと同じに見える。覚えていない行では偽を返す。
-    pub(super) fn matches(&self, app: &App, row: usize) -> bool {
-        let id = usize::from(app.display_row_id(row));
+    pub(in crate::app) fn matches(&self, app: &App, index: usize, row: usize) -> bool {
+        let id = usize::from(app.pane_row_id(index, row));
         let Some(Some(painted)) = self.rows.get(id) else {
             return false;
         };
-        let (cells, extra) = contents(app, row);
+        let (cells, extra) = contents(app, index, row);
         let (old, old_extra) = (&painted.cells, painted.extra.as_deref());
-        if self.styles != app.display_style_generation() || old.len() != cells.len() {
+        if self.styles != app.pane_style_generation(index) || old.len() != cells.len() {
             return false;
         }
         if old_extra == extra {
@@ -63,8 +63,31 @@ impl PaintedRows {
 
     /// 描き終えた行を覚える。ほかの行は、前に描いたときの中身のまま残す。
     pub(super) fn record(&mut self, app: &App, rows: impl Iterator<Item = usize>) {
-        let (count, styles) = (app.tab().term.rows(), app.display_style_generation());
-        if self.rows.len() != count || self.styles != styles {
+        self.record_rows(app, app.workspace().active, rows, None);
+    }
+
+    /// 分割時もウィンドウ全体で上限を守る。表示位置が同じなら変更の印のある行だけを調べる。
+    pub(in crate::app) fn record_pane(&mut self, app: &App, index: usize, panes: usize) {
+        let count = app.workspace().tabs[index].term.rows();
+        self.record_rows(app, index, 0..count, Some(panes));
+    }
+
+    fn record_rows(
+        &mut self,
+        app: &App,
+        index: usize,
+        rows: impl Iterator<Item = usize>,
+        panes: Option<usize>,
+    ) {
+        let count = app.workspace().tabs[index].term.rows();
+        let styles = app.pane_style_generation(index);
+        let limit = MAX_BYTES / panes.unwrap_or(1);
+        if count * size_of::<Option<Row>>() > limit {
+            *self = Self::default();
+            return;
+        }
+        let fresh = self.rows.len() != count || self.styles != styles;
+        if fresh {
             *self = Self {
                 rows: std::iter::repeat_with(|| None).take(count).collect(),
                 styles,
@@ -72,8 +95,14 @@ impl PaintedRows {
             };
         }
         for row in rows {
-            let (cells, extra) = contents(app, row);
-            let slot = &mut self.rows[usize::from(app.display_row_id(row))];
+            if panes.is_some()
+                && !fresh
+                && (!app.pane_dirty(index, row) || self.matches(app, index, row))
+            {
+                continue;
+            }
+            let (cells, extra) = contents(app, index, row);
+            let slot = &mut self.rows[usize::from(app.pane_row_id(index, row))];
             let old = slot.take();
             self.bytes -= old.as_ref().map_or(0, Row::bytes);
             // 続けて描く行のたびに確保しないように、前の領域を使い回す。
@@ -81,7 +110,7 @@ impl PaintedRows {
             // 結合文字の表は大きくなり得る。写す前に確かめる。
             let needed = copy.capacity().max(cells.len()) * size_of::<Cell>()
                 + extra.map_or(0, RowExtra::stored_bytes);
-            if self.bytes + needed > MAX_BYTES {
+            if self.bytes + needed > limit {
                 continue;
             }
             copy.clear();
@@ -101,7 +130,7 @@ impl PaintedRows {
 mod tests {
     use super::super::OutputDamage;
     use super::*;
-    use crate::app::tests::{agent_lines, app, connect_output, rewrites};
+    use crate::app::tests::{agent_lines, app, connect_output, grid, rewrites};
     use crate::shell::Output;
     use hayatty_vt::Terminal;
 
@@ -267,6 +296,64 @@ mod tests {
             let changed = if fits { 0..0 } else { known..count };
             assert_eq!(damage.rows(&a, 1.), Some(changed));
         }
+    }
+
+    #[test]
+    fn only_visible_panes_keep_rows_and_share_the_byte_limit() {
+        let mut a = app();
+        grid(&mut a, 160, 40);
+        assert!(a.pane_key('d', false));
+        let mut damage = OutputDamage::default();
+        for _ in 0..4 {
+            a.add();
+            feed(&mut a, "visible");
+            damage.presented(&mut a, 1.);
+            assert_eq!(damage.panes.len(), 2);
+            assert_eq!(damage.painted.bytes, 0);
+            assert!(damage.panes.iter().all(|p| p.rows.len() == 40));
+        }
+        let active = a.workspace().active;
+        let text = "x".repeat(4096);
+        for index in [1, active] {
+            let tab = &mut a.spaces[0].tabs[index];
+            tab.term = Terminal::new(4096, 64, Default::default());
+            for row in 1..=64 {
+                tab.term.feed(format!("\x1b[{row};1H{text}").as_bytes());
+            }
+        }
+        damage.presented(&mut a, 1.);
+        assert!(
+            damage
+                .panes
+                .iter()
+                .all(|p| p.bytes > 0 && p.bytes <= MAX_BYTES / 2)
+        );
+        damage.release();
+        assert_eq!(damage.panes.capacity(), 0);
+        damage.presented(&mut a, 1.);
+        assert_eq!(damage.panes.len(), 2);
+        a.select(1);
+        damage.presented(&mut a, 1.);
+        assert_eq!(damage.panes.capacity(), 0);
+        a.select(0);
+        damage.presented(&mut a, 1.);
+        assert_eq!(damage.panes.len(), 2);
+        a.change_visibility(false);
+        damage.presented(&mut a, 1.);
+        assert_eq!(damage.panes.capacity(), 0);
+    }
+
+    #[test]
+    fn closing_a_pane_releases_all_split_rows() {
+        let mut a = app();
+        let mut damage = OutputDamage::default();
+        assert!(a.pane_key('d', false));
+        damage.presented(&mut a, 1.);
+        assert_eq!(damage.panes.len(), 2);
+        a.close(2);
+        assert!(!a.split_view());
+        damage.presented(&mut a, 1.);
+        assert_eq!(damage.panes.capacity(), 0);
     }
 
     #[test]

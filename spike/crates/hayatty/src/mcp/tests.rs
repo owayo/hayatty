@@ -981,11 +981,17 @@ fn output_menu_previews_only_the_visible_command_and_waits_for_each_approval() {
 
 #[test]
 fn live_resize_syncs_only_when_an_approved_mcp_request_reaches_the_tab() {
-    use crate::{
-        app::tests::app,
-        shell::{Input, Shell},
+    check_live_resize(crate::app::tests::app());
+    check_live_resize(crate::app::panes::tests::split_app());
+}
+
+fn check_live_resize(mut a: crate::app::App) {
+    use crate::shell::{Input, Shell};
+    // The hidden target shares its pane with the second tab, even when another pane has focus.
+    let expected = |app: &crate::app::App| {
+        let term = &app.spaces[0].tabs[1].term;
+        (term.cols(), term.rows())
     };
-    let mut a = app();
     a.resize(1000, 600);
     let (input, keys) = std::sync::mpsc::channel();
     let target = &mut a.spaces[0].tabs[0];
@@ -1003,7 +1009,9 @@ fn live_resize_syncs_only_when_an_approved_mcp_request_reaches_the_tab() {
     assert!(keys.try_recv().is_err());
     let reply = with_ui(&mut a, || client.access(&id, true)).unwrap();
     assert_eq!(reply["untrusted_output"], "sample");
-    assert!(matches!(keys.try_recv(), Ok(Input::Resize(w,h)) if (w as usize,h as usize)==a.size()));
+    assert!(
+        matches!(keys.try_recv(), Ok(Input::Resize(w,h)) if (w as usize,h as usize)==expected(&a))
+    );
     a.resize(1100, 600);
     let command = Command {
         target_id: id,
@@ -1011,7 +1019,9 @@ fn live_resize_syncs_only_when_an_approved_mcp_request_reaches_the_tab() {
         enter: false,
     };
     with_ui(&mut a, || client.send_command(&command)).unwrap();
-    assert!(matches!(keys.try_recv(), Ok(Input::Resize(w,h)) if (w as usize,h as usize)==a.size()));
+    assert!(
+        matches!(keys.try_recv(), Ok(Input::Resize(w,h)) if (w as usize,h as usize)==expected(&a))
+    );
     assert!(matches!(keys.try_recv(), Ok(Input::Write(bytes)) if bytes.as_slice()==b"echo test"));
     a.end_live_resize();
     assert!(keys.try_recv().is_err());
