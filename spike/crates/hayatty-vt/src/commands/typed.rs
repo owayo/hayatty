@@ -4,8 +4,10 @@
 //! 見分けられない。一方、伝えられた文字列は、端末の中のどのプログラムでも送れる。そこで、伝えられた
 //! 文字列に沿って、画面に見えている文字を読み取る。1 か所でも食い違えば使わない。
 
-use crate::width::{char_width, str_width};
+use crate::width::char_width;
 use std::{iter, ops::Range};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// プロンプトや続きの印とみなす長さの上限（1 行の文字数）。長くすると、照らし合わせる回数も増える。
 const PROMPT_MAX_CHARS: usize = 64;
@@ -28,21 +30,21 @@ pub(super) fn read(
     col: usize,
     cols: usize,
     right: Range<usize>,
+    graphemes: bool,
 ) -> Option<String> {
     if !is_visible(command) {
         return None;
     }
     let (mut lines, mut rows) = (command.split('\n'), screen.split('\n'));
     let row = rows.next()?;
-    let (mut typed, rest) = read_line(lines.next()?, row, col, cols, false)?;
+    let (mut typed, rest, end) = read_line(lines.next()?, row, col, cols, false, graphemes)?;
     // PowerShell では、テーマが右側に出したプロンプトの上に、打った文字が重なることがある。
-    let end = col + str_width(&row[..row.len() - rest.len()]);
     if !is_apart(rest) && !right.contains(&end) {
         return None;
     }
     for line in lines {
         typed.push('\n');
-        typed += &read_continuation(line, rows.next()?, cols)?;
+        typed += &read_continuation(line, rows.next()?, cols, graphemes)?;
     }
     Some(typed)
 }
@@ -51,13 +53,13 @@ pub(super) fn read(
 ///
 /// zsh は、`!!` などを展開すると、展開したコマンドを行頭からもう一度書いて実行する。右側のプロンプトも
 /// 続きの印も付かないので、行の全体が、空白の数まで同じ所だけを選ぶ。行末の空白は見えないので比べない。
-pub(super) fn expanded(command: &str, screen: &str, cols: usize) -> Option<usize> {
+pub(super) fn expanded(command: &str, screen: &str, cols: usize, graphemes: bool) -> Option<usize> {
     if !is_visible(command) {
         return None;
     }
     let same = |line, row| {
-        read_line(line, row, 0, cols, false)
-            .is_some_and(|(typed, rest)| typed == line && rest.trim_start().is_empty())
+        read_line(line, row, 0, cols, false, graphemes)
+            .is_some_and(|(typed, rest, _)| typed == line && rest.trim_start().is_empty())
     };
     // 最後の改行の後は、これから出力を書く行である。
     let screen = screen.strip_suffix('\n').unwrap_or(screen);
@@ -162,21 +164,41 @@ fn is_apart(rest: &str) -> bool {
     rest.is_empty() || rest.starts_with(' ')
 }
 
-/// 続きの印の後ろにある `line` を読み取る。印はシェルの設定で変わるので、長さだけを制限する。
-fn read_continuation(line: &str, row: &str, cols: usize) -> Option<String> {
-    let mut col = 0;
-    row.char_indices()
-        .chain([(row.len(), ' ')])
-        .take(PROMPT_MAX_CHARS)
-        .find_map(|(i, c)| {
-            let read = read_line(line, &row[i..], col, cols, i > 0);
-            col += usize::from(char_width(c));
-            read.filter(|(_, rest)| is_apart(rest))
-        })
-        .map(|(typed, _)| typed)
+/// 画面の先頭のセルを占める文字列と幅。次が ASCII なら結合しない。
+fn first_cell(text: &str, graphemes: bool) -> Option<(&str, usize)> {
+    let c = text.chars().next()?;
+    let len = c.len_utf8();
+    let width = usize::from(char_width(c));
+    let unit = if graphemes && text.as_bytes().get(len).is_some_and(|b| !b.is_ascii()) {
+        text.graphemes(true).next()?
+    } else {
+        &text[..len]
+    };
+    // 画面と同じく、結合で幅が広がっても最大 2 セル。元の幅は縮めない。
+    if width < 2 && unit.len() > len && unit.width() >= 2 {
+        return Some((unit, 2));
+    }
+    Some((unit, width))
 }
 
-/// `row` の先頭から `line` を読み取り、行の残りと一緒に返す。`after_prompt` は、`row` の前に
+/// 続きの印の後ろにある `line` を読み取る。印はシェルの設定で変わるので、長さだけを制限する。
+fn read_continuation(line: &str, mut row: &str, cols: usize, graphemes: bool) -> Option<String> {
+    let (mut col, mut chars) = (0, 0);
+    while chars < PROMPT_MAX_CHARS {
+        if let Some((typed, rest, _)) = read_line(line, row, col, cols, chars > 0, graphemes)
+            && is_apart(rest)
+        {
+            return Some(typed);
+        }
+        let (unit, width) = first_cell(row, graphemes)?;
+        row = &row[unit.len()..];
+        col += width;
+        chars += unit.chars().count();
+    }
+    None
+}
+
+/// `row` の先頭から `line` を読み取り、行の残りとその開始列を返す。`after_prompt` は、`row` の前に
 /// 続きの印があるか。
 ///
 /// 空白は画面にあるだけ取り出す。zsh の HIST_REDUCE_BLANKS は、続く空白を詰めて伝える。タブは
@@ -187,19 +209,19 @@ fn read_line<'a>(
     mut col: usize,
     cols: usize,
     after_prompt: bool,
-) -> Option<(String, &'a str)> {
+    graphemes: bool,
+) -> Option<(String, &'a str, usize)> {
     let mut typed = String::new();
     loop {
         let text = line.trim_start_matches([' ', '\t']);
         let blanks = &line[..line.len() - text.len()];
         let rest = row.trim_start_matches(' ');
         let mut shown = row.len() - rest.len();
-        col += shown;
-        let Some(c) = text.chars().next() else {
+        let Some((unit, width)) = first_cell(text, graphemes) else {
             typed += &blanks[..blanks.len().min(shown)];
-            return Some((typed, row));
+            return Some((typed, row, col));
         };
-        let width = usize::from(char_width(c));
+        col += shown;
         if shown > 0 || !blanks.is_empty() {
             // 全角文字が右端に入り切らないとき、zsh は空白を 1 つ書いてから折り返す。
             if width == 2 && col.is_multiple_of(cols) && shown > blanks.len() {
@@ -221,9 +243,9 @@ fn read_line<'a>(
                 typed.extend(iter::repeat_n(' ', shown));
             }
         }
-        typed.push(c);
-        row = rest.strip_prefix(c)?;
-        line = &text[c.len_utf8()..];
+        row = rest.strip_prefix(unit)?;
+        typed += unit;
+        line = &text[unit.len()..];
         col += width;
     }
 }
@@ -232,7 +254,7 @@ fn read_line<'a>(
 mod tests {
     // 幅 20 の画面で、2 セルのプロンプトの後ろから読む。右端の 5 セルには、先に文字があった。
     fn read(command: &str, screen: &str) -> Option<String> {
-        super::read(command, screen, 2, 20, 15..20)
+        super::read(command, screen, 2, 20, 15..20, true)
     }
 
     #[test]
@@ -252,6 +274,9 @@ mod tests {
             ("gst", "gst            1 I\nFound existing alias"),
             // 右側の `12:34` に重なるまで打った。
             ("echo hello-12345", "echo hello-1234534"),
+            ("echo hello-12👨‍👩‍👧", "echo hello-12👨‍👩‍👧:34"),
+            // 続きの印にある絵文字も 2 セルで数える。
+            ("x\n123456789012345日", "x\n👨‍👩‍👧> 123456789012345 日"),
         ] {
             assert_eq!(read(command, screen).as_deref(), Some(command), "{screen}");
         }
@@ -323,14 +348,18 @@ mod tests {
             ("", "!!\n", None),
             ("a\x1b[m", "!!\na\x1b[m", None),
         ] {
-            assert_eq!(super::expanded(command, screen, 20), row, "{screen:?}");
+            assert_eq!(
+                super::expanded(command, screen, 20, true),
+                row,
+                "{screen:?}"
+            );
         }
         let rows = "\n".repeat(super::EXPANDED_MAX_ROWS);
         assert_eq!(
-            super::expanded("a", &format!("{rows}a"), 20),
+            super::expanded("a", &format!("{rows}a"), 20, true),
             Some(rows.len())
         );
-        assert_eq!(super::expanded("a", &format!("\n{rows}a"), 20), None);
+        assert_eq!(super::expanded("a", &format!("\n{rows}a"), 20, true), None);
     }
 
     #[test]
@@ -398,6 +427,8 @@ mod tests {
             ("echo hello 1", "echo hello     I"),
             ("echohello", "echo hello     1 I"),
             ("echo  hello", "echo hello     1 I"),
+            ("👨‍👩‍👧日", "👨‍👩‍👧 日"),
+            ("👨‍👩‍👧日", "👨‍👩‍👦日"),
             ("e\tcho", "echo           1 I"),
             // 2 行目以降も、1 行ずつ順に確かめる。
             ("echo hello\nrm x", "echo hello     1 I"),

@@ -2148,6 +2148,37 @@ impl Terminal {
         self.right_edge = RightEdge::Clear;
     }
 
+    fn last_content_row(&self) -> Option<usize> {
+        (0..self.rows).rfind(|&row| {
+            let meta = self.row_meta(row);
+            meta.continues() || row_take_len(self.row_cells(row), &meta) > 0
+        })
+    }
+
+    /// アプリが設定したスクロール領域にかかわらず、画面全体を一度に動かす。
+    fn scroll_screen_up(&mut self, n: usize) {
+        let region = self.scroll_region();
+        (self.region_top, self.region_bot) = (0, self.rows - 1);
+        self.scroll_up(n);
+        (self.region_top, self.region_bot) = region;
+    }
+
+    /// 画面の先頭から最後に文字のある行までを履歴へ送り、末尾の空行は画面に残す。
+    pub(crate) fn scroll_clear(&mut self) {
+        if let Some(last) = self.last_content_row() {
+            let n = last + 1;
+            self.scroll_screen_up(n);
+            if self.row < n {
+                self.cursor_to(0, 0);
+            } else {
+                self.cursor_to(self.row - n, self.col);
+            }
+        }
+        // 折り返し先が空でも、次の出力を履歴の末尾につなげない。
+        self.begin_line_at(0);
+        self.right_edge = RightEdge::Clear;
+    }
+
     /// ED。0: カーソルから画面の終わり、1: 画面の先頭からカーソル、2: 画面の全体、3: 履歴。
     ///
     /// 画面を消すもの（0〜2）は、折り返しの保留を解除する。履歴だけを消すもの（3）は、画面にも
@@ -2173,6 +2204,14 @@ impl Terminal {
                 self.erase_range(self.cur_phys, 0, self.col + 1);
             }
             2 => {
+                // プロンプトの下に別の出力があれば通常の消去。ED はカーソルを動かさない。
+                if !self.alternate_screen()
+                    && let Some(line) = self.commands.prompt_line()
+                    && let Some(last) = self.last_content_row()
+                    && self.text_pos_of(last, 0).line == line
+                {
+                    self.scroll_screen_up(last + 1);
+                }
                 for r in 0..self.rows {
                     self.erase_range(self.phys(r), 0, self.cols);
                 }
@@ -2183,6 +2222,7 @@ impl Terminal {
                 // 代替画面には履歴がない。保持中の主画面の履歴には触れない。
                 if !self.alternate_screen() {
                     self.hist.clear();
+                    self.commands.history_cleared = true;
                     self.history_erased();
                 }
                 return;

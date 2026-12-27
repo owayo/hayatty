@@ -709,6 +709,91 @@ fn a_full_reset_returns_to_the_primary_screen() {
 }
 
 #[test]
+fn scroll_clear_moves_only_written_rows() {
+    let input = b"A\r\nB\x1b[22J";
+    for cut in 0..=input.len() {
+        let mut t = term(10, 5);
+        t.feed(&input[..cut]);
+        t.feed(&input[cut..]);
+        assert_eq!(rows_of(&t), ["", "", "", "", ""], "cut={cut}");
+        assert_eq!(t.cursor(), (0, 0));
+        assert_eq!(t.history().line_count(), 2);
+        assert_eq!(t.history_mut().line_text(0).as_deref(), Some("A"));
+        assert_eq!(t.history_mut().line_text(1).as_deref(), Some("B"));
+        t.feed(b"\x1b[22J");
+        assert_eq!(t.history().stats().pushed_rows, 2);
+    }
+}
+
+#[test]
+fn scroll_clear_preserves_region_and_cursor_below_output() {
+    let mut t = term(8, 6);
+    t.feed(b"\x1b[6;4H\x1b[22J");
+    assert_eq!(t.cursor(), (5, 3));
+    assert_eq!(t.history().line_count(), 0);
+
+    // 領域の上下にある文字と間の空行を送り、カーソルは同じ行、同じ桁に残す。
+    t.feed(b"\x1b[2;3r\x1b[HA\x1b[4;1HB\x1b[6;4H");
+    let id = t.row_id(5);
+    t.feed(b"\x1b[22J");
+    assert_eq!(t.scroll_region(), (1, 2));
+    assert_eq!(t.cursor(), (1, 3));
+    assert_eq!(t.row_id(1), id);
+    assert_eq!(t.history().line_count(), 4);
+    for (i, text) in ["A", "", "", "B"].into_iter().enumerate() {
+        assert_eq!(t.history_mut().line_text(i as u64).as_deref(), Some(text));
+    }
+    t.feed(b"X");
+    assert_eq!(rows_of(&t), ["", "   X", "", "", "", ""]);
+}
+
+#[test]
+fn scroll_clear_retains_styled_wrapped_text() {
+    let mut t = term(4, 3);
+    t.feed(b"\x1b[31;44m\x1b]8;;https://example.com\x07");
+    t.feed("abcd日e\u{301} ".as_bytes());
+    let style = t.current_style();
+    t.feed(b"\x1b[?22J\x1b[22;1J");
+    assert!(t.pending_wrap());
+    assert_eq!(t.history().line_count(), 0);
+    t.feed(b"\x1b[22J\x1b[22J");
+    assert!(!t.pending_wrap());
+    assert_eq!(t.cursor(), (0, 0));
+    assert_eq!(t.history().stats().pushed_rows, 2);
+    assert_eq!(t.history().line_count(), 1);
+    let spans = t.history_mut().with_line(0, |line| {
+        assert_eq!(line.text, "abcd日e\u{301} ");
+        line.resolved_spans()
+    });
+    assert_eq!(spans, Some(vec![(style, 8)]));
+    assert_eq!(t.hyperlink(style.link), Some("https://example.com"));
+    t.feed(b"X");
+    assert_eq!(t.style_of(t.row_cells(0)[0]), style);
+}
+
+#[test]
+fn scroll_clear_closes_a_wrap_into_an_empty_row() {
+    let mut t = term(4, 3);
+    t.feed(b"abcde\x1b[2K\x1b[22J");
+    assert_eq!(t.history().stats().pushed_rows, 1);
+    assert_eq!(t.cursor(), (0, 1));
+    t.feed(b"X\x1b[22J");
+    assert_eq!(t.history_mut().line_text(0).as_deref(), Some("abcd"));
+    assert_eq!(t.history_mut().line_text(1).as_deref(), Some(" X"));
+}
+
+#[test]
+fn scroll_clear_is_local_to_the_active_screen() {
+    let mut t = term(8, 2);
+    t.feed(b"old\r\none\r\ntwo\x1b[?1049h\x1b[Halt\x1b[22J");
+    assert_eq!(rows_of(&t), ["", ""]);
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(rows_of(&t), ["one", "two"]);
+    assert_eq!(t.history().line_count(), 1);
+    assert_eq!(t.history_mut().line_text(0).as_deref(), Some("old"));
+}
+
+#[test]
 fn erase_saved_lines_is_local_to_the_active_screen() {
     for mode in [47, 1047, 1049] {
         for chunk in [1, usize::MAX] {
@@ -1015,4 +1100,50 @@ fn selective_erase_skips_unchanged_rows_and_cancels_wrap() {
     assert!(!t.pending_wrap());
     assert_eq!(t.row_text(0), "ABC ");
     assert!(t.take_dirty_rows().is_empty());
+}
+
+#[test]
+fn clearing_at_a_prompt_preserves_scrollback_across_every_input_split() {
+    let input = b"before\r\n\x1b]133;A\x07$ \x1b]133;B\x07\x1b[H\x1b[2J";
+    for cut in 0..=input.len() {
+        let mut t = term(10, 5);
+        t.feed(&input[..cut]);
+        t.feed(&input[cut..]);
+        assert_eq!(rows_of(&t), ["", "", "", "", ""], "cut={cut}");
+        assert_eq!(t.cursor(), (0, 0));
+        assert_eq!(t.history().line_count(), 2, "cut={cut}");
+        assert_eq!(t.history_mut().line_text(0).as_deref(), Some("before"));
+        t.feed(b"\x1b[2J");
+        assert_eq!(t.history().line_count(), 2);
+        t.feed(b"\x1b[3J");
+        assert_eq!(t.history().line_count(), 0);
+    }
+}
+
+#[test]
+fn a_prompt_clear_keeps_the_cursor_and_wrapped_japanese_output() {
+    let mut t = term(6, 6);
+    t.feed("日本語の出力\r\n\x1b]133;A\x07$ \x1b]133;B\x07\x1b[2;4H\x1b[2J".as_bytes());
+    assert_eq!(t.cursor(), (1, 3));
+    assert_eq!(t.history().line_count(), 2);
+    assert_eq!(
+        t.history_mut().line_text(0).as_deref(),
+        Some("日本語の出力")
+    );
+}
+
+#[test]
+fn only_the_last_line_of_an_idle_prompt_triggers_scrollback() {
+    for suffix in [
+        "\x1b]133;C\x07",
+        "\r\noutput",
+        "\x1b[3J",
+        "\x1b[?1049hother",
+    ] {
+        let mut t = term(12, 5);
+        t.feed(b"before\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+        t.feed(suffix.as_bytes());
+        t.feed(b"\x1b[2J");
+        assert_eq!(t.history().line_count(), 0, "{suffix:?}");
+    }
 }

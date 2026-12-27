@@ -37,6 +37,8 @@ pub(crate) struct Commands {
     erased: Option<TextPos>,
     /// 画面の全体が消されて、打った文字も見えなくなったか。
     cleared: bool,
+    /// 3J と続く 2J で履歴を作り直さない。次のプロンプトで解除する。
+    pub(crate) history_cleared: bool,
     cwd: String,
     blocks: VecDeque<CommandBlock>,
     generation: u64,
@@ -49,7 +51,17 @@ impl Commands {
     /// `133;B` の後でプロンプトを描き直したときの、描き直した位置。
     fn redrawn(&self) -> Option<TextPos> {
         let input = self.input?;
-        self.erased.filter(|&erased| erased < input)
+        // 履歴に移した場合、描き直した位置は以前の入力よりも後になる。
+        self.erased.filter(|&erased| self.cleared || erased < input)
+    }
+
+    /// 133;C で prompt は取り出され、次の 133;A まで空になる。
+    pub(crate) fn prompt_line(&self) -> Option<u64> {
+        let prompt = self.prompt?;
+        if self.history_cleared {
+            return None;
+        }
+        Some(self.input.unwrap_or(prompt).line)
     }
 
     /// `at` から先に、コマンドの出力ではない文字を書く前に呼ぶ。画面を消しても記録は元の行を指すので、
@@ -182,7 +194,8 @@ impl Terminal {
             marked.unwrap_or_else(|| {
                 let screen =
                     self.extract_text_bounded(block.input, at, SCREEN_MAX_BYTES, usize::MAX);
-                let expanded = screen.and_then(|s| typed::expanded(&command, &s, self.cols));
+                let expanded = screen
+                    .and_then(|s| typed::expanded(&command, &s, self.cols, self.modes.graphemes));
                 (block.input, expanded.map(|_| command.into()))
             })
         } else {
@@ -206,14 +219,15 @@ impl Terminal {
         column: usize,
         right: Range<usize>,
     ) -> Option<Typed> {
-        let cols = self.cols;
+        let (cols, graphemes) = (self.cols, self.modes.graphemes);
         let screen = self.extract_text_bounded(input, at, SCREEN_MAX_BYTES, usize::MAX)?;
         let screen = screen.strip_suffix('\n').unwrap_or(&screen);
-        let typed = typed::read(command, screen, column, cols, right.clone()).or_else(|| {
-            command.contains('\n').then_some(())?;
-            let rows = self.text_split_at_blanks(input, at)?;
-            typed::read(command, &rows, column, cols, right)
-        })?;
+        let typed =
+            typed::read(command, screen, column, cols, right.clone(), graphemes).or_else(|| {
+                command.contains('\n').then_some(())?;
+                let rows = self.text_split_at_blanks(input, at)?;
+                typed::read(command, &rows, column, cols, right, graphemes)
+            })?;
         let differs = typed != screen && typed.len() <= OSC_MAX_BYTES;
         Some((input, differs.then(|| typed.into())))
     }
@@ -290,7 +304,7 @@ impl Terminal {
         // 打った文字と合わなければ、描き直していないときと同じように、展開したコマンドを探すか、画面の
         // まま取り出す。画面か履歴を消した後は、残っているのが途中からかもしれない。
         found.or(marked).or_else(|| {
-            let expanded = typed::expanded(command, &screen, self.cols);
+            let expanded = typed::expanded(command, &screen, self.cols, self.modes.graphemes);
             let typing = typed::typing(&screen).filter(|_| !partial);
             let (row, bytes) = typing.or(expanded.map(|row| (row, 0)))?;
             let row = self.text_line_after(prompt, row);
@@ -414,6 +428,7 @@ impl Terminal {
                     c.cwd = path;
                 }
                 c.generation = c.generation.wrapping_add(1);
+                c.history_cleared = false;
                 c.previous = c.prompt.replace(at);
                 c.input = None;
             }
@@ -425,6 +440,7 @@ impl Terminal {
                     // 画面を消して描き直すと、前のコマンドの出力は、ここから先には残っていない。
                     c.end_before(prompt);
                 }
+                c.history_cleared = false;
                 (c.prompt, c.input) = (prompt, Some(at));
                 (c.column, c.right) = (column, right);
                 (c.previous, c.erased, c.cleared) = (None, None, false);
@@ -738,6 +754,23 @@ mod tests {
     }
 
     #[test]
+    fn copying_skips_only_the_wrap_space_before_a_wide_character() {
+        for (cols, mode, shown, command) in [
+            (5, "", "aa 日", "aa日"),
+            (5, "", "本 日", "本日"),
+            (5, "", "👨‍👩‍👧 日", "👨‍👩‍👧日"),
+            (5, "", "👨‍👩‍👧 日", "👨‍👩‍👧 日"),
+            (6, "", "👨‍👩‍👧  日", "👨‍👩‍👧 日"),
+            (9, "\x1b[?2027l", "👨‍👩‍👧 日", "👨‍👩‍👧日"),
+        ] {
+            let mut t = Terminal::new(cols, 5, Default::default());
+            t.feed(format!("{mode}\x1b]133;A\x07> \x1b]133;B\x07{shown}").as_bytes());
+            let b = run(&mut t, command, "");
+            assert_eq!(copied(&mut t, &b)[1], command, "{cols} cols, {shown}");
+        }
+    }
+
+    #[test]
     fn a_command_after_a_shortened_prompt_is_only_what_was_typed() {
         for (shown, reported, command) in [
             ("❯ ls", "ls", "ls"),
@@ -929,16 +962,16 @@ mod tests {
             (
                 "zsh, on a cleared screen",
                 format!("\r\n{A}\r\x1b[J{P}l\x1b[H\x1b[2J\x1b[J{P}"),
-                at(0, 0),
-                at(1, 2),
-                None,
+                at(6, 0),
+                at(7, 2),
+                Some(at(4, 0)),
             ),
             (
                 "bash, on a cleared screen",
                 format!("\r\n{A}{P}l\x1b[H\x1b[2J{P}"),
-                at(0, 0),
-                at(1, 2),
-                None,
+                at(6, 0),
+                at(7, 2),
+                Some(at(4, 0)),
             ),
             // OS 標準の ConPTY では、カーソルを動かす前の位置に `133;A` が届く。
             (
@@ -951,22 +984,22 @@ mod tests {
             (
                 "PowerShell, on a cleared screen",
                 format!("\r\n{A}{P}l\x1b[2J\x1b[H\x1b[K\x1b[6;4H{A}\x1b[H{P}"),
-                at(0, 0),
-                at(1, 2),
-                None,
+                at(6, 0),
+                at(7, 2),
+                Some(at(4, 0)),
             ),
             (
                 "PowerShell, on a screen cleared twice",
                 format!("\r\n{A}{P}\x1b[2J{A}\x1b[H{P}\x1b[2J\x1b[H\x1b[2;3H{A}\x1b[H{P}"),
-                at(0, 0),
-                at(1, 2),
-                None,
+                at(8, 0),
+                at(9, 2),
+                Some(at(4, 0)),
             ),
         ] {
             let mut t = Terminal::new(20, 12, Default::default());
             t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07seq\r\n\x1b]133;C\x071\r\n2\r\nend");
             t.feed(bytes.as_bytes());
-            // 消した行にあった出力は、入力を待つ間も記録に残さない。
+            // 画面から履歴に移った出力も、前のプロンプトの手前までを記録する。
             let ends: Vec<_> = t.commands().iter().filter_map(|b| b.end).collect();
             assert_eq!(ends, Vec::from_iter(end), "{name}");
             t.feed(b"ls");
@@ -974,6 +1007,15 @@ mod tests {
             assert_eq!((b.prompt, b.input), (prompt, input), "{name}");
             assert_eq!(copied(&mut t, &b)[1..], ["ls", "out\n"], "{name}");
         }
+    }
+
+    #[test]
+    fn a_prompt_redrawn_without_marks_copies_only_the_new_input() {
+        let mut t = Terminal::new(20, 6, Default::default());
+        t.feed(b"before\r\n\x1b]133;A\x07$ \x1b]133;B\x07l\x1b[H\x1b[2J$ ls");
+        let b = run(&mut t, "ls", "out\r\n");
+        assert_eq!(copied(&mut t, &b)[1..], ["ls", "out\n"]);
+        assert_eq!(b.prompt, at(2, 0));
     }
 
     #[test]

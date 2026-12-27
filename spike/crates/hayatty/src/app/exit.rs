@@ -214,16 +214,16 @@ mod tests {
 
     #[test]
     fn an_exit_on_a_cleared_screen_stays_out_of_earlier_commands() {
-        // The records of the commands still name the lines that were cleared.
         let clear = "\x1b[H\x1b[2J";
-        for (output, screen) in [
-            // Ctrl+L at the next prompt, which moves to the top.
+        for (output, screen, retained) in [
+            // Ctrl+L at the next prompt moves the command to scrollback.
             (
                 format!("one\r\ntwo\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07{clear}$ "),
                 &["$"][..],
+                "one\ntwo",
             ),
             // The last command clears the screen itself.
-            (clear.into(), &[]),
+            (clear.into(), &[], ""),
         ] {
             let mut a = app();
             let tx = connect_output(a.tab_mut());
@@ -239,7 +239,7 @@ mod tests {
             }
             assert_eq!(
                 execute(&mut a, b"Read", Arguments::default()),
-                Ok(Reply::Text(String::new()))
+                Ok(Reply::Text(retained.to_owned()))
             );
         }
     }
