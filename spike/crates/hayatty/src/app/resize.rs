@@ -1,8 +1,35 @@
-use super::{App, GridMetrics, Input, Tab};
+use super::{
+    App, GridMetrics, Input, Tab,
+    panes::{Area, Splits},
+};
 use crate::shell::Shell;
 
 // 大きさはウィンドウから、未反映かどうかは端末の列数と行数から分かる。
 // 背面タブごとに途中のサイズやタイマーを持たない。
+pub(super) struct WindowLayout {
+    whole: Area,
+    line_height: i32,
+    filter_rows: usize,
+    metrics: GridMetrics,
+}
+
+impl WindowLayout {
+    pub(super) fn for_area(&self, area: Area) -> Layout {
+        Layout {
+            size: area.size(self.metrics.width, self.line_height),
+            filter_rows: self.filter_rows,
+            metrics: GridMetrics {
+                left: area.left + super::PAD,
+                ..self.metrics
+            },
+        }
+    }
+
+    pub(super) fn for_tab(&self, splits: Option<&Splits>, id: usize) -> Layout {
+        self.for_area(splits.and_then(|s| s.area(id)).unwrap_or(self.whole))
+    }
+}
+
 pub(super) struct Layout {
     pub(super) size: (usize, usize),
     filter_rows: usize,
@@ -40,9 +67,10 @@ impl Layout {
 }
 
 impl App {
-    pub(super) fn layout(&self) -> Layout {
-        Layout {
-            size: self.size(),
+    pub(super) fn window_layout(&self) -> WindowLayout {
+        WindowLayout {
+            whole: self.whole_area(),
+            line_height: self.font.line_height(),
             filter_rows: self.filter_rows(),
             metrics: self.grid_metrics(),
         }
@@ -50,19 +78,8 @@ impl App {
 
     pub(super) fn tab_layout(&self, workspace: usize, index: usize) -> Layout {
         let ws = &self.spaces[workspace];
-        let area = ws
-            .splits
-            .as_ref()
-            .and_then(|s| s.area(ws.tabs[index].id))
-            .unwrap_or_else(|| self.whole_area());
-        Layout {
-            size: area.size(self.font.cell_width(), self.font.line_height()),
-            filter_rows: self.filter_rows(),
-            metrics: GridMetrics {
-                left: area.left + super::PAD,
-                ..self.grid_metrics()
-            },
-        }
+        self.window_layout()
+            .for_tab(ws.splits.as_deref(), ws.tabs[index].id)
     }
 
     pub fn begin_live_resize(&mut self) {
@@ -77,10 +94,13 @@ impl App {
     }
 
     pub(crate) fn sync_tab_size(&mut self, workspace: usize, index: usize) {
+        let visible = workspace == self.current
+            && index == self.workspace().active
+            && !self.presentation.hidden;
         if self.live_resize
             && self
                 .tab_layout(workspace, index)
-                .apply(&mut self.spaces[workspace].tabs[index], false)
+                .apply(&mut self.spaces[workspace].tabs[index], visible)
         {
             self.enforce_scrollback();
         }
@@ -97,8 +117,7 @@ impl App {
         self.grid_button.set(None);
         self.notices.button.set(None);
         self.arrange_panes();
-        let layout = self.layout();
-        let (cols, rows) = layout.size;
+        let (cols, rows) = self.size();
         if (cols, rows) != (self.tab().term.cols(), self.tab().term.rows()) {
             self.stop_mouse();
             self.selection = None;
@@ -107,42 +126,33 @@ impl App {
             self.presentation.clear();
             self.tab_mut().term.cancel_sync_output();
         }
-        if self.spaces.iter().any(|ws| ws.splits.is_some()) {
-            self.chrome_dirty = true;
-            for i in 0..self.spaces.len() {
-                for j in 0..self.spaces[i].tabs.len() {
-                    let ws = &self.spaces[i];
-                    if ws
-                        .splits
-                        .as_ref()
-                        .is_some_and(|s| s.area(ws.tabs[j].id).is_none())
-                    {
-                        continue;
+        if !self.live_resize {
+            let window = self.window_layout();
+            let whole = window.for_area(window.whole);
+            for (i, ws) in self.spaces.iter_mut().enumerate() {
+                let visible = i == self.current && !self.presentation.hidden;
+                let show_others = ws.tab().filter.is_none();
+                for (j, tab) in ws.tabs.iter_mut().enumerate() {
+                    if let Some(splits) = &ws.splits {
+                        // 最大化中や幅不足で領域がないペインは、再表示時に反映する。
+                        if let Some(area) = splits.area(tab.id) {
+                            let shown = visible
+                                && (j == ws.active || show_others && splits.selected(tab.id));
+                            window.for_area(area).apply(tab, shown);
+                        }
+                    } else {
+                        whole.apply(tab, visible && j == ws.active);
                     }
-                    let visible = i == self.current
-                        && !self.presentation.hidden
-                        && (ws.active == j
-                            || ws
-                                .splits
-                                .as_ref()
-                                .is_some_and(|s| s.selected(ws.tabs[j].id)));
-                    let grid = self.tab_layout(i, j);
-                    grid.apply(&mut self.spaces[i].tabs[j], visible);
                 }
             }
-            self.start_visible_panes();
-        } else if self.live_resize {
-            let visible = !self.presentation.hidden;
-            layout.apply(self.tab_mut(), visible);
-        } else {
-            let foreground = (self.current, self.workspace().active);
-            for (i, workspace) in self.spaces.iter_mut().enumerate() {
-                for (j, tab) in workspace.tabs.iter_mut().enumerate() {
-                    layout.apply(tab, (i, j) == foreground && !self.presentation.hidden);
-                }
-            }
+            self.enforce_scrollback();
         }
-        self.enforce_scrollback();
+        if self.split_view() {
+            self.chrome_dirty = true;
+            self.start_visible_panes();
+        } else if self.live_resize && !self.presentation.hidden {
+            self.sync_tab_size(self.current, self.workspace().active);
+        }
         // Resizing only changes which tabs fit. It must not re-select the
         // current tab, cancel composition or start a Git refresh on every pixel.
         self.reveal_workspace();
@@ -156,7 +166,11 @@ impl App {
 mod tests {
     use super::*;
     use crate::{
-        app::tests::{app, grid},
+        app::{
+            panes::tests::split_app,
+            tests::{app, grid},
+        },
+        automation::{Arguments, execute},
         blocks::Filter,
         shell::{MotionReport, Output},
     };
@@ -236,6 +250,136 @@ mod tests {
         assert!(other.try_recv().is_err());
         a.toggle();
         assert!(matches!(other.try_recv(), Ok(Input::Resize(_, 30))));
+    }
+
+    fn assert_resize(keys: &Receiver<Input>, size: (usize, usize)) {
+        assert!(matches!(keys.try_recv(), Ok(Input::Resize(w, h))
+            if (w as usize, h as usize) == size));
+    }
+
+    #[test]
+    fn split_live_resize_only_updates_displayed_panes_until_release() {
+        let mut a = split_app();
+        a.current = 1;
+        for _ in 1..19 {
+            a.append_tab(a.tab().shell_launch(), true);
+            a.tab_mut().deferred = false;
+        }
+        a.append_tab(a.tab().shell_launch(), true);
+        a.current = 0;
+        grid(&mut a, 120, 40);
+        let other: Vec<_> = a.spaces[1].tabs[..19]
+            .iter_mut()
+            .map(|tab| connect(tab).0)
+            .collect();
+        let (sibling, _) = connect(&mut a.spaces[0].tabs[0]);
+        let old_width = a.spaces[0].tabs[0].term.cols();
+        a.begin_live_resize();
+        for w in 121..=160 {
+            grid(&mut a, w, 40);
+            for (i, area) in a.panes() {
+                let term = &a.workspace().tabs[i].term;
+                assert_eq!(
+                    (term.cols(), term.rows()),
+                    area.size(a.font.cell_width(), a.font.line_height())
+                );
+            }
+            assert_eq!(a.spaces[0].tabs[0].term.cols(), old_width);
+            assert!(a.spaces[1].tabs[..19].iter().all(|t| t.term.cols() == 120));
+        }
+        a.end_live_resize();
+        assert_resize(&sibling, (a.workspace().tabs[1].term.cols(), 40));
+        for keys in &other {
+            assert_resize(keys, (160, 40));
+        }
+        a.begin_live_resize();
+        grid(&mut a, 100, 20);
+        grid(&mut a, 160, 40);
+        a.end_live_resize();
+        assert!(sibling.try_recv().is_err());
+        assert!(other.iter().all(|keys| keys.try_recv().is_err()));
+        let deferred = &a.spaces[1].tabs[19];
+        assert!(deferred.deferred && deferred.shell.is_none());
+        grid(&mut a, 120, 32);
+        for keys in &other {
+            assert_resize(keys, (120, 32));
+        }
+    }
+
+    #[test]
+    fn split_live_resize_catches_up_all_shown_panes_before_input() {
+        let mut a = split_app();
+        a.select(1);
+        let (left, _) = connect(&mut a.spaces[0].tabs[1]);
+        let (right, _) = connect(&mut a.spaces[0].tabs[2]);
+        let (sibling, _) = connect(&mut a.spaces[0].tabs[0]);
+        a.begin_live_resize();
+        grid(&mut a, 150, 36);
+        assert!(left.try_recv().is_err() && right.try_recv().is_err());
+        a.select(0);
+        a.write("x");
+        assert_resize(&left, a.tab_layout(0, 1).size);
+        assert_resize(&right, a.size());
+        assert!(matches!(right.try_recv(), Ok(Input::Write(b)) if b.as_slice() == b"x"));
+        assert!(sibling.try_recv().is_err());
+        a.select_tab(0);
+        a.write("y");
+        assert_resize(&sibling, a.size());
+        assert!(matches!(sibling.try_recv(), Ok(Input::Write(b)) if b.as_slice() == b"y"));
+        a.end_live_resize();
+        for keys in [&left, &right, &sibling] {
+            assert!(keys.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn split_live_resize_waits_for_a_hidden_pane_to_reappear() {
+        let mut a = split_app();
+        let (left, _) = connect(&mut a.spaces[0].tabs[1]);
+        a.tab_mut().feed_output(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07done\r\n\x1b]133;D;0\x07",
+        );
+        a.toggle_filter();
+        assert!(a.filtering());
+        a.begin_live_resize();
+        grid(&mut a, 140, 30);
+        assert!(left.try_recv().is_err());
+        assert!(a.escape());
+        assert_resize(&left, a.tab_layout(0, 1).size);
+        a.change_visibility(false);
+        grid(&mut a, 160, 36);
+        assert!(left.try_recv().is_err());
+        a.change_visibility(true);
+        assert_resize(&left, a.tab_layout(0, 1).size);
+        a.end_live_resize();
+        assert!(left.try_recv().is_err());
+    }
+
+    #[test]
+    fn split_live_resize_syncs_only_the_applescript_target() {
+        let mut a = split_app();
+        a.select(1);
+        let (target, _output) = connect(&mut a.spaces[0].tabs[0]);
+        let (left, _left_output) = connect(&mut a.spaces[0].tabs[1]);
+        let args = || Arguments {
+            workspace: Some(1),
+            tab: Some(1),
+            script: Some("echo test".into()),
+            ..Default::default()
+        };
+        a.begin_live_resize();
+        grid(&mut a, 140, 32);
+        assert!(target.try_recv().is_err());
+        execute(&mut a, b"Read", args()).unwrap();
+        assert_resize(&target, a.tab_layout(0, 1).size);
+        grid(&mut a, 160, 36);
+        execute(&mut a, b"Exec", args()).unwrap();
+        assert_resize(&target, a.tab_layout(0, 1).size);
+        assert!(matches!(target.try_recv(), Ok(Input::Write(b)) if b.as_slice() == b"echo test\r"));
+        assert!(left.try_recv().is_err());
+        a.end_live_resize();
+        assert!(target.try_recv().is_err());
+        assert_resize(&left, a.tab_layout(0, 1).size);
     }
 
     #[test]

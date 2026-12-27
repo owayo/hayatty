@@ -5,6 +5,33 @@ use crate::app::{
 };
 use std::sync::mpsc;
 
+// Unequal widths expose accidental use of the focused pane's size. No real PTY is needed.
+pub(crate) fn split_app() -> App {
+    let mut a = app();
+    a.append_tab(a.tab().shell_launch(), true);
+    a.tab_mut().deferred = false;
+    a.spaces[0].splits = Some(Box::new(Splits::new(
+        Node::Split {
+            axis: Axis::Right,
+            ratio: SplitRatio::from_per_mille(375),
+            children: Box::new([
+                Node::Leaf {
+                    tabs: vec![1, 2],
+                    selected: 2,
+                },
+                Node::Leaf {
+                    tabs: vec![3],
+                    selected: 3,
+                },
+            ]),
+        },
+        false,
+    )));
+    grid(&mut a, 120, 40);
+    a.select_tab(2);
+    a
+}
+
 #[test]
 fn nested_panes_keep_their_tabs_directory_and_input_target() {
     let mut a = app();

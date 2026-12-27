@@ -587,15 +587,25 @@ impl App {
             return;
         }
         let show_others = !self.filtering();
+        let window = self.live_resize.then(|| self.window_layout());
+        let mut resized = false;
         for i in 0..self.workspace().tabs.len() {
             let ws = self.workspace();
-            let selected = ws.splits.as_ref().unwrap().selected(ws.tabs[i].id);
-            let visible = selected && !self.presentation.hidden && (i == ws.active || show_others);
-            if selected {
+            let area = ws.splits.as_ref().unwrap().visible_area(ws.tabs[i].id);
+            let shown = !self.presentation.hidden && (i == ws.active || show_others);
+            if shown && let Some(area) = area {
                 self.start_restored_shell(self.current, i);
-                self.spaces[self.current].tabs[i].restore_history();
+                let tab = &mut self.spaces[self.current].tabs[i];
+                // 切り替え先では入力先以外のペインも、表示通知より先に反映する。
+                if let Some(window) = &window {
+                    resized |= window.for_area(area).apply(tab, true);
+                }
+                tab.restore_history();
             }
-            self.spaces[self.current].tabs[i].set_visible(visible);
+            self.spaces[self.current].tabs[i].set_visible(shown && area.is_some());
+        }
+        if resized {
+            self.enforce_scrollback();
         }
     }
 
