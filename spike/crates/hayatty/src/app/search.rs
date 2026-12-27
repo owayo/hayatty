@@ -335,7 +335,13 @@ impl Scan {
                 }
             })?;
         }
+        // Rule out repeated ASCII prefixes in one pass before comparing overlapping windows.
+        if text.is_ascii() && !matcher.may_match(&text, true) {
+            return None;
+        }
         // Give each folded character the bytes of its grapheme.
+        #[cfg(test)]
+        tests::SPLITS_FOLDED.set(tests::SPLITS_FOLDED.get() + 1);
         let mut chars = Vec::new();
         for (index, grapheme) in text.grapheme_indices(true) {
             let bytes = index..index + grapheme.len();

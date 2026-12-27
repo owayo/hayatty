@@ -125,7 +125,7 @@ impl Matcher {
 
     // Stream the same folded pattern without tracking grapheme or cell offsets.
     // Only reject a line if every scalar folds independently in one step.
-    fn may_match(&self, text: &str, ascii: bool) -> bool {
+    pub(super) fn may_match(&self, text: &str, ascii: bool) -> bool {
         let mut matched = 0;
         let first = self.pattern[0];
         let mut push = |ch| {

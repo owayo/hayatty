@@ -6,6 +6,7 @@ use std::cell::Cell;
 thread_local! {
     // Tell a search which resumes from one which starts over.
     pub(super) static LINES_READ: Cell<u64> = const { Cell::new(0) };
+    pub(super) static SPLITS_FOLDED: Cell<u64> = const { Cell::new(0) };
 }
 
 fn fixture(cols: usize, rows: usize, output: &str) -> App {
@@ -1066,6 +1067,38 @@ fn matches_across_the_split_of_a_long_line_are_found_in_order() {
         let mut a = fixture(80, 12, &(text + &end));
         let starts: Vec<_> = (SPLIT - 3..SPLIT + 2).collect();
         check_matches(&mut a, "aaa", 3, &starts, &format!("{newlines} newlines"));
+    }
+}
+
+#[test]
+fn repeated_ascii_prefixes_at_a_split_are_ruled_out_before_folding() {
+    let text = "a".repeat(SPLIT + 1) + &"\r\n".repeat(4);
+    for len in [8, 128, 512] {
+        let mut a = fixture(80, 5, &text);
+        assert!(a.tab_mut().term.line_continues_previous(1));
+        a.toggle_history_search();
+        SPLITS_FOLDED.set(0);
+        a.search_input(&("a".repeat(len - 1) + "b"));
+        settle(&mut a);
+        assert!(a.search_hit().is_none());
+        assert_eq!(SPLITS_FOLDED.get(), 0, "{len}");
+
+        // The first cell on the screen can still complete the match.
+        output(&mut a, b"\x1b[HB");
+        settle(&mut a);
+        let (start, end) = a.search_hit().unwrap();
+        assert_eq!((start.line, start.cell), (0, (SPLIT + 1 - len) as u32));
+        assert_eq!((end.line, end.cell), (1, 1));
+    }
+}
+
+#[test]
+fn split_matches_keep_the_original_case_and_width_after_folding() {
+    let cases = [(1, "Ab", "ＡＢ"), (2, "ＡＢ", "ab"), (1, "e\u{301}Z", "éz")];
+    for (before, text, query) in cases {
+        let mut a = fixture(80, 5, &("-".repeat(SPLIT - before) + text));
+        assert!(a.tab_mut().term.line_continues_previous(1));
+        check_copy(&mut a, query, Some(text), text);
     }
 }
 
