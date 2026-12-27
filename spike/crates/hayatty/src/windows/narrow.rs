@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct Glyph {
     unit: u16,
     face: u8,
+    // Zero records only a font choice for TextOutW. Runs need a checked glyph and bearings.
     id: u16,
     symbol: bool,
     min_width: i16,
@@ -37,12 +38,83 @@ impl Surface<'_> {
         })
     }
 
-    fn resolve_narrow(&mut self, font: Font, unit: u16, y: i32) -> Option<Glyph> {
-        let slot = usize::from(unit) % 256;
-        let face = font as u8;
+    fn glyph_slot(&mut self, unit: u16) -> &mut Glyph {
         let cache = self.narrow.get_or_insert_with(|| [Glyph::default(); 256]);
-        let hit = cache[slot];
-        if hit.unit == unit && hit.face == face {
+        let slot = usize::from(unit) % cache.len();
+        &mut cache[slot]
+    }
+
+    // The caller has selected the terminal face. Leave the symbol face selected
+    // only for a fallback. Its extent is fixed, but each cell rounds independently.
+    pub(super) fn symbol_extent(&mut self, font: Font, unit: u16) -> Option<SIZE> {
+        // An italic character may already have switched to the upright face.
+        let reuse = !font.italic();
+        #[cfg(test)]
+        let reuse = reuse && !self.sequential;
+        let face = font as u8;
+        // SAFETY: each query reads one BMP unit. The surface owns both faces.
+        unsafe {
+            if reuse {
+                let hit = *self.glyph_slot(unit);
+                if hit.unit == unit && hit.face == face {
+                    if !hit.symbol {
+                        return None;
+                    }
+                    SelectObject(self.dc, self.symbol_font());
+                    return Some(SIZE {
+                        cx: hit.width.into(),
+                        cy: hit.height.into(),
+                    });
+                }
+            }
+            let mut id = 0;
+            #[cfg(test)]
+            {
+                self.symbol_queries[0] += 1;
+            }
+            let checked =
+                GetGlyphIndicesW(self.dc, &unit, 1, &mut id, GGI_MARK_NONEXISTING_GLYPHS) == 1;
+            let mut glyph = Glyph {
+                unit,
+                face,
+                ..Default::default()
+            };
+            if !matches!(id, 0 | 0xffff) {
+                if checked && reuse {
+                    *self.glyph_slot(unit) = glyph;
+                }
+                return None;
+            }
+            let symbol = self.symbol_font();
+            if symbol.is_null() {
+                return None;
+            }
+            let selected = !SelectObject(self.dc, symbol).is_null();
+            let mut extent = SIZE::default();
+            #[cfg(test)]
+            {
+                self.symbol_queries[1] += 1;
+            }
+            let measured = GetTextExtentPoint32W(self.dc, &unit, 1, &mut extent) != 0;
+            if reuse
+                && checked
+                && selected
+                && measured
+                && let (Ok(width), Ok(height)) = (extent.cx.try_into(), extent.cy.try_into())
+            {
+                glyph.symbol = true;
+                glyph.width = width;
+                glyph.height = height;
+                *self.glyph_slot(unit) = glyph;
+            }
+            Some(extent)
+        }
+    }
+
+    fn resolve_narrow(&mut self, font: Font, unit: u16, y: i32) -> Option<Glyph> {
+        let face = font as u8;
+        let hit = *self.glyph_slot(unit);
+        if hit.unit == unit && hit.face == face && hit.id != 0 {
             return Some(hit);
         }
         let index = font.upright() as usize;
@@ -103,7 +175,7 @@ impl Surface<'_> {
                 };
             }
         }
-        self.narrow.as_mut()?[slot] = glyph;
+        *self.glyph_slot(unit) = glyph;
         Some(glyph)
     }
 

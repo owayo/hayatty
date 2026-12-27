@@ -262,6 +262,8 @@ struct Surface<'a> {
     dib: Option<&'a mut cell_cache::Bitmap>,
     narrow: Option<[narrow::Glyph; 256]>,
     #[cfg(test)]
+    symbol_queries: [usize; 2],
+    #[cfg(test)]
     sequential: bool,
     graphics: &'a std::cell::OnceCell<Option<GdiPlus>>,
     marks: &'a mut Vec<CommandMark>,
@@ -533,6 +535,8 @@ impl<'a> Surface<'a> {
             cells: &mut resources.cells,
             dib: None,
             narrow: None,
+            #[cfg(test)]
+            symbol_queries: [0; 2],
             marks: &mut resources.marks,
             tiles: &mut resources.tiles,
             rows: None,
@@ -1539,7 +1543,8 @@ impl Canvas for Surface<'_> {
     }
     fn text(&mut self, x: i32, y: i32, font: Font, color: u32, text: &str) {
         let terminal = matches!(font.upright(), Font::Mono | Font::Bold);
-        let first = text.chars().next();
+        let mut chars = text.chars();
+        let first = chars.next();
         let japanese = terminal && first.is_some_and(|c| c as u32 >= 0x2e80);
         let index = if japanese {
             font.upright() as usize + 2
@@ -1548,12 +1553,22 @@ impl Canvas for Surface<'_> {
         };
         let mut units = [0u16; 2];
         let longer: Vec<u16>;
-        let text: &[u16] = match first {
-            Some(ch) if ch.len_utf8() == text.len() => ch.encode_utf16(&mut units),
-            _ => {
-                longer = text.encode_utf16().collect();
-                &longer
-            }
+        let text: &[u16] = if let Some(ch) = first
+            && ch.len_utf8() == text.len()
+        {
+            ch.encode_utf16(&mut units)
+        } else if terminal
+            && let (Some(a), Some(b)) = (first, chars.next())
+            && chars.as_str().is_empty()
+            && a.len_utf16() == 1
+            && b.len_utf16() == 1
+        {
+            // Keep two-unit terminal clusters intact without allocating for each cell.
+            units = [a as u16, b as u16];
+            &units
+        } else {
+            longer = text.encode_utf16().collect();
+            &longer
         };
         unsafe {
             if !self.select_face(font, index, y) {
@@ -1572,40 +1587,27 @@ impl Canvas for Surface<'_> {
             SetTextColor(self.dc, rgb(color));
             // 等幅フォントが持たない記号だけを Segoe UI Symbol で描く。
             // 文字送りはフォントに任せず、元の端末セルの中に収める。
-            if terminal && matches!(text, [0x2000..=0x2bff] | [0x2000..=0x2bff, 0xfe0e..=0xfe0f]) {
-                let mut glyph = 0;
-                GetGlyphIndicesW(
+            if terminal
+                && matches!(text, [0x2000..=0x2bff] | [0x2000..=0x2bff, 0xfe0e..=0xfe0f])
+                && let Some(extent) = self.symbol_extent(font, text[0])
+            {
+                let bounds = RECT {
+                    left: self.x(x),
+                    top: self.y(y),
+                    right: self.x(x + self.cell.0),
+                    bottom: self.y(y + self.cell.1),
+                };
+                ExtTextOutW(
                     self.dc,
+                    bounds.left + (bounds.right - bounds.left - extent.cx) / 2,
+                    bounds.top + (bounds.bottom - bounds.top - extent.cy) / 2,
+                    ETO_CLIPPED,
+                    &bounds,
                     text.as_ptr(),
                     1,
-                    &mut glyph,
-                    GGI_MARK_NONEXISTING_GLYPHS,
+                    null(),
                 );
-                if glyph == 0xffff || glyph == 0 {
-                    let bounds = RECT {
-                        left: self.x(x),
-                        top: self.y(y),
-                        right: self.x(x + self.cell.0),
-                        bottom: self.y(y + self.cell.1),
-                    };
-                    let symbol = self.symbol_font();
-                    if !symbol.is_null() {
-                        SelectObject(self.dc, symbol);
-                        let mut extent = SIZE::default();
-                        GetTextExtentPoint32W(self.dc, text.as_ptr(), 1, &mut extent);
-                        ExtTextOutW(
-                            self.dc,
-                            bounds.left + (bounds.right - bounds.left - extent.cx) / 2,
-                            bounds.top + (bounds.bottom - bounds.top - extent.cy) / 2,
-                            ETO_CLIPPED,
-                            &bounds,
-                            text.as_ptr(),
-                            1,
-                            null(),
-                        );
-                        return;
-                    }
-                }
+                return;
             }
             let (mut left, mut top) = (self.x(x), self.y(y));
             if terminal {

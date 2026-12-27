@@ -280,7 +280,7 @@ fn fixed_log() -> bool {
     env::var_os("HAYATTY_MEASURE_LOG").is_some()
 }
 
-// 1 文字ずつ書体を探して描く記号・仮名・絵文字・アイコン・結合文字。全部で 24 桁。
+// 1 文字ずつ書体を探して描く記号・仮名・絵文字・アイコン・結合文字。全部で 25 桁。
 const SYMBOLS: &str = "⏺ abcd · ⎿ ━━ ✻ ｶﾅ ✅ \u{f07b} e\u{301}";
 const SYMBOL_SCENE: u8 = 7;
 
@@ -288,7 +288,11 @@ const SYMBOL_SCENE: u8 = 7;
 fn log_line(scene: u8, width: usize) -> String {
     match scene {
         0 => String::new(),
-        SYMBOL_SCENE => SYMBOLS.to_owned() + &"abcd".repeat(width / 4 - 6),
+        SYMBOL_SCENE => {
+            let mut line = SYMBOLS.to_owned();
+            line.extend("abcd".chars().cycle().take(width - 25));
+            line
+        }
         1 => "abcd".repeat(width / 4),
         _ => {
             let mut line = String::new();
@@ -763,11 +767,11 @@ pub fn offscreen(app: &mut App) {
                 let mut term = hayatty_vt::Terminal::new(cols, rows, Default::default());
                 term.feed(vec![log_line(scene, width); rows].join("\r\n").as_bytes());
                 app.tab_mut().term = term;
-                let (_, times) = platform::draw_samples(app);
+                let (first, times) = platform::draw_samples(app);
                 let (colors, symbols) = log_case(scene);
                 cases.push(json!({"width": w, "height": h, "cols": cols, "rows": rows,
                     "colors": colors, "symbols": symbols, "cells": width, "count": times.len(),
-                    "draw_ms": distribution(times)}));
+                    "first_draw_ms": first.as_secs_f64() * 1000., "draw_ms": distribution(times)}));
             }
         }
         samples().report.as_mut().unwrap()["offscreen"] = Value::Array(cases);
@@ -1044,6 +1048,20 @@ mod tests {
         for (n, median) in [(31, 16.), (40, 20.5)] {
             let times = (1..=n).rev().map(Duration::from_millis).collect();
             assert_eq!(distribution(times), json!({"p50": median, "p99": n as f64}));
+        }
+    }
+
+    #[test]
+    fn fixed_log_scenes_use_the_reported_cell_count() {
+        for width in [96, 384] {
+            for scene in 1..=SYMBOL_SCENE {
+                let mut term = hayatty_vt::Terminal::new(width + 2, 2, Default::default());
+                term.feed(log_line(scene, width).as_bytes());
+                assert_eq!(term.cursor(), (0, width), "scene {scene}");
+                if scene == SYMBOL_SCENE {
+                    assert!(term.row_text(0).starts_with(SYMBOLS));
+                }
+            }
         }
     }
 
