@@ -42,6 +42,11 @@ impl Output {
 
     // 書き換わる末尾は次回まとめて捨てる。終了済みの出力も複製せずに受け取る。
     pub(super) fn append_tail(&mut self, text: String) {
+        // 分割位置をまたぐ論理行は、表示・コピーのどちらも 1 つの文字列から読む。
+        if self.chunks.back().is_some_and(|b| !b.text.ends_with('\n')) {
+            self.append(&text);
+            return;
+        }
         if !text.is_empty() {
             self.chunks.push_back(Chunk {
                 start: self.end(),
@@ -73,6 +78,15 @@ impl Output {
             .is_some_and(|b| b.start + b.text.len() <= start)
         {
             self.chunks.pop_front();
+        }
+        // 1 行を伸ばしながら履歴の先頭を捨てるときも、古い本文を保持し続けない。
+        if let Some(b) = self.chunks.front_mut() {
+            let lost = start - b.start;
+            if lost >= CHUNK && lost >= b.text.len() / 2 {
+                b.text.drain(..lost);
+                b.start = start;
+                b.text.shrink_to((b.text.len() * 2).max(CHUNK));
+            }
         }
     }
 

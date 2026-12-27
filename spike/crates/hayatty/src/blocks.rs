@@ -1,7 +1,9 @@
 use hayatty_vt::{CommandBlock, Terminal, TextPos, wrap::Wrap};
 use std::{collections::VecDeque, ops::Range};
 mod output;
+mod viewport;
 use output::Output;
+use viewport::Viewport;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Part {
@@ -70,6 +72,72 @@ struct FilterPrefix {
     width_bound: usize,
     total: usize,
     matched: usize,
+    split: Option<SplitLine>,
+}
+
+impl FilterPrefix {
+    // 検索語を変えたので確定部分を照合し直し、その手前の行までを通常の索引に渡す。
+    fn reset_split(&mut self, output: &Output, query: &str, case: bool) -> usize {
+        let Some(s) = &mut self.split else {
+            return self.bytes;
+        };
+        s.search = Some(s.start);
+        s.advance(output, self.bytes, query, case);
+        s.start
+    }
+}
+
+// 履歴との境界をまたぐ 1 行。本文は Output にある。確定部分だけで一致すれば
+// search は None。それ以外は次に照合を始める位置を、検索語の長さだけ戻しておく。
+#[derive(Clone, Copy)]
+struct SplitLine {
+    start: usize,
+    search: Option<usize>,
+}
+
+impl SplitLine {
+    fn new(start: usize) -> Self {
+        Self {
+            start,
+            search: Some(start),
+        }
+    }
+
+    fn advance(&mut self, output: &Output, end: usize, query: &str, case: bool) {
+        let Some(from) = self.search else { return };
+        let text = output.reader()(&(from..end));
+        // Σ の小文字化には前後の文脈が必要。σ・ς を探すときは、単語の途中で
+        // 語末の判定を確定しない。再開位置の側にも文脈を残す。
+        let sigma = !case && query.contains(['Σ', 'σ', 'ς']);
+        let boundary = |ch: char| {
+            ch.is_ascii_alphanumeric()
+                || ch.is_ascii_whitespace()
+                || matches!(ch, 'Α'..='Ρ' | 'Τ'..='Ω' | 'α'..='ω' | '一'..='鿿')
+        };
+        let fixed = if sigma {
+            text.rfind(boundary)
+                .map_or("", |i| &text[..text.ceil_char_boundary(i + 1)])
+        } else {
+            text
+        };
+        if query.is_empty() || line_matcher(query, case)(fixed) {
+            self.search = None;
+        } else {
+            // 小文字化で文字数が増える İ も、元の UTF-8 のバイト数以内に収まる。
+            let overlap = fixed
+                .char_indices()
+                .rev()
+                .nth(query.len() - 1)
+                .map_or(0, |(i, _)| i);
+            self.search = Some(
+                from + if sigma {
+                    fixed[..overlap].rfind(boundary).unwrap_or(0)
+                } else {
+                    overlap
+                },
+            );
+        }
+    }
 }
 
 // 折り返しの続きが始まる表示行と、元の出力でのバイト位置。
@@ -193,6 +261,7 @@ pub struct Filter {
     // 読み出した範囲の先頭。履歴がここより先まで消えたら、その分を取り除く。
     first: TextPos,
     offset: usize,
+    viewport: Option<Viewport>,
     anchor: Option<usize>,
     pub total: usize,
     // 検索は論理行単位。幅を変えるときは一致した行の折り返しだけを作り直す。
@@ -216,6 +285,7 @@ impl Filter {
             exclude: false,
             first: b.output,
             offset: 0,
+            viewport: None,
             anchor: None,
             total: 0,
             lines: VecDeque::new(),
@@ -243,11 +313,17 @@ impl Filter {
 
     pub fn refresh(&mut self, term: &mut Terminal, b: &CommandBlock, cols: usize) {
         self.pending = false;
+        // 出力を更新する時だけ、確定済みの行と末尾を同じ幅の索引に戻す。
+        if let Some(view) = self.viewport.take() {
+            self.rebuild_wrapping(cols);
+            self.offset = self.row_at(view.top);
+        }
         let first = b.output.max(term.history().first_pos());
         let end = b.end.unwrap_or_else(|| term.cursor_position());
         let screen = term.first_screen_line_id();
         let mut start = first;
-        if let Some(p) = self.prefix.take()
+        let mut top = None;
+        if let Some(mut p) = self.prefix.take()
             && self.first <= first
             && first.line < p.next.line
             && p.next.line <= screen
@@ -255,6 +331,10 @@ impl Filter {
             && p.complete == (p.next == end)
         {
             start = p.next;
+            if first > self.first && p.split.is_some() {
+                // 長い行の先頭が消えると折り返し位置もずれる。表示中の文字を覚えておく。
+                top = self.visible_ranges().next().map(|r| r.start);
+            }
             self.output.truncate(p.bytes);
             self.lines.truncate(p.matched);
             self.breaks.truncate(p.breaks);
@@ -262,9 +342,9 @@ impl Filter {
             self.total = p.total;
             self.anchor = self.anchor.filter(|&byte| byte < p.bytes);
             if first > self.first {
-                self.prune(first.line - self.first.line, first.line, cols);
+                self.prune(first.line - self.first.line, first.line, cols, &mut p.split);
             }
-            self.remember(start, p.complete);
+            self.remember(start, p.complete, p.split);
         } else {
             self.output = Output::default();
             self.splits.clear();
@@ -283,22 +363,29 @@ impl Filter {
                 cell: 0,
             }
         };
-        // 長さの上限で分割された行の途中には境界を置かない。
-        if next > start
-            && !term.alternate_screen()
-            && (complete
-                || term
-                    .history_mut()
-                    .with_line(next.line, |l| !l.continues_previous())
-                    == Some(true))
-        {
+        if next > start && !term.alternate_screen() {
             let from = self.output.end();
-            self.append_history(term, start, next);
+            let mut split = self.prefix.as_ref().and_then(|p| p.split);
+            let last = self.append_history(term, start, next, split.map_or(from, |s| s.start));
             if complete {
                 self.output.trim_newline();
             }
-            self.index(from..self.output.end(), cols);
-            self.remember(next, complete);
+            // 履歴へ移った区間の末尾が論理行の途中なら、件数と表示の判定は
+            // 画面の続きと合わせて行う。すでに確定した折り返しはそのまま残す。
+            let continues = !complete && self.splits.back().is_some_and(|&(id, _)| id == next.line);
+            let through = if continues { last } else { self.output.end() };
+            if through > from || !continues {
+                self.index(from..through, cols, split.take());
+            }
+            if continues {
+                split.get_or_insert_with(|| SplitLine::new(last)).advance(
+                    &self.output,
+                    self.output.end(),
+                    &self.query,
+                    self.case,
+                );
+            }
+            self.remember(next, complete, split);
             start = next;
         }
         if start < end {
@@ -308,17 +395,27 @@ impl Filter {
                 tail.pop();
             }
             self.output.append_tail(tail);
-            self.index(from..self.output.end(), cols);
+            self.index_tail(from, cols);
+        }
+        if let Some(byte) = top.filter(|&byte| byte >= self.output.head) {
+            self.offset = self.row_at(byte);
         }
         self.offset = self.offset.min(self.row_count().saturating_sub(1));
     }
     // 履歴は長い論理行を複数の番号に分けて格納する。絞り込みでは改行を
     // 加えずにつなぐため、分割位置だけ番号とバイト位置を控える。
-    fn append_history(&mut self, term: &mut Terminal, start: TextPos, next: TextPos) {
+    fn append_history(
+        &mut self,
+        term: &mut Terminal,
+        start: TextPos,
+        next: TextPos,
+        mut last: usize,
+    ) -> usize {
         let mut id = start.line;
         let _ = term.visit_text(start, next, |newline, text| {
             if newline {
                 self.output.append("\n");
+                last = self.output.end();
             } else if id > start.line {
                 self.splits.push_back((id, self.output.end()));
             }
@@ -326,9 +423,10 @@ impl Filter {
             id += 1;
             Some(())
         });
+        last
     }
 
-    fn prune(&mut self, lost: u64, first: u64, cols: usize) {
+    fn prune(&mut self, lost: u64, first: u64, cols: usize, split: &mut Option<SplitLine>) {
         let mut complete = lost as usize;
         let mut partial = None;
         while let Some(&(id, byte)) = self.splits.front() {
@@ -359,6 +457,15 @@ impl Filter {
 
         // 除外検索では、行の先頭が消えたために初めて一致することもある。
         if let Some(start) = partial {
+            if let Some(s) = split
+                && start >= s.start
+            {
+                // 画面まで続く行なら、残った先頭から照合し直し、続きと一緒に表示する。
+                *s = SplitLine::new(start);
+                s.advance(&self.output, self.output.end(), &self.query, self.case);
+                self.offset = 0;
+                return;
+            }
             let raw = (self.output.reader())(&(start..after));
             let line = line_content(raw);
             if self.query.is_empty() || line_matcher(&self.query, self.case)(line) != self.exclude {
@@ -375,7 +482,7 @@ impl Filter {
         }
         self.offset = remaining.map_or(0, |r| r + (self.row_count() - retained_rows));
     }
-    fn remember(&mut self, next: TextPos, complete: bool) {
+    fn remember(&mut self, next: TextPos, complete: bool, split: Option<SplitLine>) {
         self.prefix = Some(FilterPrefix {
             next,
             complete,
@@ -384,12 +491,17 @@ impl Filter {
             width_bound: self.width_bound,
             total: self.total,
             matched: self.matched(),
+            split,
         });
     }
     pub fn matched(&self) -> usize {
         self.lines.len()
     }
     pub fn row_count(&self) -> usize {
+        if let Some(view) = self.viewport {
+            let mut read = self.output.reader();
+            return self.lines.iter().map(|line| view.count(read(line))).sum();
+        }
         self.lines.len() + self.breaks.len()
     }
     fn visible_ranges(&self) -> impl Iterator<Item = Range<usize>> {
@@ -397,7 +509,12 @@ impl Filter {
         let mut next = self
             .breaks
             .partition_point(|b| b.row < self.row_base + self.offset as isize);
-        (self.offset..self.row_count()).map(move |row| {
+        let end = if self.viewport.is_some() {
+            0
+        } else {
+            self.row_count()
+        };
+        let indexed = (self.offset..end).map(move |row| {
             let start = self
                 .breaks
                 .get(next)
@@ -409,7 +526,8 @@ impl Filter {
                 .filter(|b| b.row == self.row_base + row as isize + 1);
             let line = &self.lines[row - next];
             start.map_or(line.start, |b| b.byte)..end.map_or(line.end, |b| b.byte)
-        })
+        });
+        indexed.chain(self.viewport.into_iter().flat_map(|v| v.ranges(self)))
     }
     pub fn visible_rows(&self, count: usize) -> impl Iterator<Item = &str> {
         let mut read = self.output.reader();
@@ -439,6 +557,11 @@ impl Filter {
     }
     pub fn scroll_by(&mut self, lines: i32, visible: usize) {
         self.anchor = None;
+        if let Some(mut view) = self.viewport {
+            view.scroll(self, lines, visible);
+            self.viewport = Some(view);
+            return;
+        }
         self.offset = self
             .offset
             .saturating_add_signed(-(lines as isize))
@@ -451,25 +574,52 @@ impl Filter {
         }
     }
     pub fn fit(&mut self, visible: usize) {
+        if let Some(mut view) = self.viewport {
+            if let Some(anchor) = self.anchor {
+                view.align(self, anchor);
+            }
+            let requested = view.top;
+            view.fit(self, visible);
+            if view.top != requested {
+                self.anchor.get_or_insert(requested);
+            }
+            self.viewport = Some(view);
+            return;
+        }
         let last = self.row_count().saturating_sub(visible);
         if self.offset > last {
             self.keep_position();
         }
         if let Some(byte) = self.anchor {
-            let line = self
-                .lines
-                .partition_point(|l| l.start <= byte)
-                .saturating_sub(1);
-            let extra = self.breaks.partition_point(|b| b.byte <= byte);
-            self.offset = (line + extra).min(last);
+            self.offset = self.row_at(byte).min(last);
         }
+    }
+    fn row_at(&self, byte: usize) -> usize {
+        let line = self
+            .lines
+            .partition_point(|l| l.start <= byte)
+            .saturating_sub(1);
+        let extra = self.breaks.partition_point(|b| b.byte <= byte);
+        line + extra
     }
     pub fn reflow(&mut self, cols: usize, visible: usize) {
         self.keep_position();
-        self.rebuild_wrapping(cols);
+        // 画面から離れた一致行まで幅変更のたびに走査しない。
+        // すべて収まるときは従来どおり、論理行の番号だけで移動できる。
+        if self.lines.len() > visible.max(1024) && self.width_bound > cols {
+            self.breaks.clear();
+            trim_index(&mut self.breaks);
+            self.viewport = Some(Viewport {
+                cols: cols as u16,
+                top: self.lines[0].start,
+            });
+        } else {
+            self.rebuild_wrapping(cols);
+        }
         self.fit(visible);
     }
     fn rebuild_wrapping(&mut self, cols: usize) {
+        self.viewport = None;
         self.breaks.clear();
         self.row_base = 0;
         if self.width_bound > cols {
@@ -524,7 +674,8 @@ impl Filter {
         }
         trim_index(&mut self.lines);
         if let Some(p) = &mut self.prefix {
-            p.matched = self.lines.partition_point(|line| line.start < p.bytes);
+            let end = p.reset_split(&self.output, &self.query, self.case);
+            p.matched = self.lines.partition_point(|line| line.start < end);
         }
         self.rebuild_wrapping(cols);
     }
@@ -534,18 +685,20 @@ impl Filter {
         let mut start = self.output.head;
         if let Some(mut p) = self.prefix.take() {
             start = p.bytes;
-            self.index(self.output.head..start, cols);
+            let end = p.reset_split(&self.output, &self.query, self.case);
+            self.index(self.output.head..end, cols, None);
             p.breaks = self.breaks.len();
             p.width_bound = self.width_bound;
             p.total = self.total;
             p.matched = self.matched();
             self.prefix = Some(p);
         }
-        self.index(start..self.output.end(), cols);
+        self.index_tail(start, cols);
         trim_index(&mut self.lines);
         trim_index(&mut self.breaks);
     }
     fn clear_matches(&mut self) {
+        self.viewport = None;
         self.total = 0;
         self.anchor = None;
         self.lines.clear();
@@ -553,7 +706,53 @@ impl Filter {
         self.row_base = 0;
         self.width_bound = 0;
     }
-    fn index(&mut self, bytes: Range<usize>, cols: usize) {
+    fn index_tail(&mut self, from: usize, cols: usize) {
+        let split = self.prefix.as_ref().and_then(|p| p.split);
+        self.index(from..self.output.end(), cols, split);
+        if let Some(p) = &mut self.prefix
+            && split.is_some()
+        {
+            p.breaks = self.breaks.partition_point(|b| b.byte < p.bytes);
+        }
+    }
+
+    // 境界をまたぐ行だけ先に処理する。改行は追記部分だけから探し、折り返しは
+    // 最後の表示行から再開する。全角文字が入り切らない場合や結合文字にも対応する。
+    fn index_split(&mut self, split: SplitLine, bytes: Range<usize>, cols: usize) -> usize {
+        let suffix = self.output.parts(bytes.clone()).next().unwrap_or_default();
+        let len = suffix.find('\n').map_or(suffix.len(), |n| n + 1);
+        let end = bytes.start + len;
+        let raw = self.output.reader()(&(split.start..end));
+        let line = line_content(raw);
+        self.total += 1;
+        let found = split
+            .search
+            .is_none_or(|from| line_matcher(&self.query, self.case)(&line[from - split.start..]));
+        if !self.query.is_empty() && found == self.exclude {
+            self.breaks
+                .truncate(self.breaks.partition_point(|b| b.byte < split.start));
+        } else {
+            let base = self
+                .breaks
+                .back()
+                .map_or(split.start, |b| b.byte.max(split.start));
+            let width = wrap_line(
+                &mut self.breaks,
+                &line[base - split.start..],
+                self.row_base + self.lines.len() as isize,
+                base,
+                cols,
+            );
+            self.width_bound = self.width_bound.max(base - split.start + width);
+            self.lines.push_back(split.start..split.start + line.len());
+        }
+        end
+    }
+
+    fn index(&mut self, mut bytes: Range<usize>, cols: usize, split: Option<SplitLine>) {
+        if let Some(split) = split {
+            bytes.start = self.index_split(split, bytes.clone(), cols);
+        }
         if bytes.is_empty() {
             return;
         }
@@ -586,6 +785,7 @@ impl Filter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod split;
     fn output(f: &Filter) -> String {
         f.output.parts(f.output.head..f.output.end()).collect()
     }
