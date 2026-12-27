@@ -52,6 +52,13 @@ impl<'a> Wrap<'a> {
         self.clusters = clusters;
         self
     }
+
+    /// 同じ幅で折り返した表示行の先頭から再開する。位置はどちらも論理行内の値。
+    pub(crate) fn resume(&mut self, byte: u32, cell: u32) {
+        self.byte = byte as usize;
+        self.cell = cell;
+        self.started = true;
+    }
 }
 
 impl Iterator for Wrap<'_> {

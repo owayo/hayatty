@@ -14,6 +14,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::bulk;
 use crate::cell::Cell;
@@ -231,6 +232,16 @@ impl LineView<'_> {
     #[inline]
     pub fn is_ascii(&self) -> bool {
         self.flags & line_flag::ASCII != 0
+    }
+
+    fn row_count(&self, width: u16) -> u32 {
+        if self.clusters.is_empty() {
+            wrap::row_count(self.text, self.is_ascii(), width)
+        } else {
+            Wrap::new(self.text, false, width)
+                .with_clusters(self.clusters)
+                .count() as u32
+        }
     }
 
     /// 前の論理行の続きか（長すぎて区切った行）。
@@ -679,11 +690,33 @@ pub struct ViewSpan {
     pub cells: u16,
 }
 
+/// 表示先頭の論理行内での位置。書式は表示の先頭行を読み終えた時点の区間。
+#[derive(Clone, Copy, Debug)]
+struct PageStart {
+    generation: u64,
+    first_id: u64,
+    line: u64,
+    row: u32,
+    width: u16,
+    byte: u32,
+    cell: u32,
+    span: u32,
+    span_start: u32,
+}
+
+/// 結合文字か折り返しがある画面でだけ確保する。
+#[derive(Default, Debug)]
+struct ViewExtra {
+    clusters: Vec<Cluster>,
+    start: Option<PageStart>,
+    previous: Vec<ViewRow>,
+}
+
 /// 表示行をまとめて受け取る入れ物。使い回せる。
 #[derive(Default, Debug)]
 pub struct ViewRows {
     pub text: String,
-    clusters: Vec<Cluster>,
+    extra: Option<Box<ViewExtra>>,
     pub spans: Vec<ViewSpan>,
     pub rows: Vec<ViewRow>,
 }
@@ -695,9 +728,52 @@ impl ViewRows {
 
     pub fn clear(&mut self) {
         self.text.clear();
-        self.clusters.clear();
         self.spans.clear();
+        if let Some(extra) = &mut self.extra {
+            extra.clusters.clear();
+            // 次の読み出しまで表示行の位置を残す。行の配列は移すだけで複製しない。
+            if extra.start.is_some() && !self.rows.is_empty() {
+                extra.previous = std::mem::take(&mut self.rows);
+            }
+        }
         self.rows.clear();
+    }
+
+    fn take_start(&mut self, from: ViewPos, width: u16, history: &History) -> Option<PageStart> {
+        let extra = self.extra.as_mut()?;
+        let mut start = extra.start.take()?;
+        if !self.rows.is_empty() {
+            // 既存の表示行へ追記するときは幅や読み出し元が混在し得る。
+            extra.previous.clear();
+            return None;
+        }
+        self.rows = std::mem::take(&mut extra.previous);
+        let target = from
+            .row
+            .checked_sub(start.row)
+            .and_then(|i| self.rows.get(i as usize))
+            .copied();
+        self.rows.clear();
+        let target = target?;
+        if start.generation != history.generation
+            || start.width != width
+            || start.line != from.line
+            || target.line != from.line
+            || target.row != from.row
+            || from.row <= start.row
+        {
+            return None;
+        }
+        // text_start は前画面の先頭からの距離。cell_start は破棄した桁も含む。
+        let cell = target
+            .cell_start
+            .checked_sub(history.first_cell(from.line))?;
+        if cell <= start.cell || target.text_start == 0 {
+            return None;
+        }
+        start.byte = start.byte.checked_add(target.text_start)?;
+        start.cell = cell;
+        Some(start)
     }
 
     pub fn row_text(&self, index: usize) -> &str {
@@ -707,7 +783,7 @@ impl ViewRows {
 
     pub fn row_cells(&self, index: usize) -> impl Iterator<Item = (&str, u8)> {
         let r = &self.rows[index];
-        Clusters::new(&self.clusters)
+        Clusters::new(self.extra.as_ref().map_or(&[], |e| e.clusters.as_slice()))
             .range(r.text_start, r.text_end)
             .cells(self.row_text(index))
     }
@@ -727,9 +803,12 @@ impl ViewRows {
         cursor: &mut SpanCursor<'_>,
     ) {
         let text_start = self.text.len() as u32;
-        view.clusters
-            .range(seg.byte_start, seg.byte_end)
-            .append_to(&mut self.clusters, self.text.len());
+        if !view.clusters.is_empty() {
+            view.clusters.range(seg.byte_start, seg.byte_end).append_to(
+                &mut self.extra.get_or_insert_default().clusters,
+                self.text.len(),
+            );
+        }
         self.text
             .push_str(&view.text[seg.byte_start as usize..seg.byte_end as usize]);
         let span_start = self.spans.len() as u32;
@@ -975,6 +1054,8 @@ enum Loc {
 }
 
 pub struct History {
+    // 別の履歴で同じ通し番号を使っていても、表示位置を引き継がない。
+    generation: u64,
     cfg: HistoryConfig,
     slots: VecDeque<Slot>,
     /// `slots[0]` の通し番号（ブロックに振る番号）。
@@ -1028,7 +1109,9 @@ pub struct History {
 
 impl History {
     pub fn new(cfg: HistoryConfig) -> Self {
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         History {
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             packed: PackedLog::new(cfg.budget_bytes, cfg.block_bytes),
             cfg,
             slots: VecDeque::new(),
@@ -2253,15 +2336,7 @@ impl History {
 
     /// その論理行が、ある幅で何行になるか。
     pub fn row_count(&mut self, id: u64, width: u16) -> Option<u32> {
-        self.with_line(id, |l| {
-            if l.clusters.is_empty() {
-                wrap::row_count(l.text, l.is_ascii(), width)
-            } else {
-                Wrap::new(l.text, false, width)
-                    .with_clusters(l.clusters)
-                    .count() as u32
-            }
-        })
+        self.with_line(id, |l| l.row_count(width))
     }
 
     /// 履歴の末尾の次の位置。
@@ -2284,7 +2359,6 @@ impl History {
         out: &mut ViewRows,
     ) -> ViewPos {
         let limit = out.rows.len().saturating_add(max_rows);
-        let cut = self.cut;
         let mut pos = from;
         if pos.line < self.first_id() {
             // 捨てられた行を指していたら、残っている最も古い行へ寄せる。
@@ -2293,16 +2367,19 @@ impl History {
                 row: 0,
             };
         }
+        let start = out.take_start(pos, width, self);
         while out.rows.len() < limit {
-            let filled = match self.locate(pos.line) {
+            let fetched;
+            let block = match self.locate(pos.line) {
                 None => break,
-                Some(Loc::Active(_)) => emit_rows(&self.active, cut, &mut pos, width, limit, out),
-                Some(Loc::Slot(si, _)) => match self.fetch(si) {
-                    Some(block) => emit_rows(&block, cut, &mut pos, width, limit, out),
-                    None => break,
-                },
+                Some(Loc::Active(_)) => &self.active,
+                Some(Loc::Slot(si, _)) => {
+                    let Some(data) = self.fetch(si) else { break };
+                    fetched = data;
+                    &fetched
+                }
             };
-            if filled {
+            if emit_rows(self, block, &mut pos, width, limit, out, start.as_ref()) {
                 break;
             }
         }
@@ -2311,45 +2388,45 @@ impl History {
 
     /// `from` から表示行で `rows` 行ぶん上の位置を返す。最も古い行より上へは行かない。
     pub fn seek_back(&mut self, from: ViewPos, width: u16, rows: usize) -> ViewPos {
-        let first = self.first_id();
-        let end = self.next_id();
-        let mut pos = from;
-        if pos.line >= end {
-            pos = ViewPos { line: end, row: 0 };
-        } else if pos.line < first {
-            return ViewPos {
-                line: first,
-                row: 0,
-            };
-        } else {
-            // 幅が変わって行の中の位置が行数を超えていたら、行の終わりに寄せる。
-            let count = self.row_count(pos.line, width).unwrap_or(1);
-            pos.row = pos.row.min(count);
-        }
-        let mut need = rows as u64;
-        if u64::from(pos.row) >= need {
-            return ViewPos {
-                line: pos.line,
-                row: pos.row - need as u32,
-            };
-        }
-        need -= u64::from(pos.row);
-        let mut line = pos.line;
-        while line > first {
-            line -= 1;
-            let count = u64::from(self.row_count(line, width).unwrap_or(1));
-            if count >= need {
-                return ViewPos {
-                    line,
-                    row: (count - need) as u32,
-                };
-            }
-            need -= count;
-        }
-        ViewPos {
-            line: first,
+        let first = ViewPos {
+            line: self.first_id(),
             row: 0,
+        };
+        let pos = from.clamp(first, self.end_pos());
+        if rows == 0 && pos.row == 0 {
+            return pos;
         }
+
+        // 行頭なら直前の論理行から、途中なら開始行も含めて逆順に数える。
+        let mut line = pos.line + u64::from(pos.row > 0);
+        let mut need = rows;
+        while line > first.line {
+            let held;
+            let (block, index) = match self.locate(line - 1) {
+                Some(Loc::Active(i)) => (Some(&self.active), i),
+                Some(Loc::Slot(si, i)) => {
+                    held = self.fetch(si);
+                    (held.as_deref(), i)
+                }
+                None => break,
+            };
+            for i in (0..=index).rev() {
+                line -= 1;
+                let mut count = block.map_or(1, |b| b.line(i).row_count(width));
+                if line == pos.line {
+                    // 幅が変わって開始位置が行末を越えていたら、行末に寄せる。
+                    count = count.min(pos.row);
+                }
+                if count as usize >= need {
+                    return ViewPos {
+                        line,
+                        row: count - need as u32,
+                    };
+                }
+                need -= count as usize;
+            }
+        }
+        first
     }
 
     /// `end` の直前の表示行を、最大 `max_rows` 行ぶん、上から順に `out` に足す。
@@ -2376,8 +2453,11 @@ impl History {
             }
             out.rows.pop();
             out.text.truncate(last.text_start as usize);
-            out.clusters
-                .truncate(out.clusters.partition_point(|c| c.byte < last.text_start));
+            if let Some(extra) = &mut out.extra {
+                extra
+                    .clusters
+                    .truncate(extra.clusters.partition_point(|c| c.byte < last.text_start));
+            }
             out.spans.truncate(last.span_start as usize);
         }
         top
@@ -2435,27 +2515,66 @@ impl History {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static WRAPPED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// ブロックの中を `pos` から下へ進み、表示行を `out` に足す。
 ///
 /// `out` の行数が `limit` に達したら真を返す。`pos` は、次に読む位置へ進める。
 fn emit_rows(
+    history: &History,
     block: &BlockData,
-    cut: TextPos,
     pos: &mut ViewPos,
     width: u16,
     limit: usize,
     out: &mut ViewRows,
+    start: Option<&PageStart>,
 ) -> bool {
     let mut index = (pos.line - block.first_id) as usize;
     while index < block.lines.len() {
         let view = block.line(index);
-        let first = if view.id == cut.line { cut.cell } else { 0 };
+        let first = history.first_cell(view.id);
         let mut cursor = SpanCursor::new(&view);
-        for (row, seg) in
-            (0u32..).zip(Wrap::new(view.text, view.is_ascii(), width).with_clusters(view.clusters))
+        let mut wrap = Wrap::new(view.text, view.is_ascii(), width).with_clusters(view.clusters);
+        let mut row_start = 0;
+        if pos.row != 0
+            && let Some(saved) = start
+            && saved.first_id == history.first_id()
+            && history.open_line_id() != Some(view.id)
+            && (saved.byte as usize) < view.text.len()
+            && view.text.is_char_boundary(saved.byte as usize)
+            && saved.cell <= saved.byte.saturating_mul(2)
         {
+            wrap.resume(saved.byte, saved.cell);
+            cursor.index = saved.span as usize;
+            cursor.start = saved.span_start;
+            row_start = pos.row;
+        }
+        for (row, seg) in (row_start..).zip(wrap) {
+            #[cfg(test)]
+            WRAPPED_ROWS.set(WRAPPED_ROWS.get() + 1);
             if row >= pos.row {
                 out.push(&view, first, row, seg, &mut cursor);
+                if out.rows.len() == 1
+                    && seg.wraps
+                    && !view.is_ascii()
+                    && history.open_line_id() != Some(view.id)
+                {
+                    // 次に進むときは、今回の先頭行を読み終えた書式の区間からでよい。
+                    out.extra.get_or_insert_default().start = Some(PageStart {
+                        generation: history.generation,
+                        first_id: history.first_id(),
+                        line: view.id,
+                        row,
+                        width,
+                        byte: seg.byte_start,
+                        cell: seg.cell_start,
+                        span: cursor.index as u32,
+                        span_start: cursor.start,
+                    });
+                }
                 if out.rows.len() >= limit {
                     *pos = if seg.wraps {
                         ViewPos {
@@ -2485,6 +2604,152 @@ fn emit_rows(
 mod tests {
     use super::*;
     use crate::style::Color;
+
+    #[test]
+    fn scrolling_down_wraps_only_the_visible_rows() {
+        let mut term = crate::Terminal::new(80, 40, HistoryConfig::default());
+        term.feed("あ".repeat(8000).as_bytes());
+        term.feed(b"\r\n");
+        term.feed(&b"B\r\n".repeat(39));
+        let h = term.history_mut();
+        let start = h.seek_back(h.end_pos(), 80, 41);
+        assert_eq!(start, ViewPos { line: 0, row: 159 });
+        let mut out = ViewRows::new();
+        h.rows_forward(start, 80, 40, &mut out);
+        let second = out.rows[1];
+        let from = ViewPos {
+            line: second.line,
+            row: second.row,
+        };
+        out.clear();
+        let unpacked = h.stats().unpacked;
+        WRAPPED_ROWS.set(0);
+        assert_eq!(h.rows_forward(from, 80, 40, &mut out), h.end_pos());
+        assert_eq!(h.stats().unpacked, unpacked);
+        assert_eq!(out.text, "あ".repeat(1600));
+        assert_eq!(out.rows.len(), 40);
+        for (i, row) in out.rows.iter().enumerate() {
+            assert_eq!((row.line, row.row), (0, 160 + i as u32));
+            assert_eq!(row.cell_start, row.row * 80);
+            assert_eq!(
+                out.row_spans(i),
+                &[ViewSpan {
+                    style: Style::default(),
+                    cells: 80
+                }]
+            );
+        }
+        let pos = |cell| TextPos { line: 0, cell };
+        assert_eq!(
+            term.extract_text(pos(second.cell_start), pos(16000)),
+            out.text
+        );
+        assert_eq!(WRAPPED_ROWS.get(), 40);
+    }
+
+    /// 同じ範囲を新しい入れ物へ読み直して、位置、詰め物、書式、クラスタも比べる。
+    fn check_page(h: &mut History, out: &mut ViewRows, from: ViewPos, width: u16, reused: bool) {
+        out.clear();
+        WRAPPED_ROWS.set(0);
+        let end = h.rows_forward(from, width, 8, out);
+        let wrapped = WRAPPED_ROWS.get();
+        let mut fresh = ViewRows::new();
+        WRAPPED_ROWS.set(0);
+        assert_eq!(end, h.rows_forward(from, width, 8, &mut fresh));
+        assert_eq!(
+            wrapped,
+            if reused {
+                out.rows.len()
+            } else {
+                WRAPPED_ROWS.get()
+            }
+        );
+        assert_eq!(out.rows, fresh.rows);
+        assert_eq!(out.text, fresh.text);
+        assert_eq!(out.spans, fresh.spans);
+        for i in 0..out.rows.len() {
+            assert!(out.row_cells(i).eq(fresh.row_cells(i)));
+        }
+    }
+
+    #[test]
+    fn scrolling_preserves_clusters_padding_and_styles_across_pages() {
+        let mut t = crate::Terminal::new(
+            20,
+            3,
+            HistoryConfig {
+                block_bytes: 1024,
+                keep_raw: 0,
+                ..HistoryConfig::default()
+            },
+        );
+        t.feed("先頭\r\n".as_bytes());
+        t.feed(
+            "\x1b[31mあい👩‍💻\x1b[32mうえおe\u{301}\x1b[0mか"
+                .repeat(40)
+                .as_bytes(),
+        );
+        t.feed(b"\r\n\r\n\r\n");
+        let h = t.history_mut();
+        h.compress_pending(0);
+        assert!(h.stats().compressed_blocks > 0);
+        let mut out = ViewRows::new();
+        let at = |row| ViewPos { line: 1, row };
+        check_page(h, &mut out, at(10), 5, false);
+        assert!(out.rows.iter().any(|r| r.pad));
+        let unpacked = h.stats().unpacked;
+        check_page(h, &mut out, at(13), 5, true);
+        check_page(h, &mut out, at(14), 5, true);
+        assert_eq!(h.stats().unpacked, unpacked);
+        check_page(h, &mut out, at(12), 5, false);
+        check_page(h, &mut out, at(13), 6, false);
+        check_page(h, &mut out, at(24), 6, false);
+        check_page(h, &mut out, at(25), 1, false);
+        check_page(h, &mut out, at(32), 1, true);
+    }
+
+    #[test]
+    fn scrolling_rejects_open_discarded_and_unrelated_lines() {
+        let mut t = crate::Terminal::new(20, 2, HistoryConfig::default());
+        t.feed("あ".repeat(200).as_bytes());
+        let mut out = ViewRows::new();
+        let at = |row| ViewPos { line: 0, row };
+        assert_eq!(t.history().open_line_id(), Some(0));
+        check_page(t.history_mut(), &mut out, at(2), 5, false);
+        check_page(t.history_mut(), &mut out, at(3), 5, false);
+        t.history_mut().clear();
+        t.feed("い".repeat(200).as_bytes());
+        t.feed(b"\r\n\r\n");
+        assert!(t.history().first_cell(0) > 0);
+        check_page(t.history_mut(), &mut out, at(4), 5, false);
+        check_page(t.history_mut(), &mut out, at(5), 5, true);
+
+        let mut other = crate::Terminal::new(20, 2, HistoryConfig::default());
+        other.feed("aう".repeat(200).as_bytes());
+        other.feed(b"\r\n\r\n");
+        check_page(other.history_mut(), &mut out, at(6), 5, false);
+        other.history_mut().clear();
+        other.feed("文字".repeat(200).as_bytes());
+        other.feed(b"\r\n\r\n");
+        check_page(other.history_mut(), &mut out, at(7), 5, false);
+        assert_eq!(out.rows[0].line, 1);
+    }
+
+    #[test]
+    fn scrolling_across_a_split_restarts_the_next_line() {
+        let mut t = crate::Terminal::new(80, 2, HistoryConfig::default());
+        t.feed("あ".repeat(MAX_LINE_CELLS as usize / 2 + 500).as_bytes());
+        t.feed(b"\r\n\r\n");
+        let h = t.history_mut();
+        assert!(h.with_line(0, |l| l.is_split()).unwrap());
+        let count = h.row_count(0, 79).unwrap();
+        let mut out = ViewRows::new();
+        let at = |row| ViewPos { line: 0, row };
+        check_page(h, &mut out, at(count - 6), 79, false);
+        check_page(h, &mut out, at(count - 2), 79, true);
+        assert_eq!(out.rows[2].line, 1);
+        check_page(h, &mut out, ViewPos { line: 1, row: 2 }, 79, false);
+    }
 
     fn sample_block() -> BlockData {
         let mut b = BlockData::with_capacity(100, 0, 0, 0);
