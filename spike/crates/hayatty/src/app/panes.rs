@@ -1,5 +1,7 @@
 //! A workspace owns its terminals once. Leaves only refer to stable tab IDs.
-use super::{App, Highlight, PAD, TOP, Tab, TextPos, Workspace, repaint::CommandState};
+use super::{
+    App, Highlight, OutputDamage, PAD, TOP, Tab, TextPos, Workspace, repaint::CommandState,
+};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
@@ -788,7 +790,7 @@ impl App {
             .filter_map(|p| Some((ws.tabs.iter().position(|t| t.id == p.id)?, p.area)))
     }
 
-    pub(crate) fn pane_changes(&self) -> Option<Vec<Band>> {
+    pub(crate) fn pane_changes(&self, damage: &OutputDamage) -> Option<Vec<Band>> {
         let ws = self.workspace();
         let splits = ws.splits.as_ref()?;
         if self.chrome_dirty
@@ -808,7 +810,7 @@ impl App {
         }
         let highlight = Highlight::new(self);
         let mut bands = Vec::new();
-        for pane in &splits.panes {
+        for (slot, pane) in splits.panes.iter().enumerate() {
             let index = ws.tabs.iter().position(|t| t.id == pane.id)?;
             let tab = &ws.tabs[index];
             let before = pane.painted.as_ref()?;
@@ -832,6 +834,7 @@ impl App {
                 || before.reverse_video != now.reverse_video
                 || before.palette != now.palette;
             let selection = active && highlight != splits.painted_highlight;
+            let painted = damage.panes.get(slot);
             let changed = |row: usize| {
                 (now.cursor != before.cursor
                     && [now.cursor, before.cursor]
@@ -840,7 +843,10 @@ impl App {
                         .any(|c| c.0 == row))
                     || (selection && Highlight::changed(splits.painted_highlight, highlight, row, None))
                     // The first live row follows the immutable history rows.
-                    || row.checked_sub(tab.history.rows.len()).is_some_and(|r| self.pane_dirty(index, r))
+                    || row.checked_sub(tab.history.rows.len()).is_some_and(|r| {
+                        self.pane_dirty(index, r)
+                            && painted.is_none_or(|rows| !rows.matches(self, index, r))
+                    })
             };
             let rows = 0..tab.term.rows();
             let mut paint = |rows| {
@@ -905,7 +911,7 @@ impl App {
         }
     }
 
-    pub(super) fn record_panes(&mut self) {
+    pub(super) fn record_panes(&mut self, damage: &mut OutputDamage) {
         let mouse_status = self.mouse_status();
         let highlight = Highlight::new(self);
         let selected = self.tab().selected;
@@ -922,11 +928,24 @@ impl App {
             splits.painted_preedit = self.marked.clone();
         }
         let n = splits.panes.len();
+        // タブの入れ替えや再配置で同じ位置に別の端末が来る。履歴と絞り込みも比較しない。
+        if self.presentation.hidden || self.filtering() {
+            damage.panes = Vec::new();
+        } else if self.chrome_dirty || damage.panes.len() != n {
+            damage.panes = (0..n).map(|_| Default::default()).collect();
+        }
         for i in 0..n {
             let ws = self.workspace();
             let id = ws.splits.as_ref().unwrap().panes[i].id;
             let index = ws.tabs.iter().position(|t| t.id == id).unwrap();
             let painted = self.painted_pane(index);
+            if let Some(rows) = damage.panes.get_mut(i) {
+                if painted.history.is_some() {
+                    *rows = Default::default();
+                } else {
+                    rows.record_pane(self, index, n);
+                }
+            }
             let ws = &mut self.spaces[self.current];
             ws.splits.as_mut().unwrap().panes[i].painted = Some(painted);
             if index != ws.active {

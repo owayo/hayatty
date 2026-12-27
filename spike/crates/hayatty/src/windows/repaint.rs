@@ -653,7 +653,7 @@ impl Repaint {
         let dpi = scale(hwnd);
         if app.split_view() {
             self.pending = None;
-            if let Some(parts) = app.pane_changes() {
+            if let Some(parts) = app.pane_changes(&self.damage) {
                 let changed = !parts.is_empty();
                 for part in parts {
                     let band = Band::pane(app, dpi, part.index, part.area, part.rows);
@@ -1301,10 +1301,11 @@ mod tests {
         let mut screen = Vec::new();
         let mut repaint = Repaint::default();
         crate::app::panes::tests::exercise_pane_damage(|a, label| {
-            if let Some(parts) = a.pane_changes() {
+            let parts = a.pane_changes(&repaint.damage);
+            if let Some(parts) = &parts {
                 let width = a.width as usize;
                 for part in parts {
-                    let strip = Band::pane(a, dpi, part.index, part.area, part.rows);
+                    let strip = Band::pane(a, dpi, part.index, part.area, part.rows.clone());
                     apply_strip(a, dpi, &mut screen, width, &strip);
                 }
                 let expected = pixels(a, dpi, None);
@@ -1315,6 +1316,7 @@ mod tests {
                 screen = pixels(a, dpi, None);
             }
             repaint.presented(a, dpi);
+            parts
         });
     }
 

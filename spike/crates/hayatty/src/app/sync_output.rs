@@ -418,10 +418,15 @@ impl App {
     }
 
     /// The number of the displayed row in the grid, which it keeps while scrolling.
+    #[cfg(windows)]
     pub(crate) fn display_row_id(&self, row: usize) -> u16 {
-        match &self.presentation.frame {
+        self.pane_row_id(self.workspace().active, row)
+    }
+
+    pub(super) fn pane_row_id(&self, index: usize, row: usize) -> u16 {
+        match self.pane_frame(index) {
             Some(frame) => frame.rows[row].id,
-            None => self.tab().term.row_id(row),
+            None => self.workspace().tabs[index].term.row_id(row),
         }
     }
 
@@ -515,10 +520,10 @@ impl App {
     }
 
     /// Tells whether two displayed rows use the same numbers for their styles.
-    pub(super) fn display_style_generation(&self) -> u64 {
-        match &self.presentation.frame {
+    pub(super) fn pane_style_generation(&self, index: usize) -> u64 {
+        match self.pane_frame(index) {
             Some(frame) => frame.style_generation,
-            None => self.tab().term.style_generation(),
+            None => self.workspace().tabs[index].term.style_generation(),
         }
     }
 

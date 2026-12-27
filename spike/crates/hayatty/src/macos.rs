@@ -2104,7 +2104,7 @@ impl OutputBands {
         if app.split_view() {
             let lh = app.font.line_height();
             let bands = app
-                .pane_changes()?
+                .pane_changes(&damage.output)?
                 .into_iter()
                 .map(|part| {
                     let area = part.area;
@@ -4364,10 +4364,16 @@ mod tests {
             let mut screen: Option<Screen> = None;
             crate::app::panes::tests::exercise_pane_damage(|a, label| {
                 if let Some(screen) = &mut screen {
-                    let partial = a.pane_changes().is_some();
-                    assert_eq!(screen.update(a, label).is_some(), partial, "{label}");
+                    let parts = a.pane_changes(&screen.damage.output);
+                    assert_eq!(
+                        screen.update(a, label).is_some(),
+                        parts.is_some(),
+                        "{label}"
+                    );
+                    parts
                 } else {
                     screen = Some(Screen::new(a, &fonts, 1));
+                    None
                 }
             });
         });
