@@ -1056,6 +1056,7 @@ pub struct App {
     pub(crate) notices: notifications::Inbox,
     pub mcp_panel: Option<Box<mcp_panel::Panel>>,
     pub transient: bool,
+    pub(crate) session: crate::session::Session,
     pub(crate) restore_error: Option<crate::session::LayoutError>,
     pub changes: Tracker,
     pub show_git: bool,
@@ -1170,6 +1171,7 @@ impl App {
         Self {
             live_resize: false,
             transient: false,
+            session: Default::default(),
             restore_error: None,
             directory_emojis: Default::default(),
             scrollback: preferences::scrollback(&config),
