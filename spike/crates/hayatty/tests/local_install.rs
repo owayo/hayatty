@@ -184,6 +184,155 @@ fn packages_refuse_an_app_that_needs_the_visual_cpp_runtime() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(all(windows, not(feature = "store")))]
+#[test]
+fn updates_only_an_intact_conpty_bundle() {
+    use std::{env, fs, io::Write, os::windows::fs::OpenOptionsExt, path::Path};
+
+    let root = env::temp_dir().join(format!("hayatty upgrade {}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packaging");
+    for name in [
+        "local-windows.ps1",
+        "imports.ps1",
+        "conpty.ps1",
+        "conpty-LICENSE.txt",
+        "Directory.Packages.props",
+    ] {
+        fs::copy(scripts.join(name), root.join(name)).unwrap();
+    }
+    // Supply two offline packages in the isolated copy. Keep the real receipt,
+    // license, member validation and file replacement paths.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("conpty.ps1"))
+        .unwrap()
+        .write_all(
+            br#"
+$fixture = Join-Path $PSScriptRoot $env:TEST_VERSION
+$conptyPackage.Version = $env:TEST_VERSION
+$conptyPackage.License = [IO.File]::ReadAllText("$PSScriptRoot\conpty-LICENSE.txt").Replace('{version}', $env:TEST_VERSION)
+foreach ($member in @($conptyFiles.Keys)) {
+    $conptyFiles[$member] = (Get-FileHash -LiteralPath (Join-Path $fixture $member)).Hash
+}
+function New-HayattyConPty([string] $Folder) {
+    [void][IO.Directory]::CreateDirectory($Folder)
+    foreach ($member in $conptyFiles.Keys) {
+        [IO.File]::Copy((Join-Path $fixture $member), (Join-Path $Folder $member))
+    }
+    [IO.File]::WriteAllText("$Folder\LICENSE.txt", $conptyPackage.License)
+    Assert-HayattyConPty $Folder
+}
+"#,
+        )
+        .unwrap();
+    let old = "1.0.0";
+    let new = "2.0.0";
+    for version in [old, new] {
+        let package = root.join(version);
+        fs::create_dir(&package).unwrap();
+        for name in ["conpty.dll", "OpenConsole.exe"] {
+            fs::write(package.join(name), format!("{name} {version}")).unwrap();
+        }
+    }
+    let previous = root.join("previous.exe");
+    fs::copy(CLI, &previous).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&previous)
+        .unwrap()
+        .write_all(b"previous build")
+        .unwrap();
+    let target = root.join("installed");
+    let run = |version: &str, action: &str, success: bool| {
+        let mut command = Command::new("powershell.exe");
+        command
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(root.join("local-windows.ps1"))
+            .arg(action)
+            .env("TEST_VERSION", version)
+            .env("INSTALL_DIR", &target);
+        if action == "install" {
+            command.arg(if version == old {
+                &previous
+            } else {
+                Path::new(CLI)
+            });
+        }
+        let output = command.output().unwrap();
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{version} {action}: {output:?}"
+        );
+    };
+    let app = target.join("hayatty.exe");
+    let receipt = target.join(".hayatty.exe.sha256");
+    let bundle = target.join("ConPTY");
+    let dll = bundle.join("conpty.dll");
+    let host = bundle.join("OpenConsole.exe");
+    let license = bundle.join("LICENSE.txt");
+    run(old, "install", true);
+    let record = fs::read_to_string(&receipt).unwrap();
+    let check_old = || {
+        assert_eq!(fs::read(&app).unwrap(), fs::read(&previous).unwrap());
+        assert_eq!(fs::read_to_string(&receipt).unwrap(), record);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(&bundle).unwrap().count(), 3);
+        run(old, "verify", true);
+    };
+    // A hash-only receipt cannot claim arbitrary files, even at the current pins.
+    fs::write(&receipt, record.lines().next().unwrap()).unwrap();
+    run(old, "install", false);
+    fs::write(&receipt, record.replace(old, new)).unwrap();
+    run(new, "install", false);
+    fs::write(&receipt, &record).unwrap();
+    let link = root.join("linked.dll");
+    fs::hard_link(&dll, &link).unwrap();
+    run(new, "install", false);
+    assert_eq!(fs::read(&link).unwrap(), b"conpty.dll 1.0.0");
+    fs::remove_file(link).unwrap();
+    for member in [&dll, &host, &license] {
+        let saved = fs::read(member).unwrap();
+        fs::write(member, "edited").unwrap();
+        run(new, "install", false);
+        assert_eq!(fs::read(member).unwrap(), b"edited");
+        fs::write(member, saved).unwrap();
+    }
+    let extra = bundle.join("keep.txt");
+    fs::write(&extra, "keep").unwrap();
+    run(new, "install", false);
+    assert_eq!(fs::read(&extra).unwrap(), b"keep");
+    fs::remove_file(extra).unwrap();
+    let lock = |file: &Path| {
+        fs::File::options()
+            .read(true)
+            .share_mode(3)
+            .open(file)
+            .unwrap()
+    };
+    for file in [&license, &receipt] {
+        let held = lock(file);
+        run(new, "install", false);
+        drop(held);
+        check_old();
+    }
+    // An unchanged bundle needs no replacement.
+    let held = lock(&dll);
+    run(old, "install", true);
+    drop(held);
+    check_old();
+    run(new, "install", true);
+    run(new, "verify", true);
+    assert_eq!(fs::read(app).unwrap(), fs::read(CLI).unwrap());
+    assert_eq!(fs::read(dll).unwrap(), b"conpty.dll 2.0.0");
+    assert_eq!(fs::read(host).unwrap(), b"OpenConsole.exe 2.0.0");
+    assert!(fs::read_to_string(license).unwrap().contains(new));
+    assert!(fs::read_to_string(receipt).unwrap().contains(new));
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 3);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(any(all(windows, not(feature = "store")), target_os = "macos"))]
 #[test]
 fn installs_updates_and_removes_only_the_managed_binary() {
@@ -273,6 +422,15 @@ fn installs_updates_and_removes_only_the_managed_binary() {
         let props = include_str!("../../../../packaging/Directory.Packages.props");
         assert!(props.contains(&format!(r#"Version="{version}""#)));
         assert!(hayatty_pty::pinned_bundle(&bundle).is_ok());
+        // Only this signed pair shipped before the receipt included ConPTY.
+        if version == "1.25.261109001" {
+            let receipt = root.join(".hayatty.exe.sha256");
+            let record = fs::read_to_string(&receipt).unwrap();
+            fs::write(&receipt, record.lines().next().unwrap()).unwrap();
+            run("verify", true);
+            run("install", true);
+            assert_eq!(fs::read_to_string(receipt).unwrap(), record);
+        }
         for name in ["conpty.dll", "OpenConsole.exe"] {
             let file = bundle.join(name);
             let original = fs::read(&file).unwrap();

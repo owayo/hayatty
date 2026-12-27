@@ -8,6 +8,8 @@
 //! | `record` | コマンドを疑似コンソールの下で動かして記録する（Windows だけ） |
 
 pub mod format;
+#[cfg(any(windows, test))]
+mod output;
 #[cfg(windows)]
 pub mod record;
 pub mod script;

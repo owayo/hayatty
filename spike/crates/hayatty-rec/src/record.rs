@@ -20,6 +20,8 @@ use hayatty_pty::{
 };
 
 use crate::format::{EventBody, ExitReason, Header, ReplyKind, Writer, completeness};
+use crate::output::OutputPaths;
+pub use crate::output::RecordOutput;
 use crate::script::{Script, Step};
 use crate::tracker::{Tracker, TrackerKind};
 
@@ -46,8 +48,8 @@ pub struct RecordOptions {
     pub env_name: String,
     pub script: Option<Script>,
     pub label: String,
-    /// 記録を書くファイル。
-    pub out: PathBuf,
+    /// 記録と画面の保存先。
+    pub out: RecordOutput,
     /// 台本が終わった後、出力がこの時間だけ途切れたら終える。`None` なら、途切れても終えない。
     pub idle_timeout: Option<Duration>,
     /// この時間が過ぎたら終える。
@@ -99,11 +101,12 @@ struct Sink {
 }
 
 impl Sink {
-    fn start(path: &Path, header: &Header) -> io::Result<Sink> {
+    fn start(out: &RecordOutput, header: &Header) -> io::Result<(Sink, OutputPaths)> {
         // ファイルを作る所と、見出しを書く所までは、ここで行う。失敗を、始める前に知るためである。
-        let mut writer = Writer::create(path, header)?;
+        let (file, paths) = out.open()?;
+        let mut writer = Writer::new(io::BufWriter::new(file), header)?;
         writer.flush()?;
-        Sink::with_writer(writer, SINK_QUEUE)
+        Ok((Sink::with_writer(writer, SINK_QUEUE)?, paths))
     }
 
     /// 書き先と、待ち行列に積める出来事の数を指定して始める。
@@ -778,8 +781,8 @@ pub fn record_unattended(options: &RecordOptions) -> io::Result<RecordSummary> {
     let session = Session::start(&session_options)?;
     let mut tracker = options.tracker.create(options.cols, options.rows);
     let header = header_for(options, &session, tracker.as_ref());
-    let mut sink = match Sink::start(&options.out, &header) {
-        Ok(sink) => sink,
+    let (mut sink, paths) = match Sink::start(&options.out, &header) {
+        Ok(pair) => pair,
         Err(e) => {
             // 記録を始められない。子プロセスを終わらせてから、誤りを返す。
             let _ = session.finish_with(Duration::ZERO, Duration::from_millis(500));
@@ -921,7 +924,6 @@ pub fn record_unattended(options: &RecordOptions) -> io::Result<RecordSummary> {
     sink.finish()?;
 
     // 最後の画面を、文字のファイルに残す。再生しなくても、何が起きたかを確かめられる。
-    let screen_path = options.out.with_extension("screen.txt");
     let (row, col) = tracker.cursor();
     let mut dump = format!(
         "# {} 列 × {} 行、カーソル（{row}, {col}）、代替画面 {}、端末 {}\n",
@@ -946,10 +948,10 @@ pub fn record_unattended(options: &RecordOptions) -> io::Result<RecordSummary> {
         dump.push_str(&line);
         dump.push('\n');
     }
-    std::fs::write(&screen_path, dump)?;
+    let (path, screen_path) = paths.write_screen(&dump)?;
 
     Ok(RecordSummary {
-        path: options.out.clone(),
+        path,
         screen_path,
         output_bytes,
         reads,
