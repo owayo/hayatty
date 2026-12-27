@@ -146,18 +146,49 @@ if ($root -eq (Join-Path $env:LOCALAPPDATA 'Programs\Hayatty')) {
     exit 0
 }
 
-function Get-HayattyInstallHash([string] $Exe = $binary, [string] $ReceiptPath = $receipt) {
-    foreach ($path in @($Exe, $ReceiptPath)) {
-        $item = Get-Item -LiteralPath $path -Force
-        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "Expected a regular file: $path"
-        }
+# Hash-only receipts predate the first pin change. This is the only pair
+# shipped with those receipts, independent of future package updates.
+$legacyConPty = 'ConPTY 1.25.261109001 ' +
+    'e971856f89748dc3b458125e9afdd79b5e9574a7c937676116d3cbbd3b71f492 ' +
+    'b17e48b07ef153b420f0a6e178bacd31fb4c3390e21ae746586213fc0719a775'
+$currentConPty = "ConPTY $($conptyPackage.Version) $($conptyFiles['conpty.dll']) $($conptyFiles['OpenConsole.exe'])"
+
+function Assert-HayattyLocalFile([string] $Path, [switch] $ForRemoval) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        ($item.Directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.LinkType -eq 'HardLink') {
+        throw "Expected a regular file and directory: $Path"
     }
-    $expected = [IO.File]::ReadAllText($ReceiptPath).Trim()
-    if (-not $expected -or (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash -ne $expected) {
+    # Windows can rename a read-only file but cannot delete it.
+    if ($ForRemoval -and ($item.Attributes -band [IO.FileAttributes]::ReadOnly)) {
+        throw "Cannot remove a read-only file: $Path"
+    }
+}
+
+function Get-HayattyInstallReceipt([string] $Exe, [string] $ReceiptPath, [string] $Folder) {
+    Assert-HayattyLocalFile $Exe
+    Assert-HayattyLocalFile $ReceiptPath
+    $lines = [IO.File]::ReadAllLines($ReceiptPath)
+    if ($lines.Length -notin @(1, 2) -or $lines[0] -notmatch '^[0-9a-f]{64}$' -or
+        (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash -ne $lines[0]) {
         throw "The installed file has changed. Refusing to modify or run $Exe"
     }
-    return $expected
+    # Only a hash-only receipt can predate bundling entirely.
+    if ($lines.Length -eq 2 -and -not $Folder) { throw "Missing $bundle" }
+    $spec = if ($lines.Length -eq 2) { $lines[1] } elseif ($Folder) { $legacyConPty }
+    if ($Folder) {
+        if ($spec -cnotmatch '^ConPTY ([0-9]+(?:\.[0-9]+){2,3}) ([0-9a-fA-F]{64}) ([0-9a-fA-F]{64})$') {
+            throw "Invalid ConPTY receipt: $ReceiptPath"
+        }
+        Assert-HayattyConPty $Folder @{
+            License = [IO.File]::ReadAllText("$PSScriptRoot\conpty-LICENSE.txt").Replace('{version}', $Matches[1])
+            Files = @{ 'conpty.dll' = $Matches[2]; 'OpenConsole.exe' = $Matches[3] }
+        }
+        if ($Action -eq 'install' -and @(Get-ChildItem -LiteralPath $Folder -Force).Count -ne $conptyNames.Count) {
+            throw "Unrecognized files in $Folder"
+        }
+    }
+    return @{ Text = $lines -join "`n"; ConPty = $spec }
 }
 
 function Remove-HayattyInstall {
@@ -172,27 +203,20 @@ function Remove-HayattyInstall {
     [void][IO.Directory]::CreateDirectory($stage)
     try {
         foreach ($file in $files) {
-            $item = Get-Item -LiteralPath $file -Force
-            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-                ($item.Directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                throw "Expected a regular file and directory: $file"
-            }
-            # Windows can rename a read-only file but cannot delete it.
-            if ($item.Attributes -band [IO.FileAttributes]::ReadOnly) {
-                throw "Cannot remove a read-only file: $file"
-            }
+            Assert-HayattyLocalFile $file -ForRemoval
             $target = Join-Path $stage ([IO.Path]::GetFileName($file))
             [IO.File]::Move($file, $target)
             $moved[$file] = $target
         }
 
         # A file may have changed while the Explorer commands were running.
-        if ((Get-HayattyInstallHash $moved[$binary] $moved[$receipt]) -ne $installedHash) {
+        $folder = if ($hasBundle) { $stage }
+        $removed = Get-HayattyInstallReceipt $moved[$binary] $moved[$receipt] $folder
+        if ($removed.Text -cne $installed.Text) {
             throw "Another update changed $binary"
         }
-        if ($hasBundle) {
-            Assert-HayattyConPty $stage
-            if (-not (Get-ChildItem -LiteralPath $bundle -Force)) { [IO.Directory]::Delete($bundle) }
+        if ($hasBundle -and -not (Get-ChildItem -LiteralPath $bundle -Force)) {
+            [IO.Directory]::Delete($bundle)
         }
     } catch {
         foreach ($file in $moved.Keys) {
@@ -209,22 +233,22 @@ function Remove-HayattyInstall {
 }
 
 # Never replace or delete an unrelated app, even if its name matches.
-$managed = (Test-Path -LiteralPath $binary) -or (Test-Path -LiteralPath $receipt)
-if ($managed) {
-    $installedHash = Get-HayattyInstallHash
+for ($dir = [IO.DirectoryInfo]::new($root); $dir; $dir = $dir.Parent) {
+    if ($dir.Exists -and ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected a regular directory: $dir"
+    }
 }
-
+$managed = (Test-Path -LiteralPath $binary) -or (Test-Path -LiteralPath $receipt)
 $hasBundle = Test-Path -LiteralPath $bundle
-if ($hasBundle) {
-    if (-not $managed) { throw "Unrecognized directory: $bundle" }
-    Assert-HayattyConPty $bundle
+$installedFolder = if ($hasBundle) { $bundle }
+if ($managed) {
+    $installed = Get-HayattyInstallReceipt $binary $receipt $installedFolder
+} elseif ($hasBundle) {
+    throw "Unrecognized directory: $bundle"
 }
 switch ($Action) {
     'uninstall' {
         if ($managed) {
-            if ([IO.File]::GetAttributes($root) -band [IO.FileAttributes]::ReparsePoint) {
-                throw "Expected a regular directory: $root"
-            }
             if (Get-HayattyProcessId $binary) {
                 throw "Close the running copy of $binary before removing it."
             }
@@ -245,36 +269,62 @@ switch ($Action) {
     }
 }
 
+function Assert-HayattyCurrentInstall {
+    if ((Get-HayattyInstallReceipt $binary $receipt $installedFolder).Text -cne $installed.Text) {
+        throw "Another update changed $binary"
+    }
+}
+
+# Keep each replaced file until the whole installation passes its checks.
+function Install-HayattyFile([string] $From, [string] $To, [bool] $Replace) {
+    $backup = $null
+    if ($Replace) {
+        Assert-HayattyLocalFile $To -ForRemoval
+        $backup = Join-Path $stage ([IO.Path]::GetFileName($To) + '.old')
+        [IO.File]::Replace($From, $To, $backup)
+    } else {
+        [IO.File]::Move($From, $To)
+    }
+    $changes.Push(@{ From = $From; To = $To; Backup = $backup })
+}
+
 $sourcePath = (Get-Item -LiteralPath $Source).FullName
 if ($sourcePath -eq $binary) { throw 'Select an INSTALL_DIR outside the build directory.' }
 # Refuse a bad build before changing anything in the destination.
 Assert-HayattyImport $sourcePath
 [void][IO.Directory]::CreateDirectory($root)
 $stage = Join-Path $root ('.hayatty-' + [guid]::NewGuid().ToString('N'))
-$candidate = "$stage.exe"
-$digest = "$stage.sha256"
-$backup = "$stage.old"
-$createdBundle = $false
+$candidate = Join-Path $stage 'hayatty.exe'
+$digest = Join-Path $stage '.hayatty.exe.sha256'
+$nextBundle = Join-Path $stage 'ConPTY'
+$replaceBundle = -not $hasBundle -or $installed.ConPty -ne $currentConPty
+$changes = [Collections.Stack]::new()
+[void][IO.Directory]::CreateDirectory($stage)
 try {
     [IO.File]::Copy($sourcePath, $candidate)
-    [IO.File]::WriteAllText($digest, (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash)
-    if (-not $hasBundle) {
-        New-HayattyConPty $bundle
-        $createdBundle = $true
+    $record = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash + "`n$currentConPty"
+    [IO.File]::WriteAllText($digest, $record)
+    $folder = $bundle
+    if ($replaceBundle) {
+        New-HayattyConPty $nextBundle
+        $folder = $nextBundle
     }
+    if ((Get-HayattyInstallReceipt $candidate $digest $folder).Text -cne $record) {
+        throw 'The staged installation has changed.'
+    }
+    Invoke-CoreCheck $candidate
     if ($managed) {
-        Invoke-CoreCheck $candidate
+        # Fetching the package can take time. Recheck ownership before stopping the app.
+        Assert-HayattyCurrentInstall
         Stop-HayattyForUpdate $binary
         # WaitForExit can return before Windows releases the image mapping.
         # Retry ERROR_SHARING_VIOLATION only, with the original ownership proof.
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $waiting = $false
         while ($true) {
-            if ((Get-HayattyInstallHash) -ne $installedHash) {
-                throw "Another update changed $binary"
-            }
+            Assert-HayattyCurrentInstall
             try {
-                [IO.File]::Replace($candidate, $binary, $backup)
+                Install-HayattyFile $candidate $binary $true
                 break
             } catch [IO.IOException] {
                 if ($_.Exception.GetBaseException().HResult -ne 0x80070020 -or
@@ -287,32 +337,47 @@ try {
             }
         }
     } else {
-        [IO.File]::Move($candidate, $binary)
+        Install-HayattyFile $candidate $binary $false
     }
-    try {
-        Invoke-CoreCheck $binary
-        if ($managed) {
-            [IO.File]::Replace($digest, $receipt, "$stage.previous")
-        } else {
-            [IO.File]::Move($digest, $receipt)
+    if (-not $hasBundle) {
+        [IO.Directory]::Move($nextBundle, $bundle)
+        $changes.Push(@{ From = $nextBundle; To = $bundle; Directory = $true })
+    } elseif ($replaceBundle) {
+        foreach ($name in $conptyNames) {
+            Install-HayattyFile (Join-Path $nextBundle $name) (Join-Path $bundle $name) $true
         }
-    } catch {
-        if ($managed) {
-            [IO.File]::Replace($backup, $binary, $candidate)
-        } else {
-            Remove-Item -LiteralPath $binary
+    }
+    Install-HayattyFile $digest $receipt $managed
+    if ((Get-HayattyInstallReceipt $binary $receipt $bundle).Text -cne $record) {
+        throw "Another update changed $binary"
+    }
+    Invoke-CoreCheck $binary
+} catch {
+    # A locked member or receipt can fail after earlier replacements succeeded.
+    foreach ($change in $changes) {
+        try {
+            if ($change.Directory) {
+                [IO.Directory]::Move($change.To, $change.From)
+            } elseif ($change.Backup) {
+                [IO.File]::Replace($change.Backup, $change.To, $change.From)
+            } else {
+                [IO.File]::Move($change.To, $change.From)
+            }
+        } catch {
+            Write-Warning "Cannot restore $($change.To). Check $stage before retrying: $_"
         }
-        throw
     }
-    $createdBundle = $false
-    if ($managed) {
-        Remove-HayattyBackup $backup
-        Remove-HayattyBackup "$stage.previous"
-    }
-    Write-Output "Installed $binary"
+    throw
 } finally {
-    if ($createdBundle) { Remove-HayattyConPty $bundle }
+    if ([IO.Directory]::Exists($nextBundle)) { Remove-HayattyConPty $nextBundle }
     foreach ($path in @($candidate, $digest)) {
-        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
+        if ([IO.File]::Exists($path)) { Remove-HayattyBackup $path }
     }
+    if (-not (Get-ChildItem -LiteralPath $stage -Force)) { [IO.Directory]::Delete($stage) }
 }
+
+foreach ($change in $changes) {
+    if ($change.Backup) { Remove-HayattyBackup $change.Backup }
+}
+if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage) }
+Write-Output "Installed $binary"

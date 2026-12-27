@@ -40,22 +40,23 @@ $conptyPackage = Read-HayattyConPtyPackage
 $conptyFiles = $conptyPackage.Files
 $conptyNames = @($conptyFiles.Keys) + 'LICENSE.txt'
 
-function Assert-HayattyConPty([string] $Folder) {
+function Assert-HayattyConPty([string] $Folder, $Package = $conptyPackage) {
     $dir = Get-Item -LiteralPath $Folder -Force
     if (-not $dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw "Expected a regular directory: $Folder"
     }
     foreach ($name in $conptyNames) {
         $file = Get-Item -LiteralPath (Join-Path $Folder $name) -Force
-        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $file.LinkType -eq 'HardLink') {
             throw "Expected a regular file: $file"
         }
         if ($name -eq 'LICENSE.txt') {
-            if ([IO.File]::ReadAllText($file.FullName).Replace("`r`n", "`n") -ne
-                $conptyPackage.License.Replace("`r`n", "`n")) {
+            if ([IO.File]::ReadAllText($file.FullName).Replace("`r`n", "`n") -cne
+                $Package.License.Replace("`r`n", "`n")) {
                 throw "The ConPTY license has changed: $file"
             }
-        } elseif ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne $conptyFiles[$name]) {
+        } elseif ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne $Package.Files[$name]) {
             throw "Unexpected ConPTY file: $file"
         }
     }

@@ -1284,6 +1284,12 @@ NuGet の `PackageVersion` を `packaging/Directory.Packages.props` に置き、
 
 版を更新するときは、OpenConsole の起動の約束も見比べる（ADR-122）。更新した版は、[端末 20 個を長く動かす道具](../development.ja.md#windows-で端末を並べて長く動かす)で 60 分動かし、入力が届かない端末や出力の欠けが無いことを確かめる。
 
+### Windows でインストール先を指定した場合の更新
+
+`INSTALL_DIR` に置いた本体のハッシュと一緒に、導入した ConPTY の版、DLL と EXE のハッシュを記録する。固定版を変更した後も、手元のファイルを導入時の値と照合できる。旧形式で本体のハッシュしかないときは、その形式で配布した組だけを認める。
+
+新しい一式を一時ディレクトリで検査する。置換中は旧ファイルを退避し、失敗したら置換した順と逆の順に戻す。
+
 ## ADR-70 網掛け文字は前景色と背景色を混ぜてセル全体を塗る
 
 ゲージの空き部分に `░` を並べると、点と点の隙間が目立つ。そこで macOS と Windows の共通描画では、[Ghostty のブロック要素](https://github.com/ghostty-org/ghostty/blob/v1.4.0/src/font/sprite/draw/block.zig#L73-L77)と同じように `░`、`▒`、`▓` のセル全体を均一に塗る。テーマ、ANSI 色、選択、反転、減光を反映した前景色を、[それぞれ 64、128、192（最大 255）の不透明度](https://github.com/ghostty-org/ghostty/blob/v1.4.0/src/font/sprite/draw/common.zig#L40-L45)で背景色に重ねる。
