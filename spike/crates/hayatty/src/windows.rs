@@ -9,6 +9,7 @@ use crate::{
     theme::SwitchColors,
 };
 use std::{
+    borrow::Cow,
     cell::RefCell,
     process::ExitCode,
     ptr::{null, null_mut},
@@ -2287,6 +2288,15 @@ fn ctrl_v_paste(
     (enabled || history).then_some(first)
 }
 
+// 既定では Windows の文字変換に任せる。DECBKM のときは VK_BACK の段階で
+// Ctrl+H や IME の確定文字と区別し、TranslateMessage を通さずに送る。
+fn backspace_via_char(a: &App, alt: bool) -> bool {
+    let term = &a.tab().term;
+    !alt && !term.disambiguate_keys()
+        && term.modify_other_keys() == 0
+        && (!term.backspace_mode() || a.searching() || a.filtering())
+}
+
 fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
     let hwnd = msg.hwnd;
     let k = msg.wParam as u16;
@@ -2480,14 +2490,7 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
                 *repaint = a.send_key(TerminalKey::Cursor(code), mods);
                 partial = *repaint;
             }
-            // 通常の Backspace は従来どおり ConPTY に WM_CHAR の BS を渡す。
-            VK_BACK
-                if !alt
-                    && !a.tab().term.disambiguate_keys()
-                    && a.tab().term.modify_other_keys() == 0 =>
-            {
-                return None;
-            }
+            VK_BACK if backspace_via_char(a, alt) => return None,
             _ => {
                 let term = &a.tab().term;
                 // テンキーの Enter は VK_RETURN と同じ値で届く。拡張キービットで区別する。
@@ -2553,6 +2556,15 @@ fn mouse_position(hwnd: HWND, screen: LPARAM) -> Pointer {
     Pointer {
         logical: logical(hwnd, point.x, point.y),
         device: (point.x, point.y),
+    }
+}
+fn wheel_delta(msg: u32, w: WPARAM) -> (f64, f64) {
+    let steps = f64::from((w >> 16) as i16) / 120.0;
+    if msg == WM_MOUSEHWHEEL {
+        // Win32 sends positive values for right, terminal button 66 is left.
+        (-steps, 0.0)
+    } else {
+        (0.0, steps)
     }
 }
 fn mouse_modifiers(w: WPARAM) -> MouseModifiers {
@@ -3099,9 +3111,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
                 return 0;
             }
-            WM_MOUSEWHEEL => {
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 let pointer = mouse_position(hwnd, l);
-                let delta = f64::from((w >> 16) as i16) / 120.0;
+                let delta = wheel_delta(msg, w);
                 if state(|s| {
                     let changed = s.app.wheel_at(pointer, delta, false, mouse_modifiers(w));
                     update_drag_timer(hwnd, &mut s.app);
@@ -3150,17 +3162,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             WM_CHAR => {
                 // 日本語入力の確定は、1 文字ずつの WM_CHAR に分かれて届く。入力のたびに画面を
                 // 組み直すアプリのために、まとめて 1 回で送る。
-                let mut words = vec![w as u16];
-                while let Some(next) = following_char(hwnd, words[words.len() - 1]) {
-                    words.push(next);
-                }
+                let mut utf16 = [0; CHAR_WORDS];
+                let queued =
+                    std::iter::successors(Some(w as u16), |&word| following_char(hwnd, word));
+                let words = char_words(queued, &mut utf16);
                 #[cfg(feature = "measure-ui")]
                 for _ in words.iter().filter(|&&word| word == u16::from(b'x')) {
                     crate::measure::key();
                 }
                 if state(|s| {
-                    let text = char_input(&mut s.surrogate, &words);
-                    let repaint = !text.is_empty() && s.app.write(text);
+                    let mut utf8 = [0; CHAR_BYTES];
+                    let text = char_input(&mut s.surrogate, &words, &mut utf8);
+                    let repaint = !text.is_empty() && s.app.write(text.as_ref());
                     if !repaint {
                         s.sync_cursor(hwnd, false);
                     }
@@ -3281,9 +3294,33 @@ fn following_char(hwnd: HWND, word: u16) -> Option<u16> {
     }
 }
 
+const CHAR_WORDS: usize = 16;
+// UTF-16 の 1 単位は最大 3 バイト。サロゲートペアは 2 単位で 4 バイト。
+const CHAR_BYTES: usize = CHAR_WORDS * 3;
+
+fn char_words(mut words: impl Iterator<Item = u16>, buf: &mut [u16; CHAR_WORDS]) -> Cow<'_, [u16]> {
+    let mut len = 0;
+    for word in words.by_ref() {
+        if len == buf.len() {
+            let mut long = Vec::with_capacity(CHAR_WORDS * 2);
+            long.extend_from_slice(buf);
+            long.push(word);
+            long.extend(words);
+            return Cow::Owned(long);
+        }
+        buf[len] = word;
+        len += 1;
+    }
+    Cow::Borrowed(&buf[..len])
+}
+
 // WM_CHAR は UTF-16 を 1 単位ずつ渡す。末尾の上位サロゲートは次の文字まで持ち越し、対応する
 // 下位サロゲートが来なければ置換文字にする。
-fn char_input(pending: &mut Option<u16>, mut words: &[u16]) -> String {
+fn char_input<'a>(
+    pending: &mut Option<u16>,
+    mut words: &[u16],
+    buf: &'a mut [u8; CHAR_BYTES],
+) -> Cow<'a, [u8]> {
     let prev = pending.take();
     if let Some((&last, rest)) = words.split_last()
         && (0xd800..=0xdbff).contains(&last)
@@ -3291,9 +3328,16 @@ fn char_input(pending: &mut Option<u16>, mut words: &[u16]) -> String {
         *pending = Some(last);
         words = rest;
     }
-    char::decode_utf16(prev.into_iter().chain(words.iter().copied()))
-        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect()
+    let chars = char::decode_utf16(prev.into_iter().chain(words.iter().copied()))
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER));
+    if words.len() + usize::from(prev.is_some()) > CHAR_WORDS {
+        return Cow::Owned(chars.collect::<String>().into_bytes());
+    }
+    let mut len = 0;
+    for c in chars {
+        len += c.encode_utf8(&mut buf[len..]).len();
+    }
+    Cow::Borrowed(&buf[..len])
 }
 
 fn next_message(hwnd: HWND, msg: &mut MSG) -> bool {
@@ -3673,6 +3717,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wheel_delta_maps_right_to_negative_x_and_up_to_positive_y() {
+        for ticks in [-120i16, -30, 30, 120] {
+            let w = (usize::from(ticks as u16) << 16) | 8;
+            let steps = f64::from(ticks) / 120.;
+            assert_eq!(wheel_delta(WM_MOUSEHWHEEL, w), (-steps, 0.));
+            assert_eq!(wheel_delta(WM_MOUSEWHEEL, w), (0., steps));
+        }
+    }
+
+    #[test]
     fn ctrl_v_pastes_once_unless_the_app_should_receive_it() {
         const V: LPARAM = 1 | (47 << 16); // スキャンコード付きの初回の押下
         const REPEAT: LPARAM = 1 << 30;
@@ -3822,6 +3876,28 @@ mod tests {
     }
 
     #[test]
+    fn decbkm_takes_backspace_out_of_wm_char_only_for_terminal_input() {
+        let mut a = crate::app::tests::app();
+        assert!(backspace_via_char(&a, false));
+        assert!(!backspace_via_char(&a, true));
+        a.tab_mut().term.feed(b"\x1b[?67h");
+        assert!(!backspace_via_char(&a, false));
+        assert!(matches!(
+            special_key(VK_BACK, false),
+            Some(TerminalKey::Backspace)
+        ));
+        a.toggle_history_search();
+        assert!(backspace_via_char(&a, false));
+        a.toggle_history_search();
+        a.tab_mut().term.feed(b"\x1b[?67l");
+        assert!(backspace_via_char(&a, false));
+        a.tab_mut().term.feed(b"\x1b[>1u");
+        assert!(!backspace_via_char(&a, false));
+        a.tab_mut().term.feed(b"\x1b[<u\x1b[>4;2m");
+        assert!(!backspace_via_char(&a, false));
+    }
+
+    #[test]
     fn win32_special_keys_distinguish_extended_enter_and_avoid_layout_dependent_keys() {
         assert!(matches!(
             special_key(VK_RETURN, false),
@@ -3867,8 +3943,42 @@ mod tests {
     }
 
     #[test]
+    fn short_char_input_borrows_both_buffers() {
+        let full = "日".repeat(CHAR_WORDS);
+        for text in ["x", "日", "日本語", "日本語です", &full] {
+            let mut utf16 = [0; CHAR_WORDS];
+            let words = char_words(text.encode_utf16(), &mut utf16);
+            assert!(matches!(words, Cow::Borrowed(_)));
+            let mut utf8 = [0; CHAR_BYTES];
+            let bytes = char_input(&mut None, &words, &mut utf8);
+            assert!(matches!(bytes, Cow::Borrowed(_)));
+            assert_eq!(bytes.as_ref(), text.as_bytes());
+        }
+    }
+
+    #[test]
+    fn char_input_counts_the_pending_surrogate_at_the_buffer_limit() {
+        let mut utf8 = [0; CHAR_BYTES];
+        let mut pending = Some(0xd800);
+        let words = [0x65e5; CHAR_WORDS];
+        let bytes = char_input(&mut pending, &words, &mut utf8);
+        assert_eq!(
+            bytes.as_ref(),
+            format!("�{}", "日".repeat(CHAR_WORDS)).as_bytes()
+        );
+        assert!(pending.is_none());
+    }
+
+    #[test]
     fn char_input_combines_surrogates_and_preserves_text_after_invalid_pairs() {
         let mut pending = None;
+        let mut check = |words: &[u16], text: &str| {
+            let mut utf8 = [0; CHAR_BYTES];
+            assert_eq!(
+                char_input(&mut pending, words, &mut utf8).as_ref(),
+                text.as_bytes()
+            );
+        };
         for (word, text) in [
             (0x61, "a"),
             (0x65e5, "日"),
@@ -3881,13 +3991,13 @@ mod tests {
             (0xd83d, "�"),
             (0xde00, "😀"),
         ] {
-            assert_eq!(char_input(&mut pending, &[word]), text);
+            check(&[word], text);
         }
         let words: Vec<u16> = "日本😀".encode_utf16().collect();
-        assert_eq!(char_input(&mut pending, &words[..3]), "日本");
-        assert_eq!(char_input(&mut pending, &words[3..]), "😀");
-        assert_eq!(char_input(&mut pending, &[0xd800, 0x672c, 0xd83d]), "�本");
-        assert_eq!(char_input(&mut pending, &[0xde00, 0x61]), "😀a");
+        check(&words[..3], "日本");
+        check(&words[3..], "😀");
+        check(&[0xd800, 0x672c, 0xd83d], "�本");
+        check(&[0xde00, 0x61], "😀a");
         assert!(pending.is_none());
     }
 
@@ -4263,7 +4373,24 @@ mod tests {
             with_app(|a| a.tab_mut().shell = Some(Shell::mock(input, output)));
             // SAFETY: どのメッセージもポインタを含まない。
             let post = |msg, w| unsafe { assert_ne!(PostMessageW(p.hwnd, msg, w, 0), 0) };
-            for text in ["日本😀語", "\r", "ab", "", "後"] {
+            // 固定長配列の境界がサロゲートペアの途中に来る長文も 1 回で送る。
+            let long = format!("{}😀{}", "日".repeat(CHAR_WORDS - 1), "本語".repeat(100));
+            let queued = [
+                "x",
+                "\r",
+                "日",
+                "",
+                "日本語",
+                "",
+                "日本語です",
+                "",
+                "日本😀語",
+                "\r",
+                &long,
+                "",
+                "後",
+            ];
+            for text in queued {
                 if text.is_empty() {
                     post(WM_KEYDOWN, usize::from(VK_SHIFT));
                 }
@@ -4271,15 +4398,14 @@ mod tests {
                     post(WM_CHAR, usize::from(word));
                 }
             }
-            let mut sent = Vec::new();
-            while sent.len() < 4 {
-                p.step();
-                sent.extend(keys.try_iter().map(|input| match input {
-                    Input::Write(bytes) => String::from_utf8(bytes.as_slice().to_vec()).unwrap(),
-                    _ => panic!("not text"),
-                }));
+            p.flush();
+            for text in queued.into_iter().filter(|s| !s.is_empty()) {
+                let Input::Write(bytes) = keys.try_recv().unwrap() else {
+                    panic!("not text");
+                };
+                assert_eq!(bytes.as_slice(), text.as_bytes());
             }
-            assert_eq!(sent, ["日本😀語", "\r", "ab", "後"]);
+            assert!(keys.try_recv().is_err());
         });
     }
 

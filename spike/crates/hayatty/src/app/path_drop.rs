@@ -81,22 +81,36 @@ impl FileDropTarget {
             || !(TOP..app.height - BOTTOM).contains(&y)
             || !app.terminal_input_active()
             || !app.marked.is_empty()
-            || app.tab().shell.as_ref()?.is_log()
         {
+            return None;
+        }
+        let workspace = app.workspace();
+        let tab = if app.split_view() {
+            let (i, _) = app.panes().find(|(_, area)| area.contains(x, y))?;
+            &workspace.tabs[i]
+        } else {
+            workspace.tab()
+        };
+        if tab.filter.is_some() || tab.shell.as_ref()?.is_log() {
             return None;
         }
         Some(Self {
             x,
             y,
-            workspace: app.workspace().id,
-            tab: app.tab().id,
+            workspace: workspace.id,
+            tab: tab.id,
         })
     }
 
     pub(crate) fn paste(self, app: &mut App, paths: DroppedPaths) -> bool {
         // Reading the drag pasteboard can dispatch events. Recheck the destination.
-        Self::at(app, self.x, self.y) == Some(self)
-            && matches!(app.paste(&paths.0), PasteResult::Done)
+        if Self::at(app, self.x, self.y).as_ref() != Some(&self) {
+            return false;
+        }
+        if app.tab().id != self.tab {
+            app.focus_pane(self.x, self.y);
+        }
+        app.tab().id == self.tab && matches!(app.paste(&paths.0), PasteResult::Done)
     }
 }
 
@@ -122,6 +136,112 @@ mod tests {
         DroppedPaths::read(FILES.len(), |i| Some(FILES[i].into())).unwrap()
     }
 
+    fn split_app() -> (App, [mpsc::Receiver<Input>; 2]) {
+        let mut a = app();
+        // Split the two existing test tabs without launching a real shell.
+        a.spaces[0].splits = Some(
+            serde_json::from_str(
+                r#"{"zoom":false,"root":{"Split":{"axis":"Right","ratio":500,"children":[
+                    {"Leaf":{"tabs":[1],"selected":1}},
+                    {"Leaf":{"tabs":[2],"selected":2}}
+                ]}}}"#,
+            )
+            .unwrap(),
+        );
+        a.resize(a.width, a.height);
+        let keys = std::array::from_fn(|i| {
+            let (input, keys) = mpsc::channel();
+            a.spaces[0].tabs[i].shell = Some(Shell::mock(input, mpsc::channel().1));
+            keys
+        });
+        (a, keys)
+    }
+
+    fn assert_one_write(keys: &mpsc::Receiver<Input>, expected: &str) {
+        let Input::Write(bytes) = keys.try_recv().unwrap() else {
+            panic!("expected a single write")
+        };
+        assert_eq!(bytes.as_slice(), expected.as_bytes());
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_the_pane_under_the_drop_receives_one_paste() {
+        let (mut a, [left, right]) = split_app();
+        let x = a.left();
+        let right_x = a.pane_area().left;
+        a.spaces[0].tabs[0].term.feed(b"\x1b[?2004h");
+        let target = FileDropTarget::at(&a, x, TOP).unwrap();
+        assert!(target.paste(&mut a, paths()));
+        assert_one_write(&left, &format!("\x1b[200~{EXPECTED}\x1b[201~"));
+        assert!(right.try_recv().is_err());
+
+        a.select_tab(1);
+        let target = FileDropTarget::at(&a, right_x, TOP).unwrap();
+        assert!(target.paste(&mut a, paths()));
+        assert_one_write(&right, EXPECTED);
+        assert!(left.try_recv().is_err());
+    }
+
+    #[test]
+    fn focus_change_does_not_redirect_a_pending_drop() {
+        let (mut a, [left, right]) = split_app();
+        let target = FileDropTarget::at(&a, a.pane_area().left, TOP).unwrap();
+        a.select_tab(0);
+        assert!(target.paste(&mut a, paths()));
+        assert_one_write(&right, EXPECTED);
+        assert!(left.try_recv().is_err());
+    }
+
+    #[test]
+    fn zooming_away_the_target_cancels_a_pending_drop() {
+        let (mut a, [left, right]) = split_app();
+        let target = FileDropTarget::at(&a, a.left(), TOP).unwrap();
+        assert!(a.pane_key('z', false));
+        assert!(!target.paste(&mut a, paths()));
+        for keys in [left, right] {
+            assert!(
+                keys.try_iter()
+                    .all(|event| matches!(event, Input::Resize(..)))
+            );
+        }
+    }
+
+    #[test]
+    fn filtered_inactive_pane_cannot_receive_a_drop() {
+        let (mut a, [left, right]) = split_app();
+        a.select_tab(0);
+        a.tab_mut()
+            .term
+            .feed(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07first\r\n");
+        a.toggle_filter();
+        assert!(a.filtering());
+        a.select_tab(1);
+        assert!(FileDropTarget::at(&a, a.left(), TOP).is_none());
+        assert!(left.try_recv().is_err());
+        assert!(right.try_recv().is_err());
+    }
+
+    #[test]
+    fn divider_is_not_a_drop_target() {
+        let (a, _) = split_app();
+        let divider = a.dividers().next().unwrap();
+        assert!(FileDropTarget::at(&a, divider.left, divider.top).is_none());
+    }
+
+    #[test]
+    fn invalid_inactive_pane_never_falls_back_to_the_active_shell() {
+        let (mut a, [left, right]) = split_app();
+        let x = a.left();
+        let target = FileDropTarget::at(&a, x, TOP).unwrap();
+        a.spaces[0].tabs[0].shell = None;
+        assert!(!target.paste(&mut a, paths()));
+        assert!(FileDropTarget::at(&a, x, TOP).is_none());
+        assert_eq!(a.workspace().active, 1);
+        assert!(left.try_recv().is_err());
+        assert!(right.try_recv().is_err());
+    }
+
     #[test]
     fn one_paste_in_drop_order_without_enter() {
         let mut a = app();
@@ -136,11 +256,7 @@ mod tests {
             };
             let target = FileDropTarget::at(&a, a.left(), TOP).unwrap();
             assert!(target.paste(&mut a, paths()));
-            let Input::Write(bytes) = keys.try_recv().unwrap() else {
-                panic!()
-            };
-            assert_eq!(bytes.as_slice(), expected.as_bytes());
-            assert!(keys.try_recv().is_err());
+            assert_one_write(&keys, &expected);
         }
     }
 

@@ -778,6 +778,22 @@ fn colour_queries_are_answered_with_the_terminator_that_was_used() {
 }
 
 #[test]
+fn decbkm_reports_saves_and_resets_at_every_split() {
+    let input = b"\x1b[?67$p\x1b[?67h\x1b[?67$p\x1b[?67s\x1b[?67l\x1b[?67$p\
+                  \x1b[?67r\x1b[?67$p\x1bc\x1b[?67r\x1b[?67$p";
+    for split in 0..=input.len() {
+        let mut t = term();
+        t.feed(&input[..split]);
+        t.feed(&input[split..]);
+        assert_eq!(
+            t.take_replies(),
+            b"\x1b[?67;2$y\x1b[?67;1$y\x1b[?67;2$y\x1b[?67;1$y\x1b[?67;2$y",
+            "split {split}"
+        );
+    }
+}
+
+#[test]
 fn keyboard_modes_are_negotiated_per_screen_and_survive_split_reads() {
     let mut t = term();
     for b in b"\x1b[?u\x1b[c\x1b[>31u\x1b[?u" {

@@ -732,6 +732,32 @@ fn visibility_queries_round_trip_through_the_raw_pty() {
 }
 
 #[test]
+fn decbkm_backspace_reaches_the_raw_pty() {
+    use crate::app::{KeyModifiers, TerminalKey};
+    let (shell, _) = start("stty raw -echo; echo $$; head -c 6");
+    let mut app = crate::app::tests::app();
+    app.tab_mut().shell = Some(shell);
+    for mode in [b"".as_slice(), b"\x1b[?67h", b"\x1b[?67l"] {
+        app.tab_mut().term.feed(mode);
+        for ctrl in [false, true] {
+            app.send_key(
+                TerminalKey::Backspace,
+                KeyModifiers {
+                    ctrl,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    let shell = app.tab().shell.as_ref().unwrap();
+    let mut received = Vec::new();
+    while let Output::Data(data) = shell.recv_output(START_LIMIT).unwrap() {
+        received.extend_from_slice(data.as_slice());
+    }
+    assert_eq!(received, b"\x7f\x08\x08\x7f\x7f\x08");
+}
+
+#[test]
 fn program_status_and_da1_round_trip_through_the_pty() {
     assert_pty_round_trip(
         "\x1b]7501;?\x1b\\\x1b[c",

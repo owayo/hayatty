@@ -262,6 +262,33 @@ fn osc21_replies_reach_the_console() {
 }
 
 #[test]
+fn decbkm_backspace_reaches_the_console() {
+    if let Ok(mode) = std::env::var(CHILD_MODE) {
+        let bytes = receive(mode.parse().unwrap());
+        // ConPTY 自身の文字変換と区別するため、同じ子で BS・DEL を直接送った結果と比べる。
+        assert_eq!(bytes.len(), 4, "{bytes:?}");
+        assert_eq!(bytes[..2], bytes[2..]);
+        return;
+    }
+    send(
+        "shell::conpty_tests::decbkm_backspace_reaches_the_console",
+        ENABLE_VIRTUAL_TERMINAL_INPUT,
+        |a| {
+            a.tab().send(Input::Write(PtyBytes::copy(b"\x08\x7f")));
+            a.tab_mut().term.feed(b"\x1b[?67h");
+            a.send_key(TerminalKey::Backspace, Default::default());
+            a.send_key(
+                TerminalKey::Backspace,
+                KeyModifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            );
+        },
+    );
+}
+
+#[test]
 fn extended_keys_reach_the_console() {
     if let Ok(mode) = std::env::var(CHILD_MODE) {
         let mode = mode.parse().unwrap();

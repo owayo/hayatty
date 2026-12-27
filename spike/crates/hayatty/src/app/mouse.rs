@@ -1,6 +1,6 @@
 //! Mouse gestures belong either to the terminal application or to Hayatty.
 //! Never forward pointer coordinates from chrome, scrollback or a modal view.
-use super::{Action, App, ITEM, Input, PAD, PtyBytes, Tab, Target};
+use super::{Action, App, ITEM, Input, PAD, PtyBytes, Tab, Target, panes::Area};
 use crate::shell::{MotionReport, REPORT_BYTES};
 use hayatty_vt::{MouseEncoding, MouseMode, MouseTracking};
 use std::io::Write;
@@ -64,6 +64,15 @@ impl Hit {
 
 const MAX_WHEEL_STEPS: usize = 32;
 
+// An idle axis keeps its fraction. Only a reversal on that axis discards it.
+fn wheel_total(remainder: f64, delta: f64) -> f64 {
+    if delta == 0.0 || remainder.signum() == delta.signum() {
+        remainder + delta
+    } else {
+        delta
+    }
+}
+
 fn reports_releases_and_wheel(tracking: MouseTracking) -> bool {
     matches!(
         tracking,
@@ -77,10 +86,28 @@ pub(super) struct MouseState {
     modifiers: u8,
     last: Option<Hit>,
     mode_changed: bool,
-    wheel: f64,
+    wheel_y: f64,
+    // These fit in MouseState's padding. Keep precise input in points so
+    // whole points add up to exactly one cell even for odd cell widths.
+    wheel_x: f32,
+    precise_x: bool,
 }
 
 impl MouseState {
+    fn wheel_columns(&mut self, dx: f64, precise: bool, width: i32) -> f64 {
+        if dx == 0.0 {
+            return 0.0;
+        }
+        if self.precise_x != precise {
+            self.precise_x = precise;
+            self.wheel_x = 0.0;
+        }
+        let step = if precise { width as f32 } else { 1.0 };
+        let total = wheel_total(f64::from(self.wheel_x), dx) as f32;
+        self.wheel_x = if total.is_finite() { total % step } else { 0.0 };
+        f64::from(total / step)
+    }
+
     /// The application set its mouse modes again or switched screens. Claude Code and tmux
     /// do so right after a press, so the button stays down until the user lets go of it.
     /// Its release then follows the modes in effect at that time.
@@ -89,7 +116,8 @@ impl MouseState {
             self.last = None;
         }
         self.mode_changed = true;
-        self.wheel = 0.0;
+        self.wheel_y = 0.0;
+        self.wheel_x = 0.0;
     }
 
     pub(super) fn finish(self, tab: &Tab) {
@@ -178,6 +206,38 @@ fn report(tab: &Tab, hit: Hit, code: u8, release: bool, count: usize) {
     tab.send(Input::Write(payload));
 }
 
+// A diagonal gesture occupies one queue entry, with the vertical reports first.
+fn report_wheel(tab: &Tab, hit: Hit, mods: MouseModifiers, x: f64, y: f64) {
+    let rows = (y.abs() as usize).min(MAX_WHEEL_STEPS);
+    let cols = (x.abs() as usize).min(MAX_WHEEL_STEPS - rows);
+    let vertical = if y > 0.0 { 64 } else { 65 } + mods.bits();
+    let horizontal = if x > 0.0 { 66 } else { 67 } + mods.bits();
+    match (rows, cols) {
+        (0, 0) => return,
+        (0, _) => return report(tab, hit, horizontal, false, cols),
+        (_, 0) => return report(tab, hit, vertical, false, rows),
+        _ => {}
+    }
+    let encoding = tab.term.mouse_mode().encoding;
+    let coords = hit.coordinates(encoding);
+    let mut v = [0; REPORT_BYTES];
+    let mut h = [0; REPORT_BYTES];
+    let up_down = encode_mouse_report(&mut v, coords, vertical, false, encoding);
+    let left_right = encode_mouse_report(&mut h, coords, horizontal, false, encoding);
+    let len = rows * up_down.len() + cols * left_right.len();
+    let mut packet = if len <= PtyBytes::INLINE {
+        PtyBytes::default()
+    } else {
+        PtyBytes::Owned(Vec::with_capacity(len))
+    };
+    for (count, data) in [(rows, up_down), (cols, left_right)] {
+        for _ in 0..count {
+            packet.append(data);
+        }
+    }
+    tab.send(Input::Write(packet));
+}
+
 impl App {
     pub(crate) fn mouse_status(&self) -> Option<&'static str> {
         let tab = self.tab();
@@ -201,7 +261,10 @@ impl App {
     }
 
     fn terminal_mouse_cell(&self, x: i32, y: i32) -> Option<Cell> {
-        let tab = self.tab();
+        self.mouse_cell_in(self.tab(), self.pane_area(), x, y)
+    }
+
+    fn mouse_cell_in(&self, tab: &Tab, area: Area, x: i32, y: i32) -> Option<Cell> {
         if !self.mouse_enabled
             || tab.mouse_paused
             || tab.shell.is_none()
@@ -213,7 +276,6 @@ impl App {
         {
             return None;
         }
-        let area = self.pane_area();
         let left = area.left + PAD;
         if !(left..area.left + area.width - PAD).contains(&x) || !area.contains(x, y) {
             return None;
@@ -228,8 +290,12 @@ impl App {
     }
 
     fn mouse_hit(&self, pointer: Pointer, dragging: bool) -> Option<Hit> {
+        self.mouse_hit_in(self.tab(), self.pane_area(), pointer, dragging)
+    }
+
+    fn mouse_hit_in(&self, tab: &Tab, area: Area, pointer: Pointer, dragging: bool) -> Option<Hit> {
         let (mut x, y) = pointer.logical;
-        let mode = self.tab().term.mouse_mode();
+        let mode = tab.term.mouse_mode();
         if mode.tracking == MouseTracking::Off {
             return None;
         }
@@ -238,10 +304,9 @@ impl App {
         // coordinates of its last valid position until the button goes up.
         let mut pixel = (0, 0);
         if pixels || dragging {
-            let area = self.pane_area();
             let left = area.left + PAD;
             let px = |n: i32| (n as f32 * self.display_scale()).round() as i32;
-            let (w, h) = self.tab().term.reply_config().grid_px;
+            let (w, h) = tab.term.reply_config().grid_px;
             let dx = pointer.device.0.saturating_sub(px(left));
             let dy = pointer
                 .device
@@ -257,7 +322,7 @@ impl App {
             pixel = ((dx.max(0) as u32 + 1).min(w), (dy.max(0) as u32 + 1).min(h));
         }
         let cell = self
-            .terminal_mouse_cell(x, y)
+            .mouse_cell_in(tab, area, x, y)
             .filter(|&cell| fits(cell, mode))?;
         Some(Hit { cell, pixel })
     }
@@ -405,24 +470,44 @@ impl App {
     pub fn wheel_at(
         &mut self,
         pointer: Pointer,
-        dy: f64,
+        (dx, dy): (f64, f64),
         precise: bool,
         mods: MouseModifiers,
     ) -> bool {
-        if self.reorder.is_some() || self.grid_picker.is_some() || !dy.is_finite() || dy == 0.0 {
+        let dx = if dx.is_finite() { dx } else { 0.0 };
+        let dy = if dy.is_finite() { dy } else { 0.0 };
+        if self.reorder.is_some() || self.grid_picker.is_some() || (dx == 0.0 && dy == 0.0) {
             return false;
         }
         let (x, y) = pointer.logical;
         let side = x < self.left();
+        let active = self.focused && !mods.local;
+        if dy == 0.0 && (!active || side || !self.mouse_enabled) {
+            self.mouse.wheel_x = 0.0;
+            return false;
+        }
         if self.split_view()
             && !side
             && self.whole_area().contains(x, y)
             && !self.pane_area().contains(x, y)
         {
+            // Horizontal input has no local action. Don't activate a pane
+            // just to discard the event.
+            if dy == 0.0
+                && !self.panes().any(|(i, area)| {
+                    let tab = &self.workspace().tabs[i];
+                    area.contains(x, y)
+                        && reports_releases_and_wheel(tab.term.mouse_mode().tracking)
+                        && tab.filter.is_none()
+                        && self.mouse_hit_in(tab, area, pointer, false).is_some()
+                })
+            {
+                return false;
+            }
             if !self.focus_pane(x, y) {
                 return false;
             }
-            self.wheel_at(pointer, dy, precise, mods);
+            self.wheel_at(pointer, (dx, dy), precise, mods);
             return true;
         }
         let units = if precise {
@@ -435,7 +520,6 @@ impl App {
         let arrows = term.modes().alternate_scroll
             && term.alternate_screen()
             && tracking == MouseTracking::Off;
-        let active = self.focused && !mods.local;
         // Local scrolling ends a drag. Keep X10's pending press until its matching button-up.
         if active && tracking == MouseTracking::X10 && self.mouse.pressed.is_some() && !side {
             return false;
@@ -445,32 +529,38 @@ impl App {
         } else {
             None
         };
-        if target.is_some() || (active && arrows && self.terminal_mouse_cell(x, y).is_some()) {
+        if let Some(hit) = target {
             self.wheel_remainder = 0.0;
-            if self.mouse.wheel.signum() != units.signum() {
-                self.mouse.wheel = 0.0;
-            }
-            let total = self.mouse.wheel + units;
-            self.mouse.wheel = total.fract();
+            let horizontal = self
+                .mouse
+                .wheel_columns(dx, precise, self.font.cell_width());
+            let vertical = wheel_total(self.mouse.wheel_y, units);
+            self.mouse.wheel_y = vertical.fract();
+            report_wheel(self.tab(), hit, mods, horizontal, vertical);
+            return false;
+        }
+        self.mouse.wheel_x = 0.0;
+        if dy == 0.0 {
+            return false;
+        }
+        if active && arrows && self.terminal_mouse_cell(x, y).is_some() {
+            self.wheel_remainder = 0.0;
+            let total = wheel_total(self.mouse.wheel_y, units);
+            self.mouse.wheel_y = total.fract();
             let count = total.abs().min(MAX_WHEEL_STEPS as f64) as usize;
             if count > 0 {
-                let button = if total > 0.0 { 64 } else { 65 };
-                if let Some(hit) = target {
-                    report(self.tab(), hit, button + mods.bits(), false, count);
-                } else {
-                    // One queue entry per event. Up to five steps fit inline in PtyBytes.
-                    let key = self.cursor_key(if total > 0.0 { b'A' } else { b'B' });
-                    let mut packet = [0; 3 * MAX_WHEEL_STEPS];
-                    let data = &mut packet[..count * key.len()];
-                    for step in data.chunks_exact_mut(key.len()) {
-                        step.copy_from_slice(&key);
-                    }
-                    return self.write(data);
+                // One queue entry per event. Up to five steps fit inline in PtyBytes.
+                let key = self.cursor_key(if total > 0.0 { b'A' } else { b'B' });
+                let mut packet = [0; 3 * MAX_WHEEL_STEPS];
+                let data = &mut packet[..count * key.len()];
+                for step in data.chunks_exact_mut(key.len()) {
+                    step.copy_from_slice(&key);
                 }
+                return self.write(data);
             }
             return false;
         }
-        self.mouse.wheel = 0.0;
+        self.mouse.wheel_y = 0.0;
         self.wheel(side, if precise || side { units } else { units * 3.0 })
     }
 
@@ -529,7 +619,7 @@ impl App {
         precise: bool,
         mods: MouseModifiers,
     ) -> bool {
-        self.wheel_at(self.test_pointer(x, y), dy, precise, mods)
+        self.wheel_at(self.test_pointer(x, y), (0., dy), precise, mods)
     }
 }
 
@@ -906,8 +996,18 @@ mod tests {
         assert!(a.mouse_up_at(pointer, Left));
         check_bytes(&keys, b"\x1b[<0;2;1m");
         assert!(a.focus_pane(a.left() + PAD, TOP));
-        assert!(a.wheel_at(pointer, 1., false, mods));
+        assert!(a.wheel_at(pointer, (0., 1.), false, mods));
         check_bytes(&keys, b"\x1b[<64;2;1M");
+        let divider = a.dividers().next().unwrap();
+        let edge = a.test_pointer(divider.left, divider.top);
+        assert!(!a.wheel_at(edge, (1., 0.), false, mods));
+        let inactive = a.test_pointer(a.left() + PAD, TOP);
+        assert!(!a.wheel_at(inactive, (1., 0.), false, mods));
+        assert!(keys.try_recv().is_err());
+        assert!(a.focus_pane(a.left() + PAD, TOP));
+        assert!(a.wheel_at(pointer, (-1., 0.), false, mods));
+        check_bytes(&keys, b"\x1b[<67;2;1M");
+        assert!(keys.try_recv().is_err());
     }
 
     #[test]
@@ -1298,6 +1398,114 @@ mod tests {
             ),
             b"\x1b[<255;4294967295;4294967295M"
         );
+    }
+
+    #[test]
+    fn horizontal_wheel_reports_both_directions_without_redrawing() {
+        for mode in [1000, 1002, 1003] {
+            let (mut a, keys, _) = mouse_app(format!("\x1b[?{mode};1006h").as_bytes());
+            let p = a.test_pointer(a.left() + PAD, TOP);
+            let mods = MouseModifiers::default();
+            assert!(!a.wheel_at(p, (1., 0.), false, mods));
+            check_bytes(&keys, b"\x1b[<66;1;1M");
+            assert!(!a.wheel_at(p, (-1., 0.), false, mods));
+            check_bytes(&keys, b"\x1b[<67;1;1M");
+            assert!(keys.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn precise_wheel_keeps_independent_fractions_and_resets_on_mode_change() {
+        let (mut a, keys, events) = mouse_app(b"\x1b[?1002;1006h");
+        let p = a.test_pointer(a.left() + PAD, TOP);
+        let mods = MouseModifiers::default();
+        let x = f64::from(a.font.cell_width()) / 2.;
+        let y = f64::from(a.font.line_height()) / 2.;
+        for delta in [(x, -y), (-x, 0.), (0., -y)] {
+            assert!(!a.wheel_at(p, delta, true, mods));
+        }
+        check_bytes(&keys, b"\x1b[<65;1;1M");
+        assert!(!a.wheel_at(p, (-x, 0.), true, mods));
+        check_bytes(&keys, b"\x1b[<67;1;1M");
+        assert!(!a.wheel_at(p, (x, y), true, mods));
+        events.send(Output::from_bytes(b"\x1b[?1003h")).unwrap();
+        a.sync_output();
+        assert!(!a.wheel_at(p, (x, y), true, mods));
+        assert!(keys.try_recv().is_err());
+        assert!(!a.wheel_at(p, (x, y), true, mods));
+        check_bytes(&keys, b"\x1b[<64;1;1M\x1b[<66;1;1M");
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn horizontal_wheel_finishes_a_step_on_the_last_delta() {
+        assert!(size_of::<super::MouseState>() <= 32);
+        let (mut a, keys, _) = mouse_app(b"\x1b[?1000;1006h");
+        let p = a.test_pointer(a.left() + PAD, TOP);
+        let mods = MouseModifiers::default();
+        for dx in [0.7, 0.3] {
+            assert!(!a.wheel_at(p, (dx, 0.), false, mods));
+        }
+        check_bytes(&keys, b"\x1b[<66;1;1M");
+        for _ in 0..a.font.cell_width() {
+            assert!(!a.wheel_at(p, (-1., 0.), true, mods));
+        }
+        check_bytes(&keys, b"\x1b[<67;1;1M");
+        assert!(!a.wheel_at(p, (f64::NAN, 1.), false, mods));
+        check_bytes(&keys, b"\x1b[<64;1;1M");
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn diagonal_wheel_queues_one_bounded_packet_before_the_next_key() {
+        let (mut a, keys, _) = mouse_app(b"\x1b[?1003;1006h");
+        let p = a.test_pointer(a.left() + PAD, TOP);
+        let mods = MouseModifiers {
+            alt: true,
+            control: true,
+            local: false,
+        };
+        assert!(!a.wheel_at(p, (-f64::MAX, 2.), false, mods));
+        a.write(b"k");
+        let mut expected = b"\x1b[<88;1;1M".repeat(2);
+        expected.extend(b"\x1b[<91;1;1M".repeat(30));
+        check_bytes(&keys, &expected);
+        check_bytes(&keys, b"k");
+        assert!(!a.wheel_at(p, (1., -f64::MAX), false, mods));
+        check_bytes(&keys, &b"\x1b[<89;1;1M".repeat(32));
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn horizontal_wheel_stays_local_without_an_active_mouse_target() {
+        let (mut a, keys, _) = mouse_app(b"\x1b[?1000;1006h");
+        let p = a.test_pointer(a.left() + PAD, TOP);
+        let mods = MouseModifiers::default();
+        let local = MouseModifiers {
+            local: true,
+            ..mods
+        };
+        let horizontal = (1., 0.);
+        assert!(!a.wheel_at(p, horizontal, false, local));
+        a.set_focused(false);
+        assert!(!a.wheel_at(p, horizontal, false, mods));
+        a.set_focused(true);
+        a.mouse_enabled = false;
+        assert!(!a.wheel_at(p, horizontal, false, mods));
+        a.mouse_enabled = true;
+        a.tab_mut().mouse_paused = true;
+        assert!(!a.wheel_at(p, horizontal, false, mods));
+        a.tab_mut().mouse_paused = false;
+        a.tab_mut().term.feed(b"\x1b[?9h");
+        assert!(!a.wheel_at(p, horizontal, false, mods));
+        a.tab_mut().term.feed(b"\x1b[?9l\x1b[?1049;1007h");
+        assert!(!a.wheel_at(p, horizontal, false, mods));
+        a.wheel_at(p, (2., -0.5), false, mods);
+        assert!(!a.wheel_at(p, horizontal, false, mods));
+        assert!(keys.try_recv().is_err());
+        a.wheel_at(p, (-2., -0.5), false, mods);
+        check_bytes(&keys, b"\x1b[B");
+        assert!(keys.try_recv().is_err());
     }
 
     #[test]

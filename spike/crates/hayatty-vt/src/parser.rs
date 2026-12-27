@@ -2236,7 +2236,7 @@ impl Terminal {
     /// XTSAVE / XTRESTORE。保存先はモード番号の大きさにかかわらず一定にする。
     fn save_or_restore_modes(&mut self, params: &[u16], restore: bool) -> Outcome {
         const MODES: &[u16] = &[
-            1, 5, 6, 7, 9, 12, 25, 45, 47, 66, 1000, 1002, 1003, 1004, 1005, 1006, 1007, 1015,
+            1, 5, 6, 7, 9, 12, 25, 45, 47, 66, 67, 1000, 1002, 1003, 1004, 1005, 1006, 1007, 1015,
             1016, 1047, 1048, 1049, 2004, 2026, 2027, 2031, 2033, 2048,
         ];
         const {
@@ -2328,8 +2328,8 @@ impl Terminal {
             7 => self.set_autowrap(on),
             12 => self.modes.blink_requested = on,
             25 => self.modes.cursor_visible = on,
-            // 逆折り返しは上で記録した設定を BS と CUB の時に読む。
-            45 => {}
+            // 逆折り返しと DECBKM は上で記録した設定だけを使う。
+            45 | 67 => {}
             // 代替画面。xterm と同じ動きにしてある。
             //
             // - 47 は、切り替えるだけ。どちらの画面も消さない

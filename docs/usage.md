@@ -251,11 +251,11 @@ Hayatty shows still images (PNG, RGB and RGBA) that apps place with the Unicode 
 
 ## Use the mouse in terminal apps
 
-When you enable mouse support in Vim or tmux, **Mouse on** appears in the bottom right. Hayatty sends clicks, wheel events and drags as requested by the app. Hold `Shift` before dragging to select text in Hayatty or hold `Shift` and right-click a command to open its menu. Hayatty keeps pointer positions local while you browse scrollback or filter output.
+When you enable mouse support in Vim or tmux, **Mouse on** appears in the bottom right. Hayatty sends clicks, vertical and horizontal wheel events and drags as requested by the app. Scrolling left reports button 66 and scrolling right reports button 67. Hold `Shift` before dragging to select text in Hayatty or hold `Shift` and right-click a command to open its menu. Hayatty keeps pointer positions local while you browse scrollback or filter output.
 
 Click **Mouse on** to pause reporting for the current tab and **Mouse off** to resume. To disable it across tabs, turn off **Send mouse events to terminal apps** in **Settings → Input**.
 
-If an app enables mode 1007 on the alternate screen, scrolling sends up and down arrow keys while mouse tracking is off. The mode is off by default. Hayatty suppresses these keys when reporting is paused, while you hold `Shift`, or during IME composition.
+If an app enables mode 1007 on the alternate screen, vertical scrolling sends up and down arrow keys while mouse tracking is off. The mode is off by default. Hayatty suppresses these keys when reporting is paused, while you hold `Shift`, or during IME composition.
 
 On Windows, bundled ConPTY, the default, passes mode 1007 commands and queries through. The system version filtered out both in our tests.
 
