@@ -1,0 +1,64 @@
+name: Update Homebrew
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+  # Repair the tap from the latest stable release without republishing the app.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    name: Update Homebrew cask
+    if: github.repository == 'owayo/hayatty' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: homebrew
+    concurrency: homebrew-hayatty
+    env:
+      MISE_LOCKED: "1"
+      MISE_DISABLE_TOOLS: "cargo:owayo/depup"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          minimum_release_age: 14d
+          cache: false
+          install_args: python
+      - name: Check out the tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: owayo/homebrew-hayatty
+          path: tap
+          ref: main
+          ssh-key: ${{ secrets.HOMEBREW_DEPLOY_KEY }}
+      - name: Verify the published DMG and update the cask
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          version=$(python3 packaging/homebrew/update.py tap/Casks/hayatty.rb "$RELEASE_TAG")
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Push only the cask to the tap
+        working-directory: tap
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- Casks/hayatty.rb; then
+            echo "Hayatty $VERSION is already up to date"
+            git push --dry-run origin HEAD:refs/heads/main
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --check
+          git commit -m "chore(cask): update Hayatty to $VERSION" \
+            -m "Use the Apple silicon DMG from https://github.com/owayo/hayatty/releases/tag/v$VERSION and its verified SHA-256. Keep the existing macOS requirements and app path." \
+            -- Casks/hayatty.rb
+          git push origin HEAD:refs/heads/main

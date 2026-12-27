@@ -136,8 +136,12 @@ ci: check test ## Run the same checks as CI (no changes)
 test-store-submit: ## Check the Store submission script against a local stand-in
 	$(RUN) $(PYTHON) -B packaging/store/test_submit.py
 
+.PHONY: test-homebrew
+test-homebrew: ## Check the Homebrew cask update without publishing
+	$(RUN) $(PYTHON) -B packaging/homebrew/test_update.py
+
 .PHONY: ci-linux
-ci-linux: fmt-check test-store-submit ## Check all formatting and lint and test portable crates on Linux
+ci-linux: fmt-check test-store-submit test-homebrew ## Check all formatting and lint and test portable crates on Linux
 	$(RUN) cargo clippy $(CARGO_FLAGS) --workspace --exclude hayatty --all-targets --manifest-path $(MANIFEST) -- -D warnings
 	$(RUN) cargo test $(CARGO_FLAGS) --workspace --exclude hayatty --manifest-path $(MANIFEST)
 

@@ -100,6 +100,12 @@ OS の DLL を新しく使うときは、上の一覧に足してください。
 
 GitHub Actions の [Release](../.github/workflows/release.yml) では、`dry_run` は既定でオフです。`main` でそのまま実行すると、版更新コミットと注釈付きタグをまとめて push し、そのタグから Windows 版と Mac 版をビルドします。検証に成功すると配布ファイルと SHA256SUMS を公開します。ビルドや検証に失敗しても、コミットとタグは残ります。
 
+正式版を公開すると、[Update Homebrew](../.github/workflows/homebrew.yml) が Microsoft Store への提出と並行して [Homebrew の Cask](https://github.com/owayo/homebrew-hayatty/blob/main/Casks/hayatty.rb) を更新します。公開した DMG の SHA-256 が同じ版の `SHA256SUMS` と一致したときだけ、版とハッシュをまとめて変更します。`dry_run` では更新しません。
+
+Homebrew だけを復旧するときは、`main` で `gh workflow run homebrew.yml --ref main` を実行します。最新の正式版と一致すればコミットは作りません。同じ版のハッシュが変わった場合や Cask の方が新しい場合は停止します。更新処理のテストは Linux の `make test-homebrew` で実行できます。
+
+書き込み用のデプロイキーは `owayo/homebrew-hayatty` 専用です。秘密鍵は `main` ブランチに限定した GitHub Actions の環境 `homebrew` に、`HOMEBREW_DEPLOY_KEY` として登録します。
+
 **公開せずに検証する場合は、実行前に `dry_run` にチェックを入れてください。** コミット、タグ、Release を作成せずに両 OS のインストーラーを検証します。成果物は実行結果からダウンロードできます。
 
 Windows のセットアップと Mac の PKG は未署名です。Mac のアプリにはアドホック署名を付けます。公証は行いません。

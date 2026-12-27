@@ -309,6 +309,13 @@ jobs:
           gh release view "$TAG" --json assets --jq '.assets[].name' | sort > actual
           (echo "SHA256SUMS-$VERSION.txt"; awk '{print $2}' "SHA256SUMS-$VERSION.txt") | sort | diff -u - actual
 
+  homebrew:
+    needs: [prepare-release, release]
+    if: ${{ !inputs.dry_run }}
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      tag: ${{ needs.prepare-release.outputs.tag }}
+
   store:
     name: Submit to Microsoft Store
     needs: [prepare-release, release]

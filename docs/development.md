@@ -100,6 +100,12 @@ When you start using another DLL from Windows, add it to that list. If the MCP r
 
 The [Release](../.github/workflows/release.yml) workflow leaves `dry_run` unchecked by default. With this setting, a run on `main` pushes the version commit and annotated tag together, then builds the Windows and Mac packages from that tag. The workflow publishes the files and SHA256SUMS after verification. The commit and tag remain even if a build or verification fails.
 
+After publication, [Update Homebrew](../.github/workflows/homebrew.yml) updates the [Homebrew cask](https://github.com/owayo/homebrew-hayatty/blob/main/Casks/hayatty.rb) in parallel with Microsoft Store submission. It updates the version and hash together after checking the published DMG against SHA256SUMS for that release. Dry runs leave the tap unchanged.
+
+To repair the tap independently, run `gh workflow run homebrew.yml --ref main`. It uses the latest stable release and makes no commit if the cask already matches. It stops if the checksum changes for the same version or the cask is newer. Run `make test-homebrew` on Linux to test the update logic.
+
+Use a write-enabled deploy key dedicated to `owayo/homebrew-hayatty`. Store its private key as `HOMEBREW_DEPLOY_KEY` in the `homebrew` GitHub Actions environment restricted to the `main` branch.
+
 **To test without publishing, check `dry_run` before starting the workflow.** The workflow verifies both installers without creating a commit, tag or release. You can download the artifacts from the workflow run.
 
 The Windows installer and Mac package have no publisher signature. The Mac app is ad hoc signed and has no notarization.
