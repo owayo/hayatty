@@ -130,7 +130,7 @@ impl Palette {
     }
 }
 
-/// #RGB、#RRGGBB などの等幅指定と、各成分が 1〜4 桁の rgb:r/g/b を受け付ける。
+/// #RGB などの等幅指定、各成分が 1〜4 桁の rgb:r/g/b、X11 の色名を受け付ける。
 pub(crate) fn parse_color(bytes: &[u8]) -> Option<Color> {
     fn component(s: &[u8]) -> Option<u8> {
         if !(1..=4).contains(&s.len()) || !s.iter().all(u8::is_ascii_hexdigit) {
@@ -146,13 +146,72 @@ pub(crate) fn parse_color(bytes: &[u8]) -> Option<Color> {
         }
         let n = hex.len() / 3;
         (&hex[..n], &hex[n..2 * n], &hex[2 * n..])
-    } else {
-        let mut fields = bytes.strip_prefix(b"rgb:")?.split(|&b| b == b'/');
+    } else if let Some(rgb) = bytes.strip_prefix(b"rgb:") {
+        let mut fields = rgb.split(|&b| b == b'/');
         let rgb = (fields.next()?, fields.next()?, fields.next()?);
         if fields.next().is_some() {
             return None;
         }
         rgb
+    } else {
+        return x11_color(bytes);
     };
     Some(Color::rgb(component(r)?, component(g)?, component(b)?))
+}
+
+// X.Org rgb 1.1.1 の rgb.txt を小文字の色名順に並べたもの。出典と利用条件は LICENSE。
+// 名前ごとのポインターを持たず、各行の位置だけをコンパイル時に記録する。
+const X11: &[u8] = include_bytes!("x11-colors.txt");
+static OFFSETS: [u16; 782 + 1] = {
+    assert!(X11.len() <= u16::MAX as usize);
+    let mut offsets = [0; 782 + 1];
+    let mut line = 0;
+    let mut i = 0;
+    while i < X11.len() {
+        if X11[i] == b'\n' {
+            line += 1;
+            offsets[line] = (i + 1) as u16;
+        }
+        i += 1;
+    }
+    assert!(line == 782);
+    offsets
+};
+
+fn x11_color(name: &[u8]) -> Option<Color> {
+    let name = name.trim_ascii();
+    let mut key = [0; 22]; // 最長は light goldenrod yellow
+    let key = key.get_mut(..name.len())?;
+    key.copy_from_slice(name);
+    key.make_ascii_lowercase();
+    let mut first = 0;
+    let mut end = OFFSETS.len() - 1;
+    while first < end {
+        let mid = (first + end) / 2;
+        let line = &X11[OFFSETS[mid] as usize..OFFSETS[mid + 1] as usize];
+        let line = line.trim_ascii_end(); // CRLF で取り出した場合も同じ色を引く。
+        let (candidate, value) = line.split_at(line.len() - 7); // 空白、RGB 6 桁
+        match candidate.cmp(key) {
+            std::cmp::Ordering::Less => first = mid + 1,
+            std::cmp::Ordering::Greater => end = mid,
+            std::cmp::Ordering::Equal => {
+                let rgb = std::str::from_utf8(&value[1..]).ok()?;
+                let [_, r, g, b] = u32::from_str_radix(rgb, 16).ok()?.to_be_bytes();
+                return Some(Color::rgb(r, g, b));
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn every_x11_name_resolves_to_its_listed_rgb() {
+    for line in std::str::from_utf8(X11).unwrap().lines() {
+        let (name, rgb) = line.rsplit_once(' ').unwrap();
+        assert_eq!(
+            parse_color(name.as_bytes()),
+            parse_color(format!("#{rgb}").as_bytes()),
+            "{name}"
+        );
+    }
 }

@@ -1606,6 +1606,42 @@ fn dynamic_colours_return_to_the_latest_defaults() {
 }
 
 #[test]
+fn x11_names_share_the_palette_with_numeric_colours() {
+    let input = b"\x1b]4;2;#123;2; ReD ;2;?\x07\x1b]10;green;Light Goldenrod Yellow;Gray\x1b\\\
+                  \x1b]10;?;?;?\x1b\\";
+    for cut in 0..=input.len() {
+        let mut t = term();
+        t.feed(&input[..cut]);
+        t.feed(&input[cut..]);
+        assert_eq!(
+            t.take_replies(),
+            b"\x1b]4;2;rgb:ffff/0000/0000\x07\x1b]10;rgb:0000/ffff/0000\x1b\\\
+              \x1b]11;rgb:fafa/fafa/d2d2\x1b\\\x1b]12;rgb:bebe/bebe/bebe\x1b\\"
+        );
+    }
+
+    let mut t = term();
+    let defaults = ask(&mut t, "\x1b]4;2;?\x07\x1b]10;?\x07");
+    t.feed(b"\x1b]4;2;navyblue\x07\x1b]10;RED\x07");
+    for invalid in [
+        "not a colour",
+        "r ed",
+        "redredredredredredredred",
+        "#red",
+        "rgb:red",
+    ] {
+        t.feed(format!("\x1b]4;2;{invalid}\x07\x1b]10;{invalid}\x07").as_bytes());
+    }
+    assert_eq!(
+        ask(&mut t, "\x1b]4;2;?\x07\x1b]10;?\x07"),
+        "\x1b]4;2;rgb:0000/0000/8080\x07\x1b]10;rgb:ffff/0000/0000\x07"
+    );
+    assert_eq!(ask(&mut term(), "\x1b]4;2;?\x07\x1b]10;?\x07"), defaults);
+    t.feed(b"\x1b]104;2\x07\x1b]110\x07");
+    assert_eq!(ask(&mut t, "\x1b]4;2;?\x07\x1b]10;?\x07"), defaults);
+}
+
+#[test]
 fn malformed_colours_do_not_change_or_clear_the_palette() {
     let mut t = term();
     let before = t.screen_allocated_bytes();

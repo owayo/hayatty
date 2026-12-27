@@ -272,4 +272,4 @@ See the [privacy policy](docs/privacy.md#hayatty-privacy-policy) for local setti
 
 ## License
 
-Hayatty is available under the [MIT License](LICENSE). The same file includes the terms for the icons and emoji dictionaries.
+Hayatty is available under the [MIT License](LICENSE). The same file includes the terms for the icons, emoji dictionaries and X11 color names.
