@@ -315,6 +315,8 @@ By default, copying a command with or without its output adds the last prompt sy
 
 The bottom bar acts on the selected or latest block. Type in Filter to keep matching lines. **Aa** toggles case sensitivity and Omit excludes matches. Use Copy results to copy all matching lines and Esc to restore the terminal. Shell integration leaves your startup files intact.
 
+For long output, Filter shows the first matches while it scans the remaining lines. If you choose **Copy results** during the scan, Hayatty checks the rest of the output and copies all matches. This can take time for large results.
+
 ## Share a tab over MCP
 
 Open **Settings → MCP** and click **Copy settings** for [Codex config.toml](https://developers.openai.com/codex/mcp/) or [Claude Code .mcp.json](https://code.claude.com/docs/en/mcp). Add the Hayatty entry to your existing configuration. Copy it again if you move the app, as it includes the executable path.

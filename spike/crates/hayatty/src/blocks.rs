@@ -1,6 +1,7 @@
 use hayatty_vt::{CommandBlock, Terminal, TextPos, wrap::Wrap};
 use std::{collections::VecDeque, ops::Range};
 mod output;
+mod paged;
 mod viewport;
 use output::Output;
 use viewport::Viewport;
@@ -273,6 +274,7 @@ pub struct Filter {
     width_bound: usize,
     output: Output,
     prefix: Option<FilterPrefix>,
+    paged: Option<paged::Paged>,
     pub pending: bool,
 }
 impl Filter {
@@ -295,6 +297,7 @@ impl Filter {
             width_bound: 0,
             output: Output::default(),
             prefix: None,
+            paged: None,
             pending: false,
         };
         f.refresh(term, b, cols);
@@ -302,13 +305,25 @@ impl Filter {
     }
     /// 読み出した行が、履歴から消えたか。それより前の行だけが消えても、結果は変わらない。
     pub fn expired(&self, term: &Terminal) -> bool {
-        self.total > 0 && self.first < term.history().first_pos()
+        (self.total > 0 || self.scanning()) && self.first < term.history().first_pos()
+            || self.paged.as_ref().is_some_and(|p| p.screen_moved(term))
     }
 
-    /// コマンドの記録が無くなったので、いまの結果を残し、この先は更新しない。
-    pub fn detach(&mut self) {
+    /// コマンドの記録が無くなったら、最後に把握した終端より先は追わない。
+    pub fn detach(&mut self, term: &mut Terminal) {
         self.pending = false;
-        self.first.line = u64::MAX;
+        if let Some(scan) = &mut self.paged {
+            // コマンド一覧から外れても範囲は固定し、残存する履歴だけを参照する。
+            self.first = self.first.max(term.history().first_pos());
+            scan.retain(
+                term,
+                self.first,
+                &mut paged::predicate(&self.query, self.case, self.exclude),
+            );
+            self.total = scan.total;
+        } else {
+            self.first.line = u64::MAX;
+        }
     }
 
     pub fn refresh(&mut self, term: &mut Terminal, b: &CommandBlock, cols: usize) {
@@ -320,6 +335,22 @@ impl Filter {
         }
         let first = b.output.max(term.history().first_pos());
         let end = b.end.unwrap_or_else(|| term.cursor_position());
+        if let Some(scan) = &mut self.paged {
+            self.first = first;
+            scan.update(
+                term,
+                first,
+                end,
+                cols,
+                &mut paged::predicate(&self.query, self.case, self.exclude),
+            );
+            self.total = scan.total;
+            return;
+        }
+        if end.line.saturating_sub(first.line) > paged::LINES as u64 {
+            self.start_scan(term, first, end, cols);
+            return;
+        }
         let screen = term.first_screen_line_id();
         let mut start = first;
         let mut top = None;
@@ -366,7 +397,12 @@ impl Filter {
         if next > start && !term.alternate_screen() {
             let from = self.output.end();
             let mut split = self.prefix.as_ref().and_then(|p| p.split);
-            let last = self.append_history(term, start, next, split.map_or(from, |s| s.start));
+            let line_start = split.map_or(from, |s| s.start);
+            let Some(last) = self.append_history(term, start, next, line_start, b.end.is_none())
+            else {
+                self.start_scan(term, first, end, cols);
+                return;
+            };
             if complete {
                 self.output.trim_newline();
             }
@@ -390,7 +426,22 @@ impl Filter {
         }
         if start < end {
             let from = self.output.end();
-            let mut tail = term.extract_text(start, end);
+            let remaining = paged::BYTES.saturating_sub(from - self.output.head);
+            // 改行のない出力の追従中は、すでに照合した長い行の先頭を読み直さない。
+            let split = b.end.is_none()
+                && self
+                    .prefix
+                    .as_ref()
+                    .and_then(|p| p.split)
+                    .is_some_and(|s| s.start == self.output.head);
+            let budget = if split { paged::BYTES } else { remaining };
+            let Some(mut tail) = term
+                .extract_text_bounded(start, end, budget, paged::LINES)
+                .filter(|text| text.len() <= remaining || !text.contains('\n'))
+            else {
+                self.start_scan(term, first, end, cols);
+                return;
+            };
             if tail.ends_with('\n') {
                 tail.pop();
             }
@@ -410,9 +461,16 @@ impl Filter {
         start: TextPos,
         next: TextPos,
         mut last: usize,
-    ) -> usize {
+        live: bool,
+    ) -> Option<usize> {
         let mut id = start.line;
-        let _ = term.visit_text(start, next, |newline, text| {
+        term.visit_text(start, next, |newline, text| {
+            if (!live || newline || last != self.output.head)
+                && self.output.end() - self.output.head + text.len() + usize::from(newline)
+                    > paged::BYTES
+            {
+                return None;
+            }
             if newline {
                 self.output.append("\n");
                 last = self.output.end();
@@ -422,8 +480,52 @@ impl Filter {
             self.output.append(text);
             id += 1;
             Some(())
-        });
-        last
+        })?;
+        Some(last)
+    }
+
+    fn start_scan(&mut self, term: &mut Terminal, first: TextPos, end: TextPos, cols: usize) {
+        self.first = first;
+        self.prefix = None;
+        self.clear_matches();
+        self.output = Output::default();
+        self.splits = VecDeque::new();
+        self.lines = VecDeque::new();
+        self.breaks = VecDeque::new();
+        self.paged = Some(paged::Paged::new(first, end, cols, term.rows()));
+        self.step(term);
+    }
+
+    pub fn scanning(&self) -> bool {
+        self.paged.as_ref().is_some_and(paged::Paged::pending)
+    }
+
+    pub fn step(&mut self, term: &mut Terminal) {
+        if let Some(scan) = &mut self.paged {
+            scan.step(
+                term,
+                &mut paged::predicate(&self.query, self.case, self.exclude),
+            );
+            self.total = scan.total;
+        }
+    }
+
+    pub fn hide(&mut self) {
+        if let Some(scan) = &mut self.paged {
+            scan.view = Vec::new();
+        }
+    }
+
+    pub fn copy_result(&self, term: &mut Terminal) -> String {
+        if let Some(scan) = &self.paged {
+            scan.result(
+                term,
+                self.first,
+                paged::predicate(&self.query, self.case, self.exclude),
+            )
+        } else {
+            self.result()
+        }
     }
 
     fn prune(&mut self, lost: u64, first: u64, cols: usize, split: &mut Option<SplitLine>) {
@@ -495,9 +597,12 @@ impl Filter {
         });
     }
     pub fn matched(&self) -> usize {
-        self.lines.len()
+        self.paged.as_ref().map_or(self.lines.len(), |p| p.matched)
     }
     pub fn row_count(&self) -> usize {
+        if let Some(scan) = &self.paged {
+            return scan.rows();
+        }
         if let Some(view) = self.viewport {
             let mut read = self.output.reader();
             return self.lines.iter().map(|line| view.count(read(line))).sum();
@@ -509,7 +614,7 @@ impl Filter {
         let mut next = self
             .breaks
             .partition_point(|b| b.row < self.row_base + self.offset as isize);
-        let end = if self.viewport.is_some() {
+        let end = if self.paged.is_some() || self.viewport.is_some() {
             0
         } else {
             self.row_count()
@@ -531,18 +636,26 @@ impl Filter {
     }
     pub fn visible_rows(&self, count: usize) -> impl Iterator<Item = &str> {
         let mut read = self.output.reader();
-        self.visible_ranges().take(count).map(move |r| read(&r))
+        let page = self
+            .paged
+            .iter()
+            .flat_map(|p| p.view.iter().map(String::as_str));
+        page.chain(self.visible_ranges().map(move |r| read(&r)))
+            .take(count)
     }
     // CR で同じ行の文字だけ変わることがある。画面外の履歴は読み出さない。
     pub(crate) fn visible_key(&self, count: usize) -> (usize, usize, u64) {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hash = DefaultHasher::new();
+        self.scanning().hash(&mut hash);
         for row in self.visible_rows(count) {
             row.hash(&mut hash);
         }
         (self.total, self.matched(), hash.finish())
     }
+    // 本文が手元にある小さい出力専用。UI からの全件コピーは copy_result を使う。
     pub fn result(&self) -> String {
+        debug_assert!(self.paged.is_none());
         let size =
             self.lines.iter().map(Range::len).sum::<usize>() + self.lines.len().saturating_sub(1);
         let mut text = String::with_capacity(size);
@@ -556,6 +669,10 @@ impl Filter {
         text
     }
     pub fn scroll_by(&mut self, lines: i32, visible: usize) {
+        if let Some(scan) = &mut self.paged {
+            scan.scroll(lines, visible);
+            return;
+        }
         self.anchor = None;
         if let Some(mut view) = self.viewport {
             view.scroll(self, lines, visible);
@@ -574,6 +691,10 @@ impl Filter {
         }
     }
     pub fn fit(&mut self, visible: usize) {
+        if let Some(scan) = &mut self.paged {
+            scan.scroll(0, visible);
+            return;
+        }
         if let Some(mut view) = self.viewport {
             if let Some(anchor) = self.anchor {
                 view.align(self, anchor);
@@ -603,6 +724,11 @@ impl Filter {
         line + extra
     }
     pub fn reflow(&mut self, cols: usize, visible: usize) {
+        if let Some(scan) = &mut self.paged {
+            scan.reset(self.first, cols, visible);
+            self.total = 0;
+            return;
+        }
         self.keep_position();
         // 画面から離れた一致行まで幅変更のたびに走査しない。
         // すべて収まるときは従来どおり、論理行の番号だけで移動できる。
@@ -651,7 +777,8 @@ impl Filter {
         // 除外中は、いったん消えた行も追記で再び表示される。
         // 大文字小文字を無視する検索では、語末の Σ などが追記で別の小文字になる。
         let previous = &self.query[..before];
-        if self.exclude
+        if self.paged.is_some()
+            || self.exclude
             || before == 0
             || self.matched() == self.total
             || (!self.case
@@ -680,6 +807,11 @@ impl Filter {
         self.rebuild_wrapping(cols);
     }
     pub fn apply(&mut self, cols: usize) {
+        if let Some(scan) = &mut self.paged {
+            scan.restart(self.first, cols);
+            self.total = 0;
+            return;
+        }
         self.offset = 0;
         self.clear_matches();
         let mut start = self.output.head;
@@ -788,6 +920,233 @@ mod tests {
     mod split;
     fn output(f: &Filter) -> String {
         f.output.parts(f.output.head..f.output.end()).collect()
+    }
+
+    #[test]
+    fn live_split_line_switches_to_pages_after_a_line_break() {
+        let mut t = Terminal::new(120, 8, Default::default());
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
+        let b = t.commands()[0].clone();
+        t.feed(&vec![b'x'; paged::BYTES + 40_000]);
+        let mut f = Filter::new(&mut t, &b, false, 120);
+        assert!(f.paged.is_none() && f.prefix.as_ref().unwrap().split.is_some());
+        t.feed(b"\r\nneedle\r\n");
+        f.refresh(&mut t, &b, 120);
+        assert!(f.paged.is_some() && output(&f).is_empty());
+        f.extend_query("needle", 120);
+        finish_scan(&mut f, &mut t);
+        assert_eq!((f.total, f.matched()), (2, 1));
+        assert_eq!(f.copy_result(&mut t), "needle");
+    }
+
+    #[test]
+    fn large_filter_shows_the_first_rows_before_reading_the_whole_history() {
+        check_large_filter(10_000);
+    }
+
+    #[test]
+    #[ignore = "large synthetic history"]
+    fn large_filter_keeps_the_same_limits_at_half_a_million_lines() {
+        check_large_filter(100_000);
+        check_large_filter(500_000);
+    }
+
+    fn check_large_filter(count: usize) {
+        let mut t = Terminal::new(120, 40, Default::default());
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
+        let line = "X".repeat(100);
+        let data = format!("{line}\r\n").repeat(1000);
+        for _ in 0..count / 1000 {
+            t.feed(data.as_bytes());
+        }
+        t.feed(b"\x1b]133;D;0\x07");
+        let block = t.commands().back().unwrap().clone();
+        t.feed(&b"\r\n".repeat(45));
+        let before = t.history().stats().unpacked;
+        let mut f = Filter::new(&mut t, &block, false, 120);
+        assert!(
+            f.visible_rows(40)
+                .eq(std::iter::repeat_n(line.as_str(), 40))
+        );
+        assert!(t.history().stats().unpacked - before <= 8);
+        assert!(f.total <= 256 && f.scanning());
+        if count == 10_000 {
+            assert_eq!(f.copy_result(&mut t), extract(&mut t, &block, Part::Output));
+        }
+        finish_scan(&mut f, &mut t);
+        assert_eq!((f.matched(), f.total), (count, count));
+        assert!(output(&f).is_empty());
+        assert_eq!(f.paged.as_ref().unwrap().view.len(), 40);
+        f.extend_query("z", 120);
+        finish_scan(&mut f, &mut t);
+        assert_eq!((f.matched(), f.total), (0, count));
+        assert!(f.paged.as_ref().unwrap().view.is_empty());
+    }
+
+    fn finish_scan(f: &mut Filter, t: &mut Terminal) {
+        for _ in 0..1000 {
+            if !f.scanning() {
+                return;
+            }
+            let before = f.total;
+            f.step(t);
+            assert!(f.total - before <= paged::LINES);
+        }
+        panic!("filter did not settle");
+    }
+
+    #[test]
+    fn large_filter_limits_bytes_and_joins_split_history_before_matching() {
+        let mut t = Terminal::new(120, 8, Default::default());
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
+        let line = "X".repeat(1200);
+        t.feed(format!("{line}\r\n").repeat(230).as_bytes());
+        let split = format!("head{}tail", "あ".repeat(20_000));
+        t.feed(format!("{split}\r\n\r\nend\r\n\x1b]133;D;0\x07").as_bytes());
+        let block = t.commands()[0].clone();
+        t.feed(&b"\r\n".repeat(20));
+        let mut f = Filter::new(&mut t, &block, false, 120);
+        assert!(f.scanning() && f.total < 230 && output(&f).is_empty());
+        f.extend_query("tail", 120);
+        assert_eq!(f.copy_result(&mut t), split);
+        finish_scan(&mut f, &mut t);
+        assert_eq!((f.total, f.matched()), (233, 1));
+        f.exclude = true;
+        f.apply(120);
+        finish_scan(&mut f, &mut t);
+        assert_eq!(
+            f.copy_result(&mut t),
+            format!("{line}\n").repeat(230) + "\nend"
+        );
+    }
+
+    #[test]
+    fn large_filter_scrolls_across_pages_and_reflows_at_the_same_character() {
+        let mut t = Terminal::new(48, 10, Default::default());
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
+        for i in 0..5000 {
+            t.feed(format!("{i:04}abcd日本語\r\n").as_bytes());
+        }
+        t.feed(b"\x1b]133;D;0\x07");
+        let b = t.commands()[0].clone();
+        let mut f = Filter::new(&mut t, &b, false, 8);
+        finish_scan(&mut f, &mut t);
+        f.scroll_by(-511, 3);
+        finish_scan(&mut f, &mut t);
+        assert_eq!(
+            f.visible_rows(3).collect::<Vec<_>>(),
+            ["日本語", "0256abcd", "日本語"]
+        );
+        f.reflow(32, 3);
+        finish_scan(&mut f, &mut t);
+        assert_eq!(f.visible_rows(1).next(), Some("0255abcd日本語"));
+        f.reflow(8, 3);
+        finish_scan(&mut f, &mut t);
+        assert_eq!(f.visible_rows(1).next(), Some("日本語"));
+        f.extend_query("999", 8);
+        f.scroll_by(-i32::MAX, 2);
+        finish_scan(&mut f, &mut t);
+        assert_eq!(
+            f.visible_rows(2).collect::<Vec<_>>(),
+            ["4999abcd", "日本語"]
+        );
+    }
+
+    #[test]
+    fn large_filter_drops_the_visible_head_even_in_its_last_page() {
+        let mut t = Terminal::new(
+            48,
+            10,
+            hayatty_vt::HistoryConfig {
+                block_bytes: 1024,
+                ..Default::default()
+            },
+        );
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
+        for i in 0..3000 {
+            t.feed(format!("{i:04}\r\n").as_bytes());
+        }
+        t.feed(b"\x1b]133;D;0\x07");
+        let b = t.commands()[0].clone();
+        t.feed(&b"\r\n".repeat(20));
+        let mut f = Filter::new(&mut t, &b, false, 48);
+        finish_scan(&mut f, &mut t);
+        f.scroll_by(-2350, 3);
+        finish_scan(&mut f, &mut t);
+        assert_eq!(f.visible_rows(1).next(), Some("2350"));
+        while t.history().first_id() < b.output.line + 2400 {
+            t.history_mut().discard_oldest_block();
+        }
+        f.refresh(&mut t, &b, 48);
+        finish_scan(&mut f, &mut t);
+        let raw = extract(&mut t, &b, Part::Output);
+        assert!(f.visible_rows(3).eq(raw.lines().take(3)));
+        assert_eq!(f.total, raw.lines().count());
+    }
+
+    #[test]
+    fn large_filter_replaces_partial_results_and_tracks_the_live_range() {
+        let mut t = Terminal::new(48, 10, Default::default());
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
+        let running = t.commands()[0].clone();
+        let mut f = Filter::new(&mut t, &running, false, 48);
+        for i in 0..4200 {
+            t.feed(format!("{i:05} 日本語の ERROR 行\r\n\r\nok\r\n").as_bytes());
+        }
+        f.refresh(&mut t, &running, 48);
+        assert!(f.scanning());
+        f.extend_query("err", 48);
+        f.step(&mut t);
+        f.extend_query("or", 48);
+        f.exclude = true;
+        f.apply(48);
+        t.feed(b"progress\rupdated");
+        f.refresh(&mut t, &running, 48);
+        // 実行中の出力の終端は現在のカーソル。書き残した末尾の s は含まない。
+        let expected = "\nok\n".repeat(4200) + "updated";
+        assert_eq!(f.copy_result(&mut t), expected);
+        finish_scan(&mut f, &mut t);
+        assert_eq!((f.total, f.matched()), (12601, 8401));
+        t.feed(b"\r\x1b[Kerror\r\nlast\x1b]133;D;0\x07unrelated");
+        let b = t.commands()[0].clone();
+        f.refresh(&mut t, &b, 48);
+        finish_scan(&mut f, &mut t);
+        assert_eq!(f.copy_result(&mut t), "\nok\n".repeat(4200) + "last");
+        f.scroll_by(-i32::MAX, 3);
+        finish_scan(&mut f, &mut t);
+        assert_eq!(f.visible_rows(3).collect::<Vec<_>>(), ["", "ok", "last"]);
+        f.hide();
+        assert_eq!(f.visible_rows(3).count(), 0);
+        finish_scan(&mut f, &mut t);
+        assert_eq!(f.visible_rows(3).last(), Some("last"));
+        f.case = true;
+        f.apply(48);
+        f.step(&mut t);
+        t.history_mut().discard_oldest_block();
+        f.refresh(&mut t, &b, 48);
+        finish_scan(&mut f, &mut t);
+        let raw = extract(&mut t, &b, Part::Output);
+        let kept: Vec<_> = raw.lines().filter(|s| !s.contains("error")).collect();
+        assert_eq!((f.total, f.matched()), (raw.lines().count(), kept.len()));
+        assert_eq!(f.copy_result(&mut t), kept.join("\n"));
+        t.feed(b"\r\n");
+        t.feed(&b"next\r\n".repeat(100));
+        t.history_mut().discard_oldest_block();
+        f.detach(&mut t);
+        finish_scan(&mut f, &mut t);
+        let raw = extract(&mut t, &b, Part::Output);
+        assert_eq!(f.total, raw.lines().count());
+        assert_eq!(
+            f.copy_result(&mut t),
+            raw.lines()
+                .filter(|s| !s.contains("error"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        t.feed(b"\x1b[3J");
+        f.detach(&mut t);
+        assert!(!f.scanning() && f.total == 0);
+        assert!(f.copy_result(&mut t).is_empty());
     }
     #[test]
     fn extending_a_query_agrees_with_a_full_search_while_output_changes() {
@@ -911,7 +1270,7 @@ mod tests {
             32,
             5,
             hayatty_vt::HistoryConfig {
-                block_bytes: 1024,
+                block_bytes: 128,
                 keep_raw: 0,
                 cache_blocks: 0,
                 ..Default::default()
@@ -919,7 +1278,8 @@ mod tests {
         );
         t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
         let b = t.commands()[0].clone();
-        for i in 0..4200 {
+        // 小さい出力を保持する経路でも、十分な回数の部分破棄を試す。
+        for i in 0..640 {
             t.feed(format!("{i:05} 日本語の ERROR 行\r\n\r\nok\r\n").as_bytes());
         }
         let mut f = Filter::new(&mut t, &b, false, 12);
@@ -1149,8 +1509,11 @@ mod tests {
         t.feed(&b"new data\r\n".repeat(10_000));
         assert!(t.history().first_id() > b.output.line);
         f.refresh(&mut t, &b, 32);
-        assert_eq!(output(&f), extract(&mut t, &b, Part::Output));
-        assert!(!f.result().contains("test"));
+        finish_scan(&mut f, &mut t);
+        let result = f.copy_result(&mut t);
+        assert_eq!(result, extract(&mut t, &b, Part::Output));
+        assert_eq!(f.total, result.lines().count());
+        assert!(!result.contains("test"));
     }
 
     #[test]
