@@ -23,10 +23,33 @@ const SCRATCH_BYTES: usize = 64 * 1024;
 /// How many varied rows to draw without tiles after a full cache turned out to be useless.
 const SKIPPED_ROWS: usize = 256;
 
-// Keep the device bitmap for ordinary logs and echoes. A row can turn to colors or
-// Japanese after any number of ASCII cells, so check all of them, but only on the rows
-// about to be drawn.
-pub(super) fn needed(app: &App, mut rows: std::ops::Range<usize>) -> bool {
+// Several long rows amortize the first batch of glyphs. Only full repaints can
+// opt in: a burst of output can invalidate a large strip on every scroll.
+pub(super) const ASCII_COLUMNS: usize = 64;
+const ASCII_ROWS: usize = 16;
+
+// Check a prefix of the printable ASCII row for repeated ink. The row plan
+// itself can still reject a run of distinct letters or an overhanging glyph.
+fn repeated_ascii(cells: &[Cell]) -> bool {
+    let mut seen = 0u128;
+    let mut repeats = 0;
+    for &Cell(ch) in cells.iter().filter(|c| c.0 != 32).take(32) {
+        let bit = 1u128 << ch;
+        if seen & bit != 0 {
+            repeats += 1;
+            if repeats >= 4 {
+                return true;
+            }
+        }
+        seen |= bit;
+    }
+    false
+}
+
+pub(super) fn needed(app: &App, band: Option<std::ops::Range<usize>>) -> bool {
+    let full = band.is_none() && app.tab().term.rows() >= ASCII_ROWS;
+    let mut rows = band.unwrap_or_else(|| 0..app.tab().term.rows());
+    let mut ascii_rows = 0;
     let history = &app.tab().history;
     rows.any(|row| {
         let Some(live) = row.checked_sub(history.rows.len()) else {
@@ -34,7 +57,17 @@ pub(super) fn needed(app: &App, mut rows: std::ops::Range<usize>) -> bool {
         };
         let (cells, used, _) = app.display_row(live);
         let len = used.min(cells.len());
-        (16..=MAX_COLUMNS).contains(&len) && cells[..len].iter().any(|c| !matches!(c.0, 32..=126))
+        if !(16..=MAX_COLUMNS).contains(&len) {
+            return false;
+        }
+        // A row can turn to colors or Japanese after any number of ASCII cells.
+        if cells[..len].iter().any(|c| !matches!(c.0, 32..=126)) {
+            return true;
+        }
+        if full && len >= ASCII_COLUMNS && repeated_ascii(&cells[..len]) {
+            ascii_rows += 1;
+        }
+        ascii_rows == ASCII_ROWS
     })
 }
 
@@ -1054,8 +1087,11 @@ mod tests {
                     prefix.repeat(2),
                 ],
             );
-            assert!(needed(&a, 0..1) && needed(&a, 1..2), "case {case}");
-            assert!(!needed(&a, 2..3), "case {case}");
+            assert!(
+                needed(&a, Some(0..1)) && needed(&a, Some(1..2)),
+                "case {case}"
+            );
+            assert!(!needed(&a, Some(2..3)), "case {case}");
             let mut resources = RenderResources::default();
             for dpi in SCALES {
                 let [colored, ascii, plain] =
@@ -1380,17 +1416,84 @@ mod tests {
     }
 
     #[test]
+    fn full_ascii_log_reuses_tiles_but_scrolling_uses_runs_even_with_a_dib() {
+        let mut a = app();
+        crate::app::tests::grid(&mut a, 120, 40);
+        let tx = crate::app::tests::connect_output(a.tab_mut());
+        let line = "abcd".repeat(24);
+        feed(&mut a, &vec![line.clone(); 40]);
+        let mut screen = repaint::Buffer::new(null_mut(), a.width, a.height).unwrap();
+        let mut repaint = repaint::Repaint::default();
+        let mut resources = RenderResources::default();
+        assert_eq!(repaint.draw_update(screen.dc, &mut a, &mut resources), None);
+        let cache = &mut resources.cells;
+        assert_eq!(cache.tiles.len(), 4);
+        if cache.tiles.iter().all(|tile| !tile.pixels.is_empty()) {
+            assert_eq!(cache.rows, 40);
+            assert_eq!(cache.hits, 39 * line.len());
+        }
+        cache.rows = 0;
+        for n in [1, 5, 19] {
+            let text = format!("\r\n{line}").repeat(n);
+            tx.send(crate::shell::Output::from_bytes(text.as_bytes()))
+                .unwrap();
+            assert!(a.handle_wake());
+            assert!(
+                repaint
+                    .draw_update(screen.dc, &mut a, &mut resources)
+                    .is_some()
+            );
+            assert_eq!(resources.cells.rows, 0);
+        }
+        // Simulate a glyph that left its cell even on systems whose font fits.
+        // A rejected plan must leave the entire row to GDI.
+        let before = screen.dib.pixels().unwrap().to_vec();
+        resources.cells.tiles[0].pixels = Box::default();
+        repaint = repaint::Repaint::default();
+        assert_eq!(repaint.draw_update(screen.dc, &mut a, &mut resources), None);
+        assert_eq!(resources.cells.rows, 0);
+        let after = screen.dib.pixels().unwrap();
+        assert!(
+            before
+                .iter()
+                .zip(after)
+                .all(|(p, q)| (p ^ *q) & 0xffffff == 0)
+        );
+        repaint.release(null_mut(), &mut resources);
+        assert!(resources.cells.tiles.is_empty() && resources.cells.scratch.is_none());
+    }
+
+    #[test]
+    fn only_large_repetitive_ascii_repaints_need_a_dib() {
+        let mut a = app();
+        crate::app::tests::grid(&mut a, 120, 40);
+        let line = "abcd".repeat(24);
+        for lines in [
+            vec![line.clone(); 4],
+            vec!["x".repeat(30); 40],
+            vec![('!'..='~').collect(); 40],
+            vec![" ".repeat(96); 40],
+        ] {
+            feed(&mut a, &lines);
+            assert!(!needed(&a, None));
+        }
+        feed(&mut a, &vec![line; 40]);
+        assert!(needed(&a, None));
+        assert!(!needed(&a, Some(0..40)));
+    }
+
+    #[test]
     fn ascii_and_short_echoes_keep_the_device_bitmap() {
         let mut a = app();
         a.resize(880, 400);
         a.tab_mut().term.feed(b"ordinary terminal output\r\n$ x");
-        assert!(!needed(&a, 0..2));
+        assert!(!needed(&a, Some(0..2)));
         a.tab_mut().term.feed("\r\n한국어 한국어 한국어".as_bytes());
-        assert!(!needed(&a, 0..2));
-        assert!(needed(&a, 2..3));
-        assert!(needed(&a, 0..3));
+        assert!(!needed(&a, Some(0..2)));
+        assert!(needed(&a, Some(2..3)));
+        assert!(needed(&a, Some(0..3)));
         a.tab_mut().term.feed(b"\r\n\x1b[44m0123456789abcdef");
-        assert!(needed(&a, 3..4));
+        assert!(needed(&a, Some(3..4)));
     }
 
     #[test]

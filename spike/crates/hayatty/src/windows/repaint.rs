@@ -845,7 +845,7 @@ impl Repaint {
         band: Option<&Band>,
     ) {
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-        let rows = band.map_or_else(|| 0..app.tab().term.rows(), |b| b.rows.clone());
+        let rows = band.map(|b| b.rows.clone());
         let direct = !app.split_view() && cell_cache::needed(app, rows);
         let drawn = &mut self.drawn;
         drawn.width = drawn.width.max(w);
@@ -1048,6 +1048,8 @@ fn draw_surface(
             Section::Status => app.height - BOTTOM..app.height,
         });
         let mut canvas = Surface::for_paint(dc, dpi, &app.font, resources, updated);
+        // A strip may reuse the DIB from a previous full repaint.
+        canvas.cache_ascii = dib.is_some() && band.is_none() && !app.split_view();
         canvas.dib = dib;
         if let Some(band) = band
             && !matches!(band.part, Section::Rows)
@@ -2090,7 +2092,7 @@ mod tests {
         // 最後の行だけが、画素を直接扱えるビットマップを必要とする。
         let text = "log\x1b[20;1H日本語で進み具合を示す行";
         a.tab_mut().term.feed(text.as_bytes());
-        assert!(!cell_cache::needed(&a, 0..19) && cell_cache::needed(&a, 19..20));
+        assert!(!cell_cache::needed(&a, Some(0..19)) && cell_cache::needed(&a, Some(19..20)));
         let rows = |rows| Band::new(&a, 1., rows);
         let title = || Band::bar(&a, 1., true);
         let status = || Band::bar(&a, 1., false);
@@ -2151,7 +2153,7 @@ mod tests {
                     ("status", Some(Band::bar(&a, dpi, false))),
                 ] {
                     let rect = band.as_ref().map_or(window, |band| band.rect);
-                    let direct = cell_cache::needed(&a, 0..a.tab().term.rows());
+                    let direct = cell_cache::needed(&a, None);
                     let [first, second] = [WHITE_BRUSH, BLACK_BRUSH].map(|stale| {
                         let mut repaint = Repaint::default();
                         capture(rect.right, rect.bottom, |dc| {
@@ -2239,6 +2241,57 @@ mod tests {
             p.show("y");
             assert_eq!(height(), None);
         });
+    }
+
+    #[test]
+    fn full_ascii_repaints_match_gdi_with_selection_link_and_cursor() {
+        let mut a = app();
+        crate::app::tests::grid(&mut a, 100, 20);
+        let _tx = connect_output(a.tab_mut());
+        let mut lines: Vec<_> = (0..20)
+            .map(|i| {
+                format!(
+                    "build {i:02} finished in {} ms {}",
+                    i * 17,
+                    "abcd ".repeat(14)
+                )
+            })
+            .collect();
+        lines[0] = format!("https://example.org/{}", "test".repeat(16));
+        lines[1] = ('!'..='~').collect();
+        lines[2] = "fj_W%".repeat(18);
+        a.tab_mut().term.feed(lines.join("\r\n").as_bytes());
+        a.tab_mut().term.feed(b"\x1b[6;14H\x1b[2 q");
+        a.focused = true;
+        a.omit_cursor = false;
+        assert!(paint::Cursor::new(&a).is_some());
+        a.selection = Some(Selection::Drag((3, 3), (4, 6)));
+        a.update_hover(Target::Screen, a.left() + PAD + 1, TOP + 1);
+        assert!(a.hovered_link().is_some());
+        let mut resources = RenderResources::default();
+        for dpi in [1., 1.25, 1.5, 2.] {
+            let mut repaint = Repaint::default();
+            let w = (a.width as f32 * dpi).round() as i32;
+            let h = (a.height as f32 * dpi).round() as i32;
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            let expected = pixels(&a, dpi, None);
+            for _ in 0..2 {
+                let actual = capture(w, h, |dc| {
+                    repaint.copy(dc, &mut resources, &a, dpi, rect, None);
+                });
+                assert!(repaint.buffer.as_ref().unwrap().dib.accessible());
+                let wrong = actual
+                    .iter()
+                    .zip(&expected)
+                    .position(|(p, q)| (p ^ q) & 0xffffff != 0);
+                assert_eq!(wrong, None, "scale {dpi}");
+            }
+        }
     }
 
     #[test]
