@@ -1,9 +1,10 @@
-//! Compare echo shapes while the foreground application redraws another row.
+//! Compare echo shapes while the application redraws a spinner or a Braille graph.
 use super::{PROMPT, distribution, samples, wait};
 use crate::shell::{Input, Output};
 use serde_json::{Value, json};
 use std::{
     env,
+    fmt::Write,
     sync::{
         OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -17,6 +18,8 @@ const KEYS: usize = 60;
 const PERIOD: Duration = Duration::from_millis(33);
 const GAP: Duration = Duration::from_millis(1);
 const KEY_INTERVAL: Duration = Duration::from_millis(50);
+const GRAPH_COLS: usize = 76;
+const GRAPH_ROWS: usize = 22;
 const FRAMES: [&[u8]; 2] = [
     b"\x1b[?2026h\x1b7\x1b[2;1H-\x1b8\x1b[?2026l",
     b"\x1b[?2026h\x1b7\x1b[2;1H|\x1b8\x1b[?2026l",
@@ -26,9 +29,44 @@ const COMPLETE: &[u8] = b"\x1b[?2026hx\x1b[?2026l";
 const TAIL: &[u8] = b"x\x1b[?2026l";
 static SENT: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy, PartialEq)]
+enum Background {
+    Spinner,
+    Braille,
+}
+
+fn background() -> Option<Background> {
+    static MODE: OnceLock<Option<Background>> = OnceLock::new();
+    *MODE.get_or_init(
+        || match env::var("HAYATTY_MEASURE_ECHO_FRAMES").as_deref() {
+            Ok("1") => Some(Background::Spinner),
+            Ok("braille") => Some(Background::Braille),
+            _ => None,
+        },
+    )
+}
+
 pub(super) fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env::var("HAYATTY_MEASURE_ECHO_FRAMES").as_deref() == Ok("1"))
+    background().is_some()
+}
+
+// Save the prompt cursor and replace the graph in one synchronized update.
+fn graph_frame(phase: usize) -> Vec<u8> {
+    let mut frame = String::from("\x1b[?2026h\x1b7");
+    let dots = ['⣿', '⣷', '⣯', '⣟'];
+    for y in 0..GRAPH_ROWS {
+        write!(frame, "\x1b[{};1H", y + 2).unwrap();
+        for x in 0..GRAPH_COLS {
+            let top = ((x + phase * 5) % 36).abs_diff(18) + 1;
+            frame.push(if y < top {
+                '⠀'
+            } else {
+                dots[(x + y + phase) % dots.len()]
+            });
+        }
+    }
+    frame.push_str("\x1b8\x1b[?2026l");
+    frame.into_bytes()
 }
 
 pub(super) fn is_echo(bytes: &[u8]) -> bool {
@@ -36,6 +74,11 @@ pub(super) fn is_echo(bytes: &[u8]) -> bool {
 }
 
 pub(super) fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
+    let graph =
+        (background() == Some(Background::Braille)).then(|| [graph_frame(0), graph_frame(1)]);
+    let frames = graph
+        .as_ref()
+        .map_or(FRAMES, |pair| pair.each_ref().map(Vec::as_slice));
     if !send(Output::from_bytes(PROMPT)) {
         return;
     }
@@ -49,7 +92,7 @@ pub(super) fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
         let bytes = match input.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {
-                if !send(Output::from_bytes(FRAMES[frame])) {
+                if !send(Output::from_bytes(frames[frame])) {
                     return;
                 }
                 SENT.fetch_add(1, Ordering::Relaxed);
@@ -108,6 +151,11 @@ pub(super) fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     if grid.0 <= PROMPT.len() + KEYS || grid.1 < 2 {
         return None;
     }
+    let background = match background()? {
+        Background::Spinner => "spinner",
+        Background::Braille if grid.0 >= GRAPH_COLS && grid.1 > GRAPH_ROWS => "braille",
+        Background::Braille => return None,
+    };
     let mut runs = json!({});
     let mut baseline = None;
     for (command, name) in [(b'C', "complete"), (b'S', "split"), (b'T', "title")] {
@@ -146,7 +194,7 @@ pub(super) fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     }
     Some(json!({
         "schema": 1, "os": env::consts::OS, "arch": env::consts::ARCH, "version": crate::version(),
-        "grid": grid, "period_ms": PERIOD.as_millis(), "gap_ms": GAP.as_millis(),
+        "grid": grid, "background": background, "period_ms": PERIOD.as_millis(), "gap_ms": GAP.as_millis(),
         "key_interval_ms": KEY_INTERVAL.as_millis(), "echo_frames": runs,
     }))
 }
@@ -205,6 +253,28 @@ mod tests {
             assert_eq!(term.cursor(), (0, 4));
             assert_eq!(term.row_text(0).trim_end(), "$ xx");
             assert_eq!(term.row_text(1).trim_end(), expected);
+        }
+    }
+
+    #[test]
+    fn braille_peaks_move_without_touching_the_echo_row_or_scrolling() {
+        let mut term = Terminal::new(GRAPH_COLS, GRAPH_ROWS + 1, Default::default());
+        term.feed(b"$ xx");
+        for phase in [0, 1, 0] {
+            let frame = graph_frame(phase);
+            assert!(!is_echo(&frame));
+            assert_eq!(term.feed_display_segment(&frame), frame.len());
+            assert!(!term.modes().sync_output);
+            assert_eq!(term.cursor(), (0, 4));
+            assert_eq!(term.row_text(0).trim_end(), "$ xx");
+            let peaks: Vec<_> = term
+                .row_text(2)
+                .chars()
+                .enumerate()
+                .filter_map(|(x, ch)| (ch != '⠀').then_some(x))
+                .collect();
+            assert_eq!(peaks, [18 - phase * 5, 54 - phase * 5]);
+            assert_eq!(term.row_text(GRAPH_ROWS).chars().count(), GRAPH_COLS);
         }
     }
 

@@ -188,6 +188,10 @@ Hayatty with bundled ConPTY used 2.52 MiB more memory at idle and 2.75 MiB more 
 
 [Three-way comparison method](docs/development.md#compare-windows-command-prompt) · [Samples (`d1f7d16`)](docs/benchmarks/cmd-conpty-2026-12-24.json) · [Benchmark script](scripts/compare-cmd.ps1)
 
+## Input latency during Braille graph updates
+
+Run `HAYATTY_MEASURE_ECHO_FRAMES=braille make measure-ui` to measure how long typed characters take to appear while a Braille graph shifts every 33 ms. [Run the benchmark and read the results](docs/development.md#compare-startup-input-redraws-and-idle-load)
+
 ## Usage
 
 Choose **New workspace** in the sidebar, then use **＋** to add a shell. New tabs open in the selected tab’s working directory. Drag workspaces up or down and tabs left or right to reorder them. Use the right-click menu to move an item without switching to it. Double-click a workspace or tab name to rename it. You can also give a workspace an emoji. Try searching for `うれしなき`, `いいね` or `deploy`.

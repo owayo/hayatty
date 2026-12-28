@@ -317,6 +317,8 @@ Windows で `HAYATTY_MEASURE_COMMANDS=1` を設定して `make measure-ui` を�
 
 環境変数 `HAYATTY_MEASURE_ECHO_FRAMES` を `1` に設定して `make measure-ui` を実行すると、別の行を 33 ms ごとに書き換え続けるアプリに 60 回ずつ文字を打ち、応答の届き方で比べます。同期出力が 1 回で届く場合（`complete`）、2 回に分かれる場合（`split`）、タイトルの更新が先に届く場合（`title`）です。`echo_frames` の `echo_ms` に時間、`over_5_ms` に 5 ms を超えた回数、`max_delta_ms` に `complete` の最大値との差が残ります。ほかの計測の前に変数を削除してください。
 
+`HAYATTY_MEASURE_ECHO_FRAMES` を `braille` にすると、入力行の下で 76 列 × 22 行の点字グラフを 33 ms ごとに更新し、同じ 3 通りの応答を測ります。山の位置が 5 列ずつ左右に動きます。端末には入力行を含めて 76 列 × 23 行以上が必要です。JSON の `background` は点字グラフなら `braille`、1 文字の更新なら `spinner` です。`echo_frames` の各 `frames` は送った更新の回数です。
+
 カラー絵文字を含む場合は環境変数 `HAYATTY_MEASURE_EMOJI` を `1` に設定して `make measure-ui` を実行します。2 打鍵ごとに「✅ done」を別の行に出力します。`typing.echo_ms` で応答時間を、`offscreen` の `emoji` と `ascii` で各行の先頭に絵文字がある場合とない場合の描画時間を比較できます。通常の計測に戻すときは変数を削除します。
 
 このモードの `offscreen` には単色と 2〜6 色の ASCII を使います。120 列 × 40 行では 1 行 96 文字、3840 × 2160 では 384 文字で、4 文字ごとに色を切り替えます。
