@@ -3494,7 +3494,7 @@ pub fn run(launch: Launch) -> ExitCode {
         let hwnd = CreateWindowExW(
             WS_EX_ACCEPTFILES,
             class.lpszClassName,
-            w!("Hayatty"),
+            wide(crate::window_title()).as_ptr(),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

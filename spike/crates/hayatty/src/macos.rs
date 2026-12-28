@@ -3662,7 +3662,7 @@ pub fn run(launch: Launch) -> ExitCode {
             window.setReleasedWhenClosed(false);
         }
         window.setColorSpace(Some(&window_color::space()));
-        window.setTitle(ns_string!("Hayatty"));
+        window.setTitle(&NSString::from_str(crate::window_title()));
         window.setTitlebarAppearsTransparent(true);
         window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);
         window.setContentMinSize(NSSize::new(580.0, 370.0));
