@@ -474,7 +474,7 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
             BAR + 14,
             Font::Body,
             ui.muted,
-            tr!("ワークスペース", "Workspaces"),
+            names.fit_name(c, tr!("ワークスペース", "Workspaces"), left - 30),
         );
         for (i, space) in app
             .spaces
@@ -535,7 +535,8 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
             } else {
                 (space.tab().display_folder(), ui.muted)
             };
-            c.text(48, y + 28, Font::Small, ink, &truncate_cells(detail, 20));
+            let detail = names.fit_prefix(detail, |s| c.text_width(Font::Small, s) <= left - 90);
+            c.text(48, y + 28, Font::Small, ink, detail);
             if hover || active {
                 c.text(
                     left - 35,
@@ -558,14 +559,15 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
         }
         c.rect(19, h - 29, 14, 2, 1, ui.accent);
         c.rect(25, h - 35, 2, 14, 1, ui.accent);
-        c.text(
-            44,
-            h - 38,
-            Font::Body,
-            ui.fg,
-            tr!("新規ワークスペース", "New workspace"),
-        );
-        if cfg!(target_os = "macos") {
+        let label = tr!("新規ワークスペース", "New workspace");
+        let end = 44 + c.text_width(Font::Body, label);
+        let label = if end <= left - 12 {
+            label
+        } else {
+            tr!("新規作成", "New")
+        };
+        c.text(44, h - 38, Font::Body, ui.fg, label);
+        if cfg!(target_os = "macos") && end <= left - 48 {
             c.text(left - 42, h - 36, Font::Small, ui.muted, "⌘N");
         }
     }
@@ -3670,6 +3672,30 @@ mod tests {
                 BLOCK_LOOKUPS.set(0);
                 terminal_rows(&a, &mut Grid::default(), rows);
                 assert_eq!(BLOCK_LOOKUPS.get(), if commands { count } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_fits_both_workspace_lines_to_the_current_width() {
+        let mut a = crate::app::tests::app();
+        let label = "long-workspace-name-for-a-project";
+        a.spaces[0].custom_name = Some(label.to_owned());
+        a.tab_mut().folder = label.to_owned();
+        for width in [160, 420] {
+            a.click(a.left(), LIST);
+            a.finish_layout_drag(width, LIST);
+            let mut grid = Grid::default();
+            draw(&a, &mut grid);
+            for (y, font) in [(LIST + 5, Font::Body), (LIST + 28, Font::Small)] {
+                let text = &grid
+                    .glyphs
+                    .iter()
+                    .find(|g| g.0 == 48 && g.1 == y)
+                    .unwrap()
+                    .4;
+                assert!(grid.text_width(font, text) <= width - 90);
+                assert_eq!(text == label, width == 420);
             }
         }
     }

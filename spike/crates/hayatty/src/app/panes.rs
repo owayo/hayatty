@@ -543,10 +543,11 @@ impl App {
     }
 
     fn whole_area_for(&self, width: i32, height: i32) -> Area {
+        let left = self.left_for(width);
         Area {
-            left: self.left(),
+            left,
             top: TOP,
-            width: width - self.left(),
+            width: width - left,
             height: self.grid_for(width, height).1 as i32 * self.font.line_height(),
         }
     }
@@ -752,6 +753,11 @@ impl App {
         true
     }
 
+    // Only a click can grab the sidebar edge. A file drop still targets the whole pane.
+    pub(crate) fn focus_pane_on_click(&mut self, x: i32, y: i32) -> bool {
+        !self.on_sidebar_edge(x, y) && self.focus_pane(x, y)
+    }
+
     pub(crate) fn focus_pane(&mut self, x: i32, y: i32) -> bool {
         if !self.split_view()
             || !self.terminal_input_active()
@@ -771,7 +777,11 @@ impl App {
     }
 
     pub(super) fn begin_divider(&mut self, x: i32, y: i32) -> bool {
-        if !self.split_view() || !self.terminal_input_active() || !self.marked.is_empty() {
+        if !self.split_view()
+            || self.on_sidebar_edge(x, y)
+            || !self.terminal_input_active()
+            || !self.marked.is_empty()
+        {
             return false;
         }
         let s = self.spaces[self.current].splits.as_mut().unwrap();

@@ -111,7 +111,7 @@ pub(crate) fn middle_mouse_down(
     redraw: impl FnOnce(),
 ) {
     let (x, y) = pointer.logical;
-    if app.borrow_mut().focus_pane(x, y) {
+    if app.borrow_mut().focus_pane_on_click(x, y) {
         redraw();
     }
     app.borrow_mut()
@@ -2665,7 +2665,7 @@ define_class!(
         fn click(&self,event:&NSEvent){
             let pointer=self.coords(event);
             let (x,y)=pointer.logical;
-            if self.ivars().borrow_mut().focus_pane(x,y){self.setNeedsDisplay(true);}
+            if self.ivars().borrow_mut().focus_pane_on_click(x,y){self.setNeedsDisplay(true);}
             let command = event.modifierFlags().contains(Mods::Command);
             if self.ivars().borrow_mut().press_link(x, y, command) {
                 return;
@@ -2694,7 +2694,7 @@ define_class!(
         fn context(&self,event:&NSEvent){
             let pointer=self.coords(event);
             let (x,y)=pointer.logical;
-            if self.ivars().borrow_mut().focus_pane(x,y){self.setNeedsDisplay(true);}
+            if self.ivars().borrow_mut().focus_pane_on_click(x,y){self.setNeedsDisplay(true);}
             let mods=mouse_modifiers(event);
             if self.ivars().borrow_mut().mouse_down_at(pointer,MouseButton::Right,mods){
                 return;
@@ -2757,7 +2757,7 @@ define_class!(
             let text = {
                 let mut app = self.ivars().borrow_mut();
                 if app.mouse_up_at(pointer,MouseButton::Left){ return; }
-                if app.finish_reorder(x, y) {
+                if app.finish_layout_drag(x, y) {
                     self.setNeedsDisplay(true);
                 }
                 let copy = app.finish_selection();
@@ -2778,7 +2778,11 @@ define_class!(
                 app.mouse_moved_at(pointer,mouse_modifiers(event));
             }
             let changed = app.update_hover(target, x, y);
-            if matches!(target, Target::FontLink(_)) || app.hovered_link().is_some() {
+            if target == Target::SidebarResize {
+                // columnResizeCursor requires macOS 15.
+                #[allow(deprecated)]
+                NSCursor::resizeLeftRightCursor().set();
+            } else if matches!(target, Target::FontLink(_)) || app.hovered_link().is_some() {
                 NSCursor::pointingHandCursor().set();
             } else {
                 NSCursor::arrowCursor().set();

@@ -2955,6 +2955,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     SetCursor(LoadCursorW(
                         null_mut(),
                         match hover {
+                            Target::SidebarResize => IDC_SIZEWE,
                             Target::Screen if link => IDC_HAND,
                             Target::Screen => IDC_IBEAM,
                             Target::None => IDC_ARROW,
@@ -2988,7 +2989,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 let pointer = position(hwnd, l);
                 let (x, y) = pointer.logical;
                 let button = mouse_button(msg);
-                if with_app(|a| a.focus_pane(x, y)) == Some(true) {
+                if with_app(|a| a.focus_pane_on_click(x, y)) == Some(true) {
                     InvalidateRect(hwnd, null(), 0);
                 }
                 if button == MouseButton::Left
@@ -3027,6 +3028,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     target,
                     Some(
                         Target::Screen
+                            | Target::SidebarResize
                             | Target::Workspace(_)
                             | Target::Tab(_)
                             | Target::Palette(Control::Slider(_) | Control::Swatch(_))
@@ -3099,9 +3101,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     return 0;
                 }
                 // ReleaseCapture synchronously dispatches WM_CAPTURECHANGED.
-                let (selecting, moved, copy) =
-                    with_app(|a| (a.selecting, a.finish_reorder(x, y), a.finish_selection()))
-                        .unwrap_or_default();
+                let (selecting, moved, copy) = with_app(|a| {
+                    (
+                        a.selecting,
+                        a.finish_layout_drag(x, y),
+                        a.finish_selection(),
+                    )
+                })
+                .unwrap_or_default();
                 ReleaseCapture();
                 if copy {
                     clipboard(hwnd, true, None);
@@ -3109,7 +3116,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 if selecting {
                     state(|s| s.refresh(hwnd));
                 }
-                // 並べ替えの後だけは、見出しとサイドバーを描き直す。
+                // 並べ替えやボタンを離す直前の幅変更を反映する。
                 if !moved {
                     return 0;
                 }

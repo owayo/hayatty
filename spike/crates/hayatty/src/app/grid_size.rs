@@ -403,7 +403,9 @@ impl App {
         maximum: (i32, i32),
     ) -> Result<(i32, i32), &'static str> {
         let target = (cols as usize, rows as usize);
-        let mut width = (self.left() + 2 * PAD + cols * self.font.cell_width()).max(minimum.0);
+        let content = 2 * PAD + cols * self.font.cell_width();
+        // With the sidebar at half the window, the first width that fits is 2 * content - 1.
+        let mut width = (content + self.left_for(2 * content - 1)).max(minimum.0);
         let bottom = self.row_grid().bottom_of(rows);
         let mut height = (bottom + BOTTOM + BOTTOM_PADDING).max(minimum.1);
 
