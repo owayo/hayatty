@@ -83,26 +83,39 @@ fn forward_folder(class: &[u16], dir: &std::path::Path) -> bool {
     // WM_COPYDATA copies the UTF-16 buffer synchronously. Never send shell commands.
     unsafe {
         let window = FindWindowW(class.as_ptr(), null());
-        let mut accepted = 0;
-        if window.is_null()
-            || SendMessageTimeoutW(
-                window,
-                WM_COPYDATA,
-                0,
-                (&data as *const COPYDATASTRUCT) as LPARAM,
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                3000,
-                &mut accepted,
-            ) == 0
-            || accepted != 1
-        {
+        if window.is_null() {
             return false;
         }
-        if IsIconic(window) != 0 {
-            ShowWindowAsync(window, SW_RESTORE);
+        // Pass Explorer's foreground permission to the window that will open the folder.
+        // The request still succeeds if Windows declines the focus change.
+        let mut pid = 0;
+        if GetWindowThreadProcessId(window, &mut pid) != 0 {
+            AllowSetForegroundWindow(pid);
         }
-        SetForegroundWindow(window);
-        true
+        let mut accepted = 0;
+        let sent = SendMessageTimeoutW(
+            window,
+            WM_COPYDATA,
+            0,
+            (&data as *const COPYDATASTRUCT) as LPARAM,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            3000,
+            &mut accepted,
+        );
+        sent != 0 && accepted == 1
+    }
+}
+
+fn activate_folder_window(hwnd: HWND) {
+    // Restore on the owning thread before requesting focus. Both calls can dispatch
+    // messages synchronously, so the caller must have released the app borrow.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        if SetForegroundWindow(hwnd) != 0 {
+            SetFocus(hwnd);
+        }
     }
 }
 
@@ -2727,6 +2740,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 if with_app(|a| a.reopen(launch)).is_none() {
                     return 0;
                 }
+                activate_folder_window(hwnd);
                 InvalidateRect(hwnd, null(), 0);
                 return 1;
             }
@@ -3430,11 +3444,13 @@ pub fn sync_language(_: crate::language::Choice) -> Result<(), String> {
 pub fn run(launch: Launch) -> ExitCode {
     // Read first so migration can create the settings directory before lookup.
     // Batch and log windows skip this lookup. Don't add a settings read for them.
-    let config = (!launch.transient()).then(crate::preferences::snapshot);
+    let transient = launch.transient();
+    let open_folder = launch.explicit && !transient;
+    let config = (!transient).then(crate::preferences::snapshot);
     let single = config.as_ref().is_some_and(|doc| {
         crate::preferences::read_from(doc, crate::preferences::Setting::SingleWindow)
     });
-    let name = if launch.transient() {
+    let name = if transient {
         "Hayatty.Batch".to_owned()
     } else {
         crate::preferences::settings_dir()
@@ -3534,6 +3550,9 @@ pub fn run(launch: Launch) -> ExitCode {
             })
         });
         ShowWindow(hwnd, SW_SHOW);
+        if open_folder {
+            activate_folder_window(hwnd);
+        }
         // Pick up manual config edits after the first paint, off the startup path.
         SetTimer(hwnd, LANGUAGE_TIMER, 500, None);
         drop(lock);

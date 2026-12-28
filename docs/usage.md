@@ -421,9 +421,13 @@ Settings files created by 26.12.109 or earlier may contain `bundled-conpty = fal
 
 Keep the `ConPTY` folder next to `hayatty.exe` when extracting the ZIP. Hayatty also falls back to the system version if those files are missing, fail the SHA-256 check or are blocked from running.
 
+**Open with Hayatty** brings the window that opens the folder to the front so you can start typing. In single-window mode, Hayatty restores the existing window if it was minimized.
+
 ### Microsoft Store edition
 
-Use **Settings → Windows** to enable the **Hayatty (Microsoft Store)** desktop shortcut and the **Open with Hayatty (Microsoft Store)** menu independently. Both start off. Right-click a folder or its background to open the Store edition there. The standalone edition retains its own settings. The desktop option shows as on whenever **Hayatty (Microsoft Store)** on the desktop points to the Store edition, and turning it off deletes that shortcut. This includes a shortcut with a changed icon and one created before you reinstalled the app. Any other file with the same name prevents shortcut creation and is never changed or deleted.
+Use **Settings → Windows** to enable the **Hayatty** desktop shortcut and the **Open with Hayatty** menu independently. Both start off. Right-click a folder or its background and select **Open with Hayatty** to start the Store edition there. The standalone edition retains its own settings.
+
+The desktop option shows as on whenever the **Hayatty** shortcut points to the Store edition. Turning it off deletes that shortcut, even if you changed its icon or reinstalled the app. If another file has the same name, such as a shortcut to the standalone edition, the Store edition leaves it untouched and cannot create its own shortcut.
 
 ### Standalone edition
 

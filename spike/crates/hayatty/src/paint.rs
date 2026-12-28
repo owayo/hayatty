@@ -2846,8 +2846,8 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 )),
                 #[cfg(all(windows, feature = "store"))]
                 Setting::StoreDesktop => Some(tr!(
-                    "「Hayatty (Microsoft Store)」から起動できます。",
-                    "Launch “Hayatty (Microsoft Store)”."
+                    "「Hayatty」という名前で作成します。",
+                    "The shortcut is named “Hayatty”."
                 )),
                 #[cfg(all(windows, feature = "store"))]
                 Setting::StoreMenu => Some(tr!(

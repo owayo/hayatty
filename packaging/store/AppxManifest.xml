@@ -29,7 +29,7 @@
       <Extensions>
         <com:Extension Category="windows.comServer">
           <com:ComServer>
-            <com:SurrogateServer DisplayName="Hayatty (Microsoft Store)">
+            <com:SurrogateServer DisplayName="Hayatty">
               <com:Class Id="BA38361A-5C5C-40BA-B8DA-9850502A9979" Path="Hayatty.Store.Explorer.dll" ThreadingModel="STA"/>
             </com:SurrogateServer>
           </com:ComServer>

@@ -191,7 +191,8 @@ inline HRESULT pointsTo(const Bytes& data, const std::wstring& target) {
 
 // The target alone decides whether the shortcut is ours. A record of the file would go stale when
 // the app is reinstalled or when the shortcut is edited, restored or synchronized.
-inline HRESULT desktop(const std::wstring& path, const std::wstring& target, DWORD action) {
+inline HRESULT desktop(const std::wstring& folder, const std::wstring& target, DWORD action) {
+    const auto path = folder + L"\\Hayatty.lnk";
     File link(nullptr, CloseHandle);
     Bytes data;
     HRESULT hr = read(path, action == 2, link, data);
