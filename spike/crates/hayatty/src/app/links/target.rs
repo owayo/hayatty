@@ -9,6 +9,10 @@ pub(crate) enum Destination {
 
 impl Destination {
     pub(super) fn parse(uri: &str) -> Option<Self> {
+        Self::parse_with_hostname(uri, crate::shell::local_hostname)
+    }
+
+    fn parse_with_hostname(uri: &str, hostname: impl FnOnce() -> String) -> Option<Self> {
         if uri.len() > OSC_MAX_BYTES || unsafe_text(uri) || uri.contains('\\') {
             return None;
         }
@@ -31,7 +35,11 @@ impl Destination {
             return None;
         }
         let (host, path) = rest.split_once('/')?;
-        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        // Match OSC 7 without looking up remote names or guessing DNS suffixes.
+        if !host.is_empty()
+            && !host.eq_ignore_ascii_case("localhost")
+            && !host.eq_ignore_ascii_case(&hostname())
+        {
             return None;
         }
         if path.contains(['?', '#']) {
@@ -206,4 +214,39 @@ fn local_path(path: &Path) -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     Some(s.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_uri_accepts_only_the_exact_local_hostname_ignoring_case() {
+        #[cfg(windows)]
+        let path = "C:/work/a.txt";
+        #[cfg(target_os = "macos")]
+        let path = "tmp/a.txt";
+        let parse = |host: &str| {
+            Destination::parse_with_hostname(&format!("file://{host}/{path}"), || {
+                "Desk.local".into()
+            })
+        };
+        let local = parse("").unwrap();
+        assert_eq!(parse("localhost").unwrap(), local);
+        assert_eq!(parse("desk.LOCAL").unwrap(), local);
+        for remote in [
+            "desk",
+            "desk.local.example",
+            "other.local",
+            "user@desk.local",
+        ] {
+            assert!(parse(remote).is_none());
+        }
+        let host = crate::shell::local_hostname();
+        assert!(!host.is_empty());
+        assert_eq!(
+            Destination::parse(&format!("file://{host}/{path}")).unwrap(),
+            local
+        );
+    }
 }
