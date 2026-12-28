@@ -326,7 +326,13 @@ pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
         let Input::Write(bytes) = command else {
             continue;
         };
-        match bytes.as_slice() {
+        // Windows can deliver the row marker and the first key in one write.
+        let mut keys = bytes.as_slice();
+        if let Some(rest) = keys.strip_prefix(b"+") {
+            pair = true;
+            keys = rest;
+        }
+        match keys {
             #[cfg(windows)]
             b"W" if wheel::enabled() => wheel::echo(&send),
             #[cfg(windows)]
@@ -343,7 +349,6 @@ pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
                 let fill = format!("\x1b[H{}\x1b[H", ("a".repeat(80) + "\r\n").repeat(80));
                 send(Output::from_bytes(fill.as_bytes()));
             }
-            b"+" => pair = true,
             b"x" if pair => {
                 next_line = !next_line;
                 let line: &[u8] = if next_line {
@@ -354,11 +359,7 @@ pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
                 send(Output::from_bytes(line));
             }
             b"A" | b"J" => {
-                let text = if bytes.as_slice() == b"A" {
-                    "abcd"
-                } else {
-                    "日本"
-                };
+                let text = if keys == b"A" { "abcd" } else { "日本" };
                 let line = format!("\r\n{}", text.repeat(20));
                 send(Output::from_bytes(b"\x1b[999H"));
                 for _ in 0..LOG_ROWS {
@@ -1042,6 +1043,33 @@ pub fn timed(mut draw: impl FnMut()) -> (Duration, Vec<Duration>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_echo_keeps_the_first_key_when_windows_batches_it_with_the_marker() {
+        let separate: &[&[u8]] = &[b"+", b"x", b"x"];
+        let batched: &[&[u8]] = &[b"+x", b"x"];
+        for writes in [separate, batched] {
+            let (tx, input) = std::sync::mpsc::channel();
+            for bytes in writes {
+                tx.send(Input::Write(crate::shell::PtyBytes::copy(bytes)))
+                    .unwrap();
+            }
+            drop(tx);
+
+            let replies = std::cell::RefCell::new(Vec::new());
+            echo(input, |output| {
+                let Output::Data(bytes) = output else {
+                    panic!("expected echo data")
+                };
+                replies.borrow_mut().push(bytes.as_slice().to_vec());
+                true
+            });
+            assert_eq!(
+                replies.into_inner(),
+                [PROMPT, b"\x1b7\x1b[999Hx\x1b8x", b"\x1b7\x1b[999Hy\x1b8x"]
+            );
+        }
+    }
 
     #[test]
     fn durations_use_milliseconds_and_keep_the_slowest_of_forty_keys() {
