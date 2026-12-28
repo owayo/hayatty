@@ -237,6 +237,8 @@ impl App {
             wide_chars = vec![' '; len];
             &mut wide_chars[..]
         };
+        // Keep one boundary character per column. Only clusters need extra text.
+        let mut tails = Vec::new();
         for r in first..=last {
             let offset = (r - first) * cols;
             let chars = &mut chars[offset..offset + cols];
@@ -255,9 +257,8 @@ impl App {
                         break;
                     }
                     let width = usize::from(width);
-                    let ch = text.chars().next().unwrap();
                     if width > 0 && chars[i] != '\x01' {
-                        chars[i] = ch;
+                        chars[i] = cell_head(text, offset + i, &mut tails);
                         if width == 2 && i + 1 < cols {
                             chars[i + 1] = '\0';
                         }
@@ -280,14 +281,17 @@ impl App {
                     }
                     if cell.kind() == hayatty_vt::WidthKind::WideRight {
                         chars[i] = '\0';
-                    } else if !cell.is_cluster() && cell.codepoint() != 0 {
+                    } else if cell.is_cluster() {
+                        let text = tab.term.row_extra(live)?.cluster(cell.codepoint());
+                        chars[i] = cell_head(text, offset + i, &mut tails);
+                    } else if cell.codepoint() != 0 {
                         chars[i] = char::from_u32(cell.codepoint()).unwrap_or(' ');
                     }
                 }
             }
         }
         let at = (row - first) * cols + col;
-        let (start, end, destination) = bare_target(chars, at, &tab.dir)?;
+        let (start, end, destination) = bare_target(chars, at, &tab.dir, &tails)?;
         let point = |i| (first + i / cols, i % cols);
         Some((point(start), point(end - 1), destination))
     }
@@ -377,13 +381,42 @@ fn link_row_range(tab: &Tab, row: usize, span: LinkSpan) -> (usize, usize) {
     (first, last)
 }
 
+fn cell_head<'a>(text: &'a str, column: usize, tails: &mut Vec<(usize, &'a str)>) -> char {
+    let mut chars = text.chars();
+    let head = chars.next().unwrap_or(' ');
+    if !chars.as_str().is_empty() {
+        tails.push((column, chars.as_str()));
+    }
+    head
+}
+
 // One character per terminal column; skip the right half of wide characters.
 // Explicit OSC 8 targets always take precedence over this fallback.
 fn bare_target(
     line: &[char],
     at: usize,
     cwd: &std::path::Path,
+    tails: &[(usize, &str)],
 ) -> Option<(usize, usize, Destination)> {
+    let token_text = |start: usize, end: usize| {
+        let mut text = String::with_capacity(end - start);
+        let mut extra = tails.partition_point(|&(i, _)| i < start);
+        for (i, &ch) in line[start..end].iter().enumerate() {
+            if ch != '\0' {
+                text.push(ch);
+                if let Some(&(column, tail)) = tails.get(extra)
+                    && column == start + i
+                {
+                    text.push_str(tail);
+                    extra += 1;
+                }
+                if text.len() > OSC_MAX_BYTES {
+                    return None;
+                }
+            }
+        }
+        Some(text)
+    };
     let boundary = |c: char| {
         c.is_whitespace()
             || matches!(
@@ -395,7 +428,7 @@ fn bare_target(
     if let Some((left, right)) = quoted_range(line, at) {
         let token = &line[left..right];
         if token.contains(&' ') && !token.contains(&'\x01') {
-            let path: String = token.iter().copied().filter(|&c| c != '\0').collect();
+            let path = token_text(left, right)?;
             if !path.contains("://")
                 && let Some(file) = Destination::path(&path, cwd)
             {
@@ -469,11 +502,7 @@ fn bare_target(
     if !(start..end).contains(&at) {
         return None;
     }
-    let text: String = line[start..end]
-        .iter()
-        .copied()
-        .filter(|&ch| ch != '\0')
-        .collect();
+    let text = token_text(start, end)?;
     let destination = if scheme.is_some() || text.starts_with("mailto:") {
         Destination::parse(&text)?
     } else {
@@ -773,12 +802,12 @@ mod tests {
         let cwd = std::env::temp_dir();
         let chars: Vec<_> = "see \"./a b.md\" now".chars().collect();
         for at in 5..13 {
-            let (start, end, link) = bare_target(&chars, at, &cwd).unwrap();
+            let (start, end, link) = bare_target(&chars, at, &cwd, &[]).unwrap();
             assert_eq!((start, end), (5, 13));
             assert_eq!(std::path::Path::new(link.preview()), cwd.join("a b.md"));
         }
-        assert!(bare_target(&chars, 4, &cwd).is_none());
-        assert!(bare_target(&chars, 13, &cwd).is_none());
+        assert!(bare_target(&chars, 4, &cwd, &[]).is_none());
+        assert!(bare_target(&chars, 13, &cwd, &[]).is_none());
     }
 
     #[test]
@@ -885,6 +914,39 @@ mod tests {
             assert_eq!(a.copy(), name);
             let (x, y) = point(&a, 0, cols - 1);
             assert!(a.link_at(x, y).is_none());
+        }
+    }
+
+    #[test]
+    fn paths_preserve_every_codepoint_of_live_and_scrolled_clusters() {
+        for name in [
+            "./カ\u{3099}イト\u{3099}.md",
+            "./cafe\u{301}.md",
+            "./👍🏽.txt",
+            "./ガイド.md",
+        ] {
+            let mut a = app();
+            a.tab_mut().dir = std::env::temp_dir();
+            a.tab_mut().term = Terminal::new(48, 2, Default::default());
+            a.tab_mut()
+                .term
+                .feed(format!("{name}\r\nhttps://example.com/aカ\u{3099}").as_bytes());
+            for history in [false, true] {
+                if history {
+                    a.tab_mut().term.feed(b"\r\nx\r\ny");
+                    a.scroll(false, 2);
+                }
+                let (x, y) = point(&a, 0, 2);
+                let link = a.link_at(x, y).unwrap();
+                assert_eq!(
+                    std::path::Path::new(link.destination.preview()),
+                    a.tab().dir.join(name)
+                );
+                let (x, y) = point(&a, 1, 0);
+                let url = a.link_at(x, y).unwrap();
+                assert_eq!(url.destination.preview(), "https://example.com/a");
+                assert_eq!(url.end, (1, 20));
+            }
         }
     }
 
