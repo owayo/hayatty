@@ -272,6 +272,8 @@ The title bar shows the running version next to Hayatty. If space is tight, clic
 
 Find **File**, **Edit**, **View** and **Window** in the macOS menu bar or to the right of **Settings** in the Windows title bar. On Windows, a single button with three lines opens all four menus when space is tight.
 
+Choose **File → Split Right** or **Split Down** to add a pane. Move the pointer over a divider until it becomes a double arrow, then drag to adjust the width or height. Click **×** in the upper-right corner of a pane to see how many tabs will close. Choose **Close** to close all tabs in that pane and end their running processes.
+
 Switch between Japanese and English in **Settings → General → Display language**. The default, **Auto**, follows OS preferences and falls back to English.
 
 Enable session restoration to reopen the layout of each window you closed. Single-window mode combines all saved workspaces in one window.

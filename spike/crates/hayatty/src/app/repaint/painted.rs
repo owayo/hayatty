@@ -350,7 +350,10 @@ mod tests {
         assert!(a.pane_key('d', false));
         damage.presented(&mut a, 1.);
         assert_eq!(damage.panes.len(), 2);
-        a.close(2);
+        let crate::app::Action::ConfirmClose(request) = a.close(2) else {
+            panic!()
+        };
+        a.apply_close(request);
         assert!(!a.split_view());
         damage.presented(&mut a, 1.);
         assert_eq!(damage.panes.capacity(), 0);

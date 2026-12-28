@@ -86,6 +86,10 @@ impl App {
         self.live_resize = true;
     }
 
+    pub(super) fn resizing(&self) -> bool {
+        self.live_resize || self.dragging_divider()
+    }
+
     pub fn end_live_resize(&mut self) {
         if self.live_resize {
             self.live_resize = false;
@@ -97,7 +101,7 @@ impl App {
         let visible = workspace == self.current
             && index == self.workspace().active
             && !self.presentation.hidden;
-        if self.live_resize
+        if self.resizing()
             && self
                 .tab_layout(workspace, index)
                 .apply(&mut self.spaces[workspace].tabs[index], visible)
@@ -126,7 +130,7 @@ impl App {
             self.presentation.clear();
             self.tab_mut().term.cancel_sync_output();
         }
-        if !self.live_resize {
+        if !self.resizing() {
             let window = self.window_layout();
             let whole = window.for_area(window.whole);
             for (i, ws) in self.spaces.iter_mut().enumerate() {

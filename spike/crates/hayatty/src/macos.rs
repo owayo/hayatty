@@ -2193,7 +2193,7 @@ impl OutputBands {
                 .pane_updates(&damage.output, scale, |part, shift| {
                     // Both source and destination must fit the pane. The flipped
                     // view uses positive y below the origin, in whole points.
-                    let area = part.area;
+                    let area = part.scroll_area();
                     let dy = shift * lh;
                     let source = rect(
                         area.left,
@@ -2853,11 +2853,14 @@ define_class!(
                 app.mouse_moved_at(pointer,mouse_modifiers(event));
             }
             let changed = app.update_hover(target, x, y);
-            if target == Target::SidebarResize {
+            if matches!(target, Target::SidebarResize | Target::PaneResize(crate::app::panes::Axis::Right)) {
                 // columnResizeCursor requires macOS 15.
                 #[allow(deprecated)]
                 NSCursor::resizeLeftRightCursor().set();
-            } else if matches!(target, Target::FontLink(_)) || app.hovered_link().is_some() {
+            } else if matches!(target, Target::PaneResize(crate::app::panes::Axis::Down)) {
+                #[allow(deprecated)]
+                NSCursor::resizeUpDownCursor().set();
+            } else if matches!(target, Target::FontLink(_) | Target::ClosePane(_)) || app.hovered_link().is_some() {
                 NSCursor::pointingHandCursor().set();
             } else {
                 NSCursor::arrowCursor().set();
@@ -3140,7 +3143,7 @@ impl View {
             }
             Action::ConfirmClose(request) => {
                 let msg = self.ivars().borrow().question(request);
-                if (!confirm_close() || prompt(self.mtm(), &msg))
+                if (!request.needs_confirmation() || prompt(self.mtm(), &msg))
                     && self.ivars().borrow_mut().apply_close(request)
                 {
                     NSApplication::sharedApplication(self.mtm()).stop(None);

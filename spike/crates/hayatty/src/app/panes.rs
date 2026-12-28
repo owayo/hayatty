@@ -1,6 +1,6 @@
 //! A workspace owns its terminals once. Leaves only refer to stable tab IDs.
 use super::{
-    App, Highlight, OutputDamage, PAD, TOP, Tab, TextPos, Workspace, repaint::CommandState,
+    App, Highlight, OutputDamage, PAD, TOP, Tab, Target, TextPos, Workspace, repaint::CommandState,
 };
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -9,6 +9,7 @@ use std::ops::Range;
 pub(crate) mod tests;
 
 const GAP: i32 = 5;
+const GRAB: i32 = 2;
 const MIN_ROWS: i32 = 2;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -20,6 +21,25 @@ pub(crate) struct Area {
 }
 
 impl Area {
+    pub(crate) fn close_button(self, line_height: i32) -> Area {
+        Area {
+            left: self.left + self.width - PAD,
+            top: self.top,
+            width: PAD - GRAB,
+            height: line_height,
+        }
+    }
+
+    // The first row's command menu shares the left gutter with the command guide.
+    pub(crate) fn command_margin(self, split: bool, row: usize) -> Range<i32> {
+        if split && row == 0 {
+            self.left + 3..self.left + PAD
+        } else {
+            let right = self.left + self.width;
+            right - PAD + 1..right
+        }
+    }
+
     pub fn contains(self, x: i32, y: i32) -> bool {
         (self.left..self.left + self.width).contains(&x)
             && (self.top..self.top + self.height).contains(&y)
@@ -32,8 +52,8 @@ impl Area {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub(super) enum Axis {
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum Axis {
     Right,
     Down,
 }
@@ -49,6 +69,14 @@ struct SplitRatio {
 }
 
 impl SplitRatio {
+    fn from_parts(first: f64, span: i32) -> Self {
+        let parts = (first * 1000.0 / f64::from(span)).clamp(1.0, 999.0);
+        Self {
+            per_mille: parts.round() as u16,
+            remainder: ((parts - parts.round()) * 1000.0).round() as i16,
+        }
+    }
+
     fn from_per_mille(per_mille: u16) -> Self {
         Self {
             per_mille,
@@ -83,6 +111,23 @@ struct Divider {
     axis: Axis,
 }
 
+impl Divider {
+    fn contains(self, x: i32, y: i32) -> bool {
+        let mut area = self.area;
+        if self.axis == Axis::Right {
+            area.left -= GRAB;
+            area.width += 2 * GRAB;
+        }
+        area.contains(x, y)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    index: usize,
+    offset: i32,
+}
+
 #[derive(Clone, PartialEq)]
 struct Painted {
     scroll: u64,
@@ -95,6 +140,7 @@ struct Painted {
     history: Option<(TextPos, usize)>,
     cursor: Option<(usize, usize, hayatty_vt::CursorShape, bool)>,
     overlay: bool,
+    close_hover: bool,
 }
 
 #[derive(Clone)]
@@ -113,7 +159,7 @@ pub(crate) struct Splits {
     #[serde(skip)]
     dividers: Vec<Divider>,
     #[serde(skip)]
-    dragging: Option<usize>,
+    dragging: Option<Drag>,
     #[serde(skip)]
     painted_preedit: String,
     #[serde(skip)]
@@ -346,11 +392,7 @@ impl Node {
         // Share only the usable space. The first child also needs its internal dividers.
         let unit = f64::from(length - (a + b - 1) * gap) / f64::from(a + b);
         let first = unit * f64::from(a) + f64::from((a - 1) * gap);
-        let parts = (first * 1000.0 / f64::from(length - gap)).clamp(1.0, 999.0);
-        *ratio = SplitRatio {
-            per_mille: parts.round() as u16,
-            remainder: ((parts - parts.round()) * 1000.0).round() as i16,
-        };
+        *ratio = SplitRatio::from_parts(first, length - gap);
 
         // Use the same rounding and minimum dimensions that the final layout will see.
         let (first, _, last) = axis.partition(area, cell, *ratio, children);
@@ -358,21 +400,16 @@ impl Node {
         children[1].equalize(last, cell);
     }
 
-    fn adjust(&mut self, index: &mut usize, ratio: u16) {
-        if let Self::Split {
-            ratio: value,
-            children,
-            ..
-        } = self
-        {
-            if *index == 0 {
-                *value = SplitRatio::from_per_mille(ratio);
-            }
-            *index = index.wrapping_sub(1);
-            for child in children.iter_mut() {
-                child.adjust(index, ratio);
-            }
+    // Same pre-order as arrange, without storing a path for every divider.
+    fn split_at(&mut self, index: &mut usize) -> Option<&mut Self> {
+        if *index == 0 && matches!(self, Self::Split { .. }) {
+            return Some(self);
         }
+        let Self::Split { children, .. } = self else {
+            return None;
+        };
+        *index -= 1;
+        children.iter_mut().find_map(|child| child.split_at(index))
     }
 }
 
@@ -386,6 +423,21 @@ impl Default for Node {
 }
 
 impl Splits {
+    fn divider_at(&self, x: i32, y: i32) -> Option<(usize, &Divider)> {
+        // Children follow their parent in arrange. At a T-junction, prefer
+        // the child's visible end over the parent's expanded grab area.
+        self.dividers
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, d)| d.contains(x, y))
+    }
+
+    pub(super) fn pane_tabs(&self, id: usize) -> Option<&[usize]> {
+        let (tabs, selected) = self.root.leaf(id)?;
+        (selected == id).then_some(tabs)
+    }
+
     pub(crate) fn saved(&self, tabs: &[Tab]) -> Self {
         let mut root = self.root.clone();
         root.map_ids(&mut |id| tabs.iter().position(|t| t.id == id).unwrap() + 1);
@@ -473,6 +525,27 @@ impl Splits {
 }
 
 impl Workspace {
+    pub(super) fn remove_pane_tabs(&mut self, id: usize) -> Option<usize> {
+        let active = self.tab().id;
+        let splits = self.splits.as_ref()?;
+        let ids = splits.pane_tabs(id)?;
+        // A tab can be anywhere in the strip, even between tabs of another pane.
+        let next = if ids.contains(&active) {
+            let mut panes = splits.panes.iter();
+            let previous = panes.by_ref().take_while(|p| p.id != id).last();
+            panes.next().or(previous).map(|p| p.id)
+        } else {
+            Some(active)
+        };
+        self.tabs.retain(|t| !ids.contains(&t.id));
+        Some(
+            self.tabs
+                .iter()
+                .position(|t| Some(t.id) == next)
+                .unwrap_or(0),
+        )
+    }
+
     pub(super) fn prune_panes(&mut self, preferred: usize) -> usize {
         let Some(s) = &mut self.splits else {
             return preferred;
@@ -507,6 +580,17 @@ pub(crate) struct Band {
     pub rows: Range<usize>,
     // The first band of a scrolling pane carries its signed displacement in rows.
     shift: i32,
+}
+
+impl Band {
+    // Only plain text scrolls by pixel transfer. Leave the fixed close button
+    // in the right gutter untouched, including when scrolling backwards.
+    pub(crate) fn scroll_area(&self) -> Area {
+        Area {
+            width: self.area.width - PAD,
+            ..self.area
+        }
+    }
 }
 
 impl Painted {
@@ -615,7 +699,7 @@ impl App {
             return;
         }
         let show_others = !self.filtering();
-        let window = self.live_resize.then(|| self.window_layout());
+        let window = self.resizing().then(|| self.window_layout());
         let mut resized = false;
         for i in 0..self.workspace().tabs.len() {
             let ws = self.workspace();
@@ -757,7 +841,7 @@ impl App {
 
     // Only a click can grab the sidebar edge. A file drop still targets the whole pane.
     pub(crate) fn focus_pane_on_click(&mut self, x: i32, y: i32) -> bool {
-        !self.on_sidebar_edge(x, y) && self.focus_pane(x, y)
+        !self.on_sidebar_edge(x, y) && self.pane_control(x, y).is_none() && self.focus_pane(x, y)
     }
 
     pub(crate) fn focus_pane(&mut self, x: i32, y: i32) -> bool {
@@ -778,44 +862,95 @@ impl App {
         false
     }
 
+    pub(super) fn pane_control(&self, x: i32, y: i32) -> Option<Target> {
+        let splits = self.workspace().splits.as_ref()?;
+        if !self.terminal_input_active() || !self.marked.is_empty() {
+            return None;
+        }
+        if let Some((_, d)) = splits.divider_at(x, y) {
+            return Some(Target::PaneResize(d.axis));
+        }
+        let lh = self.font.line_height();
+        splits
+            .panes
+            .iter()
+            .find(|p| p.area.close_button(lh).contains(x, y))
+            .map(|p| Target::ClosePane(p.id))
+    }
+
     pub(super) fn begin_divider(&mut self, x: i32, y: i32) -> bool {
-        if !self.split_view()
-            || self.on_sidebar_edge(x, y)
-            || !self.terminal_input_active()
-            || !self.marked.is_empty()
-        {
+        if !self.terminal_input_active() || !self.marked.is_empty() {
             return false;
         }
-        let s = self.spaces[self.current].splits.as_mut().unwrap();
-        s.dragging = s.dividers.iter().position(|b| b.area.contains(x, y));
-        s.dragging.is_some()
+        let Some(s) = &mut self.spaces[self.current].splits else {
+            return false;
+        };
+        let Some((index, d)) = s.divider_at(x, y) else {
+            return false;
+        };
+        let offset = match d.axis {
+            Axis::Right => x - d.area.left,
+            Axis::Down => y - d.area.top,
+        };
+        s.dragging = Some(Drag { index, offset });
+        true
     }
 
     pub(super) fn drag_divider(&mut self, x: i32, y: i32) -> bool {
         let Some(s) = &mut self.spaces[self.current].splits else {
             return false;
         };
-        let Some(mut i) = s.dragging else {
+        let Some(Drag { mut index, offset }) = s.dragging else {
             return false;
         };
-        let Some(&d) = s.dividers.get(i) else {
+        let d = s.dividers[index];
+        let Some(Node::Split {
+            children, ratio, ..
+        }) = s.root.split_at(&mut index)
+        else {
             return false;
         };
-        let (offset, span) = match d.axis {
-            Axis::Right => (x - d.parent.left - GAP / 2, d.parent.width - GAP),
-            Axis::Down => (
-                y - d.parent.top - d.area.height / 2,
-                d.parent.height - d.area.height,
+        let cell = (self.font.cell_width(), self.font.line_height());
+        let [(w1, h1), (w2, h2)] = children.each_ref().map(|c| c.minimum(cell));
+        let (position, current, span, min, other) = match d.axis {
+            Axis::Right => (
+                x - offset - d.parent.left,
+                d.area.left - d.parent.left,
+                d.parent.width - GAP,
+                w1,
+                w2,
             ),
+            Axis::Down => {
+                let lh = cell.1;
+                (
+                    (y - offset - d.parent.top + lh / 2) / lh,
+                    (d.area.top - d.parent.top) / lh,
+                    d.parent.height / lh - 1,
+                    h1 / lh,
+                    h2 / lh,
+                )
+            }
         };
-        let ratio = ((i64::from(offset) * 1000) / i64::from(span)).clamp(1, 999) as u16;
-        s.root.adjust(&mut i, ratio);
+        let position = position.clamp(min, span - other);
+        if position == current {
+            return false;
+        }
+        *ratio = SplitRatio::from_parts(f64::from(position), span);
         self.resize(self.width, self.height);
         true
     }
+
+    pub(super) fn dragging_divider(&self) -> bool {
+        self.spaces
+            .get(self.current)
+            .and_then(|ws| ws.splits.as_ref())
+            .is_some_and(|s| s.dragging.is_some())
+    }
+
     pub(super) fn stop_divider(&mut self) {
-        if let Some(s) = &mut self.spaces[self.current].splits {
-            s.dragging = None;
+        if self.dragging_divider() {
+            self.spaces[self.current].splits.as_mut().unwrap().dragging = None;
+            self.resize(self.width, self.height);
         }
     }
 
@@ -868,7 +1003,7 @@ impl App {
             || self.pinned_name() != splits.painted_pinned.as_deref()
             || self.tab().selected != splits.painted_command
             || self.marked != splits.painted_preedit
-            || self.hover != super::Target::None && self.hover != super::Target::Screen
+            || !self.pane_hover()
         {
             return None;
         }
@@ -912,6 +1047,7 @@ impl App {
                 })
             };
             let scrolled = before.scroll != now.scroll;
+            let close_changed = before.close_hover != now.close_hover;
             if scrolled
                 && !full
                 && now.history.is_none()
@@ -925,6 +1061,7 @@ impl App {
                     rows.clone(),
                     |row| {
                         !target.contains(&row)
+                            || (row == 0 && close_changed)
                             || text_changed(row)
                             || now.cursor.is_some_and(|c| c.0 == row)
                             || before
@@ -950,7 +1087,8 @@ impl App {
             let full = full || scrolled;
             let selection = active && highlight != splits.painted_highlight;
             let changed = |row: usize| {
-                (now.cursor != before.cursor
+                (row == 0 && close_changed)
+                    || (now.cursor != before.cursor
                     && [now.cursor, before.cursor]
                         .into_iter()
                         .flatten()
@@ -970,6 +1108,13 @@ impl App {
             }
         }
         Some(bands)
+    }
+
+    fn pane_hover(&self) -> bool {
+        matches!(
+            self.hover,
+            Target::None | Target::Screen | Target::PaneResize(_) | Target::ClosePane(_)
+        )
     }
 
     fn painted_pane(&self, index: usize) -> Painted {
@@ -1010,10 +1155,11 @@ impl App {
                 )
             }),
             cursor,
+            close_hover: self.hover == Target::ClosePane(tab.id),
             overlay: active
                 && (!self.terminal_input_active()
                     || self.insertion_line().is_some()
-                    || !matches!(self.hover, super::Target::None | super::Target::Screen)),
+                    || !self.pane_hover()),
         }
     }
 
