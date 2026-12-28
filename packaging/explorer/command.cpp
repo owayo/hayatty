@@ -69,8 +69,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI HayattyIntegration(DWORD kind, D
     hr = SHGetKnownFolderPath(FOLDERID_Desktop, KF_FLAG_NO_PACKAGE_REDIRECTION, nullptr, &desktop);
     if (FAILED(hr)) return hr;
     std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> owned(desktop, CoTaskMemFree);
-    return store::desktop(std::wstring(desktop) + L"\\Hayatty (Microsoft Store).lnk",
-                          store::appsFolder + app, action);
+    return store::desktop(desktop, store::appsFolder + app, action);
 } catch (...) { return E_OUTOFMEMORY; }
 
 #define COMMAND_ID "BA38361A-5C5C-40BA-B8DA-9850502A9979"
@@ -170,12 +169,12 @@ public:
         return site ? site->QueryInterface(iid, out) : E_FAIL;
     }
     IFACEMETHODIMP GetTitle(IShellItemArray*, PWSTR* title) override try {
+        constexpr auto ja = L"Hayatty で開く";
+        constexpr auto en = L"Open with Hayatty";
 #ifdef HAYATTY_STORE
         std::wstring app, state;
         const DWORD choice = SUCCEEDED(store::package(app, state)) ? store::displayLanguage(state) : 0;
-        const bool ja = choice == 1 || (choice == 0 && language::automatic());
-        return SHStrDupW(ja ? L"Hayatty で開く (Microsoft Store)"
-                             : L"Open with Hayatty (Microsoft Store)", title);
+        const bool japanese = choice == 1 || (choice == 0 && language::automatic());
 #else
         // Use the same title as the classic menu. Do not display arbitrary registry text.
         // WRL's RuntimeClassFlags already has a member named value.
@@ -183,10 +182,11 @@ public:
         DWORD size = sizeof(registered);
         if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell\\Hayatty.OpenHere",
                 nullptr, RRF_RT_REG_SZ, nullptr, registered, &size) == ERROR_SUCCESS &&
-            (!wcscmp(registered, L"Hayatty で開く") || !wcscmp(registered, L"Open with Hayatty")))
+            (!wcscmp(registered, ja) || !wcscmp(registered, en)))
             return SHStrDupW(registered, title);
-        return SHStrDupW(language::automatic() ? L"Hayatty で開く" : L"Open with Hayatty", title);
+        const bool japanese = language::automatic();
 #endif
+        return SHStrDupW(japanese ? ja : en, title);
     } catch (...) { return E_OUTOFMEMORY; }
     IFACEMETHODIMP GetIcon(IShellItemArray*, PWSTR* icon) override try {
         auto exe = executable();

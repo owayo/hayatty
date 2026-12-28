@@ -90,7 +90,7 @@ struct Shortcut {
     const std::wstring target;
 
     void expect(Action action, HRESULT wanted) const {
-        const HRESULT hr = store::desktop(path, target, action);
+        const HRESULT hr = store::desktop(path.parent_path(), target, action);
         if (hr == wanted) return;
         const char* names[] = {"query", "enable", "disable"};
         printf("Store check failed: %s, %s: %s returned 0x%08lx, expected 0x%08lx\n",
@@ -252,8 +252,8 @@ static bool checkStore() try {
         fs::path temp;
         ~Cleanup() { std::error_code ignored; fs::remove_all(temp, ignored); }
     } cleanup{temp};
-    const auto path = temp / L"Hayatty (Microsoft Store).lnk";
-    const auto spare = temp / L"Hayatty.lnk";
+    const auto path = temp / L"Hayatty.lnk";
+    const auto spare = temp / L"spare.lnk";
     checkSwitches(temp.wstring() + L"\\");
     group = "folder";
     const Shortcut folder{path, temp};
@@ -296,13 +296,11 @@ int wmain(int argc, wchar_t** argv) {
     CLSID id;
 #ifdef HAYATTY_STORE
     CLSIDFromString(L"{BA38361A-5C5C-40BA-B8DA-9850502A9979}", &id);
-    const auto ja = L"Hayatty で開く (Microsoft Store)";
-    const auto en = L"Open with Hayatty (Microsoft Store)";
 #else
     CLSIDFromString(L"{C47963D6-58D5-4ACF-A249-D2ED0A084018}", &id);
+#endif
     const auto ja = L"Hayatty で開く";
     const auto en = L"Open with Hayatty";
-#endif
     ComPtr<IExplorerCommand> command;
     HRESULT hr;
     if (argc == 2) {
