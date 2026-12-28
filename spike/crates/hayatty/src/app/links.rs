@@ -172,7 +172,12 @@ impl App {
         let span = link_span(tab, (row, col))?;
         let id = span.id;
         let wraps = |r: usize| match tab.history.rows.get(r) {
-            Some(line) => line.wraps,
+            // History wrapping only accounts for rows already in scrollback.
+            Some(line) => {
+                line.wraps
+                    || (r + 1 == tab.history.rows.len()
+                        && Some(line.line) == tab.term.history().open_line_id())
+            }
             None => tab.term.row_meta(r - tab.history.rows.len()).is_wrapped(),
         };
         // Bound each side by whole rows, even for an unbroken line.
@@ -586,14 +591,7 @@ mod tests {
                 a.scroll(false, history as i32);
             }
             assert_eq!(a.tab().history.rows.len(), history);
-            // A partial history line ends at the live screen unless its
-            // displayed row actually wraps.
-            let ranges: &[_] = if history == 1 {
-                assert!(!a.tab().history.rows[0].wraps);
-                &[(6, 7), (9, 11), (12, 15), (16, 23), (24, 25)]
-            } else {
-                &[(6, 7), (9, 15), (16, 23), (24, 25)]
-            };
+            let ranges: &[_] = &[(6, 7), (9, 15), (16, 23), (24, 25)];
             for &(from, to) in ranges {
                 let pos = |i: usize| (i / 12, i % 12);
                 for i in from..=to {
@@ -758,6 +756,42 @@ mod tests {
         }
         assert!(bare_target(&chars, 4, &cwd).is_none());
         assert!(bare_target(&chars, 13, &cwd).is_none());
+    }
+
+    #[test]
+    fn bare_links_cross_the_last_history_row_but_stop_at_a_newline() {
+        for text in [
+            "https://example.com/docs/guide/install?lang=ja",
+            "./documentation/terminal/reference/shortcuts.md",
+        ] {
+            for history in 0..=3 {
+                let mut a = app();
+                let tab = a.tab_mut();
+                tab.dir = std::env::temp_dir();
+                tab.term = Terminal::new(20, 4, Default::default());
+                tab.term.feed(text.as_bytes());
+                tab.term.feed(b"\r\nnext");
+                tab.term.feed(&b"\r\nmore".repeat(history));
+                a.scroll(false, history as i32);
+                assert_eq!(a.tab().history.rows.len(), history);
+                for row in 0..3 {
+                    let (x, y) = point(&a, row, 1);
+                    let link = a.link_at(x, y).unwrap();
+                    assert_eq!(link.start, (0, 0));
+                    assert_eq!(link.end, (2, (text.len() - 1) % 20));
+                    if text.starts_with("https:") {
+                        assert_eq!(link.destination.preview(), text);
+                    } else {
+                        assert_eq!(
+                            std::path::Path::new(link.destination.preview()),
+                            a.tab().dir.join(text)
+                        );
+                    }
+                }
+                let (x, y) = point(&a, 3, 0);
+                assert!(a.link_at(x, y).is_none());
+            }
+        }
     }
 
     #[test]
