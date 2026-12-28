@@ -129,7 +129,7 @@ The [benchmark script](../scripts/compare-ghostty.py) creates a release build of
 The default output path for all runs is `spike/target/throughput-*.json`. To recalculate the README table from the saved measurements, run the following command.
 
 ```bash
-/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/throughput-2026-12-24.json
+/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/throughput-2026-12-28.json
 ```
 
 ### Compare memory and CPU use with Ghostty
@@ -154,7 +154,7 @@ Ghostty holds three buffers of its own for as long as its window is visible, so 
 If either app is in the background at the start or end of any interval or during a memory sample, the whole pair is excluded from all metrics. All runs are saved to `spike/target/resources-*.json` by default. To recalculate the README table, run the following command.
 
 ```bash
-/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/resources-2026-12-24.json
+/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/resources-2026-12-28.json
 ```
 
 ### Check the installed core
@@ -187,9 +187,17 @@ mise exec -- cargo test --locked --manifest-path spike/Cargo.toml -p hayatty-ben
 
 The [comparison tests](../spike/crates/hayatty-bench/tests/editing_differential.rs) feed the same input to Hayatty and Alacritty. An unexpected difference fails the test. Both test suites use synthetic input.
 
+### Compare with Windows Terminal
+
+For the README comparison, we closed other Windows Terminal windows and ran Hayatty with bundled ConPTY and Windows Terminal one at a time in the foreground. Both used 120 columns × 40 rows. We launched Windows Terminal with `wt.exe -w new --size 120,40` and alternated which terminal ran first.
+
+We adapted the [writer](../scripts/console-usage.cs) startup code to support Windows Terminal. It wrote identical logs synchronously in 64 KiB chunks. Timing ended when the last write returned. CPU and memory figures include each terminal and its dedicated `OpenConsole.exe` process.
+
+[Samples](benchmarks/windows-terminal-2026-12-28.json) · [Test conditions and interaction results](https://github.com/owayo/hayatty/issues/575#issuecomment-8142379534)
+
 ### Compare Windows Command Prompt
 
-Run `make compare-cmd` on an idle Windows 11 x64 desktop. Keep each window in front while it runs. A full run can take tens of minutes. Use these commands to reproduce the three configurations in the README and replay a saved report.
+Run `make compare-cmd` on an idle Windows 11 x64 desktop. Keep each window in front while it runs. A full run can take tens of minutes. Use these commands to reproduce the three legacy configurations and replay a saved report.
 
 ```powershell
 make compare-cmd ARGS="-Both -Rounds 5 -Megabytes 20 -MixedRepeats 1"

@@ -129,7 +129,7 @@ make compare-ghostty
 全試行のデータは既定で `spike/target/throughput-*.json` に残ります。README の表は次のコマンドで再集計できます。
 
 ```bash
-/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/throughput-2026-12-24.json
+/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/throughput-2026-12-28.json
 ```
 
 ### メモリ使用量と CPU 負荷の比較
@@ -154,7 +154,7 @@ Ghostty は、ウィンドウが見えている間は自分のバッファを 3 
 どちらかのアプリが区間の開始時や終了時、メモリの測定時のいずれかに背面にあれば、その組を全指標から除きます。全試行は既定で `spike/target/resources-*.json` に保存されます。README の表は次のコマンドで再集計できます。
 
 ```bash
-/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/resources-2026-12-24.json
+/usr/bin/python3 -I scripts/compare-ghostty.py --report docs/benchmarks/resources-2026-12-28.json
 ```
 
 ### インストールしたコアを確かめる
@@ -187,9 +187,17 @@ mise exec -- cargo test --locked --manifest-path spike/Cargo.toml -p hayatty-ben
 
 [差分テスト](../spike/crates/hayatty-bench/tests/editing_differential.rs)では、Hayatty と Alacritty に同じ入力を与えます。想定外の違いがあればテストは失敗します。どちらのテストも試験用に作ったデータで動きます。
 
+### Windows Terminal と比べる
+
+README の比較では、ほかの Windows Terminal を終了し、同梱版 ConPTY の Hayatty と Windows Terminal を 1 つずつ前面で開きました。両方とも 120 列 × 40 行です。Windows Terminal は `wt.exe -w new --size 120,40` で起動し、各回で先に開く端末を交互に変えました。
+
+[書き込みプログラム](../scripts/console-usage.cs)の起動処理を Windows Terminal にも対応させ、同じ合成ログを 64 KiB ずつ同期書き込みしました。速度は最後の書き込みが戻るまでを測り、CPU とメモリは各端末の本体と専用の `OpenConsole.exe` の値を合計しました。
+
+[各回の値](benchmarks/windows-terminal-2026-12-28.json) · [計測条件と操作試験の結果](https://github.com/owayo/hayatty/issues/575#issuecomment-8142379534)
+
 ### Windows のコマンドプロンプトと比べる
 
-Windows 11 x64 で `make compare-cmd` を実行します。計測中はウィンドウを操作せず、前面に置いてください。全試行に数十分かかることがあります。README の 3 構成を同じ入力で測るには、次のコマンドを使います。
+Windows 11 x64 で `make compare-cmd` を実行します。計測中はウィンドウを操作せず、前面に置いてください。全試行に数十分かかることがあります。従来の 3 構成を同じ入力で測るには、次のコマンドを使います。
 
 ```powershell
 make compare-cmd ARGS="-Both -Rounds 5 -Megabytes 20 -MixedRepeats 1"

@@ -1,17 +1,17 @@
 {
   "mode": "throughput",
   "ghostty": "Ghostty 1.4.0",
-  "macos": "27.3",
+  "macos": "27.3.1",
   "cpu": "Apple M2",
   "memory_bytes": 25769803776,
-  "commit": "d1f7d16cc131d19f05ae7cc574b60bc3d455d29d",
+  "commit": "1c312f0189cbb712a9905f7f9c39d7ebf5debf81",
   "blocks": [
     {
       "Hayatty": [
         {
           "ascii": {
             "bytes": 150000046,
-            "seconds": 0.4774780000000003,
+            "seconds": 0.4189682090000002,
             "foreground": [
               true,
               true
@@ -19,7 +19,7 @@
           },
           "japanese": {
             "bytes": 150000070,
-            "seconds": 0.4931157919999998,
+            "seconds": 0.45699625,
             "foreground": [
               true,
               true
@@ -27,7 +27,7 @@
           },
           "sgr": {
             "bytes": 150000284,
-            "seconds": 0.7079444590000001,
+            "seconds": 0.45705433299999987,
             "foreground": [
               true,
               true
@@ -35,7 +35,7 @@
           },
           "gauge": {
             "bytes": 150001100,
-            "seconds": 0.47708204200000015,
+            "seconds": 0.4227007500000006,
             "foreground": [
               true,
               true
@@ -45,7 +45,7 @@
         {
           "japanese": {
             "bytes": 150000070,
-            "seconds": 0.4779793750000003,
+            "seconds": 0.42649712500000003,
             "foreground": [
               true,
               true
@@ -53,7 +53,7 @@
           },
           "sgr": {
             "bytes": 150000284,
-            "seconds": 0.477080666,
+            "seconds": 0.45934975000000033,
             "foreground": [
               true,
               true
@@ -61,7 +61,7 @@
           },
           "gauge": {
             "bytes": 150001100,
-            "seconds": 0.5084368750000001,
+            "seconds": 0.422736875,
             "foreground": [
               true,
               true
@@ -69,7 +69,7 @@
           },
           "ascii": {
             "bytes": 150000046,
-            "seconds": 0.4673967500000007,
+            "seconds": 0.41487704199999964,
             "foreground": [
               true,
               true
@@ -79,7 +79,7 @@
         {
           "sgr": {
             "bytes": 150000284,
-            "seconds": 0.4890404159999999,
+            "seconds": 0.45542374999999957,
             "foreground": [
               true,
               true
@@ -87,7 +87,7 @@
           },
           "gauge": {
             "bytes": 150001100,
-            "seconds": 0.5073834169999998,
+            "seconds": 0.4296560419999995,
             "foreground": [
               true,
               true
@@ -95,7 +95,7 @@
           },
           "ascii": {
             "bytes": 150000046,
-            "seconds": 0.4695286250000006,
+            "seconds": 0.4213765419999991,
             "foreground": [
               true,
               true
@@ -103,7 +103,7 @@
           },
           "japanese": {
             "bytes": 150000070,
-            "seconds": 0.5095012499999996,
+            "seconds": 0.42189350000000125,
             "foreground": [
               true,
               true
@@ -115,7 +115,7 @@
         {
           "ascii": {
             "bytes": 150000046,
-            "seconds": 0.4028755420000003,
+            "seconds": 0.4191850830000001,
             "foreground": [
               true,
               true
@@ -123,7 +123,7 @@
           },
           "japanese": {
             "bytes": 150000070,
-            "seconds": 0.45837216699999983,
+            "seconds": 0.4133829999999996,
             "foreground": [
               true,
               true
@@ -131,7 +131,7 @@
           },
           "sgr": {
             "bytes": 150000284,
-            "seconds": 0.6341680000000003,
+            "seconds": 0.6325325420000003,
             "foreground": [
               true,
               true
@@ -139,7 +139,7 @@
           },
           "gauge": {
             "bytes": 150001100,
-            "seconds": 0.5332417500000002,
+            "seconds": 0.5362681250000003,
             "foreground": [
               true,
               true
@@ -149,7 +149,7 @@
         {
           "japanese": {
             "bytes": 150000070,
-            "seconds": 0.4041857499999999,
+            "seconds": 0.48118079199999997,
             "foreground": [
               true,
               true
@@ -157,7 +157,7 @@
           },
           "sgr": {
             "bytes": 150000284,
-            "seconds": 0.6556848329999996,
+            "seconds": 0.6318758339999997,
             "foreground": [
               true,
               true
@@ -165,7 +165,7 @@
           },
           "gauge": {
             "bytes": 150001100,
-            "seconds": 0.6135941250000005,
+            "seconds": 0.5322637090000004,
             "foreground": [
               true,
               true
@@ -173,7 +173,7 @@
           },
           "ascii": {
             "bytes": 150000046,
-            "seconds": 0.39986362500000006,
+            "seconds": 0.4100711669999999,
             "foreground": [
               true,
               true
@@ -183,7 +183,7 @@
         {
           "sgr": {
             "bytes": 150000284,
-            "seconds": 0.6499448329999993,
+            "seconds": 0.631136957999999,
             "foreground": [
               true,
               true
@@ -191,7 +191,7 @@
           },
           "gauge": {
             "bytes": 150001100,
-            "seconds": 0.5826430830000007,
+            "seconds": 0.5325429590000006,
             "foreground": [
               true,
               true
@@ -199,7 +199,7 @@
           },
           "ascii": {
             "bytes": 150000046,
-            "seconds": 0.4013746660000006,
+            "seconds": 0.41393179199999963,
             "foreground": [
               true,
               true
@@ -207,7 +207,7 @@
           },
           "japanese": {
             "bytes": 150000070,
-            "seconds": 0.40254191700000064,
+            "seconds": 0.4154918340000009,
             "foreground": [
               true,
               true
@@ -221,7 +221,7 @@
         {
           "sgr": {
             "bytes": 150000284,
-            "seconds": 0.6322432920000001,
+            "seconds": 0.636968875,
             "foreground": [
               true,
               true
@@ -229,7 +229,7 @@
           },
           "gauge": {
             "bytes": 150001100,
-            "seconds": 0.5287562079999999,
+            "seconds": 0.5765575410000001,
             "foreground": [
               true,
               true
@@ -237,7 +237,7 @@
           },
           "ascii": {
             "bytes": 150000046,
-            "seconds": 0.3951819999999997,
+            "seconds": 0.41066829099999946,
             "foreground": [
               true,
               true
@@ -245,7 +245,7 @@
           },
           "japanese": {
             "bytes": 150000070,
-            "seconds": 0.401639125,
+            "seconds": 0.430852958,
             "foreground": [
               true,
               true
@@ -255,7 +255,7 @@
         {
           "gauge": {
             "bytes": 150001100,
-            "seconds": 0.5306045829999997,
+            "seconds": 0.532777125,
             "foreground": [
               true,
               true
@@ -263,7 +263,7 @@
           },
           "ascii": {
             "bytes": 150000046,
-            "seconds": 0.40143487499999964,
+            "seconds": 0.4115227499999996,
             "foreground": [
               true,
               true
@@ -271,7 +271,7 @@
           },
           "japanese": {
             "bytes": 150000070,
-            "seconds": 0.40041045799999964,
+            "seconds": 0.41719545800000013,
             "foreground": [
               true,
               true
@@ -279,7 +279,7 @@
           },
           "sgr": {
             "bytes": 150000284,
-            "seconds": 0.6815390419999998,
+            "seconds": 0.6468053749999996,
             "foreground": [
               true,
               true
@@ -289,7 +289,7 @@
         {
           "ascii": {
             "bytes": 150000046,
-            "seconds": 0.3989691670000006,
+            "seconds": 0.4121395000000003,
             "foreground": [
               true,
               true
@@ -297,7 +297,7 @@
           },
           "japanese": {
             "bytes": 150000070,
-            "seconds": 0.4037284999999997,
+            "seconds": 0.4135865410000008,
             "foreground": [
               true,
               true
@@ -305,7 +305,7 @@
           },
           "sgr": {
             "bytes": 150000284,
-            "seconds": 0.6269612920000007,
+            "seconds": 0.6331076669999991,
             "foreground": [
               true,
               true
@@ -313,7 +313,7 @@
           },
           "gauge": {
             "bytes": 150001100,
-            "seconds": 0.5326192079999998,
+            "seconds": 0.5430332090000007,
             "foreground": [
               true,
               true
@@ -325,7 +325,7 @@
         {
           "sgr": {
             "bytes": 150000284,
-            "seconds": 0.4816575420000002,
+            "seconds": 0.4735306659999998,
             "foreground": [
               true,
               true
@@ -333,7 +333,7 @@
           },
           "gauge": {
             "bytes": 150001100,
-            "seconds": 0.49602345800000025,
+            "seconds": 0.41185133400000007,
             "foreground": [
               true,
               true
@@ -341,7 +341,7 @@
           },
           "ascii": {
             "bytes": 150000046,
-            "seconds": 0.4602141660000001,
+            "seconds": 0.415570083,
             "foreground": [
               true,
               true
@@ -349,7 +349,7 @@
           },
           "japanese": {
             "bytes": 150000070,
-            "seconds": 0.4929080419999998,
+            "seconds": 0.42310345799999993,
             "foreground": [
               true,
               true
@@ -359,7 +359,7 @@
         {
           "gauge": {
             "bytes": 150001100,
-            "seconds": 0.5022132919999995,
+            "seconds": 0.4227702080000002,
             "foreground": [
               true,
               true
@@ -367,7 +367,7 @@
           },
           "ascii": {
             "bytes": 150000046,
-            "seconds": 0.4614896660000003,
+            "seconds": 0.42053662499999955,
             "foreground": [
               true,
               true
@@ -375,7 +375,7 @@
           },
           "japanese": {
             "bytes": 150000070,
-            "seconds": 0.47514245799999966,
+            "seconds": 0.41936729199999956,
             "foreground": [
               true,
               true
@@ -383,7 +383,7 @@
           },
           "sgr": {
             "bytes": 150000284,
-            "seconds": 0.4703348749999998,
+            "seconds": 0.4603190829999999,
             "foreground": [
               true,
               true
@@ -393,7 +393,7 @@
         {
           "ascii": {
             "bytes": 150000046,
-            "seconds": 0.45872483300000066,
+            "seconds": 0.4232607080000008,
             "foreground": [
               true,
               true
@@ -401,7 +401,7 @@
           },
           "japanese": {
             "bytes": 150000070,
-            "seconds": 0.4792057080000003,
+            "seconds": 0.4198283329999999,
             "foreground": [
               true,
               true
@@ -409,7 +409,7 @@
           },
           "sgr": {
             "bytes": 150000284,
-            "seconds": 0.5245594999999987,
+            "seconds": 0.4618108329999995,
             "foreground": [
               true,
               true
@@ -417,7 +417,7 @@
           },
           "gauge": {
             "bytes": 150001100,
-            "seconds": 0.5009740420000011,
+            "seconds": 0.4216001659999993,
             "foreground": [
               true,
               true
