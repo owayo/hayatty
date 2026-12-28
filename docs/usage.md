@@ -421,6 +421,8 @@ Settings files created by 26.12.109 or earlier may contain `bundled-conpty = fal
 
 Keep the `ConPTY` folder next to `hayatty.exe` when extracting the ZIP. Hayatty also falls back to the system version if those files are missing, fail the SHA-256 check or are blocked from running.
 
+**Open with Hayatty** brings the window that opens the folder to the front so you can start typing. In single-window mode, Hayatty restores the existing window if it was minimized.
+
 ### Microsoft Store edition
 
 Use **Settings → Windows** to enable the **Hayatty** desktop shortcut and the **Open with Hayatty** menu independently. Both start off. Right-click a folder or its background and select **Open with Hayatty** to start the Store edition there. The standalone edition retains its own settings.

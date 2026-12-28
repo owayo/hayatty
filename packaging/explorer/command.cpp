@@ -35,6 +35,9 @@ static HRESULT launch(const std::wstring&, const std::wstring& args) {
     hr = CoCreateInstance(CLSID_ApplicationActivationManager, nullptr, CLSCTX_LOCAL_SERVER,
                           IID_PPV_ARGS(&manager));
     if (FAILED(hr)) return hr;
+    // Pass Explorer's foreground permission through the activation broker when available.
+    // A denied focus change must not prevent the folder from opening.
+    CoAllowSetForegroundWindow(manager.Get(), nullptr);
     DWORD pid;
     return manager->ActivateApplication(app.c_str(), args.c_str(), AO_NONE, &pid);
 }
@@ -125,6 +128,8 @@ static HRESULT launch(const std::wstring& exe, const std::wstring& args) {
     ComPtr<IShellDispatch2> shell;
     hr = app.As(&shell);
     if (FAILED(hr)) return hr;
+    // The desktop shell can be in a different process from the folder window.
+    CoAllowSetForegroundWindow(shell.Get(), nullptr);
     BSTR file = SysAllocString(exe.c_str());
     VARIANT parameters{};
     parameters.vt = VT_BSTR;
