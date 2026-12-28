@@ -138,6 +138,7 @@ test-store-submit: ## Check the Store submission script against a local stand-in
 
 .PHONY: test-homebrew
 test-homebrew: ## Check the Homebrew cask update without publishing
+	$(RUN) actionlint .github/workflows/release.yml .github/workflows/homebrew.yml
 	$(RUN) $(PYTHON) -B packaging/homebrew/test_update.py
 
 .PHONY: ci-linux

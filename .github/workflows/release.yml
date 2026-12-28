@@ -315,6 +315,9 @@ jobs:
     uses: ./.github/workflows/homebrew.yml
     with:
       tag: ${{ needs.prepare-release.outputs.tag }}
+    # Name the secret here so the called job can read it from the homebrew environment.
+    secrets:
+      HOMEBREW_DEPLOY_KEY: ${{ secrets.HOMEBREW_DEPLOY_KEY }}
 
   store:
     name: Submit to Microsoft Store

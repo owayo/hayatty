@@ -102,9 +102,9 @@ The [Release](../.github/workflows/release.yml) workflow leaves `dry_run` unchec
 
 After publication, [Update Homebrew](../.github/workflows/homebrew.yml) updates the [Homebrew cask](https://github.com/owayo/homebrew-hayatty/blob/main/Casks/hayatty.rb) in parallel with Microsoft Store submission. It updates the version and hash together after checking the published DMG against SHA256SUMS for that release. Dry runs leave the tap unchanged.
 
-To repair the tap independently, run `gh workflow run homebrew.yml --ref main`. It uses the latest stable release and makes no commit if the cask already matches. It stops if the checksum changes for the same version or the cask is newer. Run `make test-homebrew` on Linux to test the update logic.
+To repair the tap independently, run `gh workflow run homebrew.yml --ref main`. If the cask already matches the latest stable release, the job checks write access with `git push --dry-run` without making a commit. It stops if the checksum changes for the same version or the cask is newer. Run `make test-homebrew` to check the workflow call from Release and test the cask update logic.
 
-Use a write-enabled deploy key dedicated to `owayo/homebrew-hayatty`. Store its private key as `HOMEBREW_DEPLOY_KEY` in the `homebrew` GitHub Actions environment restricted to the `main` branch.
+Use a write-enabled deploy key dedicated to `owayo/homebrew-hayatty`. Store its private key as `HOMEBREW_DEPLOY_KEY` in the `homebrew` GitHub Actions environment restricted to the `main` branch. The job stops before checkout if the key is missing. If only manual runs succeed, check that the `homebrew` job in Release lists this name under `secrets`.
 
 **To test without publishing, check `dry_run` before starting the workflow.** The workflow verifies both installers without creating a commit, tag or release. You can download the artifacts from the workflow run.
 

@@ -6,6 +6,9 @@ on:
       tag:
         type: string
         required: true
+    secrets:
+      HOMEBREW_DEPLOY_KEY:
+        required: true
   # Repair the tap from the latest stable release without republishing the app.
   workflow_dispatch:
 
@@ -23,6 +26,14 @@ jobs:
       MISE_LOCKED: "1"
       MISE_DISABLE_TOOLS: "cargo:owayo/depup"
     steps:
+      - name: Require the tap deploy key
+        env:
+          HAS_DEPLOY_KEY: ${{ secrets.HOMEBREW_DEPLOY_KEY != '' }}
+        run: |
+          if [[ "$HAS_DEPLOY_KEY" != true ]]; then
+            echo "::error::HOMEBREW_DEPLOY_KEY is missing. Check the homebrew environment and the calling workflow."
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -51,8 +62,8 @@ jobs:
         run: |
           set -euo pipefail
           if git diff --quiet -- Casks/hayatty.rb; then
-            echo "Hayatty $VERSION is already up to date"
             git push --dry-run origin HEAD:refs/heads/main
+            echo "Hayatty $VERSION is already up to date"
             exit 0
           fi
           git config user.name "github-actions[bot]"
