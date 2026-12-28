@@ -414,7 +414,8 @@ fn bare_target(
         .iter()
         .position(|&c| boundary(c))
         .map_or(line.len(), |i| at + i);
-    while start < end && matches!(line[start], '(' | '[' | '{') {
+    // A wide separator leaves its second column immediately before the token.
+    while start < end && matches!(line[start], '\0' | '(' | '[' | '{') {
         start += 1;
     }
     let scheme = line[start..end]
@@ -859,6 +860,31 @@ mod tests {
                 a.click_count(x, y, 2);
                 assert_eq!(a.copy(), "because");
             }
+        }
+    }
+
+    #[test]
+    fn double_click_skips_both_halves_of_a_wide_separator() {
+        for (prefix, cols, name) in [
+            ("「", 2, "src/app.rs"),
+            ("（", 2, "src/app.rs"),
+            ("変更した。", 10, "./README.md"),
+            ("、", 2, "./日本語.md"),
+            ("　", 2, "日本語/file.md"),
+            ("(", 1, "src/app.rs"),
+            ("「", 2, "https://example.com/a"),
+        ] {
+            let mut a = app();
+            a.tab_mut().dir = std::env::temp_dir();
+            a.tab_mut()
+                .term
+                .feed(format!("{prefix}{name}」").as_bytes());
+            let (x, y) = point(&a, 0, cols + 1);
+            assert_eq!(a.link_at(x, y).unwrap().start, (0, cols as usize));
+            a.click_count(x, y, 2);
+            assert_eq!(a.copy(), name);
+            let (x, y) = point(&a, 0, cols - 1);
+            assert!(a.link_at(x, y).is_none());
         }
     }
 
