@@ -1,8 +1,8 @@
 //! 1 フレーム中に使った向きの濃淡だけを保持し、文字色は描画時に指定する。
-use super::{GlyphPass, rect};
+use super::{GlyphPass, image_mask, rect};
 use crate::paint::rounded::Corner;
-use objc2_core_foundation::{CFData, CFRetained};
-use objc2_core_graphics::{CGContext, CGDataProvider, CGImage};
+use objc2_core_foundation::CFRetained;
+use objc2_core_graphics::{CGContext, CGImage};
 
 #[derive(Default)]
 pub(super) struct Masks {
@@ -18,10 +18,7 @@ impl Masks {
         let mut pixels = vec![0; n * n];
         // 画像マスクは 0 の画素を塗り、255 の画素を塗らない。
         corner.samples(scale, |x, y, alpha| pixels[y * n + x] = 255 - alpha);
-        let data = CFData::from_bytes(&pixels);
-        let provider = CGDataProvider::with_cf_data(Some(&data))?;
-        // SAFETY: provider は n 行 × n バイトを持つ。decode の null は既定の対応を表す。
-        unsafe { CGImage::mask_create(n, n, 8, 8, n, Some(&provider), std::ptr::null(), false) }
+        image_mask(n, &pixels)
     }
 
     pub(super) fn draw(&mut self, pass: &mut GlyphPass, corner: Corner) -> bool {
