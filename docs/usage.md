@@ -62,7 +62,18 @@ To save a preset, enter both numbers and click **Add**. Select a preset and edit
 
 If the requested size is below the window minimum or exceeds the available screen area, Hayatty explains why and leaves the window unchanged. On Mac, exit full screen before applying a size.
 
-The app icon, sidebar toggle and Settings sit at the top left of the title bar. Click the app icon to see which version of Hayatty is running. The same version appears at the top of every Settings tab. From the command line, run `hayatty --version`.
+The title bar shows the app name and running version together, for example `Hayatty v26.12.112`. The title hides when the pinned command or Git counts leave too little room. You can also check the version by clicking the app icon on the left, looking at the top of Settings or running `hayatty --version`.
+
+On macOS, use the menu bar at the top of the screen. The **Hayatty** menu also opens Settings and About Hayatty. On Windows, look to the right of **Settings** in the title bar. If the window is narrow, click the button with three lines.
+
+| Menu | Common actions |
+| --- | --- |
+| File | Create a workspace or tab, split right or down, close a tab or workspace |
+| Edit | Copy a selection or command output, paste, search history |
+| View | Change the terminal font size, toggle the sidebar, zoom or equalize panes |
+| Window | Go to the previous or next tab, minimize, zoom or toggle full screen on macOS, maximize or restore on Windows |
+
+**View** → **Reset Font Size** keeps your chosen font families.
 
 In **General**, single-window mode is on by default. On Windows, launching Hayatty again or choosing **Open with Hayatty** in Explorer adds a workspace to a window using the same settings directory. On Mac, launching the executable again adds a workspace to the last active window. On Mac, run `/Applications/Hayatty.app/Contents/MacOS/hayatty --directory "$PWD"` to open the current directory in the last active Hayatty window. Turning single-window mode off opens a separate window. On Mac, clicking the Dock icon brings the window with the selected tab to the front. Enable **Open as tab if first tab’s folder matches** to add a tab when the requested directory matches a workspace’s first tab. The active workspace takes priority. On Mac, AppleScript’s `open workspace` also follows these two settings.
 

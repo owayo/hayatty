@@ -2068,6 +2068,9 @@ fn open_link(hwnd: HWND, destination: Destination) {
     }
 }
 
+#[path = "windows/main_menu.rs"]
+mod main_menu;
+
 fn act(hwnd: HWND, action: Action) {
     unsafe {
         match action {
@@ -2084,8 +2087,8 @@ fn act(hwnd: HWND, action: Action) {
                 }
             }
             Action::Copy(part) => clipboard(hwnd, true, Some(part)),
-            Action::CopyLink(url) => {
-                put_text(hwnd, &url);
+            Action::CopyText(text) => {
+                put_text(hwnd, &text);
             }
             Action::Paste => clipboard(hwnd, false, None),
             Action::CopyMcp(button) => {
@@ -2104,6 +2107,7 @@ fn act(hwnd: HWND, action: Action) {
                 with_app(App::open_settings);
             }
             Action::Window(which) => match which {
+                Target::MainMenu(menu) => main_menu::show(hwnd, menu),
                 Target::Minimize => {
                     ShowWindow(hwnd, SW_MINIMIZE);
                 }

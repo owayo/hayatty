@@ -33,7 +33,7 @@ impl Area {
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-enum Axis {
+pub(super) enum Axis {
     Right,
     Down,
 }
@@ -637,20 +637,22 @@ impl App {
         }
     }
 
-    fn split(&mut self, axis: Axis) {
+    pub(super) fn can_split(&self, axis: Axis) -> bool {
         let a = self.pane_area();
         let (cw, lh) = (self.font.cell_width(), self.font.line_height());
         let fits = match axis {
             Axis::Right => a.width >= 2 * (2 * PAD + 8 * cw) + GAP,
             Axis::Down => a.height >= (2 * MIN_ROWS + 1) * lh,
         };
-        if !fits
-            || self
-                .workspace()
-                .splits
-                .as_ref()
-                .is_some_and(|s| s.dividers.is_empty())
-        {
+        fits && self
+            .workspace()
+            .splits
+            .as_ref()
+            .is_none_or(|s| !s.dividers.is_empty())
+    }
+
+    fn split(&mut self, axis: Axis) {
+        if !self.can_split(axis) {
             return;
         }
         let launch = self.tab().shell_launch();

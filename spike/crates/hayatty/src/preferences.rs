@@ -274,9 +274,9 @@ fn write_cursor_color(doc: &mut DocumentMut, color: Option<u32>) {
     }
 }
 const DEFAULT_UI_SIZE: i64 = 14;
-const DEFAULT_TERMINAL_SIZE: i64 = 13;
+pub(crate) const DEFAULT_TERMINAL_SIZE: i64 = 13;
 const UI_RANGE: std::ops::RangeInclusive<i64> = 12..=18;
-const TERMINAL_RANGE: std::ops::RangeInclusive<i64> = 10..=24;
+pub(crate) const TERMINAL_RANGE: std::ops::RangeInclusive<i64> = 10..=24;
 
 fn migrate(old: &Path) -> DocumentMut {
     let mut doc = DocumentMut::new();

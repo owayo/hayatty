@@ -2893,9 +2893,31 @@ define_class!(
         fn key(&self,event:&NSEvent){
             if !self.shortcut(event) {self.interpretKeyEvents(&NSArray::from_slice(&[event]));}
         }
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            menubar::Command::from_id(item.tag() as usize).is_some_and(|command| {
+                self.ivars().try_borrow().is_ok_and(|app| app.menu_enabled(command))
+            })
+        }
+        #[unsafe(method(hayattyMenu:))]
+        fn menu_item(&self, item: &NSMenuItem) {
+            if let Some(command) = menubar::Command::from_id(item.tag() as usize) {
+                let action = {
+                    let mut app = self.ivars().borrow_mut();
+                    let action = app.menu_action(command);
+                    self.update_drag_timer(&mut app);
+                    action
+                };
+                self.act(action);
+            }
+        }
         #[unsafe(method(performKeyEquivalent:))]
         fn equivalent(&self,event:&NSEvent)->bool{
-            event.modifierFlags().contains(Mods::Command) && self.shortcut(event)
+            // フルスクリーンのキーは履歴検索より先に AppKit へ渡す。
+            let mods = event.modifierFlags();
+            mods.contains(Mods::Command)
+                && !(mods.contains(Mods::Control) && event.keyCode() == 3)
+                && self.shortcut(event)
         }
     }
     unsafe impl NSTextInputClient for View {
@@ -3134,7 +3156,7 @@ impl View {
             Action::Settings => self.ivars().borrow_mut().open_settings(),
             Action::OpenFontPage(url) => self.open_link(Destination::Web(url.into())),
             Action::Copy(part) => self.copy(self.ivars().borrow_mut().copy_part(part)),
-            Action::CopyLink(url) => self.copy(url),
+            Action::CopyText(text) => self.copy(text),
             Action::Paste => self.paste(),
             Action::CopyMcp(button) => {
                 let text = self.ivars().borrow().mcp_copy(button);
@@ -3359,16 +3381,7 @@ impl View {
                 "m" if shift && !option && !ctrl => a.open_mcp(),
                 "o" if shift && !option && !ctrl => a.open_output_menu(),
                 "u" if shift && !option && !ctrl => a.open_latest_notification(),
-                "n" if shift => {
-                    let dir = a.tab().dir.clone();
-                    if crate::preferences::read(crate::preferences::Setting::SingleWindow) {
-                        let mut launch = Launch::shell();
-                        launch.dir = dir;
-                        a.new_space(launch);
-                    } else if let Err(err) = spawn_window(Some(dir)) {
-                        a.message = Some(err.to_string());
-                    }
-                }
+                "n" if shift => a.new_window(),
                 "n" => a.new_space(Launch::shell()),
                 "t" => a.add(),
                 "w" if shift => action = a.close_workspace(a.current),
@@ -3534,7 +3547,6 @@ pub(crate) fn spawn_window(dir: Option<std::path::PathBuf>) -> std::io::Result<u
 }
 
 thread_local! {
-    static QUIT: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
     // runModal 中にもう一度終了を求められても、保存エラーの画面を重ねない。
     static SAVE_WARNING_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // applicationWillTerminate: の後は run から戻らないので、run の変数には持たせない。
@@ -3544,12 +3556,13 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-pub fn update_quit_title() {
-    QUIT.with(|slot| {
-        if let Some(item) = slot.borrow().as_ref() {
-            item.setTitle(&NSString::from_str(tr!("Hayatty を終了", "Quit Hayatty")));
-        }
-    });
+#[path = "macos/main_menu.rs"]
+mod main_menu;
+
+pub fn update_main_menu() {
+    if let Some(mtm) = MainThreadMarker::new() {
+        main_menu::install(&NSApplication::sharedApplication(mtm), mtm);
+    }
 }
 
 /// ウィンドウの大きさと配置を保存し、全タブのシェルを終わらせる。
@@ -3623,22 +3636,7 @@ pub fn run(launch: Launch) -> ExitCode {
         MCP_WINDOW.set(crate::mcp::WindowGuard::register().ok());
         let mut app = App::new(width, height, Arc::new(wake), launch);
         app.set_caret(cursor::system_caret());
-        let menu = NSMenu::new(mtm);
-        let item = NSMenuItem::new(mtm);
-        let sub = NSMenu::new(mtm);
-        let quit = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                &NSString::from_str(tr!("Hayatty を終了", "Quit Hayatty")),
-                Some(sel!(performClose:)),
-                ns_string!("q"),
-            )
-        };
-        sub.addItem(&quit);
-        item.setSubmenu(Some(&sub));
-        menu.addItem(&item);
-        ns.setMainMenu(Some(&menu));
-        QUIT.with(|slot| *slot.borrow_mut() = Some(quit));
+        main_menu::install(&ns, mtm);
         // SAFETY: the view and window are main-thread objects retained throughout the run loop.
         let view = View::alloc(mtm).set_ivars(RefCell::new(app));
         let view: Retained<View> = unsafe { msg_send![super(view), initWithFrame:frame] };

@@ -268,7 +268,9 @@ Press `Ctrl+C` or close the tab to cancel. The tab keeps the final output and sh
 | Filter output | `Alt` + `Shift` + `F` | `⌥` + `⇧` + `F` |
 | Previous or next command | `Ctrl` + `Shift` + `↑` / `Ctrl` + `Shift` + `↓` | `⌘` + `↑` / `⌘` + `↓` |
 
-Click the app icon on the left of the title bar to check which version of Hayatty is running. The same version appears at the top of Settings.
+The title bar shows the running version next to Hayatty. If space is tight, click the app icon on the left or check the top of Settings to see the version.
+
+Find **File**, **Edit**, **View** and **Window** in the macOS menu bar or to the right of **Settings** in the Windows title bar. On Windows, a single button with three lines opens all four menus when space is tight.
 
 Switch between Japanese and English in **Settings → General → Display language**. The default, **Auto**, follows OS preferences and falls back to English.
 

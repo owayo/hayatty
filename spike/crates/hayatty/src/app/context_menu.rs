@@ -406,7 +406,7 @@ impl App {
                     },
                     Item::CopyLink,
                 ) => {
-                    return link.into_url(self).map_or(Action::None, Action::CopyLink);
+                    return link.into_url(self).map_or(Action::None, Action::CopyText);
                 }
                 (Subject::Output { .. }, Item::Copy(part)) => return Action::Copy(part),
                 (Subject::Output { .. }, Item::Filter) => self.toggle_filter(),
@@ -970,7 +970,7 @@ mod tests {
         assert_eq!(a.menu.as_ref().unwrap().items().len(), 1);
         assert_eq!(
             choose(&mut a, "リンク先をコピー"),
-            Action::CopyLink(URL.into())
+            Action::CopyText(URL.into())
         );
         assert!(a.menu.is_none());
         assert_eq!(a.copy(), "資料");
@@ -996,7 +996,7 @@ mod tests {
             for (row, col) in [(0, 11), (1, 1)] {
                 shift_right_click(&mut a, row, col);
                 a.overlay_key(Home, false);
-                assert_eq!(a.overlay_key(Activate, false), Action::CopyLink(URL.into()));
+                assert_eq!(a.overlay_key(Activate, false), Action::CopyText(URL.into()));
             }
         }
     }
@@ -1019,7 +1019,7 @@ mod tests {
         shift_right_click(&mut a, 1, 1);
         assert_eq!(
             choose(&mut a, "リンク先をコピー"),
-            Action::CopyLink(URL.into())
+            Action::CopyText(URL.into())
         );
     }
 

@@ -7,6 +7,7 @@ mod grid_size;
 mod keyboard;
 mod links;
 mod mcp_panel;
+pub(crate) mod menubar;
 mod mouse;
 mod notifications;
 pub(crate) use notifications::program_label;
@@ -834,6 +835,8 @@ pub enum Target {
     #[cfg(windows)]
     Minimize,
     #[cfg(windows)]
+    MainMenu(Option<menubar::Menu>),
+    #[cfg(windows)]
     Maximize,
     #[cfg(windows)]
     Quit,
@@ -879,7 +882,7 @@ pub enum Action {
     #[cfg(target_os = "macos")]
     OpenFontPage(&'static str),
     Copy(Part),
-    CopyLink(String),
+    CopyText(String),
     Paste,
     #[cfg(windows)]
     Associate(usize, bool),
@@ -2543,8 +2546,9 @@ impl App {
     pub fn pinned_actions(&self) -> impl Iterator<Item = (i32, i32, &'static str, Target)> {
         let em = self.font.size;
         let mut right = self.width - CONTROLS - 12;
+        let content = self.title_content_x();
         // 3 ボタンの余白と間隔で 70 px。狭い画面では差分の件数より出力の操作を優先する。
-        if right - PINNED_X >= 4 * em + 70 + 144
+        if right - content >= 4 * em + 70 + 144
             && self
                 .changes
                 .value
@@ -2553,7 +2557,7 @@ impl App {
         {
             right -= 144;
         }
-        let available = right - PINNED_X;
+        let available = right - content;
         let visible = self.pinned_name().is_some();
         // コマンド名が「…」だけにならないように、名前に全角 4 文字分を残す。
         let full = available >= 10 * em + 70 + 24 + 4 * em;
@@ -2584,7 +2588,7 @@ impl App {
             right -= width;
             let x = right;
             right -= 4;
-            (visible && x >= PINNED_X).then_some((x, width, text, action))
+            (visible && x >= content).then_some((x, width, text, action))
         })
     }
     // Text and hit testing share the same button bounds, from right to left.
@@ -2805,6 +2809,10 @@ impl App {
             if (TOGGLE_X + 40..TOGGLE_X + 118).contains(&x) {
                 return Target::Settings;
             }
+            #[cfg(windows)]
+            if let Some(button) = self.menu_buttons().find(|b| b.x <= x && x < b.x + b.width) {
+                return Target::MainMenu(button.menu);
+            }
             return Target::Caption;
         }
         if self.on_sidebar_edge(x, y) {
@@ -2953,8 +2961,12 @@ impl App {
         if self.menu.is_some() {
             return self.finish_menu(target);
         }
-        if !matches!(target, Target::Search(_) | Target::SidebarResize) {
-            self.close_search();
+        match target {
+            Target::Search(_) | Target::SidebarResize => {}
+            // メニューを開いた時点では、検索欄の入力先と選択を変えない。
+            #[cfg(windows)]
+            Target::MainMenu(_) => {}
+            _ => self.close_search(),
         }
         match target {
             Target::Search(action) => self.search_action(action),
@@ -2966,7 +2978,9 @@ impl App {
             Target::GridSize => self.open_grid_picker(),
             Target::Grid(control) => return self.grid_click(control),
             #[cfg(windows)]
-            Target::Minimize | Target::Maximize | Target::Quit => return Action::Window(target),
+            Target::Minimize | Target::Maximize | Target::Quit | Target::MainMenu(_) => {
+                return Action::Window(target);
+            }
             Target::Mcp(i) => self.show_mcp(i),
             Target::McpButton(button) if self.settings => return Action::CopyMcp(button),
             Target::McpButton(button) => return self.mcp_action(button),
@@ -3018,7 +3032,7 @@ impl App {
                     self.message = self.restore_warning();
                     self.chrome_dirty = true;
                     #[cfg(target_os = "macos")]
-                    crate::platform::update_quit_title();
+                    crate::platform::update_main_menu();
                     #[cfg(windows)]
                     if let Err(err) = crate::platform::sync_language(choice) {
                         self.message = Some(err);
@@ -3069,18 +3083,8 @@ impl App {
             Target::FontSize(delta) => {
                 self.message = self.font.change_ui_size(delta).err().map(|e| e.to_string())
             }
-            Target::TerminalFontSize(_) | Target::ResetTerminalFonts => {
-                let previous = self.font.cell_width();
-                let result = if let Target::TerminalFontSize(delta) = target {
-                    self.font.change_terminal_size(delta)
-                } else {
-                    self.font.reset_terminal()
-                };
-                self.message = result.err().map(|e| e.to_string());
-                if previous != self.font.cell_width() {
-                    self.resize(self.width, self.height);
-                }
-            }
+            Target::TerminalFontSize(delta) => self.set_terminal_size(Some(delta)),
+            Target::ResetTerminalFonts => self.set_terminal_size(None),
             Target::Menu(_) | Target::Caption | Target::Emoji(_) => {}
             Target::Add => self.add(),
             Target::Tab(i) => {
@@ -3207,6 +3211,18 @@ impl App {
             return self.changes.switch(std::path::Path::new(""), false, false);
         }
         self.changes.switch(&tab.dir, self.show_git, force)
+    }
+    fn set_terminal_size(&mut self, delta: Option<i32>) {
+        let previous = self.font.cell_width();
+        let result = if let Some(delta) = delta {
+            self.font.change_terminal_size(delta)
+        } else {
+            self.font.reset_terminal()
+        };
+        self.message = result.err().map(|e| e.to_string());
+        if previous != self.font.cell_width() {
+            self.resize(self.width, self.height);
+        }
     }
     fn select_font(&mut self, i: usize) {
         self.marked.clear();
