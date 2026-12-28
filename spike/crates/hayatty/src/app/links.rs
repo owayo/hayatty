@@ -392,19 +392,14 @@ fn bare_target(
             )
     };
     // Quoted file paths may include spaces. Keep the quotes outside the hit area.
-    if let Some(left) = line[..at]
-        .iter()
-        .rposition(|c| matches!(c, '"' | '\'' | '\x60'))
-        && let Some(right) = line[at..].iter().position(|&c| c == line[left])
-        && right > 0
-    {
-        let token = &line[left + 1..at + right];
+    if let Some((left, right)) = quoted_range(line, at) {
+        let token = &line[left..right];
         if token.contains(&' ') && !token.contains(&'\x01') {
             let path: String = token.iter().copied().filter(|&c| c != '\0').collect();
             if !path.contains("://")
                 && let Some(file) = Destination::path(&path, cwd)
             {
-                return Some((left + 1, at + right, file));
+                return Some((left, right, file));
             }
         }
     }
@@ -484,6 +479,33 @@ fn bare_target(
         Destination::path(&text, cwd)?
     };
     Some((start, end, destination))
+}
+
+// Match pairs from the start so a closing quote cannot open a second path.
+fn quoted_range(line: &[char], at: usize) -> Option<(usize, usize)> {
+    let mut open = None;
+    for (i, &ch) in line.iter().enumerate() {
+        if i >= at && open.is_none() {
+            break;
+        }
+        if !matches!(ch, '"' | '\'' | '\x60') {
+            continue;
+        }
+        if let Some((start, quote)) = open {
+            if ch == quote {
+                if i >= at {
+                    return ((start..i).contains(&at)
+                        && !line[start].is_whitespace()
+                        && !line[i - 1].is_whitespace())
+                    .then_some((start, i));
+                }
+                open = None;
+            }
+        } else if i == 0 || !line[i - 1].is_alphanumeric() {
+            open = Some((i + 1, ch));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -790,6 +812,52 @@ mod tests {
                 }
                 let (x, y) = point(&a, 3, 0);
                 assert!(a.link_at(x, y).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn contractions_and_separate_code_spans_do_not_quote_prose() {
+        for (line, name) in [
+            (
+                "I've updated ./src/app.rs because it did not work",
+                "./src/app.rs",
+            ),
+            (
+                "I've updated ./src/app.rs because it didn't work",
+                "./src/app.rs",
+            ),
+            (
+                "\x60foo\x60 を docs/usage.ja.md に追記し、\x60bar\x60 を直した",
+                "docs/usage.ja.md",
+            ),
+            ("I've opened './my file.txt' today", "./my file.txt"),
+            ("see \x60docs/a b.md\x60 now", "docs/a b.md"),
+            #[cfg(windows)]
+            (
+                r"see 'C:\Program Files\a.txt' now",
+                r"C:\Program Files\a.txt",
+            ),
+        ] {
+            let mut a = app();
+            a.tab_mut().dir = std::env::temp_dir();
+            a.tab_mut().term.feed(line.as_bytes());
+            let col = if line.starts_with('\x60') {
+                9
+            } else {
+                line.find(name).unwrap() as i32
+            };
+            let (x, y) = point(&a, 0, col);
+            let link = a.link_at(x, y).unwrap();
+            assert_eq!(
+                std::path::Path::new(link.destination.preview()),
+                a.tab().dir.join(name)
+            );
+            if let Some(i) = line.find("because") {
+                let (x, y) = point(&a, 0, i as i32);
+                assert!(a.link_at(x, y).is_none());
+                a.click_count(x, y, 2);
+                assert_eq!(a.copy(), "because");
             }
         }
     }
