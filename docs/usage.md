@@ -12,6 +12,8 @@ Choose **Settings → General → Display language** (設定 → 一般 → 表�
 
 Choose **Hayatty** from the Windows Start menu or open `Hayatty.app` on Mac. Use New workspace in the sidebar to group sessions and **+** in the tab strip to add a shell. Each workspace remembers its selected tab.
 
+Drag the right edge of the sidebar to resize it. When you release the mouse button, Hayatty saves the width under `sidebar-width` in `config.toml` for the next launch. If you narrow the window, the sidebar takes up at most half of it. Widen the window to restore the saved width.
+
 Split the current pane to the right or below to keep a log in view while you type. A line on the left marks the pane that receives input. Click a pane to focus it or drag a divider to resize it. The tab strip lists all tabs in the workspace. `Ctrl` + `Tab` cycles through the focused pane’s tabs. Closing its last tab expands the adjacent pane. If the window is too small to fit all panes, only the focused pane is shown until the window grows again.
 
 New tabs open in the working directory of the selected tab in that workspace. After `cd`, Hayatty uses the latest directory reported by PowerShell or zsh. If the directory has been deleted, the new shell starts in its default directory.

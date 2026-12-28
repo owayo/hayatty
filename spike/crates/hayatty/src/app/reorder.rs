@@ -1,5 +1,5 @@
 //! Press selects immediately. Only releasing a valid drag changes the order.
-use super::{App, BAR, ITEM, LIST, SIDEBAR, Target};
+use super::{App, BAR, ITEM, LIST, Target};
 
 const THRESHOLD: u32 = 5;
 const MARGIN: i32 = 24;
@@ -40,7 +40,7 @@ impl Drag {
             (
                 y - LIST,
                 x,
-                SIDEBAR,
+                app.left(),
                 ITEM,
                 app.visible().min(app.spaces.len()),
             )
@@ -192,7 +192,7 @@ impl App {
                 36,
             )
         } else {
-            (10, LIST + ITEM * slot - 1, SIDEBAR - 20, 3)
+            (10, LIST + ITEM * slot - 1, self.left() - 20, 3)
         })
     }
 

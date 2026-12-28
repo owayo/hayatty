@@ -144,7 +144,11 @@ impl App {
         for pointed in [&self.pointed, &now] {
             damage.status |= pointed.link.is_some();
             match pointed.target {
-                Target::None | Target::Caption | Target::Screen | Target::More(_) => {}
+                Target::None
+                | Target::Caption
+                | Target::SidebarResize
+                | Target::Screen
+                | Target::More(_) => {}
                 Target::Tab(i) | Target::Close(i) | Target::Mcp(i) => {
                     // Tabs outside the strip have nothing to repaint.
                     let slot = i.checked_sub(ws.first).filter(|&s| s < self.capacity());

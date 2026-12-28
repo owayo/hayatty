@@ -208,6 +208,29 @@ fn selected_rows_look_the_same_after_moving_to_the_history() {
 }
 
 #[test]
+fn sidebar_capture_tracks_the_last_position_and_cancels_on_capture_loss() {
+    Pump::run(|p| {
+        let y = LIST + 10;
+        let left = || with_app(|a| a.left()).unwrap();
+        let start = left() - 1;
+        p.button((start, y), true);
+        p.send(WM_MOUSEMOVE, 1, Pump::pack((start + 64, y)));
+        assert_eq!(left(), start + 65);
+        p.check("sidebar drag");
+        p.button((start + 80, y), false);
+        assert_eq!(left(), start + 81);
+        p.check("sidebar release");
+        p.button((start + 80, y), true);
+        p.send(WM_MOUSEMOVE, 1, Pump::pack((start, y)));
+        // SAFETY: Only this thread's capture is released.
+        unsafe { ReleaseCapture() };
+        p.send(WM_CAPTURECHANGED, 0, 0);
+        assert_eq!(left(), start + 81);
+        p.check("sidebar capture lost");
+    });
+}
+
+#[test]
 fn a_sidebar_repaints_only_when_it_scrolls() {
     Pump::run(|p| {
         let at = (20, LIST + 10);

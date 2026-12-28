@@ -19,6 +19,7 @@ mod row_grid;
 mod scrollback;
 mod search;
 mod selection;
+mod sidebar;
 mod sync_output;
 mod title;
 pub use crate::{blocks::Part, preferences::confirm_close};
@@ -134,7 +135,6 @@ fn action_width(text: &str, em: i32) -> i32 {
     }
 }
 
-pub const SIDEBAR: i32 = 228;
 pub const PAD: i32 = 18;
 pub const BAR: i32 = 40;
 pub const PINNED_X: i32 = TOGGLE_X + 132;
@@ -825,6 +825,7 @@ pub enum Target {
     NewWorkspace,
     Workspace(usize),
     CloseWorkspace(usize),
+    SidebarResize,
     Toggle,
     Add,
     Tab(usize),
@@ -1100,6 +1101,8 @@ pub struct App {
     pub current: usize,
     pub first: usize,
     pub sidebar: bool,
+    sidebar_width: i32,
+    sidebar_drag: Option<sidebar::Drag>,
     pub hover: Target,
     links: links::Links,
     pub focused: bool,
@@ -1219,6 +1222,8 @@ impl App {
             current: 0,
             first: 0,
             sidebar: read_from(&config, Setting::Sidebar),
+            sidebar_width: preferences::sidebar_width(&config),
+            sidebar_drag: None,
             hover: Target::None,
             links: Default::default(),
             focused: true,
@@ -1249,7 +1254,7 @@ impl App {
         }
     }
     pub fn left(&self) -> i32 {
-        if self.sidebar { SIDEBAR } else { 0 }
+        self.left_for(self.width)
     }
     pub fn visible(&self) -> usize {
         ((self.height - LIST - 54) / ITEM).max(1) as usize
@@ -1268,7 +1273,8 @@ impl App {
     }
     fn grid_for(&self, width: i32, height: i32) -> (usize, usize) {
         (
-            ((width - self.left() - 2 * PAD) / self.font.cell_width()).clamp(8, 1000) as usize,
+            ((width - self.left_for(width) - 2 * PAD) / self.font.cell_width()).clamp(8, 1000)
+                as usize,
             self.row_grid()
                 .rows_above(height - BOTTOM - BOTTOM_PADDING)
                 .clamp(2, 500) as usize,
@@ -1612,6 +1618,7 @@ impl App {
     pub fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
         if !focused {
+            self.cancel_sidebar_drag();
             self.cancel_reorder();
             self.links = Default::default();
             self.end_selection_drag();
@@ -1872,6 +1879,7 @@ impl App {
         }
     }
     pub fn toggle(&mut self) {
+        self.cancel_sidebar_drag();
         self.sidebar = !self.sidebar;
         self.resize(self.width, self.height);
     }
@@ -2799,6 +2807,9 @@ impl App {
             }
             return Target::Caption;
         }
+        if self.on_sidebar_edge(x, y) {
+            return Target::SidebarResize;
+        }
         if x >= self.left() {
             if y < BAR + 42 && self.searching() {
                 return self.search_target(x);
@@ -2887,7 +2898,7 @@ impl App {
         if y >= LIST {
             let i = self.first + ((y - LIST) / ITEM) as usize;
             if i < self.spaces.len() && i < self.first + self.visible() {
-                if x > SIDEBAR - 40 {
+                if x > self.left() - 40 {
                     return Target::CloseWorkspace(i);
                 }
                 return Target::Workspace(i);
@@ -2942,7 +2953,7 @@ impl App {
         if self.menu.is_some() {
             return self.finish_menu(target);
         }
-        if !matches!(target, Target::Search(_)) {
+        if !matches!(target, Target::Search(_) | Target::SidebarResize) {
             self.close_search();
         }
         match target {
@@ -3080,6 +3091,7 @@ impl App {
                 self.select(i);
                 self.press_reorder(target, x, y);
             }
+            Target::SidebarResize => self.begin_sidebar_drag(x),
             Target::NewWorkspace => self.new_space(Launch::shell()),
             Target::CloseWorkspace(i) => return self.close_workspace(i),
             Target::Toggle => self.toggle(),
@@ -3104,6 +3116,9 @@ impl App {
         Action::None
     }
     pub fn drag(&mut self, x: i32, y: i32) -> bool {
+        if self.sidebar_drag.is_some() {
+            return self.drag_sidebar(x);
+        }
         if self.drag_divider(x, y) {
             return true;
         }
@@ -3148,7 +3163,7 @@ impl App {
             self.stop_mouse();
         }
         self.end_selection_drag();
-        self.cancel_reorder()
+        self.cancel_sidebar_drag() || self.cancel_reorder()
     }
     pub fn copy(&mut self) -> String {
         if let Some(editor) = &self.rename {
@@ -3590,7 +3605,7 @@ impl App {
         }
     }
     pub fn escape(&mut self) -> bool {
-        if self.cancel_reorder() {
+        if self.cancel_sidebar_drag() || self.cancel_reorder() {
             return true;
         }
         if self.grid_picker.take().is_some() {
@@ -3731,6 +3746,7 @@ pub(crate) mod tests {
         let mut app = App::empty(1000, 600, wake);
         app.show_git = false;
         app.sidebar = true;
+        app.sidebar_width = preferences::DEFAULT_SIDEBAR_WIDTH;
         app.copy_prompt = true;
         let shell = |id| Tab {
             id,

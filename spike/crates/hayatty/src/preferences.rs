@@ -347,6 +347,22 @@ pub fn snapshot() -> DocumentMut {
     config().unwrap_or_default()
 }
 
+pub const DEFAULT_SIDEBAR_WIDTH: i32 = 228;
+pub const MIN_SIDEBAR_WIDTH: i32 = 160;
+const SIDEBAR_WIDTH: &str = "sidebar-width";
+
+pub fn sidebar_width(doc: &DocumentMut) -> i32 {
+    doc.get(SIDEBAR_WIDTH)
+        .and_then(|item| item.as_integer())
+        .and_then(|n| i32::try_from(n).ok())
+        .filter(|&n| n >= MIN_SIDEBAR_WIDTH)
+        .unwrap_or(DEFAULT_SIDEBAR_WIDTH)
+}
+
+pub fn save_sidebar_width(width: i32) -> io::Result<()> {
+    edit(|doc| doc[SIDEBAR_WIDTH] = value(i64::from(width)))
+}
+
 const SIZE_KEY: &str = "window-sizes";
 pub const SIZE_LIMIT: usize = 100;
 
@@ -813,6 +829,22 @@ impl Fonts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_width_is_independent_of_visibility_and_rejects_invalid_values() {
+        for setting in [
+            "",
+            "sidebar-width = 159",
+            "sidebar-width = 'wide'",
+            "sidebar-width = 4294967296",
+        ] {
+            let doc = setting.parse().unwrap();
+            assert_eq!(sidebar_width(&doc), DEFAULT_SIDEBAR_WIDTH);
+        }
+        let doc = "show-sidebar = false\nsidebar-width = 342".parse().unwrap();
+        assert_eq!(sidebar_width(&doc), 342);
+        assert!(!read_from(&doc, Setting::Sidebar));
+    }
 
     #[test]
     fn window_presets_round_trip_without_overwriting_other_settings() {

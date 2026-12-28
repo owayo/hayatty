@@ -489,7 +489,7 @@ mod tests {
     use crate::app::{
         ITEM, LIST, MouseButton, MouseModifiers,
         OverlayKey::*,
-        PAD, SIDEBAR, TOP,
+        PAD, TOP,
         tests::{app, connect_output},
     };
     use crate::shell::Shell;
@@ -543,7 +543,7 @@ mod tests {
     }
 
     fn workspace_menu(a: &mut App, index: usize, on_close: bool) {
-        let x = if on_close { SIDEBAR - 20 } else { 50 };
+        let x = if on_close { a.left() - 20 } else { 50 };
         let y = LIST + ITEM * (index - a.first) as i32 + 20;
         let expected = if on_close {
             Target::CloseWorkspace(index)
@@ -656,7 +656,7 @@ mod tests {
         assert_eq!(a.copy(), "keep");
         workspace_menu(&mut a, 1, true);
         let close = choose(&mut a, "このワークスペースを閉じる");
-        assert_eq!(close, a.click(SIDEBAR - 20, LIST + ITEM + 20));
+        assert_eq!(close, a.click(a.left() - 20, LIST + ITEM + 20));
         let Action::ConfirmClose(request) = close else {
             panic!()
         };

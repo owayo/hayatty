@@ -2757,7 +2757,7 @@ define_class!(
             let text = {
                 let mut app = self.ivars().borrow_mut();
                 if app.mouse_up_at(pointer,MouseButton::Left){ return; }
-                if app.finish_reorder(x, y) {
+                if app.finish_layout_drag(x, y) {
                     self.setNeedsDisplay(true);
                 }
                 let copy = app.finish_selection();
@@ -2778,7 +2778,11 @@ define_class!(
                 app.mouse_moved_at(pointer,mouse_modifiers(event));
             }
             let changed = app.update_hover(target, x, y);
-            if matches!(target, Target::FontLink(_)) || app.hovered_link().is_some() {
+            if target == Target::SidebarResize {
+                // columnResizeCursor requires macOS 15.
+                #[allow(deprecated)]
+                NSCursor::resizeLeftRightCursor().set();
+            } else if matches!(target, Target::FontLink(_)) || app.hovered_link().is_some() {
                 NSCursor::pointingHandCursor().set();
             } else {
                 NSCursor::arrowCursor().set();
