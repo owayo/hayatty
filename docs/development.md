@@ -318,6 +318,8 @@ Set `HAYATTY_MEASURE_SPLIT` to `1` and run `make measure-ui` to hide the cursor,
 
 Set `HAYATTY_MEASURE_ECHO_FRAMES` to `1` before `make measure-ui` to type 60 characters into an app that keeps rewriting another row every 33 ms, for each shape of the reply. Synchronized output arrives in one read (`complete`) or two (`split`), or a title update comes first (`title`). In `echo_frames`, `echo_ms` gives the times, `over_5_ms` counts replies slower than 5 ms and `max_delta_ms` is the difference from the maximum of `complete`. Remove the variable before other measurements.
 
+Set `HAYATTY_MEASURE_ECHO_FRAMES` to `braille` to measure the same three replies while a 76-column, 22-row Braille graph updates every 33 ms below the input row. The peaks move five columns back and forth. The terminal needs at least 76 columns and 23 rows including the input row. The JSON field `background` identifies the graph as `braille` and the single-character update as `spinner`. For each reply in `echo_frames`, `frames` counts updates sent.
+
 Set `HAYATTY_MEASURE_EMOJI` to `1` and run `make measure-ui` to print “✅ done” on a separate line every other keystroke. Check `typing.echo_ms` for input latency. Compare the `emoji` and `ascii` scenes in `offscreen` to measure the cost of an emoji at the start of each line. Unset the variable to resume normal measurements.
 
 In this mode, `offscreen` measures ASCII in one to six colors. Each row contains 96 characters at 120 columns × 40 rows or 384 characters at 3840 × 2160. Multi-color rows change color every four characters.

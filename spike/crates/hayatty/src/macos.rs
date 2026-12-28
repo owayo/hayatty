@@ -964,6 +964,72 @@ fn image_of(bitmap: &Arc<Bitmap>) -> Option<CFRetained<objc2_core_graphics::CGIm
     }
 }
 
+// 0 の画素を現在の塗り色で描き、255 の画素は下の絵を残す。
+fn image_mask(width: usize, pixels: &[u8]) -> Option<CFRetained<objc2_core_graphics::CGImage>> {
+    use objc2_core_foundation::CFData;
+    use objc2_core_graphics::{CGDataProvider, CGImage};
+
+    let height = pixels.len().checked_div(width)?;
+    let data = CFData::from_bytes(pixels);
+    let provider = CGDataProvider::with_cf_data(Some(&data))?;
+    // SAFETY: provider は 1 行 width バイトを height 行分持つ。decode は既定の対応を使う。
+    unsafe {
+        CGImage::mask_create(
+            width,
+            height,
+            8,
+            8,
+            width,
+            Some(&provider),
+            std::ptr::null(),
+            false,
+        )
+    }
+}
+
+// 点の多い区間を 1 枚のマスクで塗る。
+fn braille_mask(
+    pass: &GlyphPass,
+    [left, top, w, h]: [i32; 4],
+    cells: usize,
+    dots: &[NSRect],
+) -> Option<CFRetained<objc2_core_graphics::CGImage>> {
+    // 短い区間や点の少ない区間では、文字列を数え直さず、そのまま矩形を塗る。
+    if cells < 16 || dots.len() < cells * 2 {
+        return None;
+    }
+    let dot = dots[0].size.width as i32;
+    if w < 2 * dot || h < 4 * dot {
+        return None;
+    }
+    // 拡大時のぼけを避けるため、論理座標で丸めた点を描画先の倍率で塗る。
+    let t = CGContext::user_space_to_device_space_transform(Some(&pass.context));
+    let scale = match (t.a.abs(), t.b, t.c, t.d.abs()) {
+        (1., 0., 0., 1.) => 1,
+        (2., 0., 0., 2.) => 2,
+        _ => return None,
+    };
+    let width = cells.checked_mul(w as usize * scale)?;
+    let size = width.checked_mul(h as usize * scale)?;
+    if size > 1024 * 1024 {
+        return None;
+    }
+    let mut pixels = vec![255; size];
+    let d = dot as usize * scale;
+    for point in dots {
+        // 矩形は現在の描画座標、マスクの画素は常に区間の左上が原点。
+        let x = (point.origin.x as i32 - left) as usize * scale;
+        let y = point.origin.y as i32;
+        let y = if pass.matrix.is_some() { -y - dot } else { y };
+        let y = (y - top) as usize * scale;
+        for row in y..y + d {
+            let start = row * width + x;
+            pixels[start..start + d].fill(0);
+        }
+    }
+    image_mask(width, &pixels)
+}
+
 // 長い波線を繰り返し描くとき、細かな矩形の塗りをフレーム内で共有する。
 // 色は塗るときに決める。画像は 1 種類だけ保持し、描画完了時に解放する。
 struct UnderlineMask {
@@ -1518,16 +1584,25 @@ impl Canvas for AppKitSurface<'_> {
     }
     fn braille_run(&mut self, cell: [i32; 4], ink: u32, text: &str) -> bool {
         self.flush_ascii();
-        let Some(pass) = &self.pass else {
+        let Some(pass) = &mut self.pass else {
             return false;
         };
-        let mut rects = Vec::with_capacity(text.len() / 3 * 8);
+        let cells = text.len() / 3;
+        let mut rects = Vec::with_capacity(cells * 8);
         paint::braille_dots(cell, text, |x, y, d| {
             let top = if pass.matrix.is_some() { -y - d } else { y };
             rects.push(rect(x, top, d, d));
         });
-        if !rects.is_empty() {
-            let cg = Some(pass.fill_with(self.colors.get(ink)));
+        if rects.is_empty() {
+            return true;
+        }
+        pass.fill_with(self.colors.get(ink));
+        if let Some(mask) = braille_mask(pass, cell, cells, &rects) {
+            let [x, y, w, h] = cell;
+            let bounds = rect(x, -y - h, w * cells as i32, h);
+            CGContext::draw_image(Some(pass.begin()), bounds, Some(&mask));
+        } else {
+            let cg = Some(&*pass.context);
             // SAFETY: 描画が終わるまでこの区間の矩形を保持する。
             unsafe { CGContext::fill_rects(cg, rects.as_ptr(), rects.len()) };
         }
@@ -5796,6 +5871,47 @@ mod tests {
                         "scale {scale}, history {history}"
                     );
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn braille_mask_preserves_the_background_at_device_resolution() {
+        use objc2_core_graphics::CGImage;
+        autoreleasepool(|_| {
+            let app = crate::app::tests::app();
+            let fonts = test_fonts();
+            let text: String = ('\u{2800}'..='\u{28ff}').collect();
+            let cell = [-3, 1, 9, 19];
+            for (scale, deep) in [(1, false), (2, false), (1, true), (2, true)] {
+                let draw = |masked: bool| {
+                    bitmap_bytes(2304 * scale, 40 * scale, scale as f64, deep, || {
+                        let mut c = surface(&app.font, &fonts);
+                        c.rect(0, 0, 2304, 40, 0, 0x223344);
+                        c.rect(0, 4, 2304, 9, 0, 0xabcdef);
+                        if masked {
+                            let pass = c.pass.as_ref().unwrap();
+                            let mut dots = Vec::new();
+                            paint::braille_dots(cell, &text, |x, y, d| dots.push(rect(x, y, d, d)));
+                            assert!(braille_mask(pass, cell, 256, &dots[..256]).is_none());
+                            assert!(braille_mask(pass, cell, 2, &dots[..16]).is_none());
+                            let mask = braille_mask(pass, cell, 256, &dots).unwrap();
+                            assert_eq!(CGImage::width(Some(&mask)), 2304 * scale);
+                            assert_eq!(CGImage::height(Some(&mask)), 19 * scale);
+                        }
+                        // 2 行目は 1 行目が上下を反転した座標のまま、別の色で描く。
+                        for (bounds, ink) in [(cell, 0xdd7788), ([-3, 20, 9, 19], 0x55cc99)] {
+                            if masked {
+                                assert!(c.braille_run(bounds, ink, &text));
+                            } else {
+                                paint::braille_dots(bounds, &text, |x, y, d| {
+                                    c.rect(x, y, d, d, 0, ink)
+                                });
+                            }
+                        }
+                    })
+                };
+                assert!(draw(true) == draw(false), "scale {scale}, deep {deep}");
             }
         });
     }
