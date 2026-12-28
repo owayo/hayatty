@@ -105,11 +105,11 @@ fn arrows_stay_in_the_same_row_or_column_across_uneven_splits() {
         a.pane_key('d', !down);
         a.pane_key('d', down);
         a.pane_key('d', down);
-        assert!(a.focus_pane(a.left() + PAD, TOP));
+        assert!(a.focus_pane(a.left(), TOP));
         a.pane_key('d', down);
         assert_eq!(a.panes().count(), 5);
         let second = (a.tab().id, a.pane_area());
-        assert!(a.focus_pane(a.left() + PAD, TOP));
+        assert!(a.focus_pane(a.left(), TOP));
         let first = (a.tab().id, a.pane_area());
 
         for (key, expected) in [(forward, second), (back, first)] {
@@ -134,7 +134,7 @@ fn arrows_choose_the_closest_center_along_a_shared_edge() {
     // Narrow the upper neighbor so its center is closer horizontally.
     assert!(a.focus_pane(bar.left, TOP));
     a.pane_key('d', false);
-    assert!(a.focus_pane(a.left() + PAD, TOP));
+    assert!(a.focus_pane(a.left(), TOP));
     let left = (a.tab().id, a.pane_area());
     assert!(a.pane_key('→', false));
     assert_eq!((a.tab().id, a.pane_area()), lower);

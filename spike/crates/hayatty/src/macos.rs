@@ -111,7 +111,7 @@ pub(crate) fn middle_mouse_down(
     redraw: impl FnOnce(),
 ) {
     let (x, y) = pointer.logical;
-    if app.borrow_mut().focus_pane(x, y) {
+    if app.borrow_mut().focus_pane_on_click(x, y) {
         redraw();
     }
     app.borrow_mut()
@@ -2665,7 +2665,7 @@ define_class!(
         fn click(&self,event:&NSEvent){
             let pointer=self.coords(event);
             let (x,y)=pointer.logical;
-            if self.ivars().borrow_mut().focus_pane(x,y){self.setNeedsDisplay(true);}
+            if self.ivars().borrow_mut().focus_pane_on_click(x,y){self.setNeedsDisplay(true);}
             let command = event.modifierFlags().contains(Mods::Command);
             if self.ivars().borrow_mut().press_link(x, y, command) {
                 return;
@@ -2694,7 +2694,7 @@ define_class!(
         fn context(&self,event:&NSEvent){
             let pointer=self.coords(event);
             let (x,y)=pointer.logical;
-            if self.ivars().borrow_mut().focus_pane(x,y){self.setNeedsDisplay(true);}
+            if self.ivars().borrow_mut().focus_pane_on_click(x,y){self.setNeedsDisplay(true);}
             let mods=mouse_modifiers(event);
             if self.ivars().borrow_mut().mouse_down_at(pointer,MouseButton::Right,mods){
                 return;

@@ -2930,7 +2930,7 @@ impl App {
         if self.begin_divider(x, y) {
             return Action::None;
         }
-        self.focus_pane(x, y);
+        self.focus_pane_on_click(x, y);
         if self.split_view()
             && !self.marked.is_empty()
             && self.whole_area().contains(x, y)

@@ -2989,7 +2989,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 let pointer = position(hwnd, l);
                 let (x, y) = pointer.logical;
                 let button = mouse_button(msg);
-                if with_app(|a| a.focus_pane(x, y)) == Some(true) {
+                if with_app(|a| a.focus_pane_on_click(x, y)) == Some(true) {
                     InvalidateRect(hwnd, null(), 0);
                 }
                 if button == MouseButton::Left

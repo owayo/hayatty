@@ -753,9 +753,13 @@ impl App {
         true
     }
 
+    // Only a click can grab the sidebar edge. A file drop still targets the whole pane.
+    pub(crate) fn focus_pane_on_click(&mut self, x: i32, y: i32) -> bool {
+        !self.on_sidebar_edge(x, y) && self.focus_pane(x, y)
+    }
+
     pub(crate) fn focus_pane(&mut self, x: i32, y: i32) -> bool {
         if !self.split_view()
-            || self.on_sidebar_edge(x, y)
             || !self.terminal_input_active()
             || !self.marked.is_empty()
             || self.reporting_drag()
