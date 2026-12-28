@@ -2379,7 +2379,25 @@ pub(crate) fn titlebar(app: &App, c: &mut impl Canvas) {
         let offset = (78 - c.text_width(Font::Small, settings)) / 2;
         c.title_text(x + 40 + offset, Font::Small, app.font.size, ui.fg, settings);
     }
-    let mut pinned_end = PINNED_X;
+    #[cfg(windows)]
+    for button in app.menu_buttons() {
+        let x = button.x;
+        if app.hover == Target::MainMenu(button.menu) {
+            c.rect(x, 5, button.width, 30, 6, ui.line);
+        }
+        if let Some(menu) = button.menu {
+            let label = menu.label();
+            let offset = (button.width - c.text_width(Font::Small, label)) / 2;
+            c.title_text(x + offset, Font::Small, app.font.size, ui.fg, label);
+        } else {
+            for y in [14, 19, 24] {
+                c.rect(x + 8, y, 16, 2, 1, ui.fg);
+            }
+        }
+    }
+    let content = app.title_content_x();
+    let mut title_right = right;
+    let mut pinned_end = content;
     if let Some(name) = app.pinned_name() {
         let mut left = right;
         for (x, width, label, target) in app.pinned_actions() {
@@ -2397,9 +2415,11 @@ pub(crate) fn titlebar(app: &App, c: &mut impl Canvas) {
                 c.title_text(center, Font::Status, app.font.size, ink, label);
             }
         }
-        let name = fit_label(c, name, left - PINNED_X - 24);
+        title_right = left;
+        let name = fit_label(c, name, left - content - 24);
         if !name.is_empty() {
             let start = left - c.text_width(Font::Status, &name) - 14;
+            title_right = start - 9;
             c.rect(start - 9, 13, 2, 14, 1, ui.guide);
             c.title_text(start, Font::Status, app.font.size, ui.fg, &name);
         }
@@ -2410,11 +2430,20 @@ pub(crate) fn titlebar(app: &App, c: &mut impl Canvas) {
         let added_width = c.text_width(Font::Status, &a);
         let start = right - 32 - added_width - c.text_width(Font::Status, &d);
         if start - 8 > pinned_end {
+            title_right = title_right.min(start - 8);
             c.rect(start - 8, 6, right - 4 - start, 27, 6, ui.hover);
             let y = (BAR - app.font.size - 4) / 2;
             c.text(start, y, Font::Status, ui.positive, &a);
             c.text(start + added_width + 10, y, Font::Status, ui.negative, &d);
         }
+    }
+    // 中央に寄せ、固定したコマンドと差分の表示を優先する。文字の上でもドラッグできる。
+    let title = crate::window_title();
+    let width = c.text_width(Font::Small, title);
+    let last = title_right - 12 - width;
+    if content <= last {
+        let x = ((w - width) / 2).clamp(content, last);
+        c.title_text(x, Font::Small, app.font.size, ui.muted, title);
     }
     #[cfg(windows)]
     for (i, target) in [Target::Minimize, Target::Maximize, Target::Quit]
@@ -3810,6 +3839,64 @@ mod tests {
         a.click(x, y);
         assert_eq!((a.workspace().id, a.tab().id), (2, 1));
         assert_eq!(a.notices.latest().unwrap().source, (1, 1));
+    }
+
+    #[test]
+    fn window_title_shows_the_running_version_and_remains_draggable() {
+        let mut app = crate::app::tests::app();
+        let title = format!("Hayatty v{}", crate::version());
+        for width in [580, 1120] {
+            app.resize(width, 660);
+            let mut grid = Grid::default();
+            titlebar(&app, &mut grid);
+            let x = grid.glyphs.iter().find(|g| g.4 == title).unwrap().0;
+            let end = x + grid.text_width(Font::Small, &title);
+            assert!(x >= app.title_content_x() && end < width - CONTROLS);
+            assert_eq!(app.hit(x, BAR / 2), Target::Caption);
+            assert_eq!(app.hit(end - 1, BAR / 2), Target::Caption);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn menu_buttons_share_layout_with_hit_testing_and_keep_search_focus() {
+        use crate::language::Choice;
+        let mut app = crate::app::tests::app();
+        app.font.size = 18;
+        for choice in [Choice::Japanese, Choice::English] {
+            choice.apply();
+            for (width, count) in [(580, 1), (1120, 4)] {
+                app.resize(width, 660);
+                let mut grid = Grid::default();
+                titlebar(&app, &mut grid);
+                let buttons: Vec<_> = app.menu_buttons().collect();
+                assert_eq!(buttons.len(), count);
+                let mut left = TOGGLE_X + 118;
+                app.toggle_history_search();
+                for b in buttons {
+                    assert!(left <= b.x && b.x + b.width < app.title_content_x());
+                    left = b.x + b.width;
+                    if let Some(menu) = b.menu {
+                        let glyph = grid.glyphs.iter().find(|g| g.4 == menu.label()).unwrap();
+                        assert!(
+                            glyph.0 >= b.x
+                                && glyph.0 + grid.text_width(Font::Small, menu.label()) <= left
+                        );
+                    } else {
+                        assert_eq!(count, 1);
+                    }
+                    let target = Target::MainMenu(b.menu);
+                    assert_eq!(app.hit(b.x, BAR / 2), target);
+                    assert_eq!(app.hit(left - 1, BAR / 2), target);
+                    assert_eq!(
+                        app.click(b.x + b.width / 2, BAR / 2),
+                        Action::Window(target)
+                    );
+                    assert!(app.searching());
+                }
+                app.toggle_history_search();
+            }
+        }
     }
 
     #[test]

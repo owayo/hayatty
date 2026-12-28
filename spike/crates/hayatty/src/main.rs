@@ -49,6 +49,12 @@ fn version() -> &'static str {
     option_env!("HAYATTY_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
+fn window_title() -> &'static str {
+    static TITLE: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("Hayatty v{}", version()));
+    &TITLE
+}
+
 fn version_label() -> String {
     tr_format!("バージョン {}", "Version {}", version())
 }

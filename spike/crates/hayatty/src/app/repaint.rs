@@ -168,7 +168,9 @@ impl App {
                 | Target::PinnedFilter
                 | Target::PinnedMenu => damage.title = true,
                 #[cfg(windows)]
-                Target::Minimize | Target::Maximize | Target::Quit => damage.title = true,
+                Target::Minimize | Target::Maximize | Target::Quit | Target::MainMenu(_) => {
+                    damage.title = true
+                }
                 _ => damage.window = true,
             }
         }
