@@ -827,6 +827,8 @@ pub enum Target {
     Workspace(usize),
     CloseWorkspace(usize),
     SidebarResize,
+    PaneResize(panes::Axis),
+    ClosePane(usize),
     Toggle,
     Add,
     Tab(usize),
@@ -897,6 +899,7 @@ pub enum Action {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CloseScope {
     All,
+    Pane(usize),
     Right(usize),
     Others(usize),
     WorkspacesBelow,
@@ -910,6 +913,12 @@ pub struct CloseRequest {
     count: usize,
     layout: u64,
     scope: CloseScope,
+}
+
+impl CloseRequest {
+    pub(crate) fn needs_confirmation(self) -> bool {
+        matches!(self.scope, CloseScope::Pane(_)) || preferences::confirm_close()
+    }
 }
 
 pub enum OverlayKey {
@@ -1383,6 +1392,7 @@ impl App {
         self.open(launch);
     }
     pub(crate) fn append_space(&mut self) {
+        self.stop_divider();
         self.cancel_reorder();
         self.spaces.push(Workspace {
             id: self.next_id,
@@ -1535,6 +1545,7 @@ impl App {
         self.open(self.tab().shell_launch());
     }
     pub fn select(&mut self, i: usize) {
+        self.stop_divider();
         self.cancel_reorder();
         if i >= self.spaces.len() {
             return;
@@ -1621,6 +1632,7 @@ impl App {
     pub fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
         if !focused {
+            self.stop_divider();
             self.cancel_sidebar_drag();
             self.cancel_reorder();
             self.links = Default::default();
@@ -1726,6 +1738,15 @@ impl App {
     }
     pub fn close(&mut self, i: usize) -> Action {
         self.cancel_reorder();
+        let ws = self.workspace();
+        if ws
+            .splits
+            .as_ref()
+            .and_then(|s| s.pane_tabs(ws.tabs[i].id))
+            .is_some_and(|ids| ids.len() == 1)
+        {
+            return self.close_pane(ws.tabs[i].id);
+        }
         let ws = &mut self.spaces[self.current];
         if ws.tabs.len() == 1 {
             return self.close_workspace(self.current);
@@ -1754,6 +1775,9 @@ impl App {
     pub fn close_workspace(&self, i: usize) -> Action {
         self.request_close(i, CloseScope::All)
     }
+    fn close_pane(&self, id: usize) -> Action {
+        self.request_close(self.current, CloseScope::Pane(id))
+    }
     // 一括操作の確認中は、同じ件数でも順序の変更やタブの入れ替わりを検出する。
     // ドラッグの開始・確定と終了確認のときだけ走査し、選択中の行や端末の出力は比較しない。
     fn workspace_layout(&self) -> u64 {
@@ -1781,6 +1805,16 @@ impl App {
     pub fn question(&self, request: CloseRequest) -> String {
         let ws = &self.spaces[request.space];
         let (subject, count) = match request.scope {
+            CloseScope::Pane(id) => {
+                let tab = ws.tabs.iter().find(|tab| tab.id == id).unwrap();
+                let name = tab.display_name();
+                let count = ws.splits.as_ref().unwrap().pane_tabs(id).unwrap().len();
+                let unit = if count == 1 { "tab" } else { "tabs" };
+                return tr_format!(
+                    "「{name}」を表示しているペインを閉じますか？\nこのペインのタブ {count} 個と実行中のプロセスを終了します。",
+                    "Close the pane showing “{name}”?\nThis closes {count} {unit} and ends their running processes."
+                );
+            }
             CloseScope::All => {
                 return tr_format!(
                     "「{}」を閉じますか？\nこのワークスペースのタブ {} 個と実行中のプロセスを終了します。",
@@ -1840,6 +1874,12 @@ impl App {
                 return false;
             }
             _ if self.current != request.space => return false,
+            CloseScope::Pane(id) => {
+                let Some(next) = ws.remove_pane_tabs(id) else {
+                    return false;
+                };
+                next
+            }
             CloseScope::Right(i) => {
                 ws.tabs.truncate(i + 1);
                 ws.active.min(i)
@@ -1948,7 +1988,7 @@ impl App {
         let expired = self.presentation.any_held() && self.expire_frame(Instant::now());
         let filter_rows = self.filtering().then(|| self.filter_rows());
         let muted = self.appearance.selected.muted;
-        let window = self.live_resize.then(|| self.window_layout());
+        let window = self.resizing().then(|| self.window_layout());
         // 共有中の背面タブは、許可済みの操作が届いたときだけこの配置を反映する。
         let pending = |tab: &Tab, splits: Option<&panes::Splits>| {
             window
@@ -2858,6 +2898,9 @@ impl App {
                     }
                     return Target::None;
                 }
+                if let Some(control) = self.pane_control(x, y) {
+                    return control;
+                }
                 if self.split_view() && !self.pane_area().contains(x, y) {
                     return if self.whole_area().contains(x, y) {
                         Target::Screen
@@ -2868,9 +2911,11 @@ impl App {
                 if y >= self.grid_bottom() {
                     return Target::None;
                 }
-                if self.pane_area().left + self.pane_area().width - x < PAD
-                    && y >= self.pane_area().top
-                    && let row = self.point(x, y).0
+                let area = self.pane_area();
+                if y >= area.top
+                    && (x >= area.left + area.width - PAD || x < area.left + PAD)
+                    && let row = ((y - area.top) / self.font.line_height()) as usize
+                    && area.command_margin(self.split_view(), row).contains(&x)
                     && self.block_at(row).is_some()
                 {
                     return Target::More(row);
@@ -2935,9 +2980,6 @@ impl App {
     pub fn local_click(&mut self, x: i32, y: i32, clicks: usize, mods: MouseModifiers) -> Action {
         self.cancel_reorder();
         self.selecting = false;
-        if self.begin_divider(x, y) {
-            return Action::None;
-        }
         self.focus_pane_on_click(x, y);
         if self.split_view()
             && !self.marked.is_empty()
@@ -3096,6 +3138,10 @@ impl App {
                 self.press_reorder(target, x, y);
             }
             Target::SidebarResize => self.begin_sidebar_drag(x),
+            Target::PaneResize(_) => {
+                self.begin_divider(x, y);
+            }
+            Target::ClosePane(id) => return self.close_pane(id),
             Target::NewWorkspace => self.new_space(Launch::shell()),
             Target::CloseWorkspace(i) => return self.close_workspace(i),
             Target::Toggle => self.toggle(),
@@ -3123,8 +3169,8 @@ impl App {
         if self.sidebar_drag.is_some() {
             return self.drag_sidebar(x);
         }
-        if self.drag_divider(x, y) {
-            return true;
+        if self.dragging_divider() {
+            return self.drag_divider(x, y);
         }
         if self.reorder.is_some() {
             return self.drag_reorder(x, y);
@@ -3621,6 +3667,10 @@ impl App {
         }
     }
     pub fn escape(&mut self) -> bool {
+        if self.dragging_divider() {
+            self.stop_divider();
+            return true;
+        }
         if self.cancel_sidebar_drag() || self.cancel_reorder() {
             return true;
         }

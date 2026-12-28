@@ -47,7 +47,7 @@ impl Menu {
                     NewTab,
                 ],
                 &[SplitRight, SplitDown],
-                &[CloseTab, CloseWorkspace],
+                &[CloseTab, ClosePane, CloseWorkspace],
             ],
             Self::Edit => &[&[Copy, CopyOutput, Paste], &[Find]],
             Self::View => &[
@@ -76,6 +76,7 @@ pub(crate) enum Command {
     SplitRight,
     SplitDown,
     CloseTab,
+    ClosePane,
     CloseWorkspace,
     Copy,
     CopyOutput,
@@ -126,6 +127,7 @@ impl Command {
             SplitRight => tr!("右に分割", "Split Right"),
             SplitDown => tr!("下に分割", "Split Down"),
             CloseTab => tr!("タブを閉じる", "Close Tab"),
+            ClosePane => tr!("ペインを閉じる…", "Close Pane…"),
             CloseWorkspace => tr!("ワークスペースを閉じる", "Close Workspace"),
             Copy => tr!("コピー", "Copy"),
             CopyOutput => tr!("出力をコピー", "Copy Output"),
@@ -181,7 +183,7 @@ impl App {
             Find => !self.tab().term.alternate_screen(),
             SplitRight => self.can_split(Axis::Right),
             SplitDown => self.can_split(Axis::Down),
-            ZoomPane | Equalize => self.split_view(),
+            ClosePane | ZoomPane | Equalize => self.split_view(),
             PreviousTab | NextTab => {
                 self.workspace().cycle_in_pane(false) != self.workspace().active
             }
@@ -211,6 +213,7 @@ impl App {
                 self.pane_key('d', command == SplitDown);
             }
             CloseTab => return self.close(self.workspace().active),
+            ClosePane => return self.close_pane(self.tab().id),
             CloseWorkspace => return self.close_workspace(self.current),
             Copy => return Action::CopyText(self.copy()),
             CopyOutput => return Action::Copy(Part::Output),

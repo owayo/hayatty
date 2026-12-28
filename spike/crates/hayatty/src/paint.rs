@@ -1338,6 +1338,26 @@ fn terminal<C: Canvas>(app: &App, c: &mut C) {
                 (0, area.height / 2, area.width, 1)
             };
             c.rect(area.left + x, area.top + y, w, h, 0, app.colors().line);
+            // A short grip makes the draggable part visible on a quiet terminal.
+            if w == 1 {
+                c.rect(
+                    area.left + x - 1,
+                    area.top + (h - 22) / 2,
+                    3,
+                    22,
+                    1,
+                    app.colors().muted,
+                );
+            } else {
+                c.rect(
+                    area.left + (w - 22) / 2,
+                    area.top + y - 1,
+                    22,
+                    3,
+                    1,
+                    app.colors().muted,
+                );
+            }
         }
         c.rows(None);
         return;
@@ -1372,6 +1392,7 @@ pub(crate) fn pane_rows(
     let height = rows.len() as i32 * lh;
     let active = app.workspace().active == index;
     let bg = app.pane_colors(index, app.pane_palette(index)).1;
+    let first = rows.contains(&0);
     c.rows(Some(lh));
     c.rect(area.left, y, area.width, height, 0, bg);
     c.clipped([area.left, y, area.width, height], |c| {
@@ -1380,6 +1401,29 @@ pub(crate) fn pane_rows(
     if active {
         c.rows(Some(lh));
         c.rect(area.left + 1, y, 2, height, 0, app.colors().accent);
+    }
+    if first {
+        c.rows(Some(lh));
+        let button = area.close_button(lh);
+        let hover = app.hover == Target::ClosePane(app.workspace().tabs[index].id);
+        let ui = app.colors();
+        let size = button.width.min(lh);
+        let top = button.top + (lh - size) / 2;
+        let left = button.left + (button.width - size) / 2;
+        c.rect(
+            left,
+            top,
+            size,
+            size,
+            4,
+            if hover { ui.hover } else { ui.side },
+        );
+        let ink = if hover { ui.negative } else { ui.muted };
+        let x = button.left + (button.width - c.text_width(Font::Strong, "×")) / 2;
+        let y = button.top + (lh - app.font.size - 4) / 2;
+        c.clipped([button.left, button.top, button.width, lh], |c| {
+            c.text(x, y, Font::Strong, ink, "×");
+        });
     }
     c.rows(None);
 }
@@ -1456,8 +1500,10 @@ fn draw_rows<C: Canvas>(
             if (active && matches!(app.hover,Target::More(r) if r==row))
                 || previous != Some(b.prompt)
             {
+                let margin = area.command_margin(app.split_view(), row);
+                let x = if margin.end == w { w - 12 } else { left + 11 };
                 for d in [-4, 0, 4] {
-                    c.command_mark([w - 12, y + (lh - 3) / 2 + d, 3, 3], ui.muted, row_bg);
+                    c.command_mark([x, y + (lh - 3) / 2 + d, 3, 3], ui.muted, row_bg);
                 }
             }
         }

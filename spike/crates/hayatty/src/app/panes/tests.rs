@@ -1,6 +1,7 @@
 use super::*;
 use crate::app::{
-    Input, Output, OutputDamage, PtyBytes, Shell, Target,
+    Action, Input, Output, OutputDamage, PtyBytes, Shell, Target,
+    menubar::Command,
     tests::{app, connect_output, grid},
 };
 use std::sync::mpsc;
@@ -88,12 +89,139 @@ fn nested_panes_keep_their_tabs_directory_and_input_target() {
     assert!(a.pane_area().left > a.left());
     a.focus_pane(bottom.left + PAD, bottom.top);
     assert_eq!(a.workspace().active, 3);
-    a.close(3);
+    let Action::ConfirmClose(request) = a.close(3) else {
+        panic!()
+    };
+    assert!(!a.apply_close(request));
     assert_eq!(a.panes().count(), 2);
-    a.close(2);
+    let Action::ConfirmClose(request) = a.close(2) else {
+        panic!()
+    };
+    assert!(!a.apply_close(request));
     assert!(!a.split_view());
     assert_eq!(a.size(), (150, 40));
     assert_eq!(a.tab().term.cols(), 150);
+}
+
+#[test]
+fn close_button_confirms_only_the_clicked_pane_without_switching_focus() {
+    let mut a = split_app();
+    let focused = a.tab().id;
+    let panes = a.panes().collect::<Vec<_>>();
+    let (index, left) = panes[0];
+    a.spaces[0].tabs[index].custom_name = Some("build".into());
+    let (x, y) = (left.left + left.width - 10, left.top + 5);
+    assert_eq!(a.hit(x, y), Target::ClosePane(2));
+    assert!(!a.focus_pane_on_click(x, y));
+    let Action::ConfirmClose(request) = a.click(x, y) else {
+        panic!()
+    };
+    assert!(request.needs_confirmation());
+    crate::language::Choice::English.apply();
+    assert!(a.question(request).contains("2 tabs"));
+    crate::language::Choice::Japanese.apply();
+    assert!(a.question(request).contains("「build」"));
+    assert!(a.question(request).contains("タブ 2 個"));
+    // Dismissing the prompt makes no further calls into App.
+    assert_eq!(a.tab().id, focused);
+    assert_eq!(a.panes().collect::<Vec<_>>(), panes);
+    assert!(!a.selecting);
+    assert_eq!(a.workspace().tabs.len(), 3);
+    assert!(!a.apply_close(request));
+    assert_eq!(a.tab().id, focused);
+    assert_eq!(a.workspace().tabs.len(), 1);
+    assert_eq!(a.spaces.len(), 2);
+    assert!(!a.split_view());
+    assert!(!matches!(
+        a.hit(a.width - 10, TOP + 5),
+        Target::ClosePane(_)
+    ));
+    assert_eq!(a.size(), (120, 40));
+}
+
+#[test]
+fn menu_and_last_tab_share_confirmation_and_recheck_the_target() {
+    let mut a = app();
+    grid(&mut a, 120, 40);
+    assert!(!a.menu_enabled(Command::ClosePane));
+    a.menu_action(Command::SplitRight);
+    a.menu_action(Command::SplitDown);
+    assert_eq!(a.panes().count(), 3);
+    let action = a.menu_action(Command::ClosePane);
+    assert_eq!(action, a.menu_action(Command::CloseTab));
+    let Action::ConfirmClose(request) = action else {
+        panic!()
+    };
+    assert!(request.needs_confirmation());
+    assert!(!a.apply_close(request));
+    assert_eq!(a.panes().count(), 2);
+    assert_eq!(a.tab().id, 3);
+
+    a.select_tab(1);
+    let Action::ConfirmClose(request) = a.menu_action(Command::ClosePane) else {
+        panic!()
+    };
+    a.select_tab(0);
+    assert!(!a.apply_close(request));
+    assert_eq!(a.workspace().tabs.len(), 3);
+    let Action::ConfirmClose(request) = a.menu_action(Command::ClosePane) else {
+        panic!()
+    };
+    a.add();
+    assert!(!a.apply_close(request));
+    assert_eq!(a.workspace().tabs.len(), 4);
+    assert_eq!(a.close(0), Action::None);
+    assert_eq!(a.workspace().tabs.len(), 3);
+    assert_eq!(a.panes().count(), 2);
+}
+
+#[test]
+fn divider_grab_preserves_offset_and_defers_hidden_tabs_until_release() {
+    let mut a = split_app();
+    a.set_display_scale(1.25);
+    let bar = a.dividers().next().unwrap();
+    let (x, y) = (bar.left - GRAB, bar.top + 4);
+    let hidden = a.workspace().tabs[0].term.cols();
+    assert_eq!(a.hit(x, y), Target::PaneResize(Axis::Right));
+    assert!(!a.focus_pane_on_click(x, y));
+    assert_eq!(a.click(x, y), Action::None);
+    assert!(!a.drag(x, y + 30));
+    assert!(a.drag(x + 60, y));
+    assert_eq!(a.dividers().next().unwrap().left, bar.left + 60);
+    assert_eq!(a.workspace().tabs[0].term.cols(), hidden);
+    assert!(a.workspace().tabs[1].term.cols() > hidden);
+    assert!(a.finish_layout_drag(x + 70, y));
+    assert_eq!(a.dividers().next().unwrap().left, bar.left + 70);
+    assert_eq!(
+        a.workspace().tabs[0].term.cols(),
+        a.workspace().tabs[1].term.cols()
+    );
+    assert!(!a.resizing());
+    assert_eq!(a.tab().id, 3);
+    assert!(!a.selecting);
+}
+
+#[test]
+fn nested_horizontal_drag_snaps_to_rows_and_respects_the_minimum() {
+    let mut a = split_app();
+    a.pane_key('d', true);
+    let outer = a.dividers().next().unwrap();
+    let bar = a.dividers().nth(1).unwrap();
+    let lh = a.font.line_height();
+    let (x, y) = (bar.left + 12, bar.top + lh - 1);
+    assert_eq!(a.hit(bar.left, bar.top), Target::PaneResize(Axis::Down));
+    assert_eq!(a.hit(x, y), Target::PaneResize(Axis::Down));
+    a.click(x, y);
+    assert!(!a.drag(x, y + 1));
+    assert!(a.drag(x, y - 3 * lh));
+    assert_eq!(a.dividers().nth(1).unwrap().top, bar.top - 3 * lh);
+    assert!(a.drag(x, a.height + 100));
+    assert_eq!(a.size().1, MIN_ROWS as usize);
+    assert!(!a.drag(x, a.height + 200));
+    a.set_focused(false);
+    assert!(!a.resizing());
+    assert_eq!(a.dividers().next().unwrap(), outer);
+    assert!(!a.drag(x, y));
 }
 
 #[test]
@@ -531,6 +659,17 @@ pub(crate) fn exercise_pane_damage(mut present: impl FnMut(&mut App, &str) -> Op
     let first = b"\x1b[5;1H\x1b[2K42%";
     let second = b"\x1b[5;1H\x1b[2K43%";
     check(&mut a, "split", None);
+    let button = a
+        .panes()
+        .nth(1)
+        .unwrap()
+        .1
+        .close_button(a.font.line_height());
+    let (bx, by) = (button.left + 4, button.top + 4);
+    a.update_hover(a.hit(bx, by), bx, by);
+    check(&mut a, "hover inactive close button", Some((2, 0..1)));
+    a.update_hover(Target::None, 0, 0);
+    check(&mut a, "leave close button", Some((2, 0..1)));
     progress(&mut a, first);
     check(&mut a, "plain", Some((2, 4..5)));
     progress(&mut a, b"\x1b[5;1H\x1b[2K42%\x1b[9;1H\x1b[32mgreen\x1b[m");

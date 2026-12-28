@@ -14,7 +14,11 @@ Choose **Hayatty** from the Windows Start menu or open `Hayatty.app` on Mac. Use
 
 Drag the right edge of the sidebar to resize it. When you release the mouse button, Hayatty saves the width under `sidebar-width` in `config.toml` for the next launch. If you narrow the window, the sidebar takes up at most half of it. Widen the window to restore the saved width.
 
-Split the current pane to the right or below to keep a log in view while you type. A line on the left marks the pane that receives input. Click a pane to focus it or drag a divider to resize it. The tab strip lists all tabs in the workspace. `Ctrl` + `Tab` cycles through the focused pane’s tabs. Closing its last tab expands the adjacent pane. If the window is too small to fit all panes, only the focused pane is shown until the window grows again.
+Choose **File → Split Right** or **Split Down** to keep a log in view while you type. Click a pane to focus it. A line on its left edge marks the input destination. Move the pointer over a divider to see which way it moves. Drag anywhere along it to change the width or height. If the window is too small to fit all panes, only the focused pane is shown until the window grows again.
+
+The tab strip lists all tabs in the workspace. `Ctrl` + `Tab` cycles through the focused pane’s tabs. Click **×** in the upper-right corner of a pane to see its visible tab’s name and how many tabs will close. You can also choose **File → Close Pane…** for the focused pane.
+
+Choose **Close** to close all tabs in that pane and end their running processes. The adjacent pane expands to fill the space. **Cancel** keeps the layout and focus unchanged. Hayatty asks for confirmation even if workspace close confirmation is off. This also applies when you close the last tab in a pane.
 
 New tabs open in the working directory of the selected tab in that workspace. After `cd`, Hayatty uses the latest directory reported by PowerShell or zsh. If the directory has been deleted, the new shell starts in its default directory.
 
@@ -68,7 +72,7 @@ On macOS, use the menu bar at the top of the screen. The **Hayatty** menu also o
 
 | Menu | Common actions |
 | --- | --- |
-| File | Create a workspace or tab, split right or down, close a tab or workspace |
+| File | Create a workspace or tab, split right or down, close a tab, pane or workspace |
 | Edit | Copy a selection or command output, paste, search history |
 | View | Change the terminal font size, toggle the sidebar, zoom or equalize panes |
 | Window | Go to the previous or next tab, minimize, zoom or toggle full screen on macOS, maximize or restore on Windows |

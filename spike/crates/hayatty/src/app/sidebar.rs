@@ -60,6 +60,11 @@ impl App {
     }
 
     pub(crate) fn finish_layout_drag(&mut self, x: i32, y: i32) -> bool {
+        if self.dragging_divider() {
+            let moved = self.drag_divider(x, y);
+            self.stop_divider();
+            return moved;
+        }
         if self.sidebar_drag.is_none() {
             return self.finish_reorder(x, y);
         }

@@ -183,7 +183,7 @@ fn pane_updates(
 ) -> Option<Vec<crate::app::panes::Band>> {
     app.pane_updates(damage, dpi, |part, shift| {
         let rows = app.workspace().tabs[part.index].term.rows();
-        let rect = Band::pane(app, dpi, part.index, part.area, 0..rows).rect;
+        let rect = Band::pane(app, dpi, part.index, part.scroll_area(), 0..rows).rect;
         let dy = shift * RowGrid::new(app.font.line_height(), dpi).pixels();
         transfer(rect, dy)
     })

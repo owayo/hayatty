@@ -1881,9 +1881,6 @@ fn put_text(hwnd: HWND, text: &str) -> bool {
 }
 
 fn approve_close(hwnd: HWND, message: &str) -> bool {
-    if !confirm_close() {
-        return true;
-    }
     let (question, detail) = message.rsplit_once('\n').unwrap_or((message, ""));
     let buttons = [
         TASKDIALOG_BUTTON {
@@ -2082,7 +2079,9 @@ fn act(hwnd: HWND, action: Action) {
                 let Some(msg) = with_app(|a| a.question(request)) else {
                     return;
                 };
-                if approve_close(hwnd, &msg) && with_app(|a| a.apply_close(request)) == Some(true) {
+                if (!request.needs_confirmation() || approve_close(hwnd, &msg))
+                    && with_app(|a| a.apply_close(request)) == Some(true)
+                {
                     DestroyWindow(hwnd);
                 }
             }
@@ -2795,13 +2794,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 return native;
             }
             WM_CLOSE => {
-                if approve_close(
-                    hwnd,
-                    tr!(
-                        "このウィンドウを閉じますか？\nすべてのワークスペースを閉じ、実行中のプロセスを終了します。",
-                        "Close this window?\nThis closes all workspaces and ends running processes."
-                    ),
-                ) {
+                if !confirm_close()
+                    || approve_close(
+                        hwnd,
+                        tr!(
+                            "このウィンドウを閉じますか？\nすべてのワークスペースを閉じ、実行中のプロセスを終了します。",
+                            "Close this window?\nThis closes all workspaces and ends running processes."
+                        ),
+                    )
+                {
                     DestroyWindow(hwnd);
                 }
                 return 0;
@@ -2959,7 +2960,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     SetCursor(LoadCursorW(
                         null_mut(),
                         match hover {
-                            Target::SidebarResize => IDC_SIZEWE,
+                            Target::SidebarResize
+                            | Target::PaneResize(crate::app::panes::Axis::Right) => IDC_SIZEWE,
+                            Target::PaneResize(crate::app::panes::Axis::Down) => IDC_SIZENS,
                             Target::Screen if link => IDC_HAND,
                             Target::Screen => IDC_IBEAM,
                             Target::None => IDC_ARROW,
@@ -3033,6 +3036,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     Some(
                         Target::Screen
                             | Target::SidebarResize
+                            | Target::PaneResize(_)
                             | Target::Workspace(_)
                             | Target::Tab(_)
                             | Target::Palette(Control::Slider(_) | Control::Swatch(_))

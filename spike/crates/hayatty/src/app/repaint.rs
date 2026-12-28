@@ -147,6 +147,7 @@ impl App {
                 Target::None
                 | Target::Caption
                 | Target::SidebarResize
+                | Target::PaneResize(_)
                 | Target::Screen
                 | Target::More(_) => {}
                 Target::Tab(i) | Target::Close(i) | Target::Mcp(i) => {
