@@ -136,6 +136,7 @@ struct Painted {
     reverse_video: bool,
     images: u64,
     alternate: bool,
+    running: bool,
     command: (Option<TextPos>, Option<CommandState>),
     history: Option<(TextPos, usize)>,
     cursor: Option<(usize, usize, hayatty_vt::CursorShape, bool)>,
@@ -221,6 +222,34 @@ impl Axis {
 }
 
 impl Node {
+    // The sibling subtree fills the gap. Follow the edge facing the removed leaf,
+    // preferring the top or left pane when both touch that edge.
+    fn expanding_neighbor(&self, id: usize) -> Option<usize> {
+        let Self::Split { children, axis, .. } = self else {
+            return None;
+        };
+        for (side, child) in children.iter().enumerate() {
+            if matches!(child, Self::Leaf { selected, .. } if *selected == id) {
+                let mut neighbor = &children[1 - side];
+                loop {
+                    match neighbor {
+                        Self::Leaf { selected, .. } => return Some(*selected),
+                        Self::Split {
+                            axis: split,
+                            children,
+                            ..
+                        } => {
+                            neighbor = &children[if split == axis { side } else { 0 }];
+                        }
+                    }
+                }
+            }
+        }
+        children
+            .iter()
+            .find_map(|child| child.expanding_neighbor(id))
+    }
+
     fn leaf(&self, id: usize) -> Option<(&[usize], usize)> {
         match self {
             Self::Leaf { tabs, selected } => tabs.contains(&id).then_some((tabs, *selected)),
@@ -531,9 +560,7 @@ impl Workspace {
         let ids = splits.pane_tabs(id)?;
         // A tab can be anywhere in the strip, even between tabs of another pane.
         let next = if ids.contains(&active) {
-            let mut panes = splits.panes.iter();
-            let previous = panes.by_ref().take_while(|p| p.id != id).last();
-            panes.next().or(previous).map(|p| p.id)
+            splits.root.expanding_neighbor(id)
         } else {
             Some(active)
         };
@@ -708,6 +735,8 @@ impl App {
             if shown && let Some(area) = area {
                 self.start_restored_shell(self.current, i);
                 let tab = &mut self.spaces[self.current].tabs[i];
+                // The header is painted before the next output event. Keep alerts until selection.
+                tab.unread = false;
                 // 切り替え先では入力先以外のペインも、表示通知より先に反映する。
                 if let Some(window) = &window {
                     resized |= window.for_area(area).apply(tab, true);
@@ -1018,6 +1047,7 @@ impl App {
             if before.overlay
                 || now.overlay
                 || before.command != now.command
+                || (active && (before.running != now.running || before.alternate != now.alternate))
                 // Entering or leaving history toggles the Latest button.
                 || (active && before.history.is_some() != now.history.is_some())
                 || (!self.marked.is_empty() && before.cursor != now.cursor)
@@ -1036,7 +1066,7 @@ impl App {
             let painted = damage.panes.get(slot);
             let text_changed = |row| {
                 self.pane_dirty(index, row)
-                    && painted.is_none_or(|rows| !rows.matches(self, index, row))
+                    && painted.is_none_or(|pane| !pane.text.matches(self, index, row))
             };
             let mut paint = |rows| {
                 bands.push(Band {
@@ -1086,8 +1116,12 @@ impl App {
             }
             let full = full || scrolled;
             let selection = active && highlight != splits.painted_highlight;
+            // A wrap above a prompt can move its dots without changing the text on either row.
+            let mut marks = (now.command.0.is_some() && !now.alternate && !full)
+                .then(|| super::repaint::pane_marks(self, index));
             let changed = |row: usize| {
-                (row == 0 && close_changed)
+                marks.as_mut().is_some_and(|m| m.next() != painted.and_then(|p| p.marks.get(row).copied()))
+                    || (row == 0 && close_changed)
                     || (now.cursor != before.cursor
                     && [now.cursor, before.cursor]
                         .into_iter()
@@ -1144,6 +1178,7 @@ impl App {
             reverse_video: self.pane_reverse_video(index),
             images: self.pane_images(index).map_or(0, |i| i.version()),
             alternate: self.pane_alternate(index),
+            running: tab.shell.is_some(),
             command: self.pane_commands(index),
             history: tab.history.rows.first().map(|row| {
                 (
@@ -1191,11 +1226,17 @@ impl App {
             let id = ws.splits.as_ref().unwrap().panes[i].id;
             let index = ws.tabs.iter().position(|t| t.id == id).unwrap();
             let painted = self.painted_pane(index);
-            if let Some(rows) = damage.panes.get_mut(i) {
+            if let Some(pane) = damage.panes.get_mut(i) {
                 if painted.history.is_some() {
-                    *rows = Default::default();
+                    pane.text = Default::default();
                 } else {
-                    rows.record_pane(self, index, n);
+                    pane.text.record_pane(self, index, n);
+                }
+                if painted.command.0.is_some() && !painted.alternate {
+                    pane.marks.clear();
+                    pane.marks.extend(super::repaint::pane_marks(self, index));
+                } else {
+                    pane.marks = Vec::new();
                 }
             }
             let ws = &mut self.spaces[self.current];
