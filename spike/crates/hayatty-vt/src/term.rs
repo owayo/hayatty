@@ -333,6 +333,8 @@ pub struct ReplyConfig {
     pub cursor_blink: bool,
     /// 暗い配色か。
     pub dark: bool,
+    /// DA1 で OSC 52 の書き込み対応を知らせる。実際の書き込みは別に許可する。
+    pub advertise_osc52: bool,
     /// セル 1 つの大きさ（ピクセル）。
     pub cell_width_px: u16,
     pub cell_height_px: u16,
@@ -361,6 +363,7 @@ impl Default for ReplyConfig {
             cursor: (0xD0, 0xD0, 0xD0),
             cursor_blink: true,
             dark: true,
+            advertise_osc52: false,
             cell_width_px: 8,
             cell_height_px: 16,
             grid_px: (0, 0),

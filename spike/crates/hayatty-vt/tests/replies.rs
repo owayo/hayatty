@@ -346,6 +346,25 @@ fn device_attributes_and_version() {
 }
 
 #[test]
+fn da1_advertises_osc52_without_enabling_clipboard_access() {
+    let mut t = term();
+    t.set_reply_config(ReplyConfig {
+        advertise_osc52: true,
+        ..*t.reply_config()
+    });
+    for query in ["\x1b[c", "\x1b[0c", "\x1bZ"] {
+        assert_eq!(ask(&mut t, query), "\x1b[?62;22;52c");
+    }
+    assert_eq!(ask(&mut t, "\x1b[>c"), "\x1b[>1;10;0c");
+    assert_eq!(ask(&mut t, "\x1b]52;c;SGVsbG8=\x07"), "");
+    assert!(t.take_clipboard_write().is_none());
+
+    t.set_clipboard_writes(true);
+    assert_eq!(ask(&mut t, "\x1b]52;c;?\x1b\\\x1b[c"), "\x1b[?62;22;52c");
+    assert!(t.take_clipboard_write().is_none());
+}
+
+#[test]
 fn screen_mode_reports_track_each_number_independently() {
     fn check(t: &mut Terminal, expected: [u8; 4]) {
         let cursor = t.cursor();
@@ -746,11 +765,10 @@ fn colour_queries_are_answered_with_the_terminator_that_was_used() {
         foreground: (0x10, 0x20, 0x30),
         background: (0xFF, 0xFE, 0xFD),
         cursor: (1, 2, 3),
-        cursor_blink: true,
         dark: false,
         cell_width_px: 9,
         cell_height_px: 20,
-        grid_px: (0, 0),
+        ..*t.reply_config()
     });
     assert_eq!(
         ask(&mut t, "\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07"),

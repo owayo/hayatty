@@ -1486,6 +1486,7 @@ impl App {
         configure_colors(&mut term, self.appearance);
         term.set_reply_config(hayatty_vt::ReplyConfig {
             cursor_blink: self.blink.allowed(),
+            advertise_osc52: self.clipboard_write,
             ..*term.reply_config()
         });
         self.grid_metrics().apply(&mut term);
@@ -1960,6 +1961,20 @@ impl App {
 
     pub fn take_clipboard_write(&mut self) -> Option<String> {
         self.tab_mut().term.take_clipboard_write()
+    }
+
+    fn set_clipboard_write_allowed(&mut self, allowed: bool) {
+        self.clipboard_write = allowed;
+        for tab in self.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
+            tab.term.set_reply_config(hayatty_vt::ReplyConfig {
+                advertise_osc52: allowed,
+                ..*tab.term.reply_config()
+            });
+            // 許可するときは、出力を読む直前にフォーカスと表示状態も確かめる。
+            if !allowed {
+                tab.term.set_clipboard_writes(false);
+            }
+        }
     }
     #[cfg(any(windows, test, feature = "measure-ui"))]
     pub(crate) fn holding_frame(&self) -> bool {
@@ -3595,12 +3610,7 @@ impl App {
                 self.blink.enabled = on;
                 self.refresh_cursor_blink();
             }
-            Setting::ClipboardWrite => {
-                self.clipboard_write = on;
-                if !on {
-                    self.tab_mut().term.set_clipboard_writes(false);
-                }
-            }
+            Setting::ClipboardWrite => self.set_clipboard_write_allowed(on),
             Setting::Mouse => self.mouse_enabled = on,
             Setting::MouseMotion => self.mouse_motion_enabled = on,
             _ => {}
@@ -4019,9 +4029,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn da1_advertises_clipboard_writes_even_before_a_tab_gets_focus() {
+        let mut a = app();
+        a.set_focused(false);
+        for (enabled, expected) in [
+            (true, b"\x1b[?62;22;52c".as_slice()),
+            (false, b"\x1b[?62;22c"),
+        ] {
+            a.set_clipboard_write_allowed(enabled);
+            a.append_tab(Launch::shell(), true);
+            for tab in a.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
+                tab.term.feed(b"\x1b[c\x1b]52;c;SGVsbG8=\x07");
+                assert_eq!(tab.term.take_replies(), expected);
+                assert!(tab.term.take_clipboard_write().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn clipboard_writes_only_leave_the_focused_visible_terminal_once() {
         let mut a = app();
-        a.clipboard_write = true;
+        a.set_clipboard_write_allowed(true);
         a.set_focused(true);
         let tx = connect_output(a.tab_mut());
         let other = connect_output(&mut a.spaces[1].tabs[0]);
@@ -4046,7 +4074,7 @@ pub(crate) mod tests {
         a.handle_wake();
         assert!(a.take_clipboard_write().is_none());
         a.change_visibility(true);
-        a.clipboard_write = false;
+        a.set_clipboard_write_allowed(false);
         send(&tx);
         a.handle_wake();
         assert!(a.take_clipboard_write().is_none());

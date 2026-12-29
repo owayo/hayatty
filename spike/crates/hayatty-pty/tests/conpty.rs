@@ -258,6 +258,12 @@ fn unhex(text: &str) -> Vec<u8> {
 
 #[test]
 fn a_host_that_answers_what_reaches_it_gives_the_child_exactly_one_reply() {
+    // OSC 52 の通知の有無で、起動時に ConPTY が消費する応答の数は変わらない。
+    check_da1_reply(b"\x1b[?62;22c");
+    check_da1_reply(b"\x1b[?62;22;52c");
+}
+
+fn check_da1_reply(host_reply: &[u8]) {
     // 端末の種類の問い合わせ（DA1）を、子が 1 回送る。端末の側は、届いた問い合わせにだけ答える。
     // OS 標準では、疑似コンソールが自分で答え、端末の側には届かない。同梱版では、端末の側へ届く
     // （同梱版は、始まるときに自分でも 1 回尋ねてくる）。どちらでも、子が受け取る応答は 1 つである。
@@ -285,7 +291,7 @@ fn a_host_that_answers_what_reaches_it_gives_the_child_exactly_one_reply() {
                     // 届いた問い合わせ 1 つにつき、1 回だけ答える。
                     while let Some(at) = find(&output, b"\x1b[c", scanned) {
                         scanned = at + 3;
-                        session.write(b"\x1b[?62;22c").expect("応答を書ける");
+                        session.write(host_reply).expect("応答を書ける");
                         answered += 1;
                     }
                 }
@@ -315,12 +321,12 @@ fn a_host_that_answers_what_reaches_it_gives_the_child_exactly_one_reply() {
             // 疑似コンソールが自分で答えた。端末の側の応答ではない。
             "inbox" => {
                 assert_eq!(answered, 0, "{name}");
-                assert_ne!(reply, b"\x1b[?62;22c", "{name}");
+                assert_ne!(reply, host_reply, "{name}");
             }
             // 始まるときの問い合わせと、子の問い合わせの 2 つが届く。子に届くのは、端末の側の応答。
             _ => {
                 assert_eq!(answered, 2, "{name}");
-                assert_eq!(reply, b"\x1b[?62;22c", "{name}");
+                assert_eq!(reply, host_reply, "{name}");
             }
         }
     }
