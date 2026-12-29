@@ -138,6 +138,10 @@ fn scrollback() -> bool {
         && copy_line(&mut term, 1) == "next"
 }
 
+fn open_window(launch: shell::Launch) -> ExitCode {
+    platform::run(launch, preferences::StartupConfig::load())
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
@@ -163,20 +167,20 @@ fn main() -> ExitCode {
         [flag, role] if flag == "--measure-terminal" => {
             return measure::terminals::child(role.to_str().unwrap_or_default());
         }
-        [] => return platform::run(shell::Launch::shell()),
+        [] => return open_window(shell::Launch::shell()),
         [flag] if flag == session::CHILD_FLAG => {
-            let config = preferences::snapshot();
-            if !preferences::read_from(&config, preferences::Setting::Restore)
-                || preferences::read_from(&config, preferences::Setting::SingleWindow)
+            let config = preferences::StartupConfig::load();
+            if !preferences::read_from(&config.doc, preferences::Setting::Restore)
+                || config.single_window()
             {
                 return ExitCode::SUCCESS;
             }
-            return platform::run(shell::Launch::shell());
+            return platform::run(shell::Launch::shell(), config);
         }
         [flag] if flag == "--mcp" => return mcp::run(),
         [flag, program, args @ ..] if flag == "--log" => {
             match shell::Launch::log(program.into(), args.to_vec()) {
-                Ok(launch) => return platform::run(launch),
+                Ok(launch) => return open_window(launch),
                 Err(err) => {
                     platform::error(&err.to_string());
                     return ExitCode::FAILURE;
@@ -188,7 +192,7 @@ fn main() -> ExitCode {
             return shell::paste_mode::check(question, pid);
         }
         [flag, path] if flag == "--directory" => match shell::Launch::directory(path.into()) {
-            Ok(launch) => return platform::run(launch),
+            Ok(launch) => return open_window(launch),
             Err(err) => {
                 platform::error(&err.to_string());
                 return ExitCode::FAILURE;
@@ -205,7 +209,7 @@ fn main() -> ExitCode {
         }
         #[cfg(windows)]
         [flag, path] if flag == "--batch" => match shell::Launch::batch(path.into()) {
-            Ok(launch) => return platform::run(launch),
+            Ok(launch) => return open_window(launch),
             Err(err) => {
                 platform::error(&err.to_string());
                 return ExitCode::FAILURE;

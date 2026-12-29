@@ -257,7 +257,7 @@ pub fn trial() -> ExitCode {
         return ExitCode::FAILURE;
     };
     START.set(start).unwrap();
-    if platform::run(launch) != ExitCode::SUCCESS {
+    if crate::open_window(launch) != ExitCode::SUCCESS {
         return ExitCode::FAILURE;
     }
     let Some(report) = samples().report.take() else {

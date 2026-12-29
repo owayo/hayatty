@@ -438,7 +438,10 @@ impl Tab {
                         // 表示行と未読印は変えず、バッチの最後にタブ表示の差分だけを反映する。
                         self.feed_output(bytes);
                     } else if let Some(screen) = &mut display {
-                        update.repaint |= screen.feed(self, bytes);
+                        // A visible neighbour can also be showing scrollback. Refresh
+                        // it for terminal data, not for unchanged bells or tab status.
+                        update.repaint |=
+                            screen.feed(self, bytes) || (!active && !screen.holding(self.id));
                     } else {
                         update.repaint |= !self.unread;
                         self.unread = true;
@@ -482,7 +485,7 @@ impl Tab {
                     if crate::measure::pipeline::active() {
                         crate::measure::pipeline::ended(&status, &self.term);
                     }
-                    update.repaint |= active;
+                    update.repaint |= display.is_some();
                     update.share_changed |= self.share.is_some();
                     if let Some(screen) = &mut display {
                         screen.finish(self);
@@ -1171,16 +1174,23 @@ pub struct App {
     pinned: Option<PinnedOutput>,
 }
 impl App {
-    pub fn new(width: i32, height: i32, wake: Wake, launch: Launch) -> Self {
-        let mut app = Self::empty(width, height, wake);
+    pub fn new(
+        width: i32,
+        height: i32,
+        wake: Wake,
+        launch: Launch,
+        config: preferences::StartupConfig,
+    ) -> Self {
+        let mut app = Self::from_config(width, height, wake, &config.doc);
         app.transient = launch.transient();
         if !app.transient && !cfg!(test) {
             app.directory_emojis =
                 directory_emojis::DirectoryEmojis::new(preferences::settings_dir().ok());
         }
-        if !cfg!(test) && crate::session::restore(&mut app, !launch.explicit) {
+        if !cfg!(test) && crate::session::restore_with_config(&mut app, !launch.explicit, &config) {
             if launch.explicit {
-                app.reopen(launch);
+                app.sync_output();
+                app.reopen_with_config(launch, &config.doc);
             }
             return app;
         }
@@ -1194,9 +1204,13 @@ impl App {
         crate::measure::terminals::setup(&mut app);
         app
     }
+    #[cfg(test)]
     pub(crate) fn empty(width: i32, height: i32, wake: Wake) -> Self {
-        let config = preferences::snapshot();
-        let language = crate::language::Choice::read(&config);
+        Self::from_config(width, height, wake, &preferences::snapshot())
+    }
+
+    fn from_config(width: i32, height: i32, wake: Wake, config: &toml_edit::DocumentMut) -> Self {
+        let language = crate::language::Choice::read(config);
         if !cfg!(test) {
             language.apply();
         }
@@ -1215,42 +1229,42 @@ impl App {
             session: Default::default(),
             restore_error: None,
             directory_emojis: Default::default(),
-            scrollback: preferences::scrollback(&config),
+            scrollback: preferences::scrollback(config),
             search: None,
             grid_picker: None,
             grid_button: std::cell::Cell::new(None),
             notices: Default::default(),
             mcp_panel: None,
             changes: Tracker::new(wake.clone()),
-            show_git: read_from(&config, Setting::Git),
-            case_sensitive: read_from(&config, Setting::Case),
-            copy_prompt: read_from(&config, Setting::CopyPrompt),
-            clipboard_write: read_from(&config, Setting::ClipboardWrite),
-            copy_on_select: read_from(&config, Setting::CopyOnSelect),
+            show_git: read_from(config, Setting::Git),
+            case_sensitive: read_from(config, Setting::Case),
+            copy_prompt: read_from(config, Setting::CopyPrompt),
+            clipboard_write: read_from(config, Setting::ClipboardWrite),
+            copy_on_select: read_from(config, Setting::CopyOnSelect),
             #[cfg(windows)]
-            paste_ctrl_v: read_from(&config, Setting::PasteCtrlV),
-            blink: blink::Blink::new(read_from(&config, Setting::CursorBlink)),
+            paste_ctrl_v: read_from(config, Setting::PasteCtrlV),
+            blink: blink::Blink::new(read_from(config, Setting::CursorBlink)),
             omit_cursor: false,
             selecting: false,
             reorder: None,
             drag_timer: false,
             mouse: mouse::MouseState::default(),
-            mouse_enabled: read_from(&config, Setting::Mouse),
-            mouse_motion_enabled: read_from(&config, Setting::MouseMotion),
+            mouse_enabled: read_from(config, Setting::Mouse),
+            mouse_motion_enabled: read_from(config, Setting::MouseMotion),
             #[cfg(windows)]
             maximized: false,
             settings: false,
             #[cfg(windows)]
             settings_focus: None,
-            shortcuts: shortcuts::Shortcuts::load(&config),
+            shortcuts: shortcuts::Shortcuts::load(config),
             page: Page::General,
             language,
             rename: None,
-            appearance: preferences::load_theme(&config),
+            appearance: preferences::load_theme(config),
             #[cfg(windows)]
             contrast_theme: None,
             editor: None,
-            font: preferences::Fonts::load(&config),
+            font: preferences::Fonts::load(config),
             menu: None,
             block_confirm_repeat: false,
             options: vec![],
@@ -1263,8 +1277,8 @@ impl App {
             spaces: vec![],
             current: 0,
             first: 0,
-            sidebar: read_from(&config, Setting::Sidebar),
-            sidebar_width: preferences::sidebar_width(&config),
+            sidebar: read_from(config, Setting::Sidebar),
+            sidebar_width: preferences::sidebar_width(config),
             sidebar_drag: None,
             hover: Target::None,
             links: Default::default(),
@@ -2227,8 +2241,7 @@ impl App {
                     if background.received {
                         t.restore_history();
                     }
-                    repaint |= background.repaint
-                        || (background.received && !self.presentation.holding(t.id));
+                    repaint |= background.repaint;
                     background.repaint = background.directory_changed;
                 }
                 if background.directory_changed

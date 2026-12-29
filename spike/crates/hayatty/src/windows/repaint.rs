@@ -686,7 +686,13 @@ impl Repaint {
                 moved
             }) {
                 // A blink delayed until the next output frame can be in a different pane.
-                let changed = !parts.is_empty() || self.cursor.is_some();
+                let mut changed = !parts.is_empty() || self.cursor.is_some();
+                for strip in Band::strips(app, dpi, Bars::default()) {
+                    changed = true;
+                    if unsafe { InvalidateRect(hwnd, &strip.rect, 0) } == 0 {
+                        return unsafe { InvalidateRect(hwnd, null(), 0) != 0 };
+                    }
+                }
                 if let Some(cell) = &self.cursor
                     && unsafe { InvalidateRect(hwnd, &cell.rect, 0) } == 0
                 {
@@ -953,6 +959,11 @@ impl Repaint {
                 #[cfg(feature = "measure-ui")]
                 crate::measure::commands::presented(app, band.is_none());
                 let mut painted = Vec::new();
+                if let Some(pending) = &band {
+                    for strip in Band::strips(app, dpi, pending.bars) {
+                        self.copy(dst, resources, app, dpi, strip.rect, Some(&strip));
+                    }
+                }
                 if band.is_some() && app.split_view() {
                     for (index, area) in app.panes() {
                         runs(
@@ -967,10 +978,7 @@ impl Repaint {
                             },
                         );
                     }
-                } else if let Some(Pending { band, bars, .. }) = band {
-                    for strip in Band::strips(app, dpi, bars) {
-                        self.copy(dst, resources, app, dpi, strip.rect, Some(&strip));
-                    }
+                } else if let Some(Pending { band, .. }) = band {
                     // Include any extra invalidation inside the bounds (e.g.
                     // an uncovered part of a scroll), preserving gaps between rows.
                     runs(
@@ -1039,6 +1047,9 @@ impl Repaint {
                 ) != 0
             }
         })?;
+        for strip in Band::strips(app, dpi, Bars::default()) {
+            self.copy(dst, resources, app, dpi, strip.rect, Some(&strip));
+        }
         let mut count = 0;
         for part in parts {
             count += part.rows.len();

@@ -1951,6 +1951,8 @@ impl History {
         self.bytes_cache = 0;
         // 書き込み中のブロックは、次のブロックに備えて多めに確保してある。使っているぶんだけに縮める。
         self.active.text.shrink_to_fit();
+        self.active.clusters.shrink_to_fit();
+        self.active_map.shrink_to_fit();
         self.active.lines.shrink_to_fit();
         self.active.spans.shrink_to_fit();
         self.active.styles.shrink_to_fit();
@@ -2029,7 +2031,6 @@ impl History {
         }
         if self.slots.is_empty() {
             self.slots.shrink_to_fit();
-            self.active_map.shrink_to_fit();
             self.trim();
         }
     }
@@ -2604,6 +2605,35 @@ fn emit_rows(
 mod tests {
     use super::*;
     use crate::style::Color;
+
+    #[test]
+    fn trimming_releases_unused_cluster_space_without_losing_graphemes() {
+        let mut term = crate::Terminal::new(80, 2, Default::default());
+        let line = "e\u{301}".repeat(80);
+        term.feed(format!("{line}\r\n").repeat(54).as_bytes());
+        term.trim();
+        let h = term.history();
+        assert!(!h.active.clusters.is_empty());
+        assert_eq!(h.active.clusters.len(), h.active.clusters.capacity());
+        term.feed(b"next\r\n");
+        assert_eq!(
+            term.extract_text(TextPos { line: 0, cell: 0 }, TextPos { line: 0, cell: 80 }),
+            line
+        );
+    }
+
+    #[test]
+    fn clearing_scrollback_releases_the_style_index() {
+        let mut term = crate::Terminal::new(80, 2, Default::default());
+        for i in 0..1024 {
+            term.feed(format!("\x1b[38;2;0;{};{}mx", i / 256, i % 256).as_bytes());
+        }
+        term.feed(b"\r\n\r\n");
+        assert!(term.history().active_map.capacity() >= 1024);
+        term.feed(b"\x1b[3J");
+        assert_eq!(term.history().line_count(), 0);
+        assert_eq!(term.history().active_map.capacity(), 0);
+    }
 
     #[test]
     fn scrolling_down_wraps_only_the_visible_rows() {

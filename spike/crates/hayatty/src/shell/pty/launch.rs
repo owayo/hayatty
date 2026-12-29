@@ -36,22 +36,45 @@ pub(super) struct Started {
 /// Open both ends of a PTY. Another thread can start a program at any moment, and that keeps
 /// open whatever is not close-on-exec by then. `openpty` cannot open them that way.
 pub(super) fn open_pty(size: &libc::winsize) -> io::Result<(File, File)> {
-    let (master, path) = usable(open_master, terminal_path)?;
-    let fd = master.as_raw_fd();
-    // SAFETY: the descriptor is open.
-    if unsafe { libc::grantpt(fd) != 0 || libc::unlockpt(fd) != 0 } {
-        return Err(io::Error::last_os_error());
-    }
-    // Rust files are always close-on-exec.
-    let slave = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOCTTY)
-        .open(path)?;
-    // SAFETY: the descriptor is open, and size can be read.
-    if unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, size) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    // A device can disappear after ptsname_r succeeds. Keep retries within
+    // one budget for the whole pair, before any shell can have been started.
+    let step = std::cell::Cell::new("posix_openpt");
+    let (master, slave) = usable(
+        || {
+            step.set("posix_openpt");
+            open_master()
+        },
+        |master| {
+            step.set("ptsname_r/stat");
+            let Some(path) = terminal_path(master)? else {
+                return Ok(None);
+            };
+            let fd = master.as_raw_fd();
+            step.set("grantpt");
+            // SAFETY: the descriptor is open.
+            if unsafe { libc::grantpt(fd) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            step.set("unlockpt");
+            // SAFETY: the descriptor is open.
+            if unsafe { libc::unlockpt(fd) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            step.set("open PTY slave");
+            let slave = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOCTTY)
+                .open(path)?;
+            step.set("TIOCSWINSZ");
+            // SAFETY: the descriptor is open, and size can be read.
+            if unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, size) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Some(slave))
+        },
+    )
+    .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", step.get())))?;
     #[cfg(feature = "measure-ui")]
     if crate::measure::pipeline::active() {
         // Synthetic files already contain CRLF. Disable output translation.
@@ -128,13 +151,20 @@ fn usable<M, T>(
 ) -> io::Result<(M, T)> {
     // The next master would get the same number again if these were closed.
     let mut rejected = Vec::new();
-    for _ in 0..TRIES {
+    for attempt in 1..=TRIES {
         match open() {
-            Ok(master) => match terminal(&master)? {
-                Some(terminal) => return Ok((master, terminal)),
-                None => rejected.push(master),
+            Ok(master) => match terminal(&master) {
+                Ok(Some(terminal)) => return Ok((master, terminal)),
+                Ok(None) => rejected.push(master),
+                Err(err) if err.raw_os_error() == Some(libc::ENXIO) && attempt < TRIES => {
+                    rejected.push(master);
+                }
+                Err(err) => return Err(err),
             },
-            Err(err) if err.raw_os_error() == Some(OPEN_AGAIN) => {
+            Err(err)
+                if err.raw_os_error() == Some(OPEN_AGAIN)
+                    || (err.raw_os_error() == Some(libc::ENXIO) && attempt < TRIES) =>
+            {
                 thread::sleep(Duration::from_millis(1));
             }
             Err(err) => return Err(err),
@@ -174,7 +204,8 @@ pub(super) fn launch(launch: Launch, cols: u16, rows: u16) -> io::Result<Started
     let inherited = launch.reported_dir.as_deref().and_then(directory::open);
     let used_report = inherited.is_some();
     cmd.current_dir(&launch.dir);
-    let shell = process::spawn(&cmd, &slave, inherited.as_ref())?;
+    let shell = process::spawn(&cmd, &slave, inherited.as_ref())
+        .map_err(|err| io::Error::new(err.kind(), format!("spawn: {err}")))?;
     // From here on the shell alone holds the slave.
     drop(slave);
     Ok(Started {
@@ -220,6 +251,8 @@ mod tests {
         for (errors, code, expected) in [
             (TRIES - 1, OPEN_AGAIN, Ok(())),
             (TRIES, OPEN_AGAIN, Err(libc::EAGAIN)),
+            (1, libc::ENXIO, Ok(())),
+            (TRIES, libc::ENXIO, Err(libc::ENXIO)),
             (1, libc::EMFILE, Err(libc::EMFILE)),
         ] {
             let tries = Cell::new(0);
@@ -239,6 +272,31 @@ mod tests {
         let used = RefCell::default();
         let result = usable(|| Ok(Number::open(&used)), |_| Ok(None::<()>));
         assert_eq!(result.err().unwrap().raw_os_error(), Some(libc::EAGAIN));
+    }
+
+    #[test]
+    fn a_disappearing_slave_gets_another_number_but_not_another_retry_budget() {
+        let used = RefCell::default();
+        let open = || Ok(Number::open(&used));
+        let (master, ()) = usable(open, |m| {
+            if m.1 == 0 {
+                return Err(io::Error::from_raw_os_error(libc::ENXIO));
+            }
+            Ok(Some(()))
+        })
+        .unwrap();
+        assert_eq!(*used.borrow(), [1]);
+        drop(master);
+        for (code, expected) in [(libc::ENXIO, TRIES), (libc::EACCES, 1)] {
+            let calls = Cell::new(0);
+            let result = usable(open, |_| -> io::Result<Option<()>> {
+                calls.set(calls.get() + 1);
+                Err(io::Error::from_raw_os_error(code))
+            });
+            assert_eq!(result.err().unwrap().raw_os_error(), Some(code));
+            assert_eq!(calls.get(), expected);
+            assert!(used.borrow().is_empty());
+        }
     }
 
     #[test]

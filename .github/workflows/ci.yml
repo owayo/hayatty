@@ -50,7 +50,14 @@ jobs:
         with:
           workspaces: spike
       - run: make setup
-      - run: make ci
+      - id: suite
+        run: make ci
+      - name: Run the 20-shell check without concurrent tests
+        if: ${{ !cancelled() && steps.suite.outcome != 'skipped' }}
+        working-directory: spike
+        run: >-
+          cargo test --locked -p hayatty --bin hayatty --
+          --exact shell::macos_tests::twenty_shells_need_no_more_threads_than_one
 
   # Windows builds before 24H2 have no ReleasePseudoConsole. Server 2022 (20348) is older than
   # every Windows 11 release and covers the inbox shutdown path that windows-latest cannot reach.

@@ -807,6 +807,29 @@ fn an_exposed_corner_does_not_hide_other_changes() {
 }
 
 #[test]
+fn split_progress_updates_only_the_header_and_changed_rows() {
+    Pump::run(|p| {
+        with_app(|a| {
+            let active = a.workspace().active;
+            assert!(a.pane_key('d', true));
+            a.select_tab(active);
+        });
+        p.redraw();
+        p.show(STEADY);
+        for (step, text) in [(10, ""), (20, "output"), (30, "")] {
+            let before = state(|s| s.repaint.full_paints);
+            p.feed_now(&format!("\x1b]9;4;1;{step}\x07"));
+            if !text.is_empty() {
+                p.feed_now(text);
+            }
+            p.settle();
+            assert_eq!(state(|s| s.repaint.full_paints), before);
+            p.check("split progress with and without output");
+        }
+    });
+}
+
+#[test]
 fn split_cursor_blinks_never_repaint_the_window_or_lose_pending_output() {
     Pump::run(|p| {
         with_app(|a| {

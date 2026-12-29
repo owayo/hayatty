@@ -501,7 +501,30 @@ fn replace_config(temp: &Path, file: &Path, _metadata: fs::Metadata) -> io::Resu
     fs::rename(temp, file)
 }
 
-/// 起動や設定画面の表示ごとに一度だけ読み、その操作が終わったら破棄する。
+/// One read per window. Keep the error as well as the defaults so that a
+/// failed read never looks like a request to discard a saved session.
+pub(crate) struct StartupConfig {
+    pub doc: DocumentMut,
+    pub error: Option<io::ErrorKind>,
+}
+
+impl StartupConfig {
+    pub fn load() -> Self {
+        match config() {
+            Ok(doc) => Self { doc, error: None },
+            Err(e) => Self {
+                doc: DocumentMut::new(),
+                error: Some(e.kind()),
+            },
+        }
+    }
+
+    pub fn single_window(&self) -> bool {
+        read_from(&self.doc, Setting::SingleWindow)
+    }
+}
+
+/// 設定画面の表示など、操作のたびに読み直す。
 pub fn snapshot() -> DocumentMut {
     config().unwrap_or_default()
 }

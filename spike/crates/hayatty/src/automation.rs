@@ -295,7 +295,13 @@ mod tests {
 
     #[test]
     fn automation_selects_stable_ids_and_rejects_missing_targets() {
-        let mut app = App::new(640, 480, Arc::new(|| {}), Launch::shell());
+        let mut app = App::new(
+            640,
+            480,
+            Arc::new(|| {}),
+            Launch::shell(),
+            crate::preferences::StartupConfig::load(),
+        );
         let args = Arguments::default;
         let root = std::env::temp_dir();
         let folder = || Arguments {

@@ -104,7 +104,11 @@ fn script(text: &str) -> PathBuf {
 // The process IDs, if the line is complete and has nothing else.
 fn process_ids(line: &[u8]) -> Option<Vec<i32>> {
     let line = std::str::from_utf8(line).ok()?.strip_suffix('\n')?;
-    line.split_whitespace().map(|s| s.parse().ok()).collect()
+    let ids = line
+        .split_whitespace()
+        .map(|s| s.parse().ok())
+        .collect::<Option<Vec<i32>>>()?;
+    (!ids.is_empty() && ids.iter().all(|&pid| pid > 0)).then_some(ids)
 }
 
 fn open(command: &Path) -> (Shell, Vec<i32>) {
@@ -595,7 +599,9 @@ fn twenty_shells_need_no_more_threads_than_one() {
         }
         threads()
     };
-    let mut shells = vec![open(&command).0];
+    let (first, mut ids) = open(&command);
+    assert_eq!(ids.len(), 1);
+    let mut shells = vec![first];
     assert_eq!(settled(), before + 1);
     let launch = || Launch {
         command: command.clone(),
@@ -605,7 +611,10 @@ fn twenty_shells_need_no_more_threads_than_one() {
     shells.extend((1..20).map(|_| Shell::open(launch(), 80, 24, Arc::new(|| {}))));
     let mut most = 0;
     for shell in &shells[1..] {
-        reported_ids(shell);
+        let next = reported_ids(shell);
+        assert_eq!(next.len(), 1);
+        assert!(!ids.contains(&next[0]));
+        ids.push(next[0]);
         most = most.max(threads());
     }
     for turn in 0..3 {
