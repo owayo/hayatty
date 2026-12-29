@@ -1,6 +1,6 @@
 //! 大きな出力は履歴の位置と区間ごとの件数だけを残す。1 回の通知で
 //! 1 区間を調べる。スクロール先の再読も、未検索部分より優先して同じ枠で行う。
-use super::{Terminal, TextPos, VecDeque, Wrap, line_content};
+use super::{PagePosition, Terminal, TextPos, VecDeque, Wrap, line_content};
 
 pub(super) const LINES: usize = 2048;
 pub(super) const BYTES: usize = 256 * 1024;
@@ -79,7 +79,23 @@ pub(super) struct Paged {
 }
 
 impl Paged {
-    pub(super) fn new(first: TextPos, end: TextPos, cols: usize, visible: usize) -> Self {
+    pub(super) fn from_buffer(
+        first: TextPos,
+        end: TextPos,
+        cols: usize,
+        visible: usize,
+        position: PagePosition,
+    ) -> Self {
+        let mut scan = Self::new(first, end, cols, visible);
+        match position {
+            PagePosition::Start => {}
+            PagePosition::Byte(byte) => scan.restore = Some(byte),
+            PagePosition::End => scan.to_end = true,
+        }
+        scan
+    }
+
+    fn new(first: TextPos, end: TextPos, cols: usize, visible: usize) -> Self {
         Self {
             pages: VecDeque::new(),
             next: (first < end).then_some(first),
@@ -351,7 +367,7 @@ fn summarize(
             visit(page.rows, byte, line);
             page.rows += 1;
         } else {
-            for seg in Wrap::new(line, line.is_ascii(), cols as u16) {
+            for seg in Wrap::from_text(line, cols as u16) {
                 visit(
                     page.rows,
                     byte + seg.byte_start as usize,

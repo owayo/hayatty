@@ -34,6 +34,46 @@ fn output(f: &Filter) -> String {
 }
 
 #[test]
+fn filter_wraps_graphemes_at_the_same_column_as_the_screen() {
+    for unit in ["👩‍💻", "👍🏽", "🇯🇵", "か\u{3099}", "❤\u{fe0f}"] {
+        let mut t = Terminal::new(60, 10, Default::default());
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
+        let b = t.commands()[0].clone();
+        let line = format!("{}{unit}xrest", "a".repeat(57));
+        t.feed(format!("{line}\r\n").as_bytes());
+        let screen = [t.row_text(1), t.row_text(2)];
+        assert_eq!(screen[1], "rest", "{unit}");
+        let check = |f: &Filter| {
+            assert!(
+                f.visible_rows(2).eq(screen.iter().map(String::as_str)),
+                "{unit}"
+            );
+        };
+        let mut f = Filter::new(&mut t, &b, false, 60);
+        check(&f);
+        assert_eq!(f.copy_result(&mut t), line);
+
+        // 多数の一致行をリサイズしたときだけ、表示範囲をその都度折り返す。
+        t.feed(&b"other\r\n".repeat(1200));
+        f.refresh(&mut t, &b, 120);
+        f.reflow(60, 2);
+        assert!(f.buffered().viewport.is_some());
+        check(&f);
+        f.scroll_by(-2, 2);
+        f.scroll_by(1, 2);
+        assert_eq!(f.visible_rows(1).next(), Some("rest"));
+
+        t.feed(&b"other\r\n".repeat(paged::LINES - 1200));
+        f.refresh(&mut t, &b, 60);
+        assert!(matches!(f.index, Index::Paged(_)));
+        f.extend_query("rest", 60);
+        finish_scan(&mut f, &mut t);
+        check(&f);
+        assert_eq!(f.copy_result(&mut t), line);
+    }
+}
+
+#[test]
 fn live_split_line_switches_to_pages_after_a_line_break() {
     let mut t = Terminal::new(120, 8, Default::default());
     t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
@@ -81,6 +121,112 @@ fn changing_to_pages_preserves_query_options_and_grapheme_deletion() {
     finish_scan(&mut f, &mut t);
     assert_eq!((f.total(), f.matched()), (4 * groups, 4 * groups));
     assert_eq!(f.copy_result(&mut t), extract(&mut t, &b, Part::Output));
+}
+
+#[test]
+fn clearing_history_fills_the_last_page_with_remaining_matches() {
+    for query in ["", "2"] {
+        let mut t = Terminal::new(48, 20, Default::default());
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
+        let b = t.commands()[0].clone();
+        t.feed(numbers(200).as_bytes());
+        let mut f = Filter::new(&mut t, &b, false, 48);
+        f.extend_query(query, 48);
+        f.scroll_by(-i32::MAX, 14);
+        assert_eq!(f.visible_rows(14).count(), 14);
+
+        t.feed(b"\x1b[3J");
+        f.refresh(&mut t, &b, 48);
+        assert_eq!(f.total(), 19);
+        if query.is_empty() {
+            assert!(f.visible_rows(14).eq((187..=200).map(|n| n.to_string())));
+        } else {
+            assert!(f.visible_rows(14).eq(["182", "192", "200"]));
+        }
+    }
+}
+
+#[test]
+fn moving_the_cursor_keeps_the_first_visible_match_in_place() {
+    let mut t = Terminal::new(48, 20, Default::default());
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
+    let b = t.commands()[0].clone();
+    t.feed(numbers(200).as_bytes());
+    let mut f = Filter::new(&mut t, &b, false, 48);
+    f.scroll_by(-i32::MAX, 14);
+    for (motion, count) in [(b"\x1b[A", 199), (b"\x1b[B", 200)] {
+        t.feed(motion);
+        f.refresh(&mut t, &b, 48);
+        assert_eq!(f.total(), count);
+        assert_eq!(f.visible_rows(1).next(), Some("187"));
+    }
+}
+
+#[test]
+fn changing_to_pages_keeps_the_visible_row_across_both_limits() {
+    for (count, width, lost) in [(2000, 0, false), (2000, 0, true), (230, 1100, true)] {
+        let mut t = Terminal::new(
+            120,
+            10,
+            hayatty_vt::HistoryConfig {
+                block_bytes: 1024,
+                ..Default::default()
+            },
+        );
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
+        let block = t.commands()[0].clone();
+        let padding = "x".repeat(width);
+        for i in 0..count {
+            let kind = if i % 2 == 0 { "keep" } else { "skip" };
+            t.feed(format!("{kind} {padding}{i:05}\r\n").as_bytes());
+        }
+        let mut f = Filter::new(&mut t, &block, false, 120);
+        f.extend_query("keep", 120);
+        // 1,000 行目か、1,100 文字の折り返しの末尾から読む。
+        f.scroll_by(if width == 0 { -500 } else { -509 }, 10);
+        let before = f.visible_rows(10).map(str::to_owned).collect::<Vec<_>>();
+        assert!(before[0].ends_with(if width == 0 { "01000" } else { "00100" }));
+        if lost {
+            t.history_mut().discard_oldest_block();
+            assert!(t.history().first_pos() > block.output);
+        }
+        t.feed(format!("keep {padding}added\r\n").repeat(200).as_bytes());
+        f.refresh(&mut t, &block, 120);
+        assert!(matches!(f.index, Index::Paged(_)));
+        finish_scan(&mut f, &mut t);
+        assert!(f.visible_rows(10).eq(before), "{count}, lost={lost}");
+    }
+}
+
+#[test]
+fn changing_to_pages_uses_the_filter_height_near_the_last_match() {
+    let mut t = Terminal::new(48, 12, Default::default());
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
+    let b = t.commands()[0].clone();
+    t.feed(&b"old\r\n".repeat(paged::LINES - 10));
+    t.feed(b"match 1\r\nmatch 2\r\nmatch 3\r\nmatch 4\r\nmatch 5\r\n");
+    let mut f = Filter::new(&mut t, &b, false, 48);
+    f.extend_query("match", 48);
+    f.scroll_by(-1, 3);
+    t.feed(&b"other\r\n".repeat(10));
+    f.refresh(&mut t, &b, 48);
+    finish_scan(&mut f, &mut t);
+    assert!(f.visible_rows(3).eq(["match 2", "match 3", "match 4"]));
+}
+
+#[test]
+fn changing_to_pages_follows_the_end_after_scrolling_to_it() {
+    let mut t = Terminal::new(48, 10, Default::default());
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
+    let b = t.commands()[0].clone();
+    t.feed(&b"old\r\n".repeat(paged::LINES - 10));
+    let mut f = Filter::new(&mut t, &b, false, 48);
+    f.scroll_by(-i32::MAX, 3);
+    t.feed(&b"new\r\n".repeat(20));
+    t.feed(b"last\r\n");
+    f.refresh(&mut t, &b, 48);
+    finish_scan(&mut f, &mut t);
+    assert!(f.visible_rows(3).eq(["new", "new", "last"]));
 }
 
 #[test]

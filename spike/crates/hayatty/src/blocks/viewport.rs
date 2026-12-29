@@ -22,7 +22,7 @@ impl Viewport {
         self.top = line.start;
         if anchor > line.start && line.len() > usize::from(self.cols) {
             let text = f.output.reader()(line);
-            for seg in Wrap::new(text, text.is_ascii(), self.cols) {
+            for seg in Wrap::from_text(text, self.cols) {
                 let start = line.start + seg.byte_start as usize;
                 if start > anchor {
                     break;
@@ -37,7 +37,7 @@ impl Viewport {
         f.lines.range(self.first(f)..).flat_map(move |line| {
             let start = line.start.max(self.top);
             let text = read(&(start..line.end));
-            Wrap::new(text, text.is_ascii(), self.cols)
+            Wrap::from_text(text, self.cols)
                 .map(move |seg| start + seg.byte_start as usize..start + seg.byte_end as usize)
         })
     }
@@ -45,8 +45,10 @@ impl Viewport {
     pub(super) fn count(self, text: &str) -> usize {
         if text.len() <= usize::from(self.cols) {
             1
+        } else if text.is_ascii() {
+            hayatty_vt::wrap::row_count(text, true, self.cols) as usize
         } else {
-            hayatty_vt::wrap::row_count(text, text.is_ascii(), self.cols) as usize
+            Wrap::from_text(text, self.cols).count()
         }
     }
 
@@ -61,9 +63,7 @@ impl Viewport {
                 if rows == count {
                     return line.start;
                 }
-                let seg = Wrap::new(text, text.is_ascii(), self.cols)
-                    .nth(count - rows)
-                    .unwrap();
+                let seg = Wrap::from_text(text, self.cols).nth(count - rows).unwrap();
                 return line.start + seg.byte_start as usize;
             }
             rows -= count;
