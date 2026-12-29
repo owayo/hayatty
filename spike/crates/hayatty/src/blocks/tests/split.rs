@@ -4,6 +4,105 @@ use hayatty_vt::{HistoryConfig, history::MAX_LINE_CELLS};
 const BEGIN: &[u8] = b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07";
 
 #[test]
+fn paged_line_matches_across_chunks_and_copies_the_entire_line() {
+    let mut t = Terminal::new(128, 8, Default::default());
+    t.feed(BEGIN);
+    let b = t.commands()[0].clone();
+    let boundary = 8 * MAX_LINE_CELLS as usize;
+    let line = "x".repeat(boundary - 2) + "NeEdLe" + &"z".repeat(2 * paged::BYTES);
+    t.feed(line.as_bytes());
+    let mut f = Filter::new(&mut t, &b, false, 73);
+    assert!(f.scanning());
+    f.extend_query("needle", 73);
+    assert_eq!(f.copy_result(&mut t), line);
+    finish_scan(&mut f, &mut t);
+    assert_eq!((f.total(), f.matched()), (1, 1));
+    assert_eq!(f.row_count(), line.len().div_ceil(73));
+    let row = (boundary - 2) / 73;
+    f.scroll_by(-(row as i32), 3);
+    finish_scan(&mut f, &mut t);
+    assert_eq!(
+        f.visible_rows(3).collect::<String>(),
+        line[row * 73..(row + 3) * 73]
+    );
+    f.reflow(41, 3);
+    finish_scan(&mut f, &mut t);
+    let top = row * 73 / 41 * 41;
+    assert_eq!(
+        f.visible_rows(3).collect::<String>(),
+        line[top..top + 3 * 41]
+    );
+
+    t.feed(b"\r\nother\r\nneedle again\r\n");
+    f.refresh(&mut t, &b, 41);
+    finish_scan(&mut f, &mut t);
+    assert_eq!((f.total(), f.matched()), (3, 2));
+    assert_eq!(f.copy_result(&mut t), line + "\nneedle again");
+    f.toggle_exclude(41);
+    finish_scan(&mut f, &mut t);
+    assert_eq!(f.copy_result(&mut t), "other");
+    assert!(f.visible_rows(3).eq(["other"]));
+}
+
+#[test]
+fn paged_line_rechecks_only_the_mutable_tail_and_the_boundary() {
+    check_paged_append(2);
+}
+
+#[test]
+#[ignore = "large synthetic history"]
+fn paged_line_append_cost_is_bounded_at_34_and_100_mib() {
+    check_paged_append(34);
+    check_paged_append(100);
+}
+
+fn check_paged_append(mib: usize) {
+    let mut t = Terminal::new(
+        128,
+        8,
+        HistoryConfig {
+            block_bytes: 16_384,
+            keep_raw: 0,
+            cache_blocks: 0,
+            ..Default::default()
+        },
+    );
+    t.feed(BEGIN);
+    let b = t.commands()[0].clone();
+    let chunk = vec![b'x'; 64 * 1024];
+    for _ in 0..mib * 16 {
+        t.feed(&chunk);
+    }
+    let mut f = Filter::new(&mut t, &b, false, 73);
+    f.extend_query("needle", 73);
+    for _ in 0..mib * 32 {
+        if !f.scanning() {
+            break;
+        }
+        f.step(&mut t);
+    }
+    assert!(!f.scanning());
+    assert_eq!((f.total(), f.matched()), (1, 0));
+    assert!(f.paged().retained_text_bytes() < 4096);
+    for _ in 0..6 {
+        t.feed(&[b'x'; 4096]);
+        let before = t.history().stats().unpacked;
+        f.refresh(&mut t, &b, 73);
+        finish_scan(&mut f, &mut t);
+        assert!(t.history().stats().unpacked - before < 16);
+        assert_eq!((f.total(), f.matched()), (1, 0));
+    }
+    for (text, count) in [("needle", 1), ("\r\x1b[Kmiss", 0), ("\rneedle", 1)] {
+        t.feed(text.as_bytes());
+        f.refresh(&mut t, &b, 73);
+        finish_scan(&mut f, &mut t);
+        assert_eq!((f.total(), f.matched()), (1, count));
+        assert_eq!(f.visible_rows(1).count(), count);
+        assert!(f.paged().retained_text_bytes() < 4096);
+    }
+}
+
+#[test]
 fn live_split_line_keeps_the_committed_output() {
     let mut t = Terminal::new(
         120,

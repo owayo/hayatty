@@ -132,7 +132,7 @@ impl Filter {
             Index::Buffered(_) => self.first.line = u64::MAX,
             Index::Paged(scan) => {
                 self.first = self.first.max(term.history().first_pos());
-                scan.retain(term, self.first, &mut self.query.predicate());
+                scan.retain(term, self.first, &self.query);
             }
         }
     }
@@ -144,7 +144,7 @@ impl Filter {
         let previous = std::mem::replace(&mut self.first, first);
         match &mut self.index {
             Index::Paged(scan) => {
-                scan.update(term, first, end, cols, &mut self.query.predicate());
+                scan.update(term, first, end, cols, &self.query);
             }
             Index::Buffered(buffer) => {
                 // バイト数の上限は索引を作り直す途中で分かる。更新前の表示行を控えておく。
@@ -175,7 +175,7 @@ impl Filter {
 
     pub fn step(&mut self, term: &mut Terminal) {
         if let Index::Paged(scan) = &mut self.index {
-            scan.step(term, &mut self.query.predicate());
+            scan.step(term, &self.query);
         }
     }
 
@@ -188,7 +188,7 @@ impl Filter {
     pub fn copy_result(&self, term: &mut Terminal) -> String {
         match &self.index {
             Index::Buffered(buffer) => buffer.result(),
-            Index::Paged(scan) => scan.result(term, self.first, self.query.predicate()),
+            Index::Paged(scan) => scan.result(term, self.first, &self.query),
         }
     }
 
