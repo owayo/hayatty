@@ -3109,9 +3109,10 @@ impl App {
             Target::Theme(i) => self.apply_theme(THEMES[i]),
             Target::CustomTheme => {
                 self.message = None;
-                self.editor = Some(Editor::new(
-                    self.appearance.custom.unwrap_or(self.appearance.selected),
-                ));
+                let custom = preferences::config()
+                    .map(|doc| preferences::load_theme(&doc).custom)
+                    .unwrap_or(self.appearance.custom);
+                self.editor = Some(Editor::new(custom.unwrap_or(self.appearance.selected)));
             }
             Target::AccentCursor => self.apply_cursor_color(None),
             Target::CustomCursor => {

@@ -631,7 +631,13 @@ pub fn load_theme(doc: &DocumentMut) -> Appearance {
     }
 }
 pub fn save_theme(theme: Appearance) -> io::Result<()> {
-    edit(|doc| write_theme(doc, theme))
+    edit(|doc| {
+        if theme.selected.id == "custom" {
+            write_theme(doc, theme);
+        } else {
+            set_value(doc, "theme", theme.selected.id);
+        }
+    })
 }
 pub fn save_cursor_color(color: Option<u32>) -> io::Result<()> {
     edit(|doc| write_cursor_color(doc, color))
@@ -1017,8 +1023,67 @@ impl Fonts {
 }
 
 #[cfg(test)]
+pub(crate) fn test_settings(tag: &str) -> Option<PathBuf> {
+    // Only the child reads these settings. Other tests may run concurrently.
+    const CHILD: &str = "HAYATTY_TEST_SESSION_DIR";
+    let Some(dir) = std::env::var_os(CHILD) else {
+        let root = std::env::temp_dir().join(format!("hayatty-{tag}-{}", std::process::id()));
+        let dir = root.join("hayatty");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("config.toml"), "restore-workspaces = true\n").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, &dir)
+            .env(TEST_CONFIG_HOME, &root)
+            .output()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return None;
+    };
+    let dir = PathBuf::from(dir);
+    assert_eq!(settings_dir().unwrap(), dir);
+    Some(dir)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_to_a_preset_preserves_and_reloads_external_custom_colors() {
+        let Some(dir) = test_settings("colors") else {
+            return;
+        };
+        let stale = Appearance::decode("blue #000000 #ffffff #ff0000");
+        let latest = Appearance::decode("custom #123456 #abcdef #00ff00");
+        let mut app = crate::app::tests::app();
+        app.appearance = stale;
+        for manual in [false, true] {
+            if manual {
+                fs::write(dir.join("config.toml"), "theme = 'custom'\ncustom-background = '#123456'\ncustom-foreground = '#abcdef'\ncustom-accent = '#00ff00' # edited\n").unwrap();
+            } else {
+                save_theme(latest).unwrap();
+            }
+            save_theme(stale).unwrap();
+            let doc = config().unwrap();
+            assert_eq!(doc["theme"].as_str(), Some("blue"));
+            assert_eq!(load_theme(&doc).custom, latest.custom);
+            if manual {
+                assert!(doc.to_string().contains("'#00ff00' # edited"));
+            }
+        }
+        app.open_settings();
+        app.page = Page::Appearance;
+        let (x, y) = app.settings_origin();
+        app.click(x + 425, y + crate::app::THEME_Y + 15);
+        assert_eq!(app.colors().components(), latest.selected.components());
+    }
 
     #[test]
     fn malformed_toml_and_non_utf8_report_the_same_actionable_error() {

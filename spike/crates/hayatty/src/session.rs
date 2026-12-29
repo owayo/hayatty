@@ -763,33 +763,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    fn session_dir(tag: &str) -> Option<PathBuf> {
-        // Only the child reads these settings. Other tests may run concurrently.
-        const CHILD: &str = "HAYATTY_TEST_SESSION_DIR";
-        let Some(dir) = std::env::var_os(CHILD) else {
-            let root = std::env::temp_dir().join(format!("hayatty-{tag}-{}", std::process::id()));
-            let dir = root.join("hayatty");
-            fs::create_dir(&root).unwrap();
-            fs::create_dir(&dir).unwrap();
-            fs::write(dir.join("config.toml"), "restore-workspaces = true\n").unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    std::thread::current().name().unwrap(),
-                    "--nocapture",
-                ])
-                .env(CHILD, &dir)
-                .env(preferences::TEST_CONFIG_HOME, &root)
-                .output()
-                .unwrap();
-            fs::remove_dir_all(root).unwrap();
-            assert!(output.status.success(), "{output:?}");
-            return None;
-        };
-        let dir = PathBuf::from(dir);
-        assert_eq!(preferences::settings_dir().unwrap(), dir);
-        Some(dir)
-    }
+    use preferences::test_settings as session_dir;
 
     #[test]
     fn only_the_last_ten_seconds_of_closures_survive_and_explicit_close_discards() {
