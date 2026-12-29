@@ -20,6 +20,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use windows_sys::Win32::{
+    System::Console::{LEFT_ALT_PRESSED, SHIFT_PRESSED},
+    UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW, VK_ESCAPE, VkKeyScanW},
+};
 
 static HUB: OnceLock<Hub> = OnceLock::new();
 
@@ -535,8 +539,40 @@ pub(super) fn reply(bytes: PtyBytes) -> Input {
     }
 }
 
+/// 1 つのキーを押して離したことを、完結した win32-input-mode の列で伝える。
+fn key_press(ch: u8, alt: bool, data: &mut Vec<u8>) {
+    use std::io::Write as _;
+    // SAFETY: どちらも値だけを受け取る。
+    let (key, scan) = unsafe {
+        let key = match ch {
+            0x1b => VK_ESCAPE,
+            _ => VkKeyScanW(ch.into()) as u16,
+        };
+        (key, MapVirtualKeyW((key & 0xff).into(), MAPVK_VK_TO_VSC))
+    };
+    // VkKeyScanW の上位バイトのビット 0 は、文字を打つのに Shift が要ることを示す。
+    let shift = if key & 0x100 != 0 { SHIFT_PRESSED } else { 0 };
+    let state = shift | if alt { LEFT_ALT_PRESSED } else { 0 };
+    for down in [1, 0] {
+        write!(data, "\x1b[{};{scan};{ch};{down};{state};1_", key & 0xff)
+            .expect("writing to a Vec cannot fail");
+    }
+}
+
 fn encode_input(bytes: &PtyBytes, data: &mut Vec<u8>) {
     let input = bytes.as_slice();
+    // win32-input-mode の列を一度受け取った ConPTY は、途中で終わった列を続きが届くまで渡さない。
+    // Esc と、列の始まりに見える Alt の組は、完結した列にする。Alt + Esc のイベントは ConPTY が
+    // 捨てるので、同じ 2 バイトになる Ctrl + Alt + [ は、Esc を 2 回押した形で送る。
+    if input.iter().all(|&byte| byte == 0x1b) {
+        for &esc in input {
+            key_press(esc, false, data);
+        }
+        return;
+    }
+    if let &[0x1b, ch @ (b'[' | b']' | b'O' | b'P' | b'X' | b'^' | b'_')] = input {
+        return key_press(ch, true, data);
+    }
     if matches!(bytes, PtyBytes::Inline { .. })
         && matches!(
             input,
@@ -789,6 +825,39 @@ mod tests {
         let mut data = Vec::new();
         encode_input(&PtyBytes::copy(input), &mut data);
         assert_eq!(data, input);
+    }
+
+    #[test]
+    fn keys_that_look_unfinished_are_sent_as_whole_key_events() {
+        let encode = |input: &[u8]| {
+            let mut data = Vec::new();
+            encode_input(&PtyBytes::copy(input), &mut data);
+            String::from_utf8(data).unwrap()
+        };
+        let escape = "\x1b[27;1;27;1;0;1_\x1b[27;1;27;0;0;1_";
+        assert_eq!(encode(b"\x1b"), escape);
+        assert_eq!(encode(b"\x1b\x1b"), escape.repeat(2));
+        for ch in *b"[]OPX^_" {
+            let sent = encode(&[0x1b, ch]);
+            let fields: Vec<Vec<u32>> = sent
+                .split_terminator('_')
+                .map(|event| {
+                    let event = event.strip_prefix("\x1b[").unwrap();
+                    event.split(';').map(|n| n.parse().unwrap()).collect()
+                })
+                .collect();
+            // キーの番号は配列で変わる。0 だと、同梱版の ConPTY が Alt を落とす。
+            assert_eq!(fields.len(), 2, "{sent:?}");
+            for (event, down) in fields.iter().zip([1, 0]) {
+                assert_ne!(event[0], 0, "{sent:?}");
+                assert_eq!((event[2], event[3]), (ch.into(), down), "{sent:?}");
+                assert_ne!(event[4] & LEFT_ALT_PRESSED, 0, "{sent:?}");
+            }
+        }
+        // 1 文字で終わる組と、完結した列はそのまま送る。
+        for input in [b"\x1bb".as_slice(), b"\x1b\x7f", b"\x1b[A", b"\x1bOA", b"["] {
+            assert_eq!(encode(input).as_bytes(), input);
+        }
     }
 
     #[test]

@@ -1,0 +1,458 @@
+//! キーボードと日本語入力のメッセージを、本体と同じ順序で処理して確かめる。
+use super::{tests::Pump, *};
+use crate::{
+    app::panes::tests::split_app,
+    shell::{
+        Input, Output, Shell,
+        conpty_tests::{CHILD_MODE, backends, echo_keys, start},
+    },
+};
+use std::{
+    cell::Cell,
+    sync::mpsc::{self, Receiver},
+};
+
+thread_local! {
+    /// OS がメニューの操作待ちに入った回数。
+    static MENUS: Cell<usize> = const { Cell::new(0) };
+    /// OS が受け取ったシステムメニューの操作。
+    static COMMANDS: RefCell<Vec<(u32, isize)>> = const { RefCell::new(Vec::new()) };
+}
+
+unsafe extern "system" fn framed(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // SAFETY: OS から受け取った引数を、そのまま本体か OS に渡す。
+    unsafe {
+        match msg {
+            // 操作待ちは OS の中のループで動く。入ってしまったときに、試験が止まらないようにする。
+            WM_ENTERMENULOOP => {
+                MENUS.with(|n| n.set(n.get() + 1));
+                PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
+                0
+            }
+            // 設定の保存と WM_QUIT は要らない。
+            WM_DESTROY | WM_CLOSE => 0,
+            // 変換中の文字列と候補を画面に出さない。変換そのものは動く。
+            WM_IME_SETCONTEXT => DefWindowProcW(hwnd, msg, w, 0),
+            _ => procedure(hwnd, msg, w, l),
+        }
+    }
+}
+
+/// 本体と同じ形のウィンドウ。`Pump` のウィンドウは OS のクラスで、システムメニューも持たないので、
+/// Alt と IME が本体と同じようには動かない。画面の外に、完全に透明にして置く。
+struct Framed(HWND);
+
+impl Framed {
+    fn new() -> Self {
+        let name = w!("HayattyKeyboardTest");
+        // SAFETY: 作ったスレッドだけでウィンドウを扱う。クラスは同じ内容なので、登録済みでもよい。
+        unsafe {
+            let class = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(framed),
+                hInstance: GetModuleHandleW(null()),
+                lpszClassName: name,
+                ..Default::default()
+            };
+            RegisterClassExW(&class);
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                name,
+                null(),
+                WS_OVERLAPPEDWINDOW,
+                -30000,
+                -30000,
+                Pump::SIZE.0,
+                Pump::SIZE.1,
+                null_mut(),
+                null_mut(),
+                class.hInstance,
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            assert_ne!(SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA), 0);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // このスレッドの中だけで有効になり、利用者が使っているウィンドウは変わらない。
+            let front = GetForegroundWindow();
+            SetFocus(hwnd);
+            assert_eq!(GetFocus(), hwnd);
+            assert_eq!(GetForegroundWindow(), front);
+            let window = Self(hwnd);
+            window.drain();
+            window
+        }
+    }
+
+    /// 届いているメッセージを、本体のループと同じ順序で処理する。
+    fn drain(&self) {
+        let mut msg = MSG::default();
+        // SAFETY: このスレッドのメッセージだけを取り出す。
+        unsafe {
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.hwnd == self.0
+                    && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+                    && dispatch_key(&msg, &mut true)
+                {
+                    continue;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    fn post(&self, msg: u32, w: usize, l: isize) {
+        // SAFETY: ポインタを含むメッセージは送らない。
+        assert_ne!(unsafe { PostMessageW(self.0, msg, w, l) }, 0);
+    }
+
+    /// キーを押すか離す。値は、本物のキーボードから届くものと同じ。
+    fn key(&self, key: u16, down: bool) {
+        let mut keys = [0; 256];
+        // SAFETY: 変わるのは、このスレッドから見えるキーの状態だけ。
+        let scan = unsafe {
+            GetKeyboardState(keys.as_mut_ptr());
+            keys[usize::from(key)] = if down { 0x80 } else { 0 };
+            assert_ne!(SetKeyboardState(keys.as_ptr()), 0);
+            MapVirtualKeyW(key.into(), MAPVK_VK_TO_VSC)
+        };
+        let alt = keys[usize::from(VK_MENU)] != 0;
+        let msg = match (down, alt || key == VK_MENU) {
+            (true, false) => WM_KEYDOWN,
+            (true, true) => WM_SYSKEYDOWN,
+            (false, false) => WM_KEYUP,
+            (false, true) => WM_SYSKEYUP,
+        };
+        let flags = u32::from(alt) << 29 | if down { 0 } else { 3 << 30 };
+        self.post(msg, key.into(), (1 | scan << 16 | flags) as i32 as isize);
+        self.drain();
+    }
+
+    fn tap(&self, key: u16) {
+        self.key(key, true);
+        self.key(key, false);
+    }
+}
+
+impl Drop for Framed {
+    fn drop(&mut self) {
+        // SAFETY: このスレッドで作ったウィンドウ。
+        unsafe { DestroyWindow(self.0) };
+    }
+}
+
+/// タブに仮のシェルを付け、送られた入力を読めるようにする。
+fn input(space: usize, tab: usize) -> Receiver<Input> {
+    let (input, keys) = mpsc::channel();
+    // 出力の送り手が無くなると、子が終わった扱いになる。
+    let (output, receiver) = mpsc::channel::<Output>();
+    std::mem::forget(output);
+    with_app(|a| a.spaces[space].tabs[tab].shell = Some(Shell::mock(input, receiver)));
+    keys
+}
+
+fn sent(keys: &Receiver<Input>) -> String {
+    let mut bytes = Vec::new();
+    for input in keys.try_iter() {
+        if let Input::Write(input) = input {
+            bytes.extend_from_slice(input.as_slice());
+        }
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn backspace_is_encoded_before_the_system_turns_it_into_text() {
+    Pump::run(|_| {
+        let window = Framed::new();
+        let keys = input(0, 1);
+        let press = |mode: &str| {
+            with_app(|a| a.tab_mut().term.feed(mode.as_bytes()));
+            window.tap(VK_BACK);
+            window.key(VK_CONTROL, true);
+            window.tap(VK_BACK);
+            window.key(VK_CONTROL, false);
+            sent(&keys)
+        };
+        assert_eq!(press(""), "\x7f\x08");
+        assert_eq!(press("\x1b[?67h"), "\x08\x7f");
+        assert_eq!(press("\x1b[>1u"), "\x7f\x1b[127;5u");
+        assert_eq!(press("\x1b[<u\x1b[?67l"), "\x7f\x08");
+        // 検索欄とフィルタの入力中は、端末に送らずに 1 文字を消す。
+        type Field = (fn(&mut App), fn(&App) -> String);
+        let fields: [Field; 2] = [
+            (App::toggle_history_search, App::search_text),
+            (App::toggle_filter, |a| {
+                a.tab().filter.as_ref().unwrap().query().to_owned()
+            }),
+        ];
+        with_app(|a| {
+            let command = b"\x1b]133;A\x07> \x1b]133;B\x07run\r\n\x1b]133;C\x07out\r\n";
+            a.tab_mut().term.feed(command);
+        });
+        for (toggle, text) in fields {
+            for mode in ["", "\x1b[?67h"] {
+                with_app(|a| {
+                    a.tab_mut().term.feed(mode.as_bytes());
+                    toggle(a);
+                });
+                window.tap(b'A'.into());
+                window.tap(b'B'.into());
+                window.tap(VK_BACK);
+                assert_eq!(with_app(|a| text(a)).unwrap(), "a", "{mode:?}");
+                assert_eq!(sent(&keys), "", "{mode:?}");
+                with_app(|a| {
+                    toggle(a);
+                    a.tab_mut().term.feed(b"\x1b[?67l");
+                });
+            }
+        }
+    });
+}
+
+/// ConPTY は 0x08 を Ctrl + Backspace、0x7f を Backspace と解釈する。符号だけを調べても、
+/// 取り違えに気付けないので、子が受け取るキーまで確かめる。
+#[test]
+fn backspace_reaches_the_console_as_it_was_pressed() {
+    const TEST: &str = "platform::keyboard::backspace_reaches_the_console_as_it_was_pressed";
+    if std::env::var_os(CHILD_MODE).is_some() {
+        return echo_keys(0);
+    }
+    let exe = std::env::current_exe().unwrap();
+    let command =
+        hayatty_pty::command_line(&[exe.to_str().unwrap(), "--exact", TEST, "--nocapture"]);
+    for backend in backends() {
+        let command = command.clone();
+        Pump::run(move |_| {
+            let window = Framed::new();
+            let shell = start(&backend, &command, 0, Arc::new(|| {}));
+            with_app(|a| a.tab_mut().shell = Some(shell));
+            window.tap(VK_BACK);
+            window.key(VK_CONTROL, true);
+            window.tap(VK_BACK);
+            window.key(VK_CONTROL, false);
+            window.tap(b'X'.into());
+            let shell = with_app(|a| a.tab_mut().shell.take()).flatten().unwrap();
+            let mut term = hayatty_vt::Terminal::new(120, 40, Default::default());
+            loop {
+                match shell.recv_output(Duration::from_secs(30)).unwrap() {
+                    Output::Data(bytes) => term
+                        .feed_with_reply_bytes(bytes.as_slice(), |reply| shell.send_reply(reply)),
+                    Output::End(status) => break assert_eq!(status, "Exit 0"),
+                    _ => {}
+                }
+            }
+            let text = term.row_text(0);
+            assert!(
+                text.contains("<08><7f+ctrl><78>"),
+                "{}: {text:?}",
+                backend.name()
+            );
+        });
+    }
+}
+
+/// Alt を最後に離しても、OS はメニューの操作待ちに入らず、次のキーが端末に届く。
+#[test]
+fn keys_after_alt_reach_the_terminal() {
+    const B: u16 = b'B' as u16;
+    Pump::run(|_| {
+        let window = Framed::new();
+        let keys = input(0, 1);
+        for (name, events, expected) in [
+            ("Alt だけ", &[(VK_MENU, true), (VK_MENU, false)][..], ""),
+            (
+                "Alt + B で B が先",
+                &[(VK_MENU, true), (B, true), (B, false), (VK_MENU, false)],
+                "\x1bb",
+            ),
+            (
+                "Alt + B で Alt が先",
+                &[(VK_MENU, true), (B, true), (VK_MENU, false), (B, false)],
+                "\x1bb",
+            ),
+        ] {
+            for &(key, down) in events {
+                window.key(key, down);
+            }
+            assert_eq!(sent(&keys), expected, "{name}");
+            assert_eq!(MENUS.get(), 0, "{name}");
+            window.tap(VK_F5);
+            window.tap(b'X'.into());
+            assert_eq!(sent(&keys), "\x1b[15~x", "{name}");
+        }
+        with_app(App::toggle_history_search);
+        window.tap(VK_MENU);
+        window.tap(b'X'.into());
+        assert_eq!(with_app(|a| a.search_text()).unwrap(), "x");
+        assert_eq!((sent(&keys), MENUS.get()), (String::new(), 0));
+    });
+}
+
+/// 実際にはメニューを開かず、終了もせずに、OS に届いた操作だけを控える。
+unsafe extern "system" fn commands(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HCBT_SYSCOMMAND as i32 {
+        COMMANDS.with(|all| all.borrow_mut().push((w as u32, l)));
+        return 1;
+    }
+    // SAFETY: 受け取った引数を次のフックに渡す。
+    unsafe { CallNextHookEx(null_mut(), code, w, l) }
+}
+
+#[test]
+fn alt_space_and_alt_f4_still_reach_the_system() {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    Pump::run(|_| {
+        let window = Framed::new();
+        let keys = input(0, 1);
+        // SAFETY: このスレッドだけに付け、終わる前に外す。
+        let hook =
+            unsafe { SetWindowsHookExW(WH_CBT, Some(commands), null_mut(), GetCurrentThreadId()) };
+        assert!(!hook.is_null());
+        for key in [VK_SPACE, VK_F4] {
+            window.key(VK_MENU, true);
+            window.tap(key);
+            window.key(VK_MENU, false);
+        }
+        // SAFETY: 上で付けたフック。
+        unsafe { UnhookWindowsHookEx(hook) };
+        let expected = [(SC_KEYMENU, b' ' as isize), (SC_CLOSE, 0)];
+        assert_eq!(COMMANDS.with(|all| all.take()), expected);
+        assert_eq!(sent(&keys), "");
+    });
+}
+
+/// `target` が当たる位置。
+fn find(target: Target) -> isize {
+    with_app(|a| {
+        let points = (0..a.height).step_by(8);
+        points
+            .flat_map(|y| (0..a.width).step_by(8).map(move |x| (x, y)))
+            .find(|&(x, y)| a.hit(x, y) == target)
+    })
+    .flatten()
+    .map(pack)
+    .unwrap()
+}
+
+/// `split_app` で選ばれていない、左のペインの中。
+fn other_pane() -> isize {
+    with_app(|a| pack((a.left() + 80, a.height / 2))).unwrap()
+}
+
+fn pack((x, y): (i32, i32)) -> isize {
+    (x as u16 as u32 | (y as u16 as u32) << 16) as isize
+}
+
+/// 確定した文字は、変換を始めた端末に届く。クリックした操作は、その後に 1 回で済む。
+#[test]
+fn composed_text_stays_where_it_was_typed() {
+    type Case = (&'static str, u32, fn() -> isize, fn(&App) -> bool);
+    let cases: [Case; 4] = [
+        (
+            "別のタブ",
+            WM_LBUTTONDOWN,
+            || find(Target::Tab(0)),
+            |a| a.workspace().active == 0,
+        ),
+        (
+            "別のワークスペース",
+            WM_LBUTTONDOWN,
+            || find(Target::Workspace(1)),
+            |a| a.current == 1,
+        ),
+        (
+            "名前の変更",
+            WM_LBUTTONDBLCLK,
+            || find(Target::Tab(1)),
+            |a| a.rename.is_some(),
+        ),
+        (
+            "別のペイン",
+            WM_LBUTTONDOWN,
+            || {
+                with_app(|a| *a = split_app());
+                other_pane()
+            },
+            |a| a.workspace().active == 1,
+        ),
+    ];
+    for (name, msg, at, done) in cases {
+        Pump::run(move |_| {
+            let window = Framed::new();
+            let at = at();
+            let from = with_app(|a| a.workspace().active).unwrap();
+            let keys = input(0, from);
+            // SAFETY: ポインタを含まないメッセージを、本体の処理に渡す。
+            unsafe { procedure(window.0, WM_IME_STARTCOMPOSITION, 0, 0) };
+            // IME は、確定した文字を WM_CHAR として投稿する。
+            for unit in "日本語".encode_utf16() {
+                window.post(WM_CHAR, unit.into(), 0);
+            }
+            // SAFETY: 上と同じ。
+            unsafe {
+                procedure(window.0, msg, 1, at);
+                ReleaseCapture();
+            }
+            assert_eq!(sent(&keys), "日本語", "{name}");
+            assert_eq!(with_app(|a| done(a)), Some(true), "{name}");
+        });
+    }
+}
+
+/// 変換中の右クリックは無視する。入力先を変えず、確定もしない。
+#[test]
+fn a_right_click_leaves_the_composition_alone() {
+    Pump::run(|_| {
+        let window = Framed::new();
+        with_app(|a| *a = split_app());
+        let from = with_app(|a| a.workspace().active).unwrap();
+        let keys = input(0, from);
+        let at = other_pane();
+        // SAFETY: ポインタを含まないメッセージを、本体の処理に渡す。
+        unsafe { procedure(window.0, WM_IME_STARTCOMPOSITION, 0, 0) };
+        window.post(WM_CHAR, 'あ' as usize, 0);
+        // SAFETY: 上と同じ。
+        unsafe { procedure(window.0, WM_RBUTTONDOWN, 2, at) };
+        assert_eq!(sent(&keys), "");
+        assert_eq!(with_app(|a| a.workspace().active), Some(from));
+        assert_eq!(state(|s| s.composing), Some(true));
+        window.drain();
+        assert_eq!(sent(&keys), "あ");
+    });
+}
+
+/// 入っている日本語の IME で変換を始め、実際に確定させる。
+#[test]
+fn the_installed_ime_commits_before_the_click() {
+    Pump::run(|_| {
+        let window = Framed::new();
+        let (first, second) = (input(0, 0), input(0, 1));
+        let text: Vec<u16> = "にほんご".encode_utf16().collect();
+        // SAFETY: このスレッドのウィンドウの入力コンテキストを借り、すぐに返す。
+        unsafe {
+            let context = ImmGetContext(window.0);
+            let bytes = size_of_val(text.as_slice()) as u32;
+            let text = text.as_ptr().cast();
+            ImmSetCompositionStringW(context, SCS_SETSTR, text, bytes, null(), 0);
+            ImmReleaseContext(window.0, context);
+        }
+        window.drain();
+        if state(|s| s.composing) != Some(true) {
+            eprintln!("日本語の IME が無いため省略");
+            return;
+        }
+        assert_eq!(sent(&second), "");
+        let at = find(Target::Tab(0));
+        window.post(WM_LBUTTONDOWN, 1, at);
+        window.post(WM_LBUTTONUP, 0, at);
+        window.drain();
+        assert_eq!(with_app(|a| a.workspace().active), Some(0));
+        assert_eq!(state(|s| s.composing), Some(false));
+        assert_eq!(
+            (sent(&first), sent(&second)),
+            (String::new(), "にほんご".into())
+        );
+    });
+}

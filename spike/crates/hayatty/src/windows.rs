@@ -127,6 +127,9 @@ mod delay_load;
 mod font_warmup;
 #[path = "windows/frames.rs"]
 mod frames;
+#[cfg(test)]
+#[path = "windows/tests/keyboard.rs"]
+mod keyboard;
 #[path = "windows/mark.rs"]
 mod mark;
 #[path = "windows/mixed.rs"]
@@ -2304,15 +2307,6 @@ fn ctrl_v_paste(
     (enabled || history).then_some(first)
 }
 
-// 既定では Windows の文字変換に任せる。DECBKM のときは VK_BACK の段階で
-// Ctrl+H や IME の確定文字と区別し、TranslateMessage を通さずに送る。
-fn backspace_via_char(a: &App, alt: bool) -> bool {
-    let term = &a.tab().term;
-    !alt && !term.disambiguate_keys()
-        && term.modify_other_keys() == 0
-        && (!term.backspace_mode() || a.searching() || a.filtering())
-}
-
 fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
     let hwnd = msg.hwnd;
     let k = msg.wParam as u16;
@@ -2506,7 +2500,8 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
                 *repaint = a.send_key(TerminalKey::Cursor(code), mods);
                 partial = *repaint;
             }
-            VK_BACK if backspace_via_char(a, alt) => return None,
+            // Backspace も TranslateMessage に任せない。WM_CHAR には 0x08 が入り、ConPTY は
+            // それを Ctrl + Backspace と解釈する。
             _ => {
                 let term = &a.tab().term;
                 // テンキーの Enter は VK_RETURN と同じ値で届く。拡張キービットで区別する。
@@ -2826,6 +2821,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 PostQuitMessage(0);
                 return 0;
             }
+            // Alt を離すと、OS は選ぶ項目の無いメニューの操作待ちに入り、次のキーを受け取って
+            // しまう。Alt + Space では l に空白が入るので、システムメニューは開く。
+            WM_SYSCOMMAND if w & 0xfff0 == SC_KEYMENU as usize && l == 0 => return 0,
             WM_ERASEBKGND => return 1,
             WM_PAINT => {
                 if state(|s| {
@@ -2991,12 +2989,19 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK
             | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
+                let button = mouse_button(msg);
+                // 右クリックは変換中には何もしないので、確定もせず、入力先も変えない。
+                let composing = state(|s| s.composing) == Some(true);
+                if composing && button != MouseButton::Right {
+                    finish_composition(hwnd);
+                }
                 let previous = state(|s| s.double_click.take()).flatten();
                 SetFocus(hwnd);
                 let pointer = position(hwnd, l);
                 let (x, y) = pointer.logical;
-                let button = mouse_button(msg);
-                if with_app(|a| a.focus_pane_on_click(x, y)) == Some(true) {
+                if !(composing && button == MouseButton::Right)
+                    && with_app(|a| a.focus_pane_on_click(x, y)) == Some(true)
+                {
                     InvalidateRect(hwnd, null(), 0);
                 }
                 if button == MouseButton::Left
@@ -3303,6 +3308,27 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         }
         InvalidateRect(hwnd, null(), 0);
         0
+    }
+}
+
+/// 変換中の文字列を確定し、いまの入力先に届ける。確定した文字は WM_CHAR として投稿されるので、
+/// 頼んだだけでは、クリックで入力先が変わった後に届く。State を借りたまま呼ばない。
+fn finish_composition(hwnd: HWND) {
+    let mut msg = MSG::default();
+    // SAFETY: このスレッドのウィンドウの入力コンテキストを借り、同じ関数の中で返す。
+    unsafe {
+        let context = ImmGetContext(hwnd);
+        if !context.is_null() {
+            ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
+            ImmReleaseContext(hwnd, context);
+        }
+        // 種類を絞っても WM_QUIT は返るので、取り出す前に確かめる。
+        while PeekMessageW(&mut msg, hwnd, WM_CHAR, WM_CHAR, PM_NOREMOVE) != 0
+            && msg.message == WM_CHAR
+            && PeekMessageW(&mut msg, hwnd, WM_CHAR, WM_CHAR, PM_REMOVE) != 0
+        {
+            procedure(hwnd, WM_CHAR, msg.wParam, msg.lParam);
+        }
     }
 }
 
@@ -3907,28 +3933,6 @@ mod tests {
         // SAFETY: a null module selects this executable. Both identifiers are resource IDs.
         let manifest = unsafe { FindResourceW(null_mut(), id, RT_MANIFEST) };
         assert!(!manifest.is_null());
-    }
-
-    #[test]
-    fn decbkm_takes_backspace_out_of_wm_char_only_for_terminal_input() {
-        let mut a = crate::app::tests::app();
-        assert!(backspace_via_char(&a, false));
-        assert!(!backspace_via_char(&a, true));
-        a.tab_mut().term.feed(b"\x1b[?67h");
-        assert!(!backspace_via_char(&a, false));
-        assert!(matches!(
-            special_key(VK_BACK, false),
-            Some(TerminalKey::Backspace)
-        ));
-        a.toggle_history_search();
-        assert!(backspace_via_char(&a, false));
-        a.toggle_history_search();
-        a.tab_mut().term.feed(b"\x1b[?67l");
-        assert!(backspace_via_char(&a, false));
-        a.tab_mut().term.feed(b"\x1b[>1u");
-        assert!(!backspace_via_char(&a, false));
-        a.tab_mut().term.feed(b"\x1b[<u\x1b[>4;2m");
-        assert!(!backspace_via_char(&a, false));
     }
 
     #[test]

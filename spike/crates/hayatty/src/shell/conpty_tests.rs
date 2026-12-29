@@ -14,19 +14,19 @@ use windows_sys::Win32::{System::Console::*, UI::Input::KeyboardAndMouse::VK_LEF
 
 #[path = "../../../hayatty-pty/tests/common/mod.rs"]
 mod common;
-pub(super) use common::backends;
+pub(crate) use common::backends;
 
-const CHILD_MODE: &str = "HAYATTY_TEST_CONSOLE_INPUT";
+pub(crate) const CHILD_MODE: &str = "HAYATTY_TEST_CONSOLE_INPUT";
 const READY: &[u8] = b"INPUT_READY";
 const OUTPUT_MODE: u32 =
     ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
 
-fn receive(mode: u32) -> Vec<u8> {
+/// 子が受け取ったキーを、押された順に渡す。`each` が真を返したら終わる。
+fn read_keys(mode: u32, mut each: impl FnMut(&KEY_EVENT_RECORD, u16) -> bool) {
     std_handle(Std::In).unwrap().set_console_mode(mode).unwrap();
     let output = std_handle(Std::Out).unwrap();
     output.set_console_mode(OUTPUT_MODE).unwrap();
     output.write_all(READY).unwrap();
-    let mut bytes = Vec::new();
     let mut records = [INPUT_RECORD::default(); 64];
     loop {
         let mut n = 0;
@@ -49,20 +49,74 @@ fn receive(mode: u32) -> Vec<u8> {
             // SAFETY: KEY_EVENT の Unicode 入力だけを読む。
             let (key, ch) =
                 unsafe { (event.Event.KeyEvent, event.Event.KeyEvent.uChar.UnicodeChar) };
-            if key.bKeyDown == 0 {
-                continue;
-            }
-            if key.wVirtualKeyCode == VK_LEFT && key.dwControlKeyState & SHIFT_PRESSED != 0 {
-                bytes.extend_from_slice(b"<shift-left>");
-            } else if ch != 0 {
-                let b = u8::try_from(ch).unwrap();
-                if b == b'x' {
-                    return bytes;
-                }
-                bytes.push(b);
+            if key.bKeyDown != 0 && each(&key, ch) {
+                return;
             }
         }
     }
+}
+
+fn receive(mode: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    read_keys(mode, |key, ch| {
+        if key.wVirtualKeyCode == VK_LEFT && key.dwControlKeyState & SHIFT_PRESSED != 0 {
+            bytes.extend_from_slice(b"<shift-left>");
+        } else if ch != 0 {
+            let b = u8::try_from(ch).unwrap();
+            if b == b'x' {
+                return true;
+            }
+            bytes.push(b);
+        }
+        false
+    });
+    bytes
+}
+
+/// 受け取ったキーを 1 つずつ画面に書く。親は、次のキーを送る前に届いたことを確かめられる。
+pub(crate) fn echo_keys(mode: u32) {
+    read_keys(mode, |key, ch| {
+        // Ctrl などの修飾キーだけのイベントは、ConPTY の版によって有無が違う。
+        if ch == 0 {
+            return false;
+        }
+        let held = |keys: u32| key.dwControlKeyState & keys != 0;
+        let alt = if held(LEFT_ALT_PRESSED) { "+alt" } else { "" };
+        let ctrl = if held(LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) {
+            "+ctrl"
+        } else {
+            ""
+        };
+        let text = format!("<{ch:02x}{alt}{ctrl}>");
+        std_handle(Std::Out)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        ch == u16::from(b'x')
+    });
+}
+
+/// この実行ファイルのテスト `test` をコンソールの子として始め、入力を読み始めるまで待つ。
+pub(crate) fn start(backend: &hayatty_pty::Backend, command: &str, mode: u32, wake: Wake) -> Shell {
+    let shell = Shell::command(
+        backend,
+        command.into(),
+        &[(CHILD_MODE, mode.to_string())],
+        120,
+        wake,
+    );
+    let mut out = Vec::new();
+    while !out.windows(READY.len()).any(|s| s == READY) {
+        let Ok(Output::Data(bytes)) = shell.recv_output(Duration::from_secs(30)) else {
+            panic!("child not ready: {:?}", String::from_utf8_lossy(&out));
+        };
+        out.extend_from_slice(bytes.as_slice());
+    }
+    // 同梱版の起動時の DA1 に先に答える。読み捨てると、次に子が求めた応答を
+    // ConPTY が受け取ってしまう。試験で使う画面に起動時の表示は残さない。
+    hayatty_vt::Terminal::new(120, 24, Default::default())
+        .feed_with_reply_bytes(&out, |bytes| shell.send_reply(bytes));
+    shell
 }
 
 fn send(test: &str, mode: u32, input: impl Fn(&mut App)) {
@@ -100,28 +154,11 @@ fn send_through(
     input: impl Fn(&mut App),
 ) {
     let (wake, wakes) = mpsc::channel();
-    let shell = Shell::command(
-        backend,
-        command.into(),
-        &[(CHILD_MODE, mode.to_string())],
-        120,
-        Arc::new(move || {
-            let _ = wake.send(());
-        }),
-    );
-    let mut out = Vec::new();
-    while !out.windows(READY.len()).any(|s| s == READY) {
-        let Ok(Output::Data(bytes)) = shell.recv_output(Duration::from_secs(30)) else {
-            panic!("child not ready: {:?}", String::from_utf8_lossy(&out));
-        };
-        out.extend_from_slice(bytes.as_slice());
-    }
-    // 同梱版の起動時の DA1 に先に答える。読み捨てると、次に子が求めた応答を
-    // ConPTY が受け取ってしまう。試験で使う画面に起動時の表示は残さない。
-    hayatty_vt::Terminal::new(120, 24, Default::default())
-        .feed_with_reply_bytes(&out, |bytes| shell.send_reply(bytes));
+    let wake = Arc::new(move || {
+        let _ = wake.send(());
+    });
     let mut a = app();
-    a.spaces[0].tabs[1].shell = Some(shell);
+    a.spaces[0].tabs[1].shell = Some(start(backend, command, mode, wake));
     input(&mut a);
     // The child returns on this key. It waits in line behind an unanswered paste.
     a.spaces[0].tabs[1].send(Input::Write(PtyBytes::copy(b"x")));
@@ -336,6 +373,131 @@ fn extended_keys_reach_the_console() {
                 a.send_key(TerminalKey::Character('i'), ctrl);
             },
         );
+    }
+}
+
+/// 受け取ったキーを書き返す子（`echo_keys`）を持つタブ。
+struct Echo {
+    app: App,
+    wakes: mpsc::Receiver<()>,
+    /// 調べ終えた文字数。
+    seen: usize,
+    name: String,
+}
+
+impl Echo {
+    fn new(backend: &hayatty_pty::Backend, command: &str, mode: u32) -> Self {
+        let (wake, wakes) = mpsc::channel();
+        let wake = Arc::new(move || {
+            let _ = wake.send(());
+        });
+        let mut app = app();
+        // 子のコンソールと同じ大きさと、同じカーソルの位置から始める。
+        app.tab_mut().term.resize(120, 40);
+        app.tab_mut().term.feed(READY);
+        app.tab_mut().shell = Some(start(backend, command, mode, wake));
+        Self {
+            app,
+            wakes,
+            seen: READY.len(),
+            name: format!("{} mode {mode:#x}", backend.name()),
+        }
+    }
+
+    /// 前に調べた後に書き返されたものが `done` を満たすまで待つ。
+    fn wait(&mut self, step: &str, done: impl Fn(&str) -> bool) -> String {
+        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            self.app.sync_output();
+            let term = &self.app.tab().term;
+            let text: String = (0..term.rows()).map(|row| term.row_text(row)).collect();
+            let new = &text[self.seen..];
+            if done(new) {
+                self.seen = text.len();
+                return new.to_owned();
+            }
+            let late = std::time::Instant::now() >= limit;
+            assert!(!late, "{}, {step}: only {new:?} arrived", self.name);
+            let _ = self.wakes.recv_timeout(Duration::from_millis(50));
+        }
+    }
+
+    /// `last` で終わる列を読み飛ばす。
+    fn skip(&mut self, step: &str, last: &str) {
+        self.wait(step, |new| new.contains(last) && new.ends_with('>'));
+    }
+
+    /// 次のキーを送らなくても `expected` だけが届く。
+    fn expect(&mut self, step: &str, expected: &str) {
+        let new = self.wait(step, |new| new == expected || !expected.starts_with(new));
+        assert_eq!(new, expected, "{}, {step}", self.name);
+    }
+}
+
+/// 拡張キーと OSC 4 の返事には、win32-input-mode の列が入る。それを受け取った後の ConPTY でも、
+/// Esc と Alt の組は、次のキーを待たずに 1 回だけ届く。
+#[test]
+fn escape_and_alt_arrive_at_once_after_extended_keys() {
+    const TEST: &str = "shell::conpty_tests::escape_and_alt_arrive_at_once_after_extended_keys";
+    if let Ok(mode) = std::env::var(CHILD_MODE) {
+        return echo_keys(mode.parse().unwrap());
+    }
+    let mods = |shift, alt, ctrl| KeyModifiers { shift, alt, ctrl };
+    let exe = std::env::current_exe().unwrap();
+    let command = command_line(&[exe.to_str().unwrap(), "--exact", TEST, "--nocapture"]);
+    for backend in backends() {
+        for mode in [0, ENABLE_VIRTUAL_TERMINAL_INPUT] {
+            let mut echo = Echo::new(&backend, &command, mode);
+            for step in ["start", "Shift + Enter", "OSC 4 reply", "modifyOtherKeys"] {
+                let tab = echo.app.tab_mut();
+                match step {
+                    // Claude Code などが使う Kitty のキー入力。終えたら元に戻す。
+                    "Shift + Enter" => {
+                        tab.term.feed(b"\x1b[>1u");
+                        echo.app
+                            .send_key(TerminalKey::Enter, mods(true, false, false));
+                        echo.app.tab_mut().term.feed(b"\x1b[<u");
+                        echo.skip(step, "<75");
+                    }
+                    "OSC 4 reply" => {
+                        let shell = tab.shell.as_ref().unwrap();
+                        shell.send_reply(PtyBytes::copy(b"\x1b]4;1;rgb:ffff/7373/7f7f\x07"));
+                        echo.skip(step, "<07");
+                    }
+                    // Vim などが使う。この方式の中でも、Esc は 1 バイトの ESC になる。
+                    "modifyOtherKeys" => {
+                        tab.term.feed(b"\x1b[>4;2m");
+                        echo.app
+                            .send_key(TerminalKey::Character('i'), mods(false, false, true));
+                        echo.skip(step, "<7e");
+                    }
+                    _ => {}
+                }
+                echo.app
+                    .send_key(TerminalKey::Escape, KeyModifiers::default());
+                echo.expect(step, "<1b>");
+                echo.app.write("b");
+                echo.expect(step, "<62>");
+            }
+            echo.app.tab_mut().term.feed(b"\x1b[>4;0m");
+            for ch in "[]OPX^_".chars() {
+                let step = format!("Alt + {ch}");
+                echo.app
+                    .send_key(TerminalKey::Character(ch), mods(false, true, false));
+                let code = u32::from(ch);
+                let arrived = match mode {
+                    0 => format!("<{code:02x}+alt>"),
+                    _ => format!("<1b><{code:02x}>"),
+                };
+                echo.expect(&step, &arrived);
+                echo.app.write("b");
+                echo.expect(&step, "<62>");
+            }
+            echo.app
+                .send_key(TerminalKey::Character('['), mods(false, true, true));
+            echo.expect("Ctrl + Alt + [", "<1b><1b>");
+            echo.app.write("x");
+        }
     }
 }
 
