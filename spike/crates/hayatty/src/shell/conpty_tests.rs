@@ -561,6 +561,82 @@ fn an_image_is_offered_with_the_key_that_the_running_app_reads() {
 }
 
 #[test]
+fn clearing_the_console_buffer_keeps_the_last_command() {
+    const TEST: &str = "shell::conpty_tests::clearing_the_console_buffer_keeps_the_last_command";
+    if std::env::var_os(CHILD_MODE).is_some() {
+        let out = std_handle(Std::Out).unwrap();
+        out.set_console_mode(OUTPUT_MODE).unwrap();
+        out.write_all(b"\x1b]133;A\x07$ \x1b]133;B\x07seq old\r\n\x1b]133;C\x07")
+            .unwrap();
+        out.write_all("old\r\n".repeat(60).as_bytes()).unwrap();
+        out.write_all(
+            b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07clear; make test\r\n\x1b]133;C\x07",
+        )
+        .unwrap();
+        // Wait until ConPTY has drawn the command before overwriting its cells.
+        read_keys(ENABLE_VIRTUAL_TERMINAL_INPUT, |_, ch| ch == u16::from(b'x'));
+        let (_, (cols, rows)) = out.cursor_and_size().unwrap();
+        let size = cols as u32 * rows as u32;
+        let origin = COORD { X: 0, Y: 0 };
+        let mut written = 0;
+        // SAFETY: The child owns this console. The count is its current buffer size,
+        // and written points to a live DWORD for the duration of the call.
+        unsafe {
+            let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+            assert_ne!(
+                FillConsoleOutputCharacterW(handle, u16::from(b' '), size, origin, &mut written),
+                0
+            );
+            assert_eq!(written, size);
+            assert_ne!(SetConsoleCursorPosition(handle, origin), 0);
+        }
+        for n in 1..=9 {
+            out.write_all(format!("new {n}\r\n").as_bytes()).unwrap();
+        }
+        out.write_all(b"\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;B\x07")
+            .unwrap();
+        std::process::exit(0);
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let command = command_line(&[exe.to_str().unwrap(), "--exact", TEST, "--nocapture"]);
+    for backend in backends() {
+        let (wake, wakes) = mpsc::channel();
+        let mut a = app();
+        a.tab_mut().term.resize(80, 40);
+        a.tab_mut().shell = Some(Shell::command(
+            &backend,
+            command.clone(),
+            &[(CHILD_MODE, "clear".into())],
+            80,
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        ));
+        let mut ready = false;
+        while a.tab().status.is_none() {
+            wakes
+                .recv_timeout(Duration::from_secs(30))
+                .expect("child output");
+            a.sync_output();
+            let term = &a.tab().term;
+            if !ready && (0..term.rows()).any(|row| term.row_text(row).contains("INPUT_READY")) {
+                ready = true;
+                a.write("x");
+            }
+        }
+        let name = backend.name();
+        assert_eq!(a.tab().status.as_deref(), Some("Exit 0"), "{name}");
+        assert_eq!(a.block().unwrap().status, Some(1), "{name}");
+        assert_eq!(a.copy_part(Part::Command), "$ clear; make test", "{name}");
+        let output = a.copy_part(Part::Output);
+        let lines: Vec<_> = output.lines().map(str::trim_end).collect();
+        let expected: Vec<_> = (1..=9).map(|n| format!("new {n}")).collect();
+        assert_eq!(lines, expected, "{name}");
+    }
+}
+
+#[test]
 fn the_exit_is_shown_below_the_output_of_a_console() {
     const TEST: &str = "shell::conpty_tests::the_exit_is_shown_below_the_output_of_a_console";
     if let Ok(mode) = std::env::var(CHILD_MODE) {
