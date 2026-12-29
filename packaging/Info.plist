@@ -7,6 +7,7 @@
     <key>CFBundleExecutable</key><string>hayatty</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>app.icns</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>CFBundleVersion</key><string>@VERSION@</string>
     <key>CFBundleShortVersionString</key><string>@VERSION@</string>
     <key>NSLocalNetworkUsageDescription</key><string>Connect to the computers you approve for LAN agent chat.</string>

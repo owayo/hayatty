@@ -17,6 +17,9 @@ install -m 644 "$base/assets/fonts/"{FiraCode-Regular.ttf,FiraCode-Bold.ttf,Symb
 (cd "$fonts" && shasum -a 256 -c SHA256SUMS)
 sed "s/@VERSION@/$version/g" "$base/packaging/Info.plist" > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
+minimum=$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")
+linked=$(otool -l "$app/Contents/MacOS/hayatty" | awk '$1 == "minos" {print $2}')
+[[ "$linked" == "$minimum" ]] || { echo "Expected macOS $minimum, linked for $linked" >&2; exit 1; }
 xmllint --noout "$app/Contents/Resources/Hayatty.sdef"
 codesign --force --sign "$identity" "$app"
 codesign --verify --strict "$app"
