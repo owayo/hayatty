@@ -2989,12 +2989,19 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK
             | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
+                let button = mouse_button(msg);
+                // 右クリックは変換中には何もしないので、確定もせず、入力先も変えない。
+                let composing = state(|s| s.composing) == Some(true);
+                if composing && button != MouseButton::Right {
+                    finish_composition(hwnd);
+                }
                 let previous = state(|s| s.double_click.take()).flatten();
                 SetFocus(hwnd);
                 let pointer = position(hwnd, l);
                 let (x, y) = pointer.logical;
-                let button = mouse_button(msg);
-                if with_app(|a| a.focus_pane_on_click(x, y)) == Some(true) {
+                if !(composing && button == MouseButton::Right)
+                    && with_app(|a| a.focus_pane_on_click(x, y)) == Some(true)
+                {
                     InvalidateRect(hwnd, null(), 0);
                 }
                 if button == MouseButton::Left
@@ -3301,6 +3308,27 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         }
         InvalidateRect(hwnd, null(), 0);
         0
+    }
+}
+
+/// 変換中の文字列を確定し、いまの入力先に届ける。確定した文字は WM_CHAR として投稿されるので、
+/// 頼んだだけでは、クリックで入力先が変わった後に届く。State を借りたまま呼ばない。
+fn finish_composition(hwnd: HWND) {
+    let mut msg = MSG::default();
+    // SAFETY: このスレッドのウィンドウの入力コンテキストを借り、同じ関数の中で返す。
+    unsafe {
+        let context = ImmGetContext(hwnd);
+        if !context.is_null() {
+            ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
+            ImmReleaseContext(hwnd, context);
+        }
+        // 種類を絞っても WM_QUIT は返るので、取り出す前に確かめる。
+        while PeekMessageW(&mut msg, hwnd, WM_CHAR, WM_CHAR, PM_NOREMOVE) != 0
+            && msg.message == WM_CHAR
+            && PeekMessageW(&mut msg, hwnd, WM_CHAR, WM_CHAR, PM_REMOVE) != 0
+        {
+            procedure(hwnd, WM_CHAR, msg.wParam, msg.lParam);
+        }
     }
 }
 

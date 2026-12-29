@@ -1,8 +1,11 @@
-//! キーボードのメッセージを、本体と同じ順序で処理して確かめる。
+//! キーボードと日本語入力のメッセージを、本体と同じ順序で処理して確かめる。
 use super::{tests::Pump, *};
-use crate::shell::{
-    Input, Output, Shell,
-    conpty_tests::{CHILD_MODE, backends, echo_keys, start},
+use crate::{
+    app::panes::tests::split_app,
+    shell::{
+        Input, Output, Shell,
+        conpty_tests::{CHILD_MODE, backends, echo_keys, start},
+    },
 };
 use std::{
     cell::Cell,
@@ -28,6 +31,8 @@ unsafe extern "system" fn framed(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             }
             // 設定の保存と WM_QUIT は要らない。
             WM_DESTROY | WM_CLOSE => 0,
+            // 変換中の文字列と候補を画面に出さない。変換そのものは動く。
+            WM_IME_SETCONTEXT => DefWindowProcW(hwnd, msg, w, 0),
             _ => procedure(hwnd, msg, w, l),
         }
     }
@@ -315,5 +320,139 @@ fn alt_space_and_alt_f4_still_reach_the_system() {
         let expected = [(SC_KEYMENU, b' ' as isize), (SC_CLOSE, 0)];
         assert_eq!(COMMANDS.with(|all| all.take()), expected);
         assert_eq!(sent(&keys), "");
+    });
+}
+
+/// `target` が当たる位置。
+fn find(target: Target) -> isize {
+    with_app(|a| {
+        let points = (0..a.height).step_by(8);
+        points
+            .flat_map(|y| (0..a.width).step_by(8).map(move |x| (x, y)))
+            .find(|&(x, y)| a.hit(x, y) == target)
+    })
+    .flatten()
+    .map(pack)
+    .unwrap()
+}
+
+/// `split_app` で選ばれていない、左のペインの中。
+fn other_pane() -> isize {
+    with_app(|a| pack((a.left() + 80, a.height / 2))).unwrap()
+}
+
+fn pack((x, y): (i32, i32)) -> isize {
+    (x as u16 as u32 | (y as u16 as u32) << 16) as isize
+}
+
+/// 確定した文字は、変換を始めた端末に届く。クリックした操作は、その後に 1 回で済む。
+#[test]
+fn composed_text_stays_where_it_was_typed() {
+    type Case = (&'static str, u32, fn() -> isize, fn(&App) -> bool);
+    let cases: [Case; 4] = [
+        (
+            "別のタブ",
+            WM_LBUTTONDOWN,
+            || find(Target::Tab(0)),
+            |a| a.workspace().active == 0,
+        ),
+        (
+            "別のワークスペース",
+            WM_LBUTTONDOWN,
+            || find(Target::Workspace(1)),
+            |a| a.current == 1,
+        ),
+        (
+            "名前の変更",
+            WM_LBUTTONDBLCLK,
+            || find(Target::Tab(1)),
+            |a| a.rename.is_some(),
+        ),
+        (
+            "別のペイン",
+            WM_LBUTTONDOWN,
+            || {
+                with_app(|a| *a = split_app());
+                other_pane()
+            },
+            |a| a.workspace().active == 1,
+        ),
+    ];
+    for (name, msg, at, done) in cases {
+        Pump::run(move |_| {
+            let window = Framed::new();
+            let at = at();
+            let from = with_app(|a| a.workspace().active).unwrap();
+            let keys = input(0, from);
+            // SAFETY: ポインタを含まないメッセージを、本体の処理に渡す。
+            unsafe { procedure(window.0, WM_IME_STARTCOMPOSITION, 0, 0) };
+            // IME は、確定した文字を WM_CHAR として投稿する。
+            for unit in "日本語".encode_utf16() {
+                window.post(WM_CHAR, unit.into(), 0);
+            }
+            // SAFETY: 上と同じ。
+            unsafe {
+                procedure(window.0, msg, 1, at);
+                ReleaseCapture();
+            }
+            assert_eq!(sent(&keys), "日本語", "{name}");
+            assert_eq!(with_app(|a| done(a)), Some(true), "{name}");
+        });
+    }
+}
+
+/// 変換中の右クリックは無視する。入力先を変えず、確定もしない。
+#[test]
+fn a_right_click_leaves_the_composition_alone() {
+    Pump::run(|_| {
+        let window = Framed::new();
+        with_app(|a| *a = split_app());
+        let from = with_app(|a| a.workspace().active).unwrap();
+        let keys = input(0, from);
+        let at = other_pane();
+        // SAFETY: ポインタを含まないメッセージを、本体の処理に渡す。
+        unsafe { procedure(window.0, WM_IME_STARTCOMPOSITION, 0, 0) };
+        window.post(WM_CHAR, 'あ' as usize, 0);
+        // SAFETY: 上と同じ。
+        unsafe { procedure(window.0, WM_RBUTTONDOWN, 2, at) };
+        assert_eq!(sent(&keys), "");
+        assert_eq!(with_app(|a| a.workspace().active), Some(from));
+        assert_eq!(state(|s| s.composing), Some(true));
+        window.drain();
+        assert_eq!(sent(&keys), "あ");
+    });
+}
+
+/// 入っている日本語の IME で変換を始め、実際に確定させる。
+#[test]
+fn the_installed_ime_commits_before_the_click() {
+    Pump::run(|_| {
+        let window = Framed::new();
+        let (first, second) = (input(0, 0), input(0, 1));
+        let text: Vec<u16> = "にほんご".encode_utf16().collect();
+        // SAFETY: このスレッドのウィンドウの入力コンテキストを借り、すぐに返す。
+        unsafe {
+            let context = ImmGetContext(window.0);
+            let bytes = size_of_val(text.as_slice()) as u32;
+            let text = text.as_ptr().cast();
+            ImmSetCompositionStringW(context, SCS_SETSTR, text, bytes, null(), 0);
+            ImmReleaseContext(window.0, context);
+        }
+        window.drain();
+        if state(|s| s.composing) != Some(true) {
+            eprintln!("日本語の IME が無いため省略");
+            return;
+        }
+        assert_eq!(sent(&second), "");
+        let at = find(Target::Tab(0));
+        window.post(WM_LBUTTONDOWN, 1, at);
+        window.post(WM_LBUTTONUP, 0, at);
+        window.drain();
+        assert_eq!(with_app(|a| a.workspace().active), Some(0));
+        assert_eq!(state(|s| s.composing), Some(false));
+        assert_eq!(
+            (sent(&first), sent(&second)),
+            (String::new(), "にほんご".into())
+        );
     });
 }
