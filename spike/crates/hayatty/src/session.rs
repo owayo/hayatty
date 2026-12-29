@@ -11,6 +11,7 @@ use std::{
     io::{self, Read, Seek, Write},
     path::PathBuf,
     process,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const MAX_BYTES: usize = 1024 * 1024;
@@ -212,6 +213,7 @@ pub(crate) struct Session {
     finished: bool,
     // A merged window replaces the original prefix once, leaving later additions intact.
     owned: Cell<Option<(u64, usize)>>,
+    pub(crate) discard: bool,
 }
 
 fn validate_windows(windows: &[Window]) -> Result<(), LayoutError> {
@@ -271,33 +273,99 @@ fn transaction() -> io::Result<File> {
 pub fn forget() -> io::Result<()> {
     let lock = transaction()?;
     lock.set_len(0)?;
+    remove_layout()
+}
+
+fn remove_layout() -> io::Result<()> {
     match fs::remove_file(preferences::settings_dir()?.join(FILE)) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
 }
+
+// Reset on the first launch. No running window keeps other windows' state in memory.
+#[derive(Default, Serialize, Deserialize)]
+struct SessionLog {
+    pending: Vec<(u32, u64)>, // Child PID and stable window ID, even if the parent closes first.
+    closed: Vec<(u64, u64)>,  // Window ID and close time in milliseconds.
+}
+
+impl SessionLog {
+    fn read(lock: &mut File) -> io::Result<Self> {
+        // At most two integer pairs per saved window.
+        let mut data = Vec::new();
+        lock.take((MAX_TABS * 128 + 1) as u64)
+            .read_to_end(&mut data)?;
+        if data.len() > MAX_TABS * 128 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if data.is_empty() {
+            return Ok(Self::default());
+        }
+        Ok(serde_json::from_slice(&data)?)
+    }
+
+    fn write(&self, lock: &mut File) -> io::Result<()> {
+        let data = serde_json::to_vec(self)?;
+        lock.rewind()?;
+        lock.write_all(&data)?;
+        lock.set_len(data.len() as u64)
+    }
+}
+
 pub fn save(app: &App) -> io::Result<()> {
+    save_at(app, SystemTime::now())
+}
+
+fn save_at(app: &App, time: SystemTime) -> io::Result<()> {
     if !app.transient && app.restore_error.is_none() && preferences::read(Setting::Restore) {
-        check_tabs(app.spaces.iter().map(|s| s.tabs.len()).sum())?;
-        let layout = Layout::capture(app);
-        let _lock = transaction()?;
+        let now = time
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_millis() as u64;
+        let mut lock = transaction()?;
         // Disabling restore may have deleted the file while we waited.
         if !preferences::read(Setting::Restore) {
             return Ok(());
         }
         let mut windows = read_windows()?;
+        let mut log = SessionLog::read(&mut lock)?;
         let (id, count) = match app.session.owned.get() {
             Some(owner) => owner,
             None => (getrandom::u64().map_err(io::Error::other)?, 1),
         };
-        let window = Window { id, layout };
+        let window = if app.session.discard {
+            None
+        } else {
+            check_tabs(app.spaces.iter().map(|s| s.tabs.len()).sum())?;
+            Some(Window {
+                id,
+                layout: Layout::capture(app),
+            })
+        };
         if let Some(index) = windows.iter().position(|w| w.id == id) {
             if index + count > windows.len() || app.session.owned.get().is_none() {
                 return Err(LayoutError::Invalid.into());
             }
-            windows.splice(index..index + count, [window]);
+            windows.splice(index..index + count, window);
         } else {
-            windows.push(window);
+            windows.extend(window);
+        }
+        log.closed.retain(|&(other, _)| other != id);
+        // Only expire windows closed in this session. Open and unclaimed ones have no timestamp.
+        windows.retain(|w| {
+            !log.closed
+                .iter()
+                .any(|&(other, at)| other == w.id && now.saturating_sub(at) > 10_000)
+        });
+        log.closed
+            .retain(|&(other, _)| windows.iter().any(|w| w.id == other));
+        if !app.session.discard {
+            log.closed.push((id, now));
+        }
+        if windows.is_empty() {
+            remove_layout()?;
+            return lock.set_len(0);
         }
         validate_windows(&windows)?;
         let data = serde_json::to_vec(&windows)?;
@@ -310,8 +378,11 @@ pub fn save(app: &App) -> io::Result<()> {
         {
             serde_json::from_slice::<Vec<Window>>(&data).map_err(|_| LayoutError::Invalid)?;
         }
+        log.write(&mut lock)?;
         write(FILE, &data)?;
-        app.session.owned.set(Some((id, 1)));
+        app.session
+            .owned
+            .set((!app.session.discard).then_some((id, 1)));
     }
     Ok(())
 }
@@ -360,17 +431,16 @@ fn join_session() -> io::Result<(File, bool)> {
 
 // Each child gets one slot. A new first window invalidates any unclaimed slots
 // before starting its own children, even if the previous parent exited early.
-fn claim(lock: &mut File, pid: u32) -> io::Result<usize> {
-    let mut entry = [0; 4];
-    for index in 1..MAX_TABS {
-        lock.read_exact(&mut entry)?;
-        if u32::from_le_bytes(entry) == pid {
-            lock.seek_relative(-4)?;
-            lock.write_all(&[0; 4])?;
-            return Ok(index);
-        }
-    }
-    Err(io::ErrorKind::InvalidData.into())
+fn claim(lock: &mut File, pid: u32) -> io::Result<u64> {
+    let mut log = SessionLog::read(lock)?;
+    let index = log
+        .pending
+        .iter()
+        .position(|&(p, _)| p == pid)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let (_, id) = log.pending.swap_remove(index);
+    log.write(lock)?;
+    Ok(id)
 }
 
 fn try_restore(
@@ -381,11 +451,11 @@ fn try_restore(
 ) -> Result<bool, LayoutError> {
     let mut lock = transaction().map_err(|_| LayoutError::Read)?;
     let (active, first) = join_session().map_err(|_| LayoutError::Read)?;
-    let index = if let Some(pid) = child {
-        claim(&mut lock, pid).map_err(|_| LayoutError::Read)?
+    let claimed = if let Some(pid) = child {
+        Some(claim(&mut lock, pid).map_err(|_| LayoutError::Read)?)
     } else if first {
         lock.set_len(0).map_err(|_| LayoutError::Read)?;
-        0
+        None
     } else {
         app.session.active = Some(active);
         return Ok(false);
@@ -395,9 +465,13 @@ fn try_restore(
         app.session.active = Some(active);
         return Ok(false);
     }
-    if index >= windows.len() {
-        return Err(LayoutError::Invalid);
-    }
+    let index = match claimed {
+        Some(id) => windows
+            .iter()
+            .position(|w| w.id == id)
+            .ok_or(LayoutError::Invalid)?,
+        None => 0,
+    };
     let mut window = windows.remove(index);
     let mut count = 1;
     if child.is_none() && !windows.is_empty() {
@@ -407,11 +481,12 @@ fn try_restore(
                 window.layout.spaces.extend(other.layout.spaces);
             }
         } else {
-            for _ in windows {
-                let pid = spawn().map_err(|_| LayoutError::Read)?;
-                lock.write_all(&pid.to_le_bytes())
-                    .map_err(|_| LayoutError::Read)?;
-            }
+            let mut log = SessionLog::default();
+            let result = windows
+                .into_iter()
+                .try_for_each(|other| spawn().map(|pid| log.pending.push((pid, other.id))));
+            log.write(&mut lock).map_err(|_| LayoutError::Read)?;
+            result.map_err(|_| LayoutError::Read)?;
         }
     }
     drop(lock);
@@ -612,12 +687,11 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn failed_restores_and_rejected_saves_preserve_the_existing_file() {
+    fn session_dir(tag: &str) -> Option<PathBuf> {
         // Only the child reads these settings. Other tests may run concurrently.
         const CHILD: &str = "HAYATTY_TEST_SESSION_DIR";
         let Some(dir) = std::env::var_os(CHILD) else {
-            let root = std::env::temp_dir().join(format!("hayatty-session-{}", std::process::id()));
+            let root = std::env::temp_dir().join(format!("hayatty-{tag}-{}", std::process::id()));
             let dir = root.join("hayatty");
             fs::create_dir(&root).unwrap();
             fs::create_dir(&dir).unwrap();
@@ -634,10 +708,52 @@ mod tests {
                 .unwrap();
             fs::remove_dir_all(root).unwrap();
             assert!(output.status.success(), "{output:?}");
-            return;
+            return None;
         };
         let dir = PathBuf::from(dir);
         assert_eq!(preferences::settings_dir().unwrap(), dir);
+        Some(dir)
+    }
+
+    #[test]
+    fn only_the_last_ten_seconds_of_closures_survive_and_explicit_close_discards() {
+        let Some(dir) = session_dir("close-times") else {
+            return;
+        };
+        fs::write(
+            dir.join("config.toml"),
+            "restore-workspaces = true\nsingle-window = false\n",
+        )
+        .unwrap();
+        let close = |app: &App, millis| {
+            save_at(app, UNIX_EPOCH + std::time::Duration::from_millis(millis)).unwrap();
+        };
+        for i in 0..3 {
+            let mut app = deferred_app(&[1]);
+            app.spaces[0].custom_name = Some(format!("window {i}"));
+            close(&app, [0, 1, 10_001][i]);
+        }
+        let mut parent = deferred_app(&[]);
+        assert!(try_restore(&mut parent, false, None, || Ok(42)).unwrap());
+        assert_eq!(parent.workspace().display_name(), "window 1");
+        assert!(parent.remove_space(0));
+        close(&parent, 30_000);
+        let mut child = deferred_app(&[]);
+        assert!(try_restore(&mut child, false, Some(42), || unreachable!()).unwrap());
+        assert_eq!(child.workspace().display_name(), "window 2");
+        close(&deferred_app(&[1]), 40_000);
+        close(&deferred_app(&[1]), 51_000);
+        assert_eq!(read_windows().unwrap().len(), 2);
+        assert!(child.remove_space(0));
+        close(&child, 62_000);
+        assert!(!dir.join(FILE).exists());
+    }
+
+    #[test]
+    fn failed_restores_and_rejected_saves_preserve_the_existing_file() {
+        let Some(dir) = session_dir("session") else {
+            return;
+        };
         let file = dir.join(FILE);
         let legacy = Layout::capture(&deferred_app(&[1, 2]));
         fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();

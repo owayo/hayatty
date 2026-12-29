@@ -1911,6 +1911,7 @@ impl App {
     pub fn remove_space(&mut self, i: usize) -> bool {
         self.cancel_reorder();
         if self.spaces.len() == 1 {
+            self.session.discard = true;
             return true;
         }
         let active = self.workspace().id;
