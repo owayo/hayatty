@@ -256,8 +256,16 @@ mod tests {
             matches!(commands.try_recv(), Ok(Input::Write(bytes)) if bytes.as_slice() == "echo 日本語\r".as_bytes())
         );
         events.send(Output::from_bytes(
-            "\x1b]133;A\x07$ \x1b]133;B\x07echo 日本語\r\n\x1b]133;C\x07日本語\r\n\x1b]133;D;0\x07".as_bytes()
+            "\x1b]133;A\x07$ \x1b]133;B\x07echo 日本語\r\n\x1b]133;C\x07日本語\r\n\x1b[?1049h\x1b[Hother".as_bytes()
         )).unwrap();
+        assert_eq!(
+            execute(&mut app, b"Read", target()),
+            Ok(Reply::Text("日本語".into()))
+        );
+        assert!(app.spaces[0].tabs[0].term.alternate_screen());
+        events
+            .send(Output::from_bytes(b"\x1b[?1049l\x1b]133;D;0\x07"))
+            .unwrap();
         assert_eq!(
             execute(&mut app, b"Read", target()),
             Ok(Reply::Text("日本語".into()))

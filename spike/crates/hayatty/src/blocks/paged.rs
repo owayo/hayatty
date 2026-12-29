@@ -14,11 +14,11 @@ impl Batch {
     fn read(term: &mut Terminal, start: TextPos, end: TextPos, limit: usize) -> Self {
         let mut text = String::new();
         let mut next = None;
-        let screen = term.first_screen_line_id();
+        let screen = term.first_primary_line_id();
         let mut id = start.line;
         // 履歴は 1 番号につき 1 回。画面では折り返しごとに呼ばれるため、
         // 画面と直前の履歴行は末尾にまとめる。分割された論理行は途中で切らない。
-        let _ = term.visit_text(start, end, |newline, piece| {
+        let _ = term.visit_primary_text(start, end, |newline, piece| {
             if newline {
                 text.push('\n');
                 let lines = (id - start.line) as usize;
@@ -225,7 +225,8 @@ impl Paged {
 
     // 区間末尾の改行を取り除くのは、コマンドの終端まで読んだ場合だけ。
     fn text(&self, term: &mut Terminal, start: TextPos, stop: Option<TextPos>) -> String {
-        let mut text = term.extract_text(start, stop.unwrap_or(self.end));
+        let mut text = String::new();
+        super::append_primary(term, start, stop.unwrap_or(self.end), &mut text);
         if stop.is_none() && text.ends_with('\n') {
             text.pop();
         }
@@ -291,7 +292,7 @@ impl Paged {
         self.matched += page.matched;
         self.pages.push_back(page);
         self.next = batch.next;
-        self.screen = term.first_screen_line_id();
+        self.screen = term.first_primary_line_id();
         self.generation = term.scroll_generation();
         if self.next.is_none() {
             self.scroll(if self.to_end { -i32::MAX } else { 0 }, self.visible);

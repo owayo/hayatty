@@ -21,7 +21,7 @@ pub enum Part {
 }
 
 pub fn extract(term: &mut Terminal, block: &CommandBlock, part: Part) -> String {
-    let end = block.end.unwrap_or_else(|| term.cursor_position());
+    let end = block.end.unwrap_or_else(|| term.primary_cursor_position());
     let (mut start, end) = match part {
         Part::Command => (block.input, block.output),
         Part::Output => (block.output, end),
@@ -38,17 +38,21 @@ pub fn extract(term: &mut Terminal, block: &CommandBlock, part: Part) -> String 
         text = format!("{command}\n");
         start = block.output;
     }
-    let _ = term.visit_text(start, end, |newline, piece| {
+    append_primary(term, start, end, &mut text);
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    text
+}
+
+fn append_primary(term: &mut Terminal, start: TextPos, end: TextPos, text: &mut String) {
+    let _ = term.visit_primary_text(start, end, |newline, piece| {
         if newline {
             text.push('\n');
         }
         text.push_str(piece);
         Some(())
     });
-    if text.ends_with('\n') {
-        text.pop();
-    }
-    text
 }
 
 /// Read just the prompt suffix for this block. Never copy a username or path implicitly.
@@ -136,7 +140,7 @@ impl Filter {
     pub fn refresh(&mut self, term: &mut Terminal, b: &CommandBlock, cols: usize) {
         self.pending = false;
         let first = b.output.max(term.history().first_pos());
-        let end = b.end.unwrap_or_else(|| term.cursor_position());
+        let end = b.end.unwrap_or_else(|| term.primary_cursor_position());
         let previous = std::mem::replace(&mut self.first, first);
         match &mut self.index {
             Index::Paged(scan) => {
