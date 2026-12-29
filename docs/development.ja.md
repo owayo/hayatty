@@ -85,7 +85,7 @@ PR と main への push では、Ubuntu の `make ci-linux` が Apple silicon �
 | `make ci-linux` | 全体の書式と Linux で動く共通コードを検査する |
 | `make help` | コマンドの一覧を表示する |
 
-`make release` は手元にアプリと検証ツールを作ります。`make installer` は Windows でユーザーごとのセットアップ EXE（NSIS）と ZIP、Mac で arm64 の PKG と Hayatty.app を含む tar.gz を作ります。
+`make release` は手元にアプリと検証ツールを作ります。`make installer` は Windows でユーザーごとのセットアップ EXE（NSIS）と ZIP、Mac で arm64 の DMG（推奨）、PKG、Hayatty.app を含む tar.gz を作ります。
 
 Windows の実行ファイルには C ランタイムを組み込み、Visual C++ 再頒布可能パッケージが入っていない PC でも起動するようにしています。指定は [.cargo/config.toml](../.cargo/config.toml) にあり、Cargo をリポジトリの中で動かしたときに効きます。環境変数 `RUSTFLAGS` があると Cargo はこの指定を使わないので、外してからビルドしてください。
 
@@ -422,9 +422,8 @@ Windows では `hayatty.exe` にアイコンを埋め込み、Mac では `Hayatt
 
 - 端末や履歴が増えても、起動時間、メモリ使用量、入力の遅延、待機時の負荷で Ghostty を下回る。
 - 日本語 IME、フォントのフォールバック、JIS キーボード、Windows のコードページを手作業で設定せずに使えるようにする。
-- ワークスペースにペイン分割と通知を追加する。
 
-[設計上の決定](adr/12-decisions.md)と[ロードマップ](adr/13-roadmap.md)に詳細があります。
+ペイン分割と通知は両 OS で使えます。操作方法は[操作ガイド](usage.ja.md)、実装の理由は[設計上の決定](adr/12-decisions.md)を参照してください。[ロードマップ](adr/13-roadmap.md)は開発開始時の計画です。
 
 ## 関連文書
 
