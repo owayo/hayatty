@@ -2815,6 +2815,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     };
                 return 0;
             }
+            // 内側の形は WM_MOUSEMOVE が決める。ドラッグ中もクラスの矢印に戻さない。
+            WM_SETCURSOR if w == hwnd as usize && (l & 0xffff) as u32 == HTCLIENT => return 1,
             WM_SETCURSOR if w == hwnd as usize && IsZoomed(hwnd) == 0 => {
                 if let Some(cursor) = resize_cursor((l & 0xffff) as u32) {
                     SetCursor(LoadCursorW(null_mut(), cursor));

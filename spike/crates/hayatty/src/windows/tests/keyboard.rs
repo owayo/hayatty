@@ -51,6 +51,7 @@ impl Framed {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 style: CS_DBLCLKS,
                 lpfnWndProc: Some(framed),
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
                 hInstance: GetModuleHandleW(null()),
                 lpszClassName: name,
                 ..Default::default()
@@ -384,6 +385,35 @@ fn other_pane() -> isize {
 
 fn pack((x, y): (i32, i32)) -> isize {
     (x as u16 as u32 | (y as u16 as u32) << 16) as isize
+}
+
+#[test]
+fn client_cursor_survives_mouse_motion_and_capture() {
+    Pump::run(|_| {
+        let window = Framed::new();
+        let (left, y) = with_app(|a| (a.left(), a.height / 2)).unwrap();
+        let d = scale(window.0);
+        let point = |x| pack(((x as f32 * d).round() as i32, (y as f32 * d).round() as i32));
+        // SAFETY: このスレッドのウィンドウに、ポインタを含まないメッセージだけを送る。
+        unsafe {
+            let cursor = |hit: u32| {
+                SendMessageW(window.0, WM_SETCURSOR, window.0 as usize, hit as isize);
+                GetCursor()
+            };
+            for (x, id) in [(left + 80, IDC_IBEAM), (left - 3, IDC_SIZEWE)] {
+                let expected = LoadCursorW(null_mut(), id);
+                SendMessageW(window.0, WM_MOUSEMOVE, 0, point(x));
+                assert_eq!(GetCursor(), expected);
+                assert_eq!(cursor(HTCLIENT), expected);
+                SendMessageW(window.0, WM_LBUTTONDOWN, 1, point(x));
+                assert_eq!(GetCapture(), window.0);
+                SendMessageW(window.0, WM_MOUSEMOVE, 1, point(x + 30));
+                assert_eq!(cursor(HTCLIENT), expected);
+                ReleaseCapture();
+            }
+            assert_eq!(cursor(HTTOP), LoadCursorW(null_mut(), IDC_SIZENS));
+        }
+    });
 }
 
 /// 確定した文字は、変換を始めた端末に届く。クリックした操作は、その後に 1 回で済む。
