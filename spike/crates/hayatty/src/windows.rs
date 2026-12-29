@@ -2507,10 +2507,7 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
                 // テンキーの Enter は VK_RETURN と同じ値で届く。拡張キービットで区別する。
                 let extended = msg.lParam & (1 << 24) != 0;
                 let key = if let Some(special) = special_key(k, extended) {
-                    if matches!(special, TerminalKey::Keypad(ch) if ch != b'\r')
-                        && !term.modes().app_keypad
-                        && !term.disambiguate_keys()
-                    {
+                    if a.keypad_via_text(special, mods) {
                         return None;
                     }
                     special

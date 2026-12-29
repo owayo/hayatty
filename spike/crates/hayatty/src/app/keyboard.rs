@@ -66,6 +66,20 @@ fn key_sequence(args: std::fmt::Arguments<'_>) -> PtyBytes {
 }
 
 impl App {
+    // 小数点などは現在の入力ソースに従う。Kitty のフラグ 1 では
+    // DECKPAM が有効でも文字を生むキーは OS に変換させる。
+    pub fn keypad_via_text(&self, key: TerminalKey, mods: KeyModifiers) -> bool {
+        if !matches!(key, TerminalKey::Keypad(ch) if ch != b'\r') {
+            return false;
+        }
+        let term = &self.tab().term;
+        if term.disambiguate_keys() {
+            !mods.ctrl && !mods.alt
+        } else {
+            !term.modes().app_keypad && (cfg!(windows) || (!mods.ctrl && !mods.alt))
+        }
+    }
+
     pub(super) fn cursor_key(&self, end: u8) -> [u8; 3] {
         let term = &self.tab().term;
         let ss3 = term.modes().app_cursor_keys && !term.disambiguate_keys();
@@ -141,6 +155,7 @@ impl App {
             Delete => tilde(3),
             PageUp => tilde(5),
             PageDown => tilde(6),
+            Keypad(k) if kitty && k != b'\r' && !mods.ctrl && !mods.alt => PtyBytes::copy(&[k]),
             Keypad(k) if kitty => extended(u32::from(keypad(k).1)),
             Keypad(k) if modes.app_keypad => {
                 let end = keypad(k).0;
@@ -372,6 +387,37 @@ mod tests {
                 (Character(':'), CTRL, ":"),
             ],
         );
+    }
+
+    #[test]
+    fn kitty_keeps_text_keypad_keys_as_text_even_in_application_mode() {
+        for mode in [b"\x1b[>1u".as_slice(), b"\x1b=\x1b[>1u"] {
+            let mut a = app();
+            a.tab_mut().term.feed(mode);
+            assert!(a.keypad_via_text(Keypad(b'.'), PLAIN));
+            assert!(a.keypad_via_text(Keypad(b'5'), SHIFT));
+            assert!(!a.keypad_via_text(Keypad(b'5'), CTRL));
+            assert!(!a.keypad_via_text(Keypad(b'+'), ALT));
+            assert!(!a.keypad_via_text(Keypad(b'\r'), PLAIN));
+            check(
+                mode,
+                &[
+                    (Keypad(b'0'), PLAIN, "0"),
+                    (Keypad(b'5'), PLAIN, "5"),
+                    (Keypad(b'9'), SHIFT, "9"),
+                    (Keypad(b'.'), PLAIN, "."),
+                    (Keypad(b','), PLAIN, ","),
+                    (Keypad(b'+'), PLAIN, "+"),
+                    (Keypad(b'-'), PLAIN, "-"),
+                    (Keypad(b'*'), PLAIN, "*"),
+                    (Keypad(b'/'), PLAIN, "/"),
+                    (Keypad(b'='), PLAIN, "="),
+                    (Keypad(b'\r'), PLAIN, "\x1b[57414u"),
+                    (Keypad(b'5'), CTRL, "\x1b[57404;5u"),
+                    (Keypad(b'+'), ALT, "\x1b[57413;3u"),
+                ],
+            );
+        }
     }
 
     #[test]
