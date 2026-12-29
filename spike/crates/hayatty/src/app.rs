@@ -1430,10 +1430,19 @@ impl App {
                 });
             }
             #[cfg(windows)]
-            if let (Some(a), Some(b)) = (first.to_str(), dir.to_str()) {
-                return a.eq_ignore_ascii_case(b);
+            {
+                // Path components ignore trailing separators and "." without allocating a copy.
+                let mut requested = dir.iter();
+                first.iter().all(|part| {
+                    requested
+                        .next()
+                        .is_some_and(|p| part.eq_ignore_ascii_case(p))
+                }) && requested.next().is_none()
             }
-            first == dir
+            #[cfg(target_os = "macos")]
+            {
+                first == dir
+            }
         };
         std::iter::once(self.current)
             .chain(0..self.spaces.len())
@@ -5744,6 +5753,34 @@ pub(crate) mod tests {
         a.current = 1;
         assert_eq!(a.matching_space(&dir), Some(1));
     }
+    #[cfg(windows)]
+    #[test]
+    fn folder_matching_ignores_case_slashes_and_trailing_separators() {
+        let mut a = app();
+        a.spaces[1].tabs[0].dir = r"C:\work".into();
+        let config = "single-window = true\nmatch-first-tab-folder = true"
+            .parse()
+            .unwrap();
+        for dir in [
+            r"C:\work\",
+            r"C:\work/",
+            "C:/work",
+            r"c:\WORK",
+            r"C:\work\.",
+        ] {
+            let mut launch = Launch::shell();
+            launch.dir = dir.into();
+            let tabs = a.spaces[1].tabs.len();
+            a.reopen_with_config(launch, &config);
+            assert_eq!(a.spaces.len(), 2);
+            assert_eq!(a.current, 1);
+            assert_eq!(a.workspace().tabs.len(), tabs + 1);
+        }
+        for other in [r"C:\", r"C:\work2", r"C:\work\sub", r"D:\work"] {
+            assert_eq!(a.matching_space(other.as_ref()), None);
+        }
+    }
+
     #[test]
     fn reopening_a_matching_directory_adds_a_tab_only_with_both_settings_enabled() {
         let dir = std::env::temp_dir();
