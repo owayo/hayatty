@@ -129,11 +129,15 @@ jobs:
       - name: Lint (Windows)
         if: runner.os == 'Windows'
         working-directory: spike
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --features hayatty/measure-ui -- -D warnings
       - name: Test (Windows)
         if: runner.os == 'Windows'
         working-directory: spike
         run: cargo test --locked --workspace
+      - name: Test the measurement code (Windows)
+        if: runner.os == 'Windows'
+        working-directory: spike
+        run: cargo test --locked -p hayatty --features measure-ui --bins measure
       - name: Check Store controls and validate MSIX packaging
         if: runner.os == 'Windows'
         working-directory: spike
@@ -144,6 +148,13 @@ jobs:
       - name: Build the desktop app and verification tools
         working-directory: spike
         run: cargo build --release --locked --workspace --target ${{ matrix.target }}
+      - name: Build the Windows installer
+        if: runner.os == 'Windows'
+        run: make installer
+      - name: Verify Windows setup, update and removal
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\packaging\test-windows-installer.ps1
       - name: Install and verify the app (Windows)
         if: runner.os == 'Windows'
         env:

@@ -146,7 +146,7 @@ test-homebrew: ## Check the Homebrew cask update without publishing
 
 .PHONY: ci-linux
 ci-linux: fmt-check test-store-submit test-homebrew ## Check all formatting and lint and test portable crates on Linux
-	$(RUN) cargo clippy $(CARGO_FLAGS) --workspace --exclude hayatty --all-targets --manifest-path $(MANIFEST) -- -D warnings
+	$(RUN) cargo clippy $(CARGO_FLAGS) --workspace --exclude hayatty --all-targets --features hayatty-icons/export --manifest-path $(MANIFEST) -- -D warnings
 	$(RUN) cargo test $(CARGO_FLAGS) --workspace --exclude hayatty --manifest-path $(MANIFEST)
 
 help: ## Show this help
