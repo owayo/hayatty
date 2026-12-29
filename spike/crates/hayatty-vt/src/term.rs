@@ -1217,15 +1217,14 @@ impl Terminal {
         if self.style_dirty {
             self.sync_style();
         }
-        self.write_cell(c, w, 0);
+        self.write_cell(c, w, 0, self.tmpl);
     }
 
-    fn write_cell(&mut self, c: char, w: usize, mut occupied: usize) {
+    fn write_cell(&mut self, c: char, w: usize, mut occupied: usize, tmpl: u64) {
         if self.pending_wrap() {
             self.wrap_to_next_row();
         }
         let cols = self.cols;
-        let tmpl = self.tmpl;
         if w == 2 && self.col + 1 >= cols {
             if self.autowrap {
                 // 全角文字が右端に入り切らない。最後の 1 セルを空けて、次の行へ送る。
@@ -1360,10 +1359,13 @@ impl Terminal {
                 let first = joined.chars().next().unwrap();
                 self.right_edge = RightEdge::Clear;
                 self.col = col;
-                let tmpl = self.tmpl;
-                self.tmpl = cell.0 & Cell::STYLE_MASK;
-                self.write_cell(first, 2, 1);
-                self.tmpl = tmpl;
+                // 折り返しでスクロールする前に次の文字の書式を確定する。
+                // 同期で番号が変わることがあるので、書き直すセルの書式はその後で読む。
+                if self.style_dirty {
+                    self.sync_style();
+                }
+                let tmpl = self.cells[self.cur_phys * self.cols + col].0 & Cell::STYLE_MASK;
+                self.write_cell(first, 2, 1, tmpl);
                 for ch in joined.chars().skip(1) {
                     self.attach_zero_width(ch);
                 }
@@ -1761,6 +1763,8 @@ impl Terminal {
     pub(crate) fn soft_reset(&mut self) {
         self.cancel_notification_transfer();
         self.insert_mode = false;
+        self.autowrap = true;
+        self.screen.0 &= !ScreenState::REVERSE_WRAP;
         // DECSTBM や DECOM の通常の切り替えはカーソルを動かす。
         self.region_top = 0;
         self.region_bot = self.rows - 1;
@@ -2101,12 +2105,27 @@ impl Terminal {
         }
     }
 
+    fn is_protected(&self, cell: Cell) -> bool {
+        !cell.is_unwritten() && self.style_of(cell).attrs & attr::PROTECTED != 0
+    }
+
     /// DECSEL / DECSED。通常の消去経路には保護の判定を入れない。
     pub(crate) fn selective_erase(&mut self, mode: u16, display: bool) {
         self.right_edge = RightEdge::Clear;
         if self.style_dirty {
             self.sync_style();
         }
+        let mut whole = display
+            && match mode {
+                0 => self.cursor() == (0, 0),
+                1 => self.cursor() == (self.rows - 1, self.cols - 1),
+                _ => true,
+            };
+        // 実行中のコマンドを消す場合だけ、文字を控える前に保護の有無を確かめる。
+        let restart = whole
+            && self.commands().back().is_some_and(|b| b.end.is_none())
+            && !self.cells.iter().any(|&cell| self.is_protected(cell))
+            && self.keep_command(0);
         let first = if display && mode != 0 { 0 } else { self.row };
         let last = if display && mode != 1 {
             self.rows - 1
@@ -2138,7 +2157,8 @@ impl Terminal {
             let mut changed = false;
             for col in start..end {
                 let cell = self.cells[base + col];
-                if !cell.is_unwritten() && self.style_of(cell).attrs & attr::PROTECTED != 0 {
+                if self.is_protected(cell) {
+                    whole = false;
                     if changed {
                         self.erase_range(phys, run_start, col);
                         changed = false;
@@ -2148,10 +2168,22 @@ impl Terminal {
                     changed |= cell != self.erase_cell;
                 }
             }
-            if changed {
+            // 空の行にも折り返しの印が残り得る。右端が保護されていれば消さない。
+            if changed || (run_start < end && end == self.cols && self.meta[phys].continues()) {
                 self.erase_range(phys, run_start, end);
             }
         }
+        if whole {
+            self.finish_screen_erase(restart);
+        }
+    }
+
+    fn finish_screen_erase(&mut self, restart: bool) {
+        self.begin_line_at(0);
+        if restart {
+            self.restart_output(0);
+        }
+        self.rows_erased(0, true);
     }
 
     /// EL。0: カーソルから行末、1: 行頭からカーソル、2: 行の全体。
@@ -2222,15 +2254,16 @@ impl Terminal {
                     self.rows_erased(self.row, false);
                 }
             }
-            1 => {
+            1 if self.cursor() != (self.rows - 1, self.cols - 1) => {
                 for r in 0..self.row {
                     self.erase_range(self.phys(r), 0, self.cols);
                 }
                 self.erase_range(self.cur_phys, 0, self.col + 1);
             }
-            2 => {
+            1 | 2 => {
                 // プロンプトの下に別の出力があれば通常の消去。ED はカーソルを動かさない。
-                if !self.alternate_screen()
+                if mode == 2
+                    && !self.alternate_screen()
                     && let Some(line) = self.commands.prompt_line()
                     && let Some(last) = self.last_content_row()
                     && self.text_pos_of(last, 0).line == line
@@ -2241,11 +2274,7 @@ impl Terminal {
                 for r in 0..self.rows {
                     self.erase_range(self.phys(r), 0, self.cols);
                 }
-                self.begin_line_at(0);
-                if restart {
-                    self.restart_output(0);
-                }
-                self.rows_erased(0, true);
+                self.finish_screen_erase(restart);
             }
             3 => {
                 // 代替画面には履歴がない。保持中の主画面の履歴には触れない。
@@ -2544,11 +2573,15 @@ impl Terminal {
 
         // カーソルより下に残った空行で、先頭が履歴に押し出されないようにする。
         let mut last = self.row;
+        let mut last_painted = None;
         for r in (self.row + 1..self.rows).rev() {
             let meta = self.row_meta(r);
             if meta.continues() || row_take_len(self.row_cells(r), &meta) > 0 {
                 last = r;
                 break;
+            }
+            if old_cols == new_cols && meta.hw != 0 {
+                last_painted.get_or_insert(r);
             }
         }
 
@@ -2563,6 +2596,7 @@ impl Terminal {
         let mut out = Reflow::for_screen(
             new_cols,
             new_rows,
+            new_rows < self.rows,
             self.hist_on.then_some(&mut self.hist),
             &mut self.styles,
         );
@@ -2570,11 +2604,25 @@ impl Terminal {
             out.append_open_line(open);
         }
         let order = self.map[self.top..].iter().chain(&self.map[..self.top]);
-        for (r, &p) in order.take(last + 1).enumerate() {
+        for (r, &p) in order.take(last_painted.unwrap_or(last) + 1).enumerate() {
+            // 背景色だけの末尾の空行は、新しい画面に収まる分だけ移す。
+            if r > last && out.total >= new_rows {
+                break;
+            }
+            if !continued && out.would_scroll_cursor() {
+                break;
+            }
             let p = usize::from(p);
             let meta = self.meta[p];
             let row = &self.cells[p * old_cols..(p + 1) * old_cols];
-            let cells = &row[..row_take_len(row, &meta)];
+            let complete = !continued && !meta.continues();
+            // 高さだけを変えるときは、折り返しのない行の末尾にある消去色も残す。
+            // 履歴へ出るときは History::push_row が従来どおり文字のある範囲に絞る。
+            let cells = if complete && old_cols == new_cols {
+                &row[..usize::from(meta.hw)]
+            } else {
+                &row[..row_take_len(row, &meta)]
+            };
             if !continued {
                 out.begin_row(if meta.out_width == 0 {
                     old_cols as u16
@@ -2587,14 +2635,16 @@ impl Terminal {
                 out.to_cursor = Some(self.col + usize::from(pending));
             }
             let extra = self.extras[p].take();
-            if !continued && !meta.continues() && cells.len() <= new_cols {
+            if complete && cells.len() <= new_cols {
                 out.copy_complete_row(cells, meta.flags, extra);
             } else {
-                out.append_cells(cells, extra.as_deref());
+                if !out.append_cells(cells, extra.as_deref()) {
+                    break;
+                }
                 if !meta.joins_next() || r == last {
                     out.finish_line();
                 }
-                if meta.is_split() && r != last {
+                if meta.is_split() && r != last && !out.would_scroll_cursor() {
                     out.split_line();
                 }
             }
@@ -2602,7 +2652,7 @@ impl Terminal {
         }
 
         let overflow = out.total.saturating_sub(new_rows);
-        let cursor = out.cursor;
+        let cursor = out.cursor.expect("カーソル行は必ず移す");
         self.cols = new_cols;
         self.rows = new_rows;
         self.cells = out.screen.cells;
@@ -3178,7 +3228,8 @@ struct Reflow<'a> {
     total: usize,
     phys: usize,
     col: usize,
-    cursor: (usize, usize, bool),
+    shrinking_height: bool,
+    cursor: Option<(usize, usize, bool)>,
     /// 元のカーソル行の先頭から数え、まだ読み取っていないセル数。
     to_cursor: Option<usize>,
 }
@@ -3187,6 +3238,7 @@ impl<'a> Reflow<'a> {
     fn for_screen(
         cols: usize,
         rows: usize,
+        shrinking_height: bool,
         history: Option<&'a mut History>,
         styles: &'a mut StyleTable,
     ) -> Self {
@@ -3198,9 +3250,18 @@ impl<'a> Reflow<'a> {
             total: 0,
             phys: 0,
             col: 0,
-            cursor: (0, 0, false),
+            shrinking_height,
+            cursor: None,
             to_cursor: None,
         }
+    }
+
+    /// 高さを縮めるとき、次の行を作るとカーソル行が履歴に出るなら下端で打ち切る。
+    fn would_scroll_cursor(&self) -> bool {
+        self.shrinking_height
+            && self
+                .cursor
+                .is_some_and(|(row, _, _)| self.total - row == self.screen.meta.len())
     }
 
     fn begin_row(&mut self, out_width: u16) {
@@ -3289,18 +3350,19 @@ impl<'a> Reflow<'a> {
             let right_half = cells
                 .get(off)
                 .is_some_and(|c| c.kind() == WidthKind::WideRight);
-            self.cursor = (
+            self.cursor = Some((
                 self.total - 1,
                 off.saturating_sub(usize::from(right_half))
                     .min(self.cols - 1),
                 off == self.cols && cells.len() == self.cols,
-            );
+            ));
         }
     }
 
     /// 論理行の一部分。結合文字の番号は入力の一行の中だけで使い、
     /// 文字列を移すときに出力先の行に合わせて振り直す。
-    fn append_cells(&mut self, cells: &[Cell], extra: Option<&RowExtra>) {
+    /// 下端で打ち切ったら false を返す。
+    fn append_cells(&mut self, cells: &[Cell], extra: Option<&RowExtra>) -> bool {
         let mut k = 0;
         while k < cells.len() {
             let cell = cells[k];
@@ -3313,6 +3375,9 @@ impl<'a> Reflow<'a> {
                 WidthKind::Narrow => 1,
             };
             if self.col + width > self.cols {
+                if self.would_scroll_cursor() {
+                    return false;
+                }
                 self.wrap_row(cell);
             }
             let consumed = if width == 2
@@ -3326,7 +3391,7 @@ impl<'a> Reflow<'a> {
             };
             if let Some(left) = self.to_cursor {
                 if left < width {
-                    self.cursor = (self.total - 1, self.col, false);
+                    self.cursor = Some((self.total - 1, self.col, false));
                     self.to_cursor = None;
                 } else {
                     self.to_cursor = Some(left - consumed);
@@ -3339,15 +3404,16 @@ impl<'a> Reflow<'a> {
             self.put(cell, width, text);
             k += consumed;
         }
+        true
     }
 
     fn finish_line(&mut self) {
         if let Some(beyond) = self.to_cursor.take() {
-            self.cursor = (
+            self.cursor = Some((
                 self.total - 1,
                 (self.col + beyond).min(self.cols - 1),
                 beyond == 0 && self.col == self.cols,
-            );
+            ));
         }
     }
 

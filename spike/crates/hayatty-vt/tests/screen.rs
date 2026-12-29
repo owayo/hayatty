@@ -408,6 +408,134 @@ fn erase_to_end_of_line_clears_the_soft_wrap_flag() {
 }
 
 #[test]
+fn shrinking_height_keeps_the_cursor_above_a_long_list() {
+    for up in [8, 11, 15] {
+        let mut t = term(60, 20);
+        for i in 0..30 {
+            t.feed(format!("line {i:05}\r\n").as_bytes());
+        }
+        t.feed(format!("\x1b[{up}A").as_bytes());
+        let line = 30 - up;
+        t.resize(60, 8);
+        assert_eq!(t.cursor(), (0, 0));
+        assert_eq!(t.row_text(0), format!("line {line:05}"));
+        assert_eq!(t.row_text(7), format!("line {:05}", line + 7));
+        assert_eq!(t.history().line_count(), line);
+        t.feed(b"X");
+        assert_eq!(t.row_text(0), format!("Xine {line:05}"));
+    }
+}
+
+#[test]
+fn shrinking_height_scrolls_only_as_far_as_needed() {
+    let mut t = term(10, 8);
+    t.feed(b"one\r\ntwo\r\nprompt");
+    t.resize(10, 5);
+    assert_eq!(t.cursor(), (2, 6));
+    assert_eq!(t.history().line_count(), 0);
+
+    t.feed(b"\r\nitem\x1b[3;7H");
+    t.resize(10, 3);
+    assert_eq!(t.cursor(), (1, 6));
+    assert_eq!(t.history().line_count(), 1);
+    assert_eq!(t.row_text(0), "two");
+    assert_eq!(t.row_text(1), "prompt");
+    assert_eq!(t.row_text(2), "item");
+}
+
+#[test]
+fn shrinking_height_keeps_the_cursor_inside_a_wrapped_line() {
+    for (cols, col, first, second) in [
+        (8, 2, "89Xbcdef", "ghijklmn"),
+        (6, 4, "6789Xb", "cdefgh"),
+        (10, 0, "Xbcdefghij", "klmnopqrs"),
+    ] {
+        let mut t = term(8, 8);
+        t.feed(b"before\r\n0123456789abcdefghijklmnopqrs\r\nfoo\r\nbar\x1b[3;3H");
+        let pos = t.cursor_position();
+        t.resize(cols, 2);
+        assert_eq!(t.cursor(), (0, col));
+        assert_eq!(t.cursor_position(), pos);
+        t.feed(b"X");
+        assert_eq!(t.row_text(0), first);
+        assert_eq!(t.row_text(1), second);
+        assert!(t.row_meta(0).joins_next());
+        assert!(!t.row_meta(1).continues());
+    }
+}
+
+#[test]
+fn shrinking_height_stops_before_a_wide_character_would_wrap_off_screen() {
+    let mut t = term(12, 3);
+    t.feed("abcd日本語\r".as_bytes());
+    t.resize(5, 1);
+    assert_eq!(t.row_text(0), "abcd");
+    assert!(!t.row_meta(0).continues());
+    assert!(!t.row_meta(0).has_wide_pad());
+    assert_eq!(t.history().line_count(), 0);
+}
+
+#[test]
+fn narrowing_without_shrinking_height_keeps_the_whole_line() {
+    let mut t = term(20, 3);
+    t.feed(b"abcdefghijklmnopqrst\r");
+    t.resize(4, 3);
+    assert_eq!(
+        t.logical_line_text(0).as_deref(),
+        Some("abcdefghijklmnopqrst")
+    );
+}
+
+#[test]
+fn changing_height_keeps_erased_backgrounds_on_screen_only() {
+    let mut t = term(10, 3);
+    t.feed(b"\x1b[41mab\x1b[K\x1b[m\r\n> \x1b[42m\x1b[K\x1b[m");
+    for rows in [4, 2] {
+        t.resize(10, rows);
+        assert_eq!(t.cursor(), (1, 2));
+        assert_eq!(t.row_text(0), "ab");
+        assert!(t.row_cells(0)[9].is_unwritten());
+        assert_eq!(style_at(&t, 0, 9).bg, Color::indexed(1));
+        assert_eq!(style_at(&t, 1, 9).bg, Color::indexed(2));
+    }
+    t.resize(10, 1);
+    assert_eq!(t.history().line_count(), 1);
+    assert_eq!(t.logical_line_text(0).as_deref(), Some("ab"));
+    assert_eq!(t.row_text(0), "> ");
+    assert_eq!(style_at(&t, 0, 9).bg, Color::indexed(2));
+}
+
+#[test]
+fn changing_height_keeps_blank_backgrounds_without_scrolling_the_cursor() {
+    let mut t = term(10, 4);
+    t.feed(b"prompt\x1b[44m\x1b[J\x1b[m");
+    for rows in [5, 2] {
+        t.resize(10, rows);
+        assert_eq!(t.cursor(), (0, 6));
+        assert_eq!(t.row_text(0), "prompt");
+        assert_eq!(t.history().line_count(), 0);
+        for row in 1..rows.min(4) {
+            assert_eq!(t.row_text(row), "");
+            assert_eq!(style_at(&t, row, 9).bg, Color::indexed(4));
+        }
+    }
+}
+
+#[test]
+fn reflow_still_omits_erased_cells_from_the_end_of_a_line() {
+    let mut t = term(5, 3);
+    t.feed(b"abcdefg\x1b[41m\x1b[K\x1b[m\r\nxy\x1b[42m\x1b[K\x1b[m");
+    t.resize(5, 4);
+    assert!(t.row_meta(0).is_wrapped());
+    assert_eq!(t.row_text(1), "fg");
+    assert_eq!(style_at(&t, 1, 4), Style::default());
+    t.resize(8, 4);
+    assert_eq!(t.row_text(0), "abcdefg");
+    assert_eq!(t.row_text(1), "xy");
+    assert_eq!(style_at(&t, 1, 4), Style::default());
+}
+
+#[test]
 fn erase_uses_background_color() {
     let mut t = term(8, 2);
     t.feed(b"abc\x1b[44m\x1b[K\x1b[0m");

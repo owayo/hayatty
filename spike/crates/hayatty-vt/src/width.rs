@@ -61,6 +61,10 @@ pub(crate) fn narrow_two_byte(c: char) -> bool {
 /// 幅の表を引く。
 #[inline]
 pub fn table_width(c: char) -> u8 {
+    // ソフトハイフンは ConPTY に合わせて 1 セルと数える。
+    if c == '\u{00AD}' {
+        return 1;
+    }
     c.width().unwrap_or(0).min(2) as u8
 }
 
@@ -93,6 +97,26 @@ mod tests {
     }
 
     #[test]
+    fn soft_hyphen_occupies_one_cell_on_screen_and_in_history() {
+        let text = "co\u{00AD}op";
+        assert_eq!(crate::wrap::row_count(text, false, 4), 2);
+        for chunk in [1, text.len()] {
+            let mut term = crate::Terminal::new(8, 2, crate::HistoryConfig::default());
+            for bytes in text.as_bytes().chunks(chunk) {
+                term.feed(bytes);
+            }
+            term.feed(b"\x1b[6n");
+            assert_eq!(term.take_replies(), b"\x1b[1;6R");
+            let start = term.text_pos_of(0, 2);
+            let end = term.text_pos_of(0, 3);
+            assert_eq!(term.extract_text(start, end), "\u{00AD}");
+            term.feed(b"\r\n\r\n");
+            assert_eq!(term.history_mut().line_text(0).as_deref(), Some(text));
+            assert_eq!(term.extract_text(start, end), "\u{00AD}");
+        }
+    }
+
+    #[test]
     fn typical_widths() {
         assert_eq!(char_width('a'), 1);
         assert_eq!(char_width('あ'), 2);
@@ -102,6 +126,8 @@ mod tests {
         assert_eq!(char_width('Ａ'), 2); // 全角英字
         assert_eq!(char_width('\u{0301}'), 0); // 結合文字
         assert_eq!(char_width('\u{200D}'), 0); // ZWJ
+        assert_eq!(char_width('\u{00AD}'), 1); // ソフトハイフン
+        assert_eq!(char_width('\u{200B}'), 0); // ゼロ幅スペース
         assert_eq!(char_width('α'), 1); // 曖昧幅は狭く扱う
         assert_eq!(char_width('─'), 1);
         assert_eq!(char_width('\u{0007}'), 0);

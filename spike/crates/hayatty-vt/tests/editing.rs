@@ -441,6 +441,31 @@ fn the_remembered_character_does_not_depend_on_how_the_input_is_split() {
 }
 
 #[test]
+fn vpr_uses_the_bottom_margin_only_in_origin_mode() {
+    // 3〜6 行目をスクロール領域とする。行番号は 1 始まり。
+    for (position, start, movement, end) in [
+        ("\x1b[4;3H", 4, "5e", 9),
+        ("\x1b[4;3H", 4, "5B", 6),
+        ("\x1b[1;3H", 1, "7e", 8),
+        ("\x1b[7;3H", 7, "2e", 9),
+        ("\x1b[7;3H", 7, "99e", 10),
+        ("\x1b[6;3H", 6, "e", 7),
+        ("\x1b[6;3H", 6, "0e", 7),
+        ("\x1b[?6h\x1b[2;3H", 4, "e", 5),
+        ("\x1b[?6h\x1b[2;3H", 4, "5e", 6),
+        // 先頭の文字を履歴に送ると、原点モードでも現在行が領域の上に出る。
+        ("\x1b[?6h\x1b[1;3H\x1b[22J", 2, "9e", 6),
+    ] {
+        let mut t = term(10, 10);
+        t.feed(b"X\x1b[3;6r");
+        t.feed(position.as_bytes());
+        assert_eq!(t.cursor(), (start - 1, 2), "{position:?}");
+        t.feed(format!("\x1b[{movement}").as_bytes());
+        assert_eq!(t.cursor(), (end - 1, 2), "{position:?} {movement}");
+    }
+}
+
+#[test]
 fn an_invalid_scroll_region_changes_nothing() {
     let mut t = term(10, 6);
     t.feed(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\x1b[2;4r\x1b[3;5H");

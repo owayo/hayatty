@@ -80,10 +80,14 @@ fn erasing_a_blank_row_to_its_end_still_cuts_the_line() {
     for (erase, cut) in [
         ("\x1b[1;2H\x1b[K", true),
         ("\x1b[1;2H\x1b[2K", true),
+        ("\x1b[1;2H\x1b[?K", true),
+        ("\x1b[1;2H\x1b[?2K", true),
+        ("\x1b[1;4H\x1b[?1K", true),
         ("\x1b[1;2H\x1b[9X", true),
         ("\x1b[1;4H\x1b[1K", true),
         // 右端に届かない消去では、つながったままになる。
         ("\x1b[1;2H\x1b[1K", false),
+        ("\x1b[1;2H\x1b[?1K", false),
         ("\x1b[1;2H\x1b[X", false),
     ] {
         // 折り返しの保留を戻してから書くと、空の行が次の行へ続く。
@@ -118,9 +122,17 @@ fn a_blank_first_row_cut_from_the_history_is_marked() {
     for (erase, cut) in [
         ("\x1b[2J", true),
         ("\x1b[H\x1b[J", true),
+        ("\x1b[?2J", true),
+        ("\x1b[H\x1b[?J", true),
+        ("\x1b[3;4H\x1b[1J", true),
+        ("\x1b[3;4H\x1b[?1J", true),
         // 画面の途中から下を消しても、先頭の行は履歴から続いたままになる。
         ("\x1b[2;1H\x1b[J", false),
+        ("\x1b[1;2H\x1b[?J", false),
+        ("\x1b[3;3H\x1b[1J", false),
+        ("\x1b[3;3H\x1b[?1J", false),
         ("\x1b[H\x1b[2K", false),
+        ("\x1b[H\x1b[?2K", false),
     ] {
         // 履歴の最後の行の続きだけが画面に残り、その文字も消えている。
         let mut t = term(4, 3);
@@ -135,6 +147,73 @@ fn a_blank_first_row_cut_from_the_history_is_marked() {
         let rows: &[usize] = if cut { &[0] } else { &[] };
         assert_eq!(t.take_dirty_rows(), rows, "{erase:?}");
     }
+}
+
+#[test]
+fn clearing_the_screen_separates_new_text_from_history() {
+    for erase in [
+        "\x1b[2J",
+        "\x1b[?2J",
+        "\x1b[H\x1b[?J",
+        "\x1b[2;5H\x1b[1J",
+        "\x1b[2;5H\x1b[?1J",
+    ] {
+        let mut t = term(5, 2);
+        t.feed(b"aaaaabbbbbcccccdddd");
+        let start = t.history().first_pos();
+        t.feed(erase.as_bytes());
+        t.feed(b"\x1b[Hnew");
+        let end = t.cursor_position();
+        assert_eq!(t.extract_text(start, end), "aaaaabbbbb\nnew", "{erase:?}");
+        t.resize(15, 2);
+        assert_eq!(t.row_text(0), "new", "{erase:?}");
+        assert_eq!(t.extract_text(start, end), "aaaaabbbbb\nnew", "{erase:?}");
+    }
+}
+
+#[test]
+fn selective_erase_keeps_protected_text_connected_to_history() {
+    for erase in ["\x1b[?2J", "\x1b[H\x1b[?J", "\x1b[2;4H\x1b[?1J"] {
+        let mut t = term(4, 2);
+        t.feed(b"abcd\x1b[1\"qEFGHI\x1b[0\"qjk");
+        t.feed(erase.as_bytes());
+        let first = t.history().first_id();
+        assert_eq!(
+            t.logical_line_text(first).as_deref(),
+            Some("abcdEFGHI"),
+            "{erase:?}"
+        );
+    }
+}
+
+#[test]
+fn clearing_the_screen_keeps_the_running_command_at_the_new_output() {
+    for erase in [
+        "\x1b[?2J",
+        "\x1b[H\x1b[?J",
+        "\x1b[3;8H\x1b[1J",
+        "\x1b[3;8H\x1b[?1J",
+    ] {
+        let mut t = term(8, 3);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07");
+        t.feed(erase.as_bytes());
+        let top = t.text_pos_of(0, 0);
+        let command = t.commands().back().unwrap();
+        assert_eq!(command.output, top, "{erase:?}");
+        assert_eq!(command.command.as_deref(), Some("run"), "{erase:?}");
+    }
+}
+
+#[test]
+fn selective_erase_leaves_a_protected_command_in_place() {
+    let mut t = term(8, 3);
+    t.feed(b"\x1b[1\"q\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07\x1b[0\"qout");
+    t.feed(b"\x1b[?2J");
+    let command = t.commands().back().unwrap();
+    assert_eq!(command.output, t.text_pos_of(1, 0));
+    assert!(command.command.is_none());
+    assert_eq!(t.row_text(0), "$ run");
+    assert_eq!(t.row_text(1), "");
 }
 
 #[test]

@@ -5,8 +5,12 @@
 
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::vte::ansi::{Color as AlacColor, NamedColor};
-use hayatty_bench::engines::{Alacritty, OursMode, run_alacritty, run_ours};
+use alacritty_terminal::term::test::TermSize;
+use alacritty_terminal::vte::ansi::{Color as AlacColor, NamedColor, Processor};
+use hayatty_bench::engines::{
+    Alacritty, OursMode, alacritty_history_rows, alacritty_row, feed_alacritty, run_alacritty,
+    run_ours,
+};
 use hayatty_bench::inputs::{Kind, generate};
 use hayatty_bench::suite::compare_with_alacritty;
 use hayatty_vt::style::attr;
@@ -91,6 +95,36 @@ fn generated_inputs_match_alacritty() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn shrinking_height_above_a_long_list_matches_alacritty() {
+    let mut data = Vec::new();
+    for i in 0..30 {
+        data.extend_from_slice(format!("line {i:05}\r\n").as_bytes());
+    }
+    for up in [8, 11, 15] {
+        let (_, mut alac) = run_alacritty(&data, 100, 60, 20);
+        let (_, mut ours) = run_ours(&data, OursMode::Inline.config(), 60, 20);
+        let mut parser = Processor::new();
+        let move_up = format!("\x1b[{up}A");
+        feed_alacritty(&mut alac, &mut parser, move_up.as_bytes());
+        ours.feed(move_up.as_bytes());
+        alac.resize(TermSize::new(60, 8));
+        ours.resize(60, 8);
+        feed_alacritty(&mut alac, &mut parser, b"X");
+        ours.feed(b"X");
+        // alacritty はカーソルの下を先に切り詰める。画面内の行番号は異なるので、
+        // 履歴の先頭から数えた行番号と桁、実際に X が入った行を比べる。
+        let (row, col) = ours.cursor();
+        let point = alac.grid().cursor.point;
+        let ours_line = ours.history().line_count() as usize + row;
+        let theirs_line = alacritty_history_rows(&alac) + point.line.0 as usize;
+        assert_eq!((ours_line, col), (theirs_line, point.column.0), "up={up}");
+        let (theirs, _) = alacritty_row(&alac, point.line.0);
+        assert_eq!(ours.row_text(row), theirs, "up={up}");
+        assert_eq!(theirs, format!("Xine {:05}", 30 - up));
     }
 }
 

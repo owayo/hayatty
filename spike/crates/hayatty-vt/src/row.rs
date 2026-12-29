@@ -8,6 +8,7 @@ use crate::cell::{Cell, WidthKind};
 /// 幅を変えて、行の途中に区切りが来た行は、区切りまでを取る。
 /// そうでない行は、最後に書かれたセルまでを取り、右側の何も書かれていないセルは捨てる。
 /// 画面からのコピーと、履歴への移動の両方がこの関数を使うので、両者の結果は一致する。
+/// 背景色だけがある行末もここでは捨てる。画面の行をそのまま移すときは [`RowMeta::hw`] まで残す。
 pub fn row_take_len(cells: &[Cell], meta: &RowMeta) -> usize {
     let cols = cells.len();
     if meta.is_wrapped() {
