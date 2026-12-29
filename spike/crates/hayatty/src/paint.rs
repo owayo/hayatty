@@ -527,13 +527,11 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
             if bell {
                 draw_bell(c, left - 54, y + 8, ui.warning);
             }
-            let state = space.program_state();
-            let (detail, ink) = if let Some(state) = state {
-                (program_label(state), program_color(app, state))
-            } else if let Some(message) = preview {
-                (message, ui.warning)
-            } else {
-                (space.tab().display_folder(), ui.muted)
+            use hayatty_vt::ProgramState::{Idle, Working};
+            let (detail, ink) = match (space.program_state(), preview) {
+                (None | Some(Idle | Working), Some(message)) => (message, ui.warning),
+                (Some(state), _) => (program_label(state), program_color(app, state)),
+                (None, None) => (space.tab().display_folder(), ui.muted),
             };
             let detail = names.fit_prefix(detail, |s| c.text_width(Font::Small, s) <= left - 90);
             c.text(48, y + 28, Font::Small, ink, detail);
@@ -3856,6 +3854,59 @@ mod tests {
         assert!((end - 7..=end).contains(&(left + c.text_width(Font::Body, name))));
         for title in ["Build ◐", "日本語", "─ rule", "✳\u{fe0f} emoji", "🔔 bell"] {
             assert!(draw(title, true).marks.is_empty(), "{title:?}");
+        }
+    }
+
+    #[test]
+    fn unread_sidebar_messages_outrank_only_idle_and_working() {
+        use crate::{
+            app::tests::{app, connect_output},
+            shell::Output,
+        };
+        let detail = |a: &App| {
+            let mut grid = Grid::default();
+            draw(a, &mut grid);
+            grid.glyphs
+                .into_iter()
+                .find(|g| g.0 == 48 && g.1 == LIST + 28)
+                .unwrap()
+                .4
+        };
+        for (state, label, urgent) in [
+            ("", "", false),
+            ("idle", "待機中", false),
+            ("working", "実行中", false),
+            ("blocked", "操作待ち", true),
+            ("error", "失敗", true),
+            ("done", "完了", true),
+        ] {
+            let mut a = app();
+            let source = connect_output(&mut a.spaces[0].tabs[0]);
+            let agent = connect_output(a.tab_mut());
+            if !state.is_empty() {
+                agent
+                    .send(Output::from_bytes(
+                        format!("\x1b]7501;state={state}\x07").as_bytes(),
+                    ))
+                    .unwrap();
+                a.sync_output();
+                assert_eq!(detail(&a), label);
+            }
+            a.select(1);
+            source
+                .send(Output::from_bytes(b"\x1b]9;Build failed\x07"))
+                .unwrap();
+            a.sync_output();
+            assert_eq!(detail(&a), if urgent { label } else { "Build failed" });
+            if state == "working" {
+                a.select(0);
+                a.close(0);
+            } else {
+                a.open_latest_notification();
+            }
+            if !state.is_empty() {
+                assert_eq!(detail(&a), label);
+            }
         }
     }
 

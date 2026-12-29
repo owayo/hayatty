@@ -183,7 +183,7 @@ The indicator disappears when the tool clears it, shell integration reports the 
 
 ## Notifications from background tabs
 
-For tools that send OSC 7501, the sidebar shows one status per workspace. Requests for input (approval, an answer or sign-in) take priority, followed by failures, completed tasks, running tasks and idle tasks. Tabs show a status symbol or percentage. After the first report, that terminal ignores OSC 9;4 progress until a full reset.
+For tools that send OSC 7501, the sidebar shows one status per workspace. Requests for input (approval, an answer or sign-in) take priority, followed by failures, completed tasks, running tasks and idle tasks. Unread notifications take precedence over running and idle tasks until you read them. Tabs show a status symbol or percentage. After the first report, that terminal ignores OSC 9;4 progress until a full reset.
 
 A background tab sends a notification when it needs input, fails or finishes. Click the notification in the status bar to open the tab. Typing in it clears completion and failure indicators.
 
