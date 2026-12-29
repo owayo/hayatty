@@ -695,7 +695,7 @@ fn a_full_queue_wakes_before_blocking_and_disconnect_releases_the_reader() {
 }
 
 #[cfg(all(windows, test))]
-mod conpty_tests;
+pub(crate) mod conpty_tests;
 
 #[cfg(windows)]
 pub mod paste_mode;
