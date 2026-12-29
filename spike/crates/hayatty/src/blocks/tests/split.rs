@@ -87,9 +87,15 @@ fn check_paged_append(mib: usize) {
     for _ in 0..6 {
         t.feed(&[b'x'; 4096]);
         let before = t.history().stats().unpacked;
+        let start = std::time::Instant::now();
         f.refresh(&mut t, &b, 73);
         finish_scan(&mut f, &mut t);
-        assert!(t.history().stats().unpacked - before < 16);
+        let elapsed = start.elapsed();
+        let unpacked = t.history().stats().unpacked - before;
+        if mib >= 34 {
+            eprintln!("{mib} MiB + 4 KiB: {elapsed:?}, {unpacked} blocks unpacked");
+        }
+        assert!(unpacked < 16);
         assert_eq!((f.total(), f.matched()), (1, 0));
     }
     for (text, count) in [("needle", 1), ("\r\x1b[Kmiss", 0), ("\rneedle", 1)] {
@@ -98,6 +104,12 @@ fn check_paged_append(mib: usize) {
         finish_scan(&mut f, &mut t);
         assert_eq!((f.total(), f.matched()), (1, count));
         assert_eq!(f.visible_rows(1).count(), count);
+        if text == "needle" && mib >= 34 {
+            let copy = f.copy_result(&mut t);
+            eprintln!("{mib} MiB: copied {} bytes", copy.len());
+            assert_eq!(copy.len(), mib * 1024 * 1024 + 6 * 4096 + text.len());
+            assert!(copy.starts_with('x') && copy.ends_with(text));
+        }
         assert!(f.paged().retained_text_bytes() < 4096);
     }
 }
