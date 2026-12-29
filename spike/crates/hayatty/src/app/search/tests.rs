@@ -7,6 +7,7 @@ thread_local! {
     // Tell a search which resumes from one which starts over.
     pub(super) static LINES_READ: Cell<u64> = const { Cell::new(0) };
     pub(super) static SPLITS_FOLDED: Cell<u64> = const { Cell::new(0) };
+    pub(super) static SPLIT_LOOKUPS: Cell<u64> = const { Cell::new(0) };
 }
 
 fn fixture(cols: usize, rows: usize, output: &str) -> App {
@@ -1080,6 +1081,29 @@ fn matches_across_the_split_of_a_long_line_are_found_in_order() {
         let mut a = fixture(80, 12, &(text + &end));
         let starts: Vec<_> = (SPLIT - 3..SPLIT + 2).collect();
         check_matches(&mut a, "aaa", 3, &starts, &format!("{newlines} newlines"));
+    }
+}
+
+#[test]
+fn moving_past_overlapping_matches_does_not_locate_every_rejected_hit() {
+    // Check both the maximum length ASCII query and matches in wide cells.
+    for (unit, count, width) in [("a", 512, 1), ("Ａ", 160, 2)] {
+        let text = "x".repeat(SPLIT - count * width) + &unit.repeat(2 * count);
+        let mut a = fixture(80, 12, &text);
+        a.toggle_history_search();
+        a.search_input(&unit.repeat(count));
+        settle(&mut a);
+        for (action, line, cell) in [
+            (SearchAction::Previous, 0, SPLIT - width),
+            (SearchAction::Next, 1, 0),
+        ] {
+            SPLIT_LOOKUPS.set(0);
+            a.search_action(action);
+            settle(&mut a);
+            let start = a.search.as_ref().unwrap().hit.unwrap().0;
+            assert_eq!((start.line, start.cell), (line, cell as u32));
+            assert!(SPLIT_LOOKUPS.get() <= 2);
+        }
     }
 }
 

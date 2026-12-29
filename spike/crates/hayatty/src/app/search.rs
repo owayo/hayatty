@@ -347,8 +347,34 @@ impl Scan {
             let bytes = index..index + grapheme.len();
             chars.extend(matcher.folded(grapheme).map(|ch| (ch, bytes.clone())));
         }
-        // Counting the cells takes far longer. Few lines get this far.
+        // On the line where navigation began, many overlapping matches can
+        // lie on the wrong side of the cursor. Walk its cells at most once to
+        // exclude those starts, including when the first cells were evicted.
+        let mut allowed = 0..split;
+        if starts != (0..u32::MAX) {
+            let first = TextPos {
+                line: self.line,
+                cell: term.history().first_cell(self.line),
+            };
+            let skipped = parts[0].2;
+            allowed = blocks.line(term, self.line, |text, clusters| {
+                let mut bytes = 0..0;
+                for (unit, pos, _) in cells(first, text, clusters) {
+                    if pos.cell >= starts.end {
+                        break;
+                    }
+                    bytes.end += unit.len();
+                    if pos.cell < starts.start {
+                        bytes.start = bytes.end;
+                    }
+                }
+                bytes.start.saturating_sub(skipped)..bytes.end.saturating_sub(skipped)
+            })?;
+        }
+        // Only convert the two endpoints of the selected match.
         let mut cell = |byte: usize| {
+            #[cfg(test)]
+            tests::SPLIT_LOOKUPS.set(tests::SPLIT_LOOKUPS.get() + 1);
             let part = parts.partition_point(|&(_, start, _)| start <= byte) - 1;
             let (line, start, before) = parts[part];
             let mut left = before + byte - start;
@@ -367,11 +393,10 @@ impl Scan {
         let mut hits = chars.windows(pattern.len()).filter_map(|chars| {
             let bytes = chars[0].1.start..chars[chars.len() - 1].1.end;
             let same = || chars.iter().map(|c| c.0).eq(pattern.iter().copied());
-            if bytes.start >= split || bytes.end < split || !same() {
+            if !allowed.contains(&bytes.start) || bytes.end < split || !same() {
                 return None;
             }
-            let hit = (cell(bytes.start)?.0, cell(bytes.end - 1)?.1);
-            starts.contains(&hit.0.cell).then_some(hit)
+            Some((cell(bytes.start)?.0, cell(bytes.end - 1)?.1))
         });
         if self.previous {
             hits.next_back()
