@@ -95,6 +95,10 @@ Hayatty can save and restore up to 256 tabs across all workspaces in a layout fi
 
 **Theme** covers themes, the cursor color and the sidebar. **Input** covers copying and filtering. **Windows** only appears on Windows.
 
+When you turn on a Windows contrast theme, Hayatty uses system colors for windows and selected items. Turn it off to restore your saved theme.
+
+Assistive tools that use Windows UI Automation can read the active tab name and the visible terminal lines in the selected pane. This excludes off-screen history.
+
 ## View licenses
 
 Run `hayatty --license` to read the app license and locate the copyright notices and licenses for its Rust libraries. Packaged builds include `THIRD-PARTY-NOTICES.txt` next to the executable on Windows and in `Contents/Resources` inside the app on macOS.
@@ -163,7 +167,7 @@ Themes change the interface and the terminal’s default background and text. Co
 
 A program can override the color with `OSC 12`. `OSC 112` brings back the one in your settings. To set the color in the configuration file, add a line such as `cursor-color = "#FF8000"` and reopen the app.
 
-When an editor queries the terminal, Hayatty reports the saved text, background and cursor colors and whether the theme is light or dark. Previewing changes keeps the previous replies. If your editor misses the colors on Windows, check that **Use bundled ConPTY** is on under **Windows** and start a new shell. The system version of ConPTY can intercept color queries.
+When an editor queries the terminal, Hayatty reports the current text, background and cursor colors and whether the theme is light or dark. Previewing changes keeps the previous replies. If your editor misses the colors on Windows, check that **Use bundled ConPTY** is on under **Windows** and start a new shell. The system version of ConPTY can intercept color queries.
 
 The terminal cursor blinks while it waits for input. Pressing a key or receiving output lights it up right away. After a while with neither, it stops blinking and stays lit. To keep it lit all the time, turn off **Settings → Theme → Blink the cursor**.
 
@@ -438,11 +442,13 @@ For example, ask a recipient to “Use room_wait to wait for questions, confirm 
 
 If a wait is interrupted, ask the agent to call `room_wait` again. It returns the same message until the agent confirms it with `room_ack`. Delivered messages remain available even if the sender leaves, until your session ends.
 
-A **?** on the tab means approval is pending. A **!** means a connection needs attention. The dot changes color for unread messages. If joining fails, check the address and ask the agent to retry `room_open`. If two participants fail to connect, click **Retry links** on the PC showing that button and verify the address and codes again. Retrying keeps the original expiry time.
+A **?** on the tab means approval is pending. A **!** means a connection needs attention. The indicator changes color for unread messages. If a peer stops responding or the connection fails, the panel keeps the peer’s name and the reason. Stop sharing and join again to reconnect. If joining fails, check the address and ask the agent to retry `room_open`. If two participants fail to connect, click **Retry links** on the PC showing that button and verify the address and codes again. Retrying keeps the original expiry time.
 
 Broadcasts reach only peers connected at send time. Check `not_connected` in `room_status` for known missing links. After reconnecting, send any missed messages directly to those peers.
 
-Each session supports up to eight participants including yourself, 64 sends per participant, 4 KiB per message and 32 unread messages. Connection prompts expire after two minutes. Click **Stop sharing tab** to leave. Rejoining requires fresh approval. Newcomers receive no earlier messages.
+Tabs on the same PC can join a room on another PC, but cannot connect directly to each other. Peers with the same IP address or no remaining slots appear as disconnected, without a retry button.
+
+Each session allows up to eight participants, including yourself and anyone who has left. Rejoining takes another slot. When the room fills up, stop sharing and create a new room. If pairing stops, ask the other person whether they declined, the request timed out or the room was full. Each participant can send 64 messages, up to 4 KiB each, and have 32 unread messages. Connection prompts expire after two minutes. Click **Stop sharing tab** to leave. Rejoining requires fresh approval. Newcomers receive no earlier messages.
 
 If the connection fails, check that both PCs can reach each other on the same private IPv4 subnet. Check macOS Local Network permissions or Windows Firewall. For multiple interfaces, specify the preferred local IPv4 address in `local_ip` when calling `room_open`.
 

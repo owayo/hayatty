@@ -147,6 +147,7 @@ pub(super) fn spawn(
             None => variables.remove(name),
         };
     }
+    crate::shell::set_shell_lang(&mut variables);
     let variables = variables
         .into_iter()
         .map(|(mut variable, value)| {

@@ -165,18 +165,21 @@ _hayatty_step() {
   REPLY=${text[start+1,i-1]}
 }
 
-_hayatty_accept() {
+_hayatty_accept_suggestion() {
   emulate -L zsh
   local REPLY=$POSTDISPLAY
   if [[ -z $REPLY || $CURSOR != ${#BUFFER} || $REPLY != "${_hayatty_suffix-$POSTDISPLAY}" ]]; then
-    zle "${_hayatty_original[$KEYS]}"
-    return
+    return 1
   fi
   [[ $KEYS == $'\t' ]] || _hayatty_step "$BUFFER$POSTDISPLAY" "${#BUFFER}"
   LBUFFER+=$REPLY
   POSTDISPLAY=${POSTDISPLAY#"$REPLY"}
   (( $+_hayatty_suffix )) && _hayatty_suffix=$POSTDISPLAY
   return 0
+}
+_hayatty_accept() {
+  # The user's completion widget must see their options, including AUTO_CD and GLOB_DOTS.
+  _hayatty_accept_suggestion || zle "${_hayatty_original[$KEYS]-undefined-key}"
 }
 zle -N _hayatty_accept
 typeset -gA _hayatty_original

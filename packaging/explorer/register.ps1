@@ -16,7 +16,16 @@ if ($signature.Status -eq 'Valid') {
     # Only elevate the Windows package deployment command for local testing.
     $safeRoot = $root.Replace("'", "''")
     $command = "Add-AppxPackage -Path '$safeRoot\Hayatty.Explorer.msix' -ExternalLocation '$safeRoot' -AllowUnsigned -ErrorAction Stop"
-    $result = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', ('"' + $command + '"'))
+    try {
+        $result = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', ('"' + $command + '"'))
+    } catch {
+        # Windows PowerShell can wrap ERROR_CANCELLED in a localized message.
+        $cause = $_.Exception.GetBaseException()
+        if ($cause.NativeErrorCode -eq 1223 -or $cause.Message.Contains([ComponentModel.Win32Exception]::new(1223).Message)) {
+            exit 1223
+        }
+        throw
+    }
     if ($result.ExitCode) { throw 'Windows declined the Explorer registration.' }
 } else {
     throw 'The classic menu is available. Use a signed package or interactive setup for a local build.'

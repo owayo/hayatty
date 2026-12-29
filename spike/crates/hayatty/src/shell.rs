@@ -56,6 +56,7 @@ pub(crate) use directory::local_hostname;
 #[cfg(windows)]
 pub(crate) use windows_directory::{can_start_in, local_hostname};
 mod log;
+pub(crate) use log::Control as ProcessControl;
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests;
 mod mailbox;
@@ -753,6 +754,46 @@ fn set_terminal_environment(cmd: &mut std::process::Command) {
         .env("COLORTERM", "truecolor")
         .env_remove("NO_COLOR")
         .env_remove("FORCE_COLOR");
+}
+
+#[cfg(target_os = "macos")]
+fn set_shell_lang(vars: &mut std::collections::BTreeMap<OsString, OsString>) {
+    if vars
+        .get(std::ffi::OsStr::new("LANG"))
+        .is_some_and(|s| !s.is_empty())
+    {
+        return;
+    }
+
+    // Finder and Dock launches may have no LANG. Read the OS locale once on the
+    // shell launch thread, independently of Hayatty's display language.
+    static LANG: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        objc2::rc::autoreleasepool(|_| {
+            let locale = objc2_foundation::NSLocale::currentLocale();
+            let region = locale.regionCode().map(|code| code.to_string());
+            shell_locale(&locale.languageCode().to_string(), region.as_deref())
+        })
+    });
+    vars.insert("LANG".into(), LANG.as_str().into());
+}
+
+#[cfg(target_os = "macos")]
+fn shell_locale(language: &str, region: Option<&str>) -> String {
+    // macOS allows language/region combinations for which libc has no locale.
+    if let Some(region) = region
+        && let Ok(name) = std::ffi::CString::new(format!("{language}_{region}.UTF-8"))
+    {
+        // SAFETY: name is NUL-terminated. A null base creates a private locale
+        // without changing the current thread or process locale.
+        let locale =
+            unsafe { libc::newlocale(libc::LC_ALL_MASK, name.as_ptr(), std::ptr::null_mut()) };
+        if !locale.is_null() {
+            // SAFETY: the private locale was created above and has no other users.
+            unsafe { libc::freelocale(locale) };
+            return name.into_string().unwrap();
+        }
+    }
+    "en_US.UTF-8".into()
 }
 
 #[cfg(all(test, windows))]
@@ -1882,6 +1923,54 @@ exec /bin/zsh "$@"
             let copied = extract(&mut term, block, Part::Output);
             assert!(copied.contains(output), "{copied:?}");
             assert_eq!(block.status, Some(status));
+        }
+    }
+
+    #[test]
+    fn tab_uses_the_users_directory_and_hidden_file_completion_options() {
+        // The first Tab needs AUTO_CD at command position. In the resulting
+        // directory, the only file can be completed only with GLOB_DOTS.
+        let zshrc = r#"
+            bindkey -e
+            mkdir Documents-sample
+            : > Documents-sample/.hidden-sample
+            autoload -Uz compinit
+            compinit -i -D
+            setopt auto_cd glob_dots
+        "#;
+        let mut term = type_in_zsh(zshrc, &["Documents-s\t", "ls \t"]);
+        let blocks = term.commands().clone();
+        assert_eq!(blocks.len(), 2);
+        let directory = extract(&mut term, &blocks[0], Part::Command);
+        assert_eq!(
+            directory.trim_end().trim_end_matches('/'),
+            "Documents-sample"
+        );
+        let hidden = extract(&mut term, &blocks[1], Part::Command);
+        assert_eq!(hidden.trim_end(), "ls .hidden-sample");
+    }
+
+    #[test]
+    fn tab_falls_back_with_strict_options_and_accepts_plugin_suggestions_first() {
+        let zshrc = r#"
+            bindkey -e
+            _zsh_autosuggest_start() { : }
+            typeset -a ZSH_AUTOSUGGEST_IGNORE_WIDGETS=()
+            complete_here() {
+                [[ -o ksh_arrays && -o no_unset && -o sh_word_split ]] && LBUFFER+=fallback
+            }
+            suggest_here() { POSTDISPLAY='one two' }
+            zle -N complete_here
+            zle -N suggest_here
+            bindkey '^I' complete_here
+            bindkey '^G' suggest_here
+            setopt ksh_arrays no_unset sh_word_split
+        "#;
+        let mut term = type_in_zsh(zshrc, &["echo \t", "echo \x07\t", "echo \x07\x1b[C"]);
+        let blocks = term.commands().clone();
+        assert_eq!(blocks.len(), 3);
+        for (block, expected) in blocks.iter().zip(["fallback", "one two", "one"]) {
+            assert_eq!(extract(&mut term, block, Part::Output), expected);
         }
     }
 

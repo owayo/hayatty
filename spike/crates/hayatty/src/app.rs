@@ -249,8 +249,7 @@ fn folder_name(dir: &std::path::Path) -> String {
 }
 
 /// 端末生成時とテーマの確定時に、色を解除したときの戻り先を更新する。
-fn configure_colors(term: &mut Terminal, appearance: Appearance) {
-    let theme = appearance.selected;
+fn configure_colors(term: &mut Terminal, theme: &Theme, cursor: Option<u32>) {
     let rgb = |color: u32| {
         let [_, r, g, b] = color.to_be_bytes();
         (r, g, b)
@@ -259,7 +258,7 @@ fn configure_colors(term: &mut Terminal, appearance: Appearance) {
     term.set_reply_config(hayatty_vt::ReplyConfig {
         foreground: rgb(theme.fg),
         background: rgb(theme.base),
-        cursor: rgb(appearance.cursor_color()),
+        cursor: rgb(cursor.unwrap_or(theme.accent)),
         dark: !theme.light,
         ..*term.reply_config()
     });
@@ -1118,11 +1117,15 @@ pub struct App {
     pub language: crate::language::Choice,
     pub rename: Option<crate::rename::Editor>,
     pub appearance: Appearance,
+    #[cfg(windows)]
+    contrast_theme: Option<Theme>,
     pub editor: Option<Editor>,
     pub font: crate::preferences::Fonts,
     pub menu: Option<Box<context_menu::ContextMenu>>,
     block_confirm_repeat: bool,
     pub options: Vec<bool>,
+    #[cfg(windows)]
+    folder_registration: Option<Arc<std::sync::OnceLock<std::io::Result<()>>>>,
     pub message: Option<String>,
     pub width: i32,
     pub height: i32,
@@ -1137,6 +1140,7 @@ pub struct App {
     pub hover: Target,
     links: links::Links,
     pub focused: bool,
+    pub(crate) bar_width: i32,
     // ワークスペースとタブの ID。閉じたタブの添字を別のタブが引き継ぐことがある。
     focus_target: Option<(usize, usize)>,
     pub selection: Option<Selection>,
@@ -1243,11 +1247,15 @@ impl App {
             language,
             rename: None,
             appearance: preferences::load_theme(&config),
+            #[cfg(windows)]
+            contrast_theme: None,
             editor: None,
             font: preferences::Fonts::load(&config),
             menu: None,
             block_confirm_repeat: false,
             options: vec![],
+            #[cfg(windows)]
+            folder_registration: None,
             message: None,
             width,
             height,
@@ -1261,6 +1269,7 @@ impl App {
             hover: Target::None,
             links: Default::default(),
             focused: true,
+            bar_width: 2,
             focus_target: None,
             selection: None,
             marked: String::new(),
@@ -1492,7 +1501,7 @@ impl App {
         );
         // 遅延起動したタブには選択前に AppleScript でコマンドが届くこともある。
         term.set_visible(false);
-        configure_colors(&mut term, self.appearance);
+        configure_colors(&mut term, self.terminal_theme(), self.appearance.cursor);
         term.set_reply_config(hayatty_vt::ReplyConfig {
             cursor_blink: self.blink.allowed(),
             advertise_osc52: self.clipboard_write,
@@ -1788,6 +1797,7 @@ impl App {
             .splits
             .as_ref()
             .and_then(|s| s.replacement(&ws.tabs, ws.active, i));
+        let first_id = ws.tabs[0].id;
         ws.tabs.remove(i);
         if ws.active > i {
             ws.active -= 1;
@@ -1795,6 +1805,15 @@ impl App {
         let next = fallback
             .and_then(|id| ws.tabs.iter().position(|t| t.id == id))
             .unwrap_or_else(|| ws.active.min(ws.tabs.len() - 1));
+        self.after_closing_tabs(first_id, next);
+        Action::None
+    }
+    fn after_closing_tabs(&mut self, first_id: usize, next: usize) {
+        let ws = &mut self.spaces[self.current];
+        if ws.tabs[0].id != first_id {
+            self.directory_emojis.apply(&mut ws.emoji, &ws.tabs[0].dir);
+            self.chrome_dirty = true;
+        }
         let split = ws.splits.is_some();
         let next = ws.prune_panes(next);
         if split && ws.splits.is_none() {
@@ -1802,7 +1821,6 @@ impl App {
             self.resize(self.width, self.height);
         }
         self.select_tab(next);
-        Action::None
     }
     pub fn close_workspace(&self, i: usize) -> Action {
         self.request_close(i, CloseScope::All)
@@ -1891,6 +1909,7 @@ impl App {
         }
         self.cancel_reorder();
         let ws = &mut self.spaces[request.space];
+        let first_id = ws.tabs[0].id;
         let next = match request.scope {
             CloseScope::All => return self.remove_space(request.space),
             CloseScope::WorkspacesBelow | CloseScope::OtherWorkspaces => {
@@ -1922,14 +1941,8 @@ impl App {
                 0
             }
         };
-        let split = ws.splits.is_some();
-        let next = ws.prune_panes(next);
-        if split && ws.splits.is_none() {
-            ws.active = next;
-            self.resize(self.width, self.height);
-        }
         self.chrome_dirty |= self.notices.retain_live(&self.spaces);
-        self.select_tab(next);
+        self.after_closing_tabs(first_id, next);
         false
     }
     pub fn remove_space(&mut self, i: usize) -> bool {
@@ -1960,7 +1973,21 @@ impl App {
         self.resize(self.width, self.height);
     }
     pub fn handle_wake(&mut self) -> bool {
-        self.drain_output(Some(Duration::from_millis(2)))
+        let repaint = self.drain_output(Some(Duration::from_millis(2)));
+        #[cfg(windows)]
+        if let Some(result) = self
+            .folder_registration
+            .as_ref()
+            .and_then(|slot| slot.get())
+        {
+            let visible = self.settings && self.page == Page::Windows;
+            if visible && let Err(error) = result {
+                self.message = Some(error.to_string());
+            }
+            self.folder_registration = None;
+            return repaint || (visible && !self.presentation.hidden);
+        }
+        repaint
     }
     #[cfg(windows)]
     pub fn take_paste_confirmation(&mut self) -> Option<PendingPaste> {
@@ -2034,7 +2061,7 @@ impl App {
         self.presentation.focus(ws.id, ws.tab().id);
         let expired = self.presentation.any_held() && self.expire_frame(Instant::now());
         let filter_rows = self.filtering().then(|| self.filter_rows());
-        let muted = self.appearance.selected.muted;
+        let muted = self.terminal_theme().muted;
         let window = self.resizing().then(|| self.window_layout());
         // 共有中の背面タブは、許可済みの操作が届いたときだけこの配置を反映する。
         let pending = |tab: &Tab, splits: Option<&panes::Splits>| {
@@ -3431,11 +3458,33 @@ impl App {
             self.store_integration(None);
         }
     }
-    pub fn colors(&self) -> &Theme {
-        match self.editor.as_ref().map(|editor| &editor.subject) {
-            Some(Subject::Theme { preview, .. }) => preview,
-            _ => &self.appearance.selected,
+    #[cfg(windows)]
+    pub(crate) fn set_contrast_theme(&mut self, theme: Option<Theme>) -> bool {
+        if self.contrast_theme == theme {
+            return false;
         }
+        self.contrast_theme = theme;
+        self.refresh_terminal_colors();
+        true
+    }
+
+    /// Color queries follow the committed theme, never a transient editor preview.
+    fn terminal_theme(&self) -> &Theme {
+        #[cfg(windows)]
+        if let Some(theme) = &self.contrast_theme {
+            return theme;
+        }
+        &self.appearance.selected
+    }
+
+    pub fn colors(&self) -> &Theme {
+        let theme = self.terminal_theme();
+        if theme.highlight_text().is_none()
+            && let Some(Subject::Theme { preview, .. }) = self.editor.as_ref().map(|e| &e.subject)
+        {
+            return preview;
+        }
+        theme
     }
     /// 端末のカーソルの色。編集中の色、保存した色の順に探し、どちらもなければ default を返す。
     pub fn cursor_color(&self, default: u32) -> u32 {
@@ -3446,8 +3495,9 @@ impl App {
             .unwrap_or(default)
     }
     fn refresh_terminal_colors(&mut self) {
+        let theme = *self.terminal_theme();
         for tab in self.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
-            configure_colors(&mut tab.term, self.appearance);
+            configure_colors(&mut tab.term, &theme, self.appearance.cursor);
             tab.flush_replies();
         }
     }
@@ -3576,6 +3626,37 @@ impl App {
             }
         }
     }
+    #[cfg(windows)]
+    pub(crate) fn registering_folder_menu(&self) -> bool {
+        self.folder_registration.is_some()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn register_folder_menu(
+        &mut self,
+        register: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) {
+        if self.registering_folder_menu() {
+            return;
+        }
+        // UAC の応答を待つ間に閉じられるので、ウィンドウは結果の受け取り口だけを持つ。
+        let slot = Arc::new(std::sync::OnceLock::new());
+        let receiver = Arc::downgrade(&slot);
+        let wake = self.waker().clone();
+        match std::thread::Builder::new()
+            .name("explorer-menu".into())
+            .spawn(move || {
+                let result = register();
+                if let Some(slot) = receiver.upgrade() {
+                    let _ = slot.set(result);
+                    wake();
+                }
+            }) {
+            Ok(_) => self.folder_registration = Some(slot),
+            Err(error) => self.message = Some(error.to_string()),
+        }
+    }
+
     fn setting(&mut self, i: usize) -> Action {
         let key = SETTINGS[i].0;
         let on = !self.options[i];
@@ -3587,6 +3668,10 @@ impl App {
         #[cfg(windows)]
         if key == Setting::Batch {
             return Action::Associate(i, on);
+        }
+        #[cfg(windows)]
+        if key == Setting::FolderMenu && self.registering_folder_menu() {
+            return Action::None;
         }
         let result = if key == Setting::Restore && on {
             crate::session::enable(self)
@@ -3609,9 +3694,7 @@ impl App {
             },
             #[cfg(windows)]
             Setting::FolderMenu if on => {
-                if let Err(err) = crate::associations::enable_primary_menu() {
-                    self.message = Some(err.to_string());
-                }
+                self.register_folder_menu(crate::associations::enable_primary_menu);
             }
             Setting::Sidebar => {
                 if on != self.sidebar {
@@ -3983,6 +4066,55 @@ pub(crate) mod tests {
         app
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn explorer_registration_ignores_repeated_requests_and_closed_settings() {
+        use std::sync::mpsc;
+        let (tx, rx) = mpsc::channel();
+        let mut a = app_with_wake(Arc::new(move || tx.send(()).unwrap()));
+        a.page = Page::Windows;
+        a.settings = true;
+        let (release, wait) = mpsc::channel();
+        a.register_folder_menu(move || {
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            Err(std::io::Error::other("registration failed"))
+        });
+        let (duplicate, started) = mpsc::channel();
+        a.register_folder_menu(move || {
+            duplicate.send(()).unwrap();
+            Ok(())
+        });
+        assert_eq!(started.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        a.open_settings();
+        a.select_tab(0);
+        assert_eq!(a.workspace().active, 0);
+        assert!(a.registering_folder_menu());
+        release.send(()).unwrap();
+        while a.registering_folder_menu() {
+            rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            a.handle_wake();
+        }
+        assert!(a.message.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closing_the_window_does_not_wait_for_explorer_registration() {
+        use std::sync::mpsc;
+        let (release, wait) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let mut a = app();
+        a.register_folder_menu(move || {
+            finished
+                .send(wait.recv_timeout(Duration::from_secs(10)))
+                .unwrap();
+            Ok(())
+        });
+        drop(a);
+        release.send(()).unwrap();
+        assert_eq!(done.recv_timeout(Duration::from_secs(10)).unwrap(), Ok(()));
+    }
+
     /// エージェントの画面。フレームごとに変わるのは、`mark` のある 5 行目だけ。
     pub(crate) fn agent_lines(mark: char) -> Vec<String> {
         [
@@ -4238,6 +4370,47 @@ pub(crate) mod tests {
         }
         a.append_tab(Launch::shell(), true);
         assert_eq!(a.tab().term.reply_config().background, (0xdd, 0xee, 0xff));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn contrast_changes_only_the_default_colors_and_leaves_the_saved_theme_intact() {
+        let mut a = app();
+        let saved = Appearance::decode("custom 012345 abcdef ff8000");
+        a.apply_appearance(saved, Ok(()));
+        let explicit = a.tab().id;
+        a.tab_mut()
+            .term
+            .feed(b"\x1b]10;#123456\x07\x1b]11;#654321\x07\x1b]4;1;#bada55\x07");
+        let system = Theme::high_contrast(0xffffff, 0x202020, 0x923b00, 0xffffff);
+        assert!(a.set_contrast_theme(Some(system)));
+        assert!(!a.set_contrast_theme(Some(system)));
+        assert_eq!(a.colors(), &system);
+        assert_eq!(a.appearance, saved);
+        a.append_tab(Launch::shell(), true);
+        for tab in a.spaces.iter_mut().flat_map(|ws| &mut ws.tabs) {
+            assert_eq!(tab.term.reply_config().background, (255, 255, 255));
+            assert_eq!(tab.term.reply_config().foreground, (32, 32, 32));
+            assert!(!tab.term.reply_config().dark);
+            if tab.id == explicit {
+                tab.term.feed(b"\x1b]10;?\x07\x1b]11;?\x07");
+                assert_eq!(
+                    tab.term.take_replies(),
+                    b"\x1b]10;rgb:1212/3434/5656\x07\x1b]11;rgb:6565/4343/2121\x07"
+                );
+                assert_eq!(
+                    tab.term.palette().resolve(hayatty_vt::Color::indexed(1), 0),
+                    0xbada55
+                );
+            }
+        }
+        assert!(a.set_contrast_theme(None));
+        assert_eq!(a.colors(), &saved.selected);
+        assert_eq!(a.appearance, saved);
+        for tab in a.spaces.iter().flat_map(|ws| &ws.tabs) {
+            assert_eq!(tab.term.reply_config().background, (1, 0x23, 0x45));
+            assert!(tab.term.reply_config().dark);
+        }
     }
 
     #[test]

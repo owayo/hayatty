@@ -16,6 +16,8 @@ pub struct Theme {
     pub accent: u32,
     pub active: u32,
     pub selection: u32,
+    #[cfg(windows)]
+    highlight_text: Option<u32>,
     pub block: u32,
     pub guide: u32,
     pub off: u32,
@@ -35,12 +37,91 @@ pub struct SwitchColors {
 }
 
 impl Theme {
+    /// Use the system's two color pairs as supplied, without blending the edges.
+    #[cfg(windows)]
+    pub fn high_contrast(base: u32, fg: u32, highlight: u32, text: u32) -> Self {
+        Self {
+            id: "contrast",
+            label: label!("コントラスト", "Contrast"),
+            light: brightness(base) > 145,
+            base,
+            fg,
+            bar: base,
+            side: base,
+            panel: base,
+            hover: base,
+            line: base,
+            block: base,
+            active: highlight,
+            selection: highlight,
+            highlight_text: Some(text),
+            accent: fg,
+            border: fg,
+            guide: fg,
+            off: fg,
+            muted: fg,
+            positive: fg,
+            negative: fg,
+            warning: fg,
+            github: fg,
+            gitlab: fg,
+        }
+    }
+
+    pub fn highlight_text(&self) -> Option<u32> {
+        #[cfg(windows)]
+        {
+            self.highlight_text
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    pub fn on_highlight(&self, normal: u32) -> u32 {
+        self.highlight_text().unwrap_or(normal)
+    }
+
+    /// Titles include badges, status labels and icons. Give all of them the same
+    /// foreground when the whole row has the system highlight behind it.
+    pub fn highlighted_row(&self) -> Option<Self> {
+        #[cfg(windows)]
+        if let Some(text) = self.highlight_text {
+            return Some(Self::high_contrast(self.active, text, self.active, text));
+        }
+        None
+    }
+
+    pub fn separator(&self) -> u32 {
+        if self.highlight_text().is_some() {
+            self.border
+        } else {
+            self.line
+        }
+    }
+
+    /// Invert window colors for unselected buttons and use both system highlight
+    /// colors together for a selected button. Otherwise keep the regular artwork.
+    pub fn button(&self, selected: bool, fill: u32, ink: u32) -> (u32, u32) {
+        match self.highlight_text() {
+            Some(text) if selected => (self.active, text),
+            Some(_) => (self.fg, self.base),
+            None => (fill, ink),
+        }
+    }
+
     pub fn switch_colors(&self, on: bool, _background: u32) -> SwitchColors {
+        let (track, thumb) = self.button(
+            on,
+            if on { self.accent } else { self.off },
+            if on || self.light { self.base } else { self.fg },
+        );
         SwitchColors {
             #[cfg(windows)]
             background: _background,
-            track: if on { self.accent } else { self.off },
-            thumb: if on || self.light { self.base } else { self.fg },
+            track,
+            thumb,
         }
     }
     pub fn custom([base, fg, accent]: [u32; 3]) -> Self {
@@ -110,6 +191,8 @@ const DARK: Theme = Theme {
     id: "dark",
     label: label!("ダーク", "Dark"),
     light: false,
+    #[cfg(windows)]
+    highlight_text: None,
     base: 0x101319,
     side: 0x171c24,
     bar: 0x161b22,
@@ -178,6 +261,8 @@ pub static THEMES: [Theme; 4] = [
         id: "light",
         label: label!("ライト", "Light"),
         light: true,
+        #[cfg(windows)]
+        highlight_text: None,
         base: 0xffffff,
         side: 0xf2f5f9,
         bar: 0xe9eef5,
@@ -277,8 +362,7 @@ mod tests {
         assert_eq!(by_id("").id, "dark");
     }
 
-    #[test]
-    fn remote_hosts_use_readable_service_colors() {
+    fn contrast(a: u32, b: u32) -> f64 {
         // WCAG 2 の相対輝度とコントラスト比。
         let luminance = |rgb: u32| {
             [(16, 0.2126), (8, 0.7152), (0, 0.0722)]
@@ -294,6 +378,43 @@ mod tests {
                 .iter()
                 .sum::<f64>()
         };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn contrast_themes_keep_control_edges_and_text_visible() {
+        // Synthetic system colors, including a light window and non-black highlight text.
+        for [window, text, highlight, selected] in [
+            [0x202020, 0xffffff, 0x75efff, 0x000000],
+            [0xfffafa, 0x202020, 0x923b00, 0xffffff],
+            [0x2d202e, 0xffffff, 0xa8ea80, 0x202020],
+            [0x000000, 0xffffff, 0xffee32, 0x000000],
+        ] {
+            let ui = Theme::high_contrast(window, text, highlight, selected);
+            assert_eq!((ui.base, ui.fg, ui.border), (window, text, text));
+            assert_eq!((ui.active, ui.selection), (highlight, highlight));
+            assert_eq!(ui.on_highlight(ui.fg), selected);
+            assert!(contrast(ui.border, ui.panel) >= 3.0);
+            assert!(contrast(ui.fg, ui.panel) >= 4.5);
+            for on in [false, true] {
+                let (fill, ink) = ui.button(on, ui.line, ui.fg);
+                assert!(contrast(fill, ui.panel) >= 3.0);
+                assert!(contrast(ink, fill) >= 4.5);
+                let switch = ui.switch_colors(on, ui.panel);
+                assert!(contrast(switch.track, switch.background) >= 3.0);
+                assert!(contrast(switch.thumb, switch.track) >= 3.0);
+                if on {
+                    assert_eq!((fill, ink), (highlight, selected));
+                    assert_eq!((switch.track, switch.thumb), (highlight, selected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn remote_hosts_use_readable_service_colors() {
         for theme in THEMES {
             assert_eq!(theme.remote_host("github.com"), theme.github);
             for host in ["gitlab.com", "my-gitlab.example.org", "GitLab-Work"] {
@@ -303,8 +424,7 @@ mod tests {
                 assert_eq!(theme.remote_host(host), theme.muted, "{host}");
             }
             for color in [theme.github, theme.gitlab] {
-                let (a, b) = (luminance(color), luminance(theme.bar));
-                let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                let contrast = contrast(color, theme.bar);
                 assert!(contrast >= 4.5, "{} {color:06x}: {contrast:.2}", theme.id);
             }
         }

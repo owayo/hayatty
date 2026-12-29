@@ -19,6 +19,14 @@ struct Agent {
 
 impl Agent {
     fn open(join: Option<SocketAddrV4>) -> Self {
+        let agent = Self::request(join);
+        eventually(|| agent.view().address.is_some());
+        agent
+    }
+
+    // When the other end refuses immediately the listener can be gone
+    // before the test observes its address.
+    fn request(join: Option<SocketAddrV4>) -> Self {
         let tab = Share::prepare(1, 1, None, Permission::Room, Arc::new(|| {})).unwrap();
         let mut bridge = Bridge::default();
         assert_eq!(
@@ -38,7 +46,6 @@ impl Agent {
         agent.tab.decide_room(token + 1, true);
         assert!(agent.view().address.is_none());
         agent.tab.decide_room(token, true);
-        eventually(|| agent.view().address.is_some());
         agent
     }
 
@@ -186,8 +193,12 @@ fn four_agents_exchange_direct_and_group_messages_after_creator_leaves() {
     }
     agents.remove(0);
     for a in &mut agents {
-        assert_eq!(a.call("room_wait", json!({}))["event"], "left");
+        let event = a.call("room_wait", json!({}));
+        assert_eq!(event["event"], "left");
+        assert_eq!(event["reason"], "closed");
         assert_eq!(a.view().members.len(), 2);
+        assert_eq!(a.view().departed[0].1, Departure::Closed);
+        assert_eq!(a.tab.room_notice(), None);
         assert_eq!(a.call("room_status", json!({}))["connection_error"], false);
     }
     let once = json!({"request_id":"broadcast","to":"all","text":"結果"});
@@ -224,12 +235,16 @@ fn matching_requires_both_approvals_and_stop_interrupts_wait() {
     assert!(start.elapsed() < Duration::from_secs(5));
 }
 
-#[test]
-fn endpoints_and_mcp_arguments_fail_closed() {
-    let lan = network::Lan {
+fn private_lan() -> network::Lan {
+    network::Lan {
         ip: Ipv4Addr::new(192, 168, 5, 8),
         mask: Ipv4Addr::new(255, 255, 255, 0),
-    };
+    }
+}
+
+#[test]
+fn endpoints_and_mcp_arguments_fail_closed() {
+    let lan = private_lan();
     assert!(lan.permits("192.168.5.10:4096".parse().unwrap()));
     for addr in [
         "192.168.6.10:4096",
@@ -314,8 +329,183 @@ fn private_threads_and_send_budgets_are_enforced_at_the_recipient_boundary() {
     }
     message.request_id = "over".into();
     assert!(chat.send(&me, message).get("error").is_some());
-    chat.departed(&peer);
+    chat.departed(&peer, Departure::Closed);
     assert_eq!(chat.status(&me, Some("0"))["delivery"][&peer], "unknown");
+}
+
+fn local_room() -> Room {
+    let room = Room::start(
+        "test".into(),
+        Some(Ipv4Addr::LOCALHOST),
+        None,
+        Instant::now() + Duration::from_secs(60),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    eventually(|| room.view().prompt.is_some());
+    room.decide(room.view().prompt.unwrap().0, true);
+    eventually(|| room.view().address.is_some());
+    room
+}
+
+fn join_host(room: &Room) -> (String, tokio::sync::mpsc::Receiver<Frame>) {
+    let (out, rx) = tokio::sync::mpsc::channel(1);
+    let contact = Contact {
+        addr: "192.168.5.10:4096".parse().unwrap(),
+        key: [1; 32],
+    };
+    let id = network::peer_id(&contact.key);
+    room.shared.state.lock().unwrap().chat.joined(
+        id.clone(),
+        chat::Peer {
+            contact,
+            out,
+            name: "host".into(),
+        },
+    );
+    (id, rx)
+}
+
+#[test]
+fn same_ip_tabs_are_missing_from_broadcasts_until_withdrawn() {
+    let room = local_room();
+    let lan = private_lan();
+    let (host, mut rx) = join_host(&room);
+    let other = Contact {
+        addr: SocketAddrV4::new(lan.ip, 4096),
+        key: [2; 32],
+    };
+    let id = network::peer_id(&other.key);
+    {
+        let mut s = room.shared.state.lock().unwrap();
+        let State { me, chat, .. } = &mut *s;
+        chat.introduce(me, &host, other, lan);
+        assert!(!chat.retryable());
+        chat.retry();
+        assert!(chat.next_contact().is_none());
+    }
+    let view = room.view();
+    assert_eq!(view.missing, 1);
+    assert!(!view.full && !view.retry);
+    assert_eq!(room.notice(), Some(Notice::Check { unread: false }));
+    let status = room.call(Call::Status { request_id: None });
+    assert_eq!(status["not_connected"][&id], "unreachable");
+    let sent = room.call(Call::Send {
+        request_id: "all".into(),
+        to: "all".into(),
+        text: "hello".into(),
+        reply_to: None,
+    });
+    assert_eq!(sent["delivery"][&host], "queued");
+    assert!(matches!(rx.try_recv(), Ok(Frame::Chat(_))));
+    assert_eq!(sent["not_connected"][&id], "unreachable");
+    room.shared.state.lock().unwrap().chat.withdraw(&host, &id);
+    assert_eq!(room.view().missing, 0);
+    assert_eq!(room.notice(), None);
+    let status = room.call(Call::Status { request_id: None });
+    assert_eq!(status["not_connected"], json!({}));
+    let prior = room.call(Call::Status {
+        request_id: Some("all".into()),
+    });
+    assert_eq!(prior["not_connected"], sent["not_connected"]);
+}
+
+#[test]
+fn full_room_reports_introductions_without_reserving_more_slots() {
+    let room = local_room();
+    let lan = private_lan();
+    let (host, _rx) = join_host(&room);
+    {
+        let mut s = room.shared.state.lock().unwrap();
+        let State { me, chat, .. } = &mut *s;
+        for i in 1..chat::PEERS {
+            chat.left
+                .insert(format!("{i:032x}"), ("past".into(), Departure::Closed));
+        }
+        for i in 0..=chat::PEERS {
+            let contact = Contact {
+                addr: "192.168.5.11:4096".parse().unwrap(),
+                key: [i as u8 + 2; 32],
+            };
+            chat.introduce(me, &host, contact, lan);
+        }
+        assert!(chat.missing.is_empty());
+        assert!(chat.next_contact().is_none());
+    }
+    let view = room.view();
+    assert!(view.full && !view.retry);
+    assert_eq!(view.missing, chat::PEERS);
+    let status = room.call(Call::Status { request_id: None });
+    assert_eq!(
+        status["not_connected"][network::peer_id(&[2; 32])],
+        "unreachable"
+    );
+    room.shared
+        .state
+        .lock()
+        .unwrap()
+        .chat
+        .departed(&host, Departure::Closed);
+    assert_eq!(room.view().missing, 0);
+    assert!(room.view().full);
+}
+
+#[test]
+fn broken_links_keep_their_reason_after_the_agent_reads_the_event() {
+    let room = local_room();
+    for (i, (kind, reason, label)) in [
+        (io::ErrorKind::TimedOut, Departure::Timeout, "timeout"),
+        (
+            io::ErrorKind::ConnectionReset,
+            Departure::ConnectionError,
+            "connection_error",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("{i:032x}");
+        let (out, _rx) = tokio::sync::mpsc::channel(1);
+        {
+            let mut s = room.shared.state.lock().unwrap();
+            s.chat.joined(
+                id.clone(),
+                chat::Peer {
+                    contact: Contact {
+                        addr: "127.0.0.1:12345".parse().unwrap(),
+                        key: [i as u8; 32],
+                    },
+                    out,
+                    name: format!("agent{i}"),
+                },
+            );
+            assert_eq!(s.chat.next().unwrap()["event"], "joined");
+            s.chat
+                .departed(&id, Departure::from_link(&Err(kind.into())));
+        }
+        let event = room.shared.wait(0);
+        assert_eq!(event["event"], "left");
+        assert_eq!(event["reason"], label);
+        let view = room.view();
+        assert!(view.members.is_empty());
+        assert!(view.departed[i].0.contains(&format!("agent{i}")));
+        assert_eq!(view.departed[i].1, reason);
+        assert_eq!(room.notice(), Some(Notice::Check { unread: false }));
+        let status = room.call(Call::Status { request_id: None });
+        assert_eq!(status["connection_error"], true);
+        assert_eq!(status["peers"][i]["reason"], label);
+    }
+    let open = room.call(Call::Open {
+        name: "test".into(),
+        local_ip: None,
+        join: None,
+    });
+    assert!(
+        open["error"]
+            .as_str()
+            .unwrap()
+            .contains("stop sharing this tab")
+    );
 }
 
 #[test]
@@ -425,6 +615,26 @@ fn pair(a: &Agent, b: &Agent) {
 }
 
 #[test]
+fn a_remote_decline_during_pairing_is_not_a_connection_refusal() {
+    let host = Agent::open(None);
+    let mut visitor = Agent::open(host.view().address);
+    eventually(|| host.view().prompt.is_some() && visitor.view().prompt.is_some());
+    host.tab.decide_room(host.view().prompt.unwrap().0, false);
+    eventually(|| visitor.view().ended);
+    assert_eq!(visitor.view().failure, Some(Failure::PairingInterrupted));
+    assert_eq!(
+        visitor.call("room_status", json!({}))["reason"],
+        "pairing_interrupted"
+    );
+    assert!(host.view().members.is_empty());
+    assert!(!host.view().full);
+    assert_eq!(
+        Failure::from(io::ErrorKind::ConnectionRefused),
+        Failure::ConnectionRefused
+    );
+}
+
+#[test]
 fn rejected_join_clears_remote_prompt_and_allows_fresh_open() {
     let host = Agent::open(None);
     let mut visitor = Agent::open(host.view().address);
@@ -434,7 +644,7 @@ fn rejected_join_clears_remote_prompt_and_allows_fresh_open() {
     eventually(|| visitor.view().ended);
     let status = visitor.call("room_status", json!({}));
     assert_eq!(status["ended"], true);
-    assert!(status["reason"].is_string());
+    assert_eq!(status["reason"], "approval_declined_or_expired");
     eventually(|| host.view().prompt.is_none());
     let new_request = visitor.call(
         "room_open",
@@ -477,8 +687,31 @@ fn introduction_retry_repairs_partial_broadcast_without_replaying_it() {
     assert_eq!(agents[dialer].tab.room_notice(), Some(Notice::Approval));
     agents[dialer].tab.decide_room(token, false);
     eventually(|| agents[dialer].view().retry);
-    assert_eq!(agents[dialer].tab.room_notice(), Some(Notice::Retry));
+    assert_eq!(
+        agents[dialer].tab.room_notice(),
+        Some(Notice::Check { unread: false })
+    );
     let missing_id = agents[dialer].id();
+    agents[0].call(
+        "room_send",
+        json!({"request_id":"while_missing","to":missing_id,"text":"reply"}),
+    );
+    eventually(|| agents[dialer].view().unread == 1);
+    assert_eq!(
+        agents[dialer].tab.room_notice(),
+        Some(Notice::Check { unread: true })
+    );
+    let message = loop {
+        let event = agents[dialer].call("room_wait", json!({}));
+        if event["event"] != "joined" {
+            break event;
+        }
+    };
+    agents[dialer].confirm_message(&message);
+    assert_eq!(
+        agents[dialer].tab.room_notice(),
+        Some(Notice::Check { unread: false })
+    );
     let other_id = agents[other].id();
     assert_eq!(
         agents[dialer].call("room_status", json!({}))["not_connected"][&other_id],
@@ -597,6 +830,17 @@ fn eight_participants_can_assemble_and_receive_one_copy_each() {
         agent.confirm_message(&m);
         assert_eq!(agent.poll()["event"], "timeout");
     }
+    assert!(agents[0].view().full);
+    drop(agents.pop());
+    eventually(|| agents[0].view().members.len() == chat::PEERS - 1);
+    assert!(agents[0].view().full, "departed peers still count");
+    let mut guest = Agent::request(agents[0].view().address);
+    eventually(|| guest.view().ended);
+    let status = guest.call("room_status", json!({}));
+    assert_eq!(status["reason"], "pairing_interrupted");
+    assert!(status.get("peers").is_none());
+    assert!(guest.view().members.is_empty());
+    assert!(agents[0].view().prompt.is_none());
 }
 
 #[test]

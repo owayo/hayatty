@@ -39,6 +39,10 @@ pub(crate) struct Commands {
     cleared: bool,
     /// 3J と続く 2J で履歴を作り直さない。次のプロンプトで解除する。
     pub(crate) history_cleared: bool,
+    /// 実行中の出力開始からカーソルが達した最上行。実行中でなければ 0。
+    highest_row: u16,
+    /// 主画面で出力の始まりより前へ戻った。次の印の位置で描き直しかを判定する。
+    rewound: bool,
     cwd: String,
     blocks: VecDeque<CommandBlock>,
     generation: u64,
@@ -50,6 +54,11 @@ pub(crate) struct Commands {
 type Typed = (TextPos, Option<Arc<str>>);
 
 impl Commands {
+    fn watch_output(&mut self, row: usize) {
+        self.highest_row = row as u16;
+        self.rewound = false;
+    }
+
     /// `133;B` の後でプロンプトを描き直したときの、描き直した位置。
     fn redrawn(&self) -> Option<TextPos> {
         let input = self.input?;
@@ -155,8 +164,21 @@ impl Terminal {
         }
     }
 
-    /// 画面の `row` 行目から下を消す前に呼ぶ。実行中のコマンドの文字がそこにあれば、消える前に控える。
-    /// 真を返したら、消した後で `restart_output` を呼ぶ。
+    /// ConPTY は画面消去を各行の上書きに変えることがある。最初に入力まで戻ったときだけ、
+    /// 上書きされる前に控える。スクロールすると、同じ行番号でも出力の途中を指すので照合する。
+    #[inline]
+    pub(crate) fn note_command_row(&mut self, row: usize) {
+        if row >= usize::from(self.commands.highest_row) || self.alternate_screen() {
+            return;
+        }
+        self.commands.highest_row = row as u16;
+        if !self.commands.rewound {
+            self.commands.rewound = self.keep_command(row);
+        }
+    }
+
+    /// 実行中のコマンドの文字が画面の `row` 行目以降にあれば、消える前に控える。
+    /// 真を返し、実際に消えたと分かったら `restart_output` を呼ぶ。
     pub(crate) fn keep_command(&mut self, row: usize) -> bool {
         let running = self.commands.blocks.back().filter(|b| b.end.is_none());
         let Some(b) = running.filter(|_| !self.alternate_screen()) else {
@@ -187,6 +209,7 @@ impl Terminal {
         let Some(mut b) = c.blocks.pop_back() else {
             return;
         };
+        c.watch_output(row);
         // 前のコマンドの出力も、ここから先には残っていない。
         c.end_before(at);
         let prompt = b.prompt;
@@ -465,7 +488,21 @@ impl Terminal {
         if mark == "C" {
             self.forget_blank_rows(self.row + usize::from(self.next_col() > 0));
         }
-        let at = self.cursor_position();
+        let mut at = self.cursor_position();
+        if matches!(mark, "A" | "D") {
+            // カーソルが一時的に戻っただけなら、記録の始まりは変えない。
+            if self.commands.rewound
+                && self
+                    .commands
+                    .blocks
+                    .back()
+                    .is_some_and(|b| b.end.is_none() && at < b.output)
+            {
+                self.restart_output(usize::from(self.commands.highest_row).min(self.row));
+                at = self.cursor_position();
+            }
+            self.commands.watch_output(0);
+        }
         let first = self.history().first_pos();
         let c = &mut self.commands;
         while c
@@ -515,6 +552,7 @@ impl Terminal {
                     if c.blocks.len() >= 1024 {
                         c.blocks.pop_front();
                     }
+                    c.watch_output(self.row);
                     c.blocks.push_back(block);
                     c.limit_typed();
                 }
@@ -610,6 +648,73 @@ mod tests {
             t.feed(b"\x1b[H\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
             assert!(t.commands().is_empty(), "{erase:?}");
         }
+    }
+
+    #[test]
+    fn a_console_repaint_keeps_the_command_output_and_exit_status() {
+        let mut blanks = String::new();
+        for row in 1..=12 {
+            blanks += &format!("\x1b[{row};1H{}", " ".repeat(24));
+        }
+        // 行ごとに空白を書く場合、行を消す場合、出力を直接描き直す場合。
+        for repaint in [
+            blanks,
+            format!("\x1b[H{}\x1b[K", "\x1b[K\r\n".repeat(11)),
+            String::new(),
+        ] {
+            let mut t = Terminal::new(24, 12, Default::default());
+            t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07seq old\r\n\x1b]133;C\x07");
+            t.feed("old\r\n".repeat(60).as_bytes());
+            t.feed(
+                b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07clear; make test\r\n\x1b]133;C\x07",
+            );
+            let prompt = t.commands().back().unwrap().prompt;
+            t.feed(repaint.as_bytes());
+            assert!(t.take_moved_command().is_none());
+            t.feed(
+                b"\x1b[Hone\x1b[K\r\ntwo\x1b[K\r\n\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;B\x07",
+            );
+            let b = t.commands().back().unwrap().clone();
+            assert_eq!(b.status, Some(1));
+            assert_eq!(copied(&mut t, &b), ["", "clear; make test", "one\ntwo\n"]);
+            assert_eq!(t.take_moved_command(), Some((prompt, t.text_pos_of(0, 0))));
+            assert_eq!(t.commands()[0].end, Some(b.prompt));
+        }
+    }
+
+    #[test]
+    fn a_prompt_without_an_exit_mark_can_end_a_repaint_above_the_old_output() {
+        let mut t = Terminal::new(24, 8, Default::default());
+        t.feed(b"keep\r\nold\r\nold\r\nold\r\n\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07");
+        t.feed(b"\x1b[2A\x1b[2Anew\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+        let b = t.commands().back().unwrap().clone();
+        assert_eq!(b.output, t.text_pos_of(1, 0));
+        assert_eq!(copied(&mut t, &b), ["", "run", "new\n"]);
+        assert_eq!(t.row_text(0), "keep");
+    }
+
+    #[test]
+    fn a_temporary_move_above_output_does_not_restart_it() {
+        let mut t = Terminal::new(24, 8, Default::default());
+        t.feed(b"old\r\n\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07");
+        t.feed(b"one\r\n\x1b[H\x1b[4;1Htwo\r\n\x1b]133;D;0\x07");
+        let b = t.commands().back().unwrap().clone();
+        assert_eq!(b.output, t.text_pos_of(2, 0));
+        assert_eq!(copied(&mut t, &b), ["$ ", "run", "one\ntwo\n"]);
+        assert!(t.take_moved_command().is_none());
+    }
+
+    #[test]
+    fn moving_inside_output_or_on_the_alternate_screen_does_not_move_a_command() {
+        let mut t = Terminal::new(24, 8, Default::default());
+        t.feed(b"old\r\n\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07");
+        t.feed(b"10%\r\n\x1b[A20%\r\n\x1b[?1049h\x1b[Hhidden\x1b[?1049l");
+        t.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        let b = t.commands().back().unwrap().clone();
+        assert!(b.command.is_none());
+        assert_eq!(copied(&mut t, &b), ["$ ", "run", "20%\n"]);
+        t.feed(b"\x1b[H\x1b[2J");
+        assert!(t.take_moved_command().is_none());
     }
 
     #[test]

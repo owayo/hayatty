@@ -4,6 +4,7 @@ use crate::{
     paint::{Canvas, Font},
     theme::Theme,
 };
+use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
 include!("emoji_normalize.rs");
@@ -70,6 +71,25 @@ fn offered<'a>(glyphs: &'a str, missing: &[char]) -> impl Iterator<Item = &'a st
         .filter(move |glyph| !glyph.contains(missing))
 }
 
+fn normalize_query(text: &str) -> String {
+    let halfwidth = |ch| matches!(ch, 'ｦ'..='ﾟ');
+    let skin_tone = |ch| matches!(ch, '\u{1f3fb}'..='\u{1f3ff}');
+    if !text.contains(|ch| halfwidth(ch) || skin_tone(ch)) {
+        return normalize(text);
+    }
+    // 濁点・半濁点は直前の半角カナとまとめて変換する。™ や ‼ には NFKC をかけない。
+    let mut plain = String::with_capacity(text.len());
+    for part in text.graphemes(true) {
+        if part.starts_with(halfwidth) {
+            plain.extend(part.nfkc());
+        } else {
+            plain.push_str(part);
+        }
+    }
+    plain.retain(|ch| !skin_tone(ch));
+    normalize(&plain)
+}
+
 impl Picker {
     pub fn new(current: &str) -> Self {
         // The list knows newer emoji than the font may have. Ask on every opening,
@@ -109,17 +129,29 @@ impl Picker {
         self.index = 0;
         self.first = 0;
         self.values.clear();
-        let q = normalize(self.query.trim());
+        let q = normalize_query(self.query.trim());
         if q.is_empty() {
             self.values
                 .extend(offered(GROUPS[self.category], &self.missing));
             return;
         }
-        let q = q
-            .strip_prefix(':')
+        let code = q.strip_prefix(':').filter(|s| !s.is_empty());
+        if let Some(name) = code
             .and_then(|s| s.strip_suffix(':'))
             .filter(|s| !s.is_empty())
-            .unwrap_or(&q);
+        {
+            self.search(name);
+            return;
+        }
+        // :) や :D などの顔文字を優先し、一致しなければ入力途中のショートコードを探す。
+        self.search(&q);
+        if self.values.is_empty()
+            && let Some(name) = code
+        {
+            self.search(name);
+        }
+    }
+    fn search(&mut self, q: &str) {
         // 名前とショートコード、別名、部分一致の順。候補は一つの配列で保持する。
         let mut primary = 0;
         let mut exact = 0;
@@ -293,14 +325,9 @@ impl Picker {
             c.text(x + 33, y + 16, Font::Body, ui.fg, &search);
             c.text(x + 454, y + 15, Font::Strong, ui.muted, "×");
         }
-        c.rect(
-            x + 33 + c.text_width(Font::Body, &search),
-            y + 17,
-            1,
-            20,
-            0,
-            ui.accent,
-        );
+        let caret = x + 33 + c.text_width(Font::Body, &search);
+        c.field_caret(caret, y + 17);
+        c.rect(caret, y + 17, 1, 20, 0, ui.accent);
         if !self.query.trim().is_empty() {
             c.text(
                 x + 24,
@@ -332,9 +359,14 @@ impl Picker {
                 if bg != ui.side {
                     c.rect(left + 1, y + 51, 48, 34, 6, bg);
                 }
-                c.emoji(left + 13, y + 56, ui.fg, bg, icon);
+                let ink = if i == self.category {
+                    ui.on_highlight(ui.fg)
+                } else {
+                    ui.fg
+                };
+                c.emoji(left + 13, y + 56, ink, bg, icon);
                 if i == self.category {
-                    c.rect(left + 15, y + 83, 20, 2, 1, ui.accent);
+                    c.rect(left + 15, y + 83, 20, 2, 1, ui.on_highlight(ui.accent));
                 }
             }
             let shown = match hover {
@@ -359,17 +391,24 @@ impl Picker {
             let left = x + 20 + (j % COLS) as i32 * STEP;
             let top = y + TOP + (j / COLS) as i32 * 40;
             let i = self.start() + j;
-            let bg = if hover == Some(Item::Glyph(i)) {
-                ui.hover
-            } else if self.index == i {
+            let selected =
+                self.index == i && (hover != Some(Item::Glyph(i)) || ui.highlight_text().is_some());
+            let bg = if selected {
                 ui.active
+            } else if hover == Some(Item::Glyph(i)) {
+                ui.hover
             } else {
                 ui.panel
             };
             if bg != ui.panel {
                 c.rect(left + 2, top + 1, 38, 38, 6, bg);
             }
-            c.emoji(left + 9, top + 8, ui.fg, bg, s);
+            let ink = if selected {
+                ui.on_highlight(ui.fg)
+            } else {
+                ui.fg
+            };
+            c.emoji(left + 9, top + 8, ink, bg, s);
         }
         if !self.values.is_empty() {
             let range = self.range();
@@ -392,15 +431,14 @@ impl Picker {
             } else {
                 ui.line
             };
+            let (bg, ink) = ui.button(
+                hover == Some(item),
+                bg,
+                if enabled { ui.fg } else { ui.muted },
+            );
             c.rect(x + dx, y + 302, 74, 36, 6, bg);
             let left = x + dx + (74 - c.text_width(Font::Body, label)) / 2;
-            c.text(
-                left,
-                y + 309,
-                Font::Body,
-                if enabled { ui.fg } else { ui.muted },
-                label,
-            );
+            c.text(left, y + 309, Font::Body, ink, label);
         }
     }
 }
@@ -472,6 +510,34 @@ mod tests {
         p.input("👨‍💻");
         p.input("\x08");
         assert!(p.query.is_empty());
+    }
+
+    #[test]
+    fn query_normalization_keeps_symbols_and_combines_kana_marks() {
+        assert_eq!(normalize_query("ﾌﾟﾛｸﾞﾗﾏｰ ™ ‼"), "ぷろぐらまー ™ ‼");
+        assert_eq!(normalize_query("👍🏻👩🏿‍💻"), "👍👩‍💻");
+    }
+
+    #[test]
+    fn partial_shortcodes_halfwidth_kana_and_skin_tones_find_the_base_emoji() {
+        let mut p = Picker::without("", Vec::new());
+        for (query, count, first) in [
+            (":rocket", 4, "🚀"),
+            (":+1", 1, "👍"),
+            ("ﾛｹｯﾄ", 2, "🚀"),
+            ("👍🏽", 1, "👍"),
+            ("👩🏽‍💻", 1, "👩‍💻"),
+            (":rocket:", 4, "🚀"),
+            ("ロケット", 2, "🚀"),
+            (":)", 5, "😃"),
+            ("™", 1, "™️"),
+        ] {
+            p.clear();
+            p.input(query);
+            assert_eq!(p.values.len(), count, "{query}");
+            assert_eq!(p.current(), Some(first), "{query}");
+            assert_eq!(p.query, query);
+        }
     }
 
     #[test]

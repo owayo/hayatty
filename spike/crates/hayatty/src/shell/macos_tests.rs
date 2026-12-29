@@ -46,6 +46,40 @@ fn new_shell_uses_hayatty_colors_even_when_the_launcher_disables_them() {
     );
 }
 
+#[test]
+fn shell_lang_defaults_to_utf8_only_when_missing_or_empty() {
+    use std::{collections::BTreeMap, ffi::OsStr};
+
+    for lang in [None, Some(""), Some("C"), Some("ja_JP.UTF-8")] {
+        let mut vars = BTreeMap::new();
+        if let Some(value) = lang {
+            vars.insert("LANG".into(), value.into());
+        }
+        set_shell_lang(&mut vars);
+        let actual = &vars[OsStr::new("LANG")];
+        match lang {
+            None | Some("") => assert!(actual.to_str().unwrap().ends_with(".UTF-8")),
+            Some(expected) => assert_eq!(actual.as_os_str(), OsStr::new(expected)),
+        }
+        assert_eq!(vars.len(), 1);
+    }
+
+    let mut vars = BTreeMap::from([
+        ("LC_ALL".into(), "C".into()),
+        ("LC_CTYPE".into(), "ja_JP.UTF-8".into()),
+    ]);
+    set_shell_lang(&mut vars);
+    assert_eq!(vars[OsStr::new("LC_ALL")], "C");
+    assert_eq!(vars[OsStr::new("LC_CTYPE")], "ja_JP.UTF-8");
+}
+
+#[test]
+fn shell_lang_checks_the_system_locale_before_using_it() {
+    assert_eq!(shell_locale("ja", Some("JP")), "ja_JP.UTF-8");
+    assert_eq!(shell_locale("zz", Some("ZZ")), "en_US.UTF-8");
+    assert_eq!(shell_locale("ja", None), "en_US.UTF-8");
+}
+
 // Report only synthetic PIDs. Do not load the user's interactive shell configuration.
 fn start(text: &str) -> (Shell, Vec<i32>) {
     let command = script(&format!("#!/bin/sh\n{text}"));

@@ -7,12 +7,12 @@ $windowsDlls = @(
     'advapi32.dll', 'bcryptprimitives.dll', 'comctl32.dll', 'd2d1.dll', 'd3d11.dll', 'd3dcompiler_47.dll',
     'dwmapi.dll', 'dwrite.dll', 'dxgi.dll', 'gdi32.dll', 'gdiplus.dll', 'icu.dll', 'imm32.dll',
     'iphlpapi.dll', 'kernel32.dll', 'msimg32.dll', 'ntdll.dll', 'ole32.dll', 'oleaut32.dll',
-    'propsys.dll', 'shell32.dll', 'shlwapi.dll', 'user32.dll', 'userenv.dll', 'usp10.dll',
+    'propsys.dll', 'shell32.dll', 'shlwapi.dll', 'uiautomationcore.dll', 'user32.dll', 'userenv.dll', 'usp10.dll',
     'winmm.dll', 'ws2_32.dll'
 )
 
 # List the DLLs that load with the file and those that load on first use (delay-loaded).
-function Get-HayattyImport([string] $Path) {
+function Get-HayattyImport([string] $Path, [switch] $CheckDelayLoad) {
     $data = [IO.File]::ReadAllBytes((Get-Item -LiteralPath $Path -Force).FullName)
     function Read-UInt16([long] $At) { [BitConverter]::ToUInt16($data, $At) }
     function Read-UInt32([long] $At) { [BitConverter]::ToUInt32($data, $At) }
@@ -45,7 +45,11 @@ function Get-HayattyImport([string] $Path) {
         if (-not $address) { continue }
         for ($row = Resolve-Address $address; $address = Read-UInt32 ($row + $name); $row += $size) {
             $start = Resolve-Address $address
-            [Text.Encoding]::ASCII.GetString($data, $start, [Array]::IndexOf($data, [byte]0, $start) - $start)
+            $dll = [Text.Encoding]::ASCII.GetString($data, $start, [Array]::IndexOf($data, [byte]0, $start) - $start)
+            if ($CheckDelayLoad -and $number -eq 1 -and $dll -eq 'uiautomationcore.dll') {
+                throw "$Path must delay-load UIAutomationCore.dll until a UI Automation client asks for it."
+            }
+            $dll
         }
     }
 }
@@ -53,7 +57,8 @@ function Get-HayattyImport([string] $Path) {
 function Assert-HayattyImport([Parameter(Mandatory)][string[]] $Path) {
     foreach ($file in $Path) {
         # Names such as api-ms-win-crt-heap-l1-1-0.dll stand for parts of Windows.
-        $missing = @(Get-HayattyImport $file | Where-Object {
+        $desktop = [IO.Path]::GetFileName($file) -eq 'hayatty.exe'
+        $missing = @(Get-HayattyImport $file -CheckDelayLoad:$desktop | Where-Object {
             $_ -notmatch '^(api|ext)-ms-win-' -and $_ -notin $windowsDlls
         })
         if ($missing) {

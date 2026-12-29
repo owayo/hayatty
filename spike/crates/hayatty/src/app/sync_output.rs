@@ -189,6 +189,8 @@ impl Presentation {
             self.frame = self.panes.remove(&id);
         }
         self.target = (space, id);
+        #[cfg(windows)]
+        crate::platform::selected_tab_changed();
     }
 
     pub(super) fn target(&self) -> (usize, usize) {

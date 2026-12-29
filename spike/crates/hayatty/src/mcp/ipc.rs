@@ -208,7 +208,7 @@ fn room_reply(
                 json!({"status":"pending","instruction":"Confirm addresses and fingerprints in Hayatty. Use room_status."})
             }
             Err(_) => {
-                json!({"error":"Check the name, private IPv4 interface and on-link peer address (port >= 1024)."})
+                json!({"error":"Check the name, private IPv4 interface and on-link peer address (port >= 1024). Tabs on the same PC cannot connect to each other."})
             }
         }
     } else {

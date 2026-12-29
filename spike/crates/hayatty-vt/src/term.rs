@@ -1532,6 +1532,7 @@ impl Terminal {
         if self.row == self.region_top {
             self.scroll_down(1);
         } else if self.row > 0 {
+            self.note_command_row(self.row - 1);
             self.row -= 1;
             self.cur_phys = self.phys(self.row);
         }
@@ -1578,6 +1579,9 @@ impl Terminal {
     }
 
     pub(crate) fn cursor_to(&mut self, row: usize, col: usize) {
+        if row < self.row {
+            self.note_command_row(row);
+        }
         self.row = row.min(self.rows - 1);
         self.col = col.min(self.cols - 1);
         self.cur_phys = self.phys(self.row);
@@ -1632,6 +1636,7 @@ impl Terminal {
                 usize::from(meta.hw).clamp(1, self.cols) - 1
             };
         }
+        self.note_command_row(self.row);
         self.col = self.col.saturating_sub(n);
     }
 

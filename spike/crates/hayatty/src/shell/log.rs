@@ -7,7 +7,7 @@ use std::{
     ffi::OsString,
     io::{self, Read},
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdout, Command, Stdio},
     sync::{Arc, Mutex, mpsc},
 };
 
@@ -30,10 +30,31 @@ enum State {
 }
 
 #[derive(Clone)]
-pub(super) struct Control(Arc<Mutex<State>>);
+pub(crate) struct Control(Arc<Mutex<State>>);
 
 impl Control {
-    pub(super) fn cancel(&self) {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Mutex::new(State::Starting)))
+    }
+
+    /// Run one command with a private process group, keeping it cancellable
+    /// until both the stdout reader and the child have finished.
+    pub(crate) fn capture<T>(
+        &self,
+        mut cmd: Command,
+        parse: impl FnOnce(ChildStdout) -> Option<T>,
+    ) -> Option<(bool, T)> {
+        if matches!(*self.0.lock().unwrap(), State::Cancelled) {
+            return None;
+        }
+        let (mut child, group) = platform::spawn(cmd.stdout(Stdio::piped())).ok()?;
+        self.attach(group);
+        let result = child.stdout.take().and_then(parse);
+        let (status, cancelled) = platform::wait(&mut child, self).ok()?;
+        (!cancelled).then_some((status.success(), result?))
+    }
+
+    pub(crate) fn cancel(&self) {
         let mut state = self.0.lock().unwrap();
         if matches!(*state, State::Finished | State::Cancelled) {
             return;
@@ -53,18 +74,16 @@ impl Control {
         }
     }
 
-    fn finish(&self) -> bool {
-        let mut state = self.0.lock().unwrap();
-        let cancelled = matches!(*state, State::Cancelled);
-        *state = State::Finished;
-        cancelled
+    fn finish(&self) -> State {
+        // Either cancellation or completion takes ownership of the group, never both.
+        std::mem::replace(&mut *self.0.lock().unwrap(), State::Finished)
     }
 }
 
 pub(super) fn open(command: PathBuf, args: Vec<OsString>, dir: PathBuf, wake: Wake) -> Shell {
     let (tx, output) = mpsc::sync_channel(SLOTS);
     let sink = Sink { output: tx, wake };
-    let control = Control(Arc::new(Mutex::new(State::Starting)));
+    let control = Control::new();
     let input = Destination::Log(control.clone());
     let worker = Worker::start();
     std::thread::spawn(move || {
@@ -162,12 +181,11 @@ mod platform {
         }
     }
 
-    pub(super) fn spawn(cmd: &mut Command) -> io::Result<(Child, Group)> {
-        // SAFETY: the unnamed job is not inherited. The owned handle closes exactly once.
-        let job = unsafe { OwnedHandle::from_raw(CreateJobObjectW(null(), null())) }
-            .ok_or_else(io::Error::last_os_error)?;
+    fn kill_on_close(job: &OwnedHandle, enabled: bool) -> io::Result<()> {
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if enabled {
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        }
         // SAFETY: the class, structure and size match and both arguments live through the call.
         if unsafe {
             SetInformationJobObject(
@@ -180,6 +198,14 @@ mod platform {
         {
             return Err(io::Error::last_os_error());
         }
+        Ok(())
+    }
+
+    pub(super) fn spawn(cmd: &mut Command) -> io::Result<(Child, Group)> {
+        // SAFETY: the unnamed job is not inherited. The owned handle closes exactly once.
+        let job = unsafe { OwnedHandle::from_raw(CreateJobObjectW(null(), null())) }
+            .ok_or_else(io::Error::last_os_error)?;
+        kill_on_close(&job, true)?;
         // Assign before the first instruction so a fast grandchild cannot escape the job.
         let mut child = cmd
             .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
@@ -199,8 +225,14 @@ mod platform {
 
     pub(super) fn wait(child: &mut Child, control: &Control) -> io::Result<(ExitStatus, bool)> {
         let status = child.wait();
-        let cancelled = control.finish();
-        Ok((status?, cancelled))
+        let previous = control.finish();
+        // Keep cleanup armed on cancellation, a failed wait or an unexpected app exit.
+        // A completed command can leave a server behind even with a nonzero exit code.
+        let status = status?;
+        if let State::Running(group) = &previous {
+            kill_on_close(&group.0, false)?;
+        }
+        Ok((status, matches!(previous, State::Cancelled)))
     }
 }
 
@@ -250,7 +282,7 @@ mod platform {
                 return Err(err);
             }
         }
-        let cancelled = control.finish();
+        let cancelled = matches!(control.finish(), State::Cancelled);
         Ok((child.wait()?, cancelled))
     }
 }

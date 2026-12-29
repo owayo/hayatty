@@ -149,8 +149,14 @@ impl Editor {
             shown.drain(..cut);
         }
         let width = c.text_width(Font::Body, &shown);
-        if !self.icon_field {
+        let mut ink = if shown.is_empty() { ui.muted } else { ui.fg };
+        if self.icon_field {
+            let (left, top) = self.input_origin(x, y);
+            c.field_caret(left, top);
+        } else {
+            c.field_caret(x + 31 + width, y + 62);
             if self.selected && width > 0 && marked.is_empty() {
+                ink = ui.on_highlight(ink);
                 c.rect(x + 29, y + 60, width + 3, 27, 3, ui.selection);
             } else {
                 c.rect(x + 31 + width, y + 62, 1, 22, 0, ui.accent);
@@ -160,7 +166,7 @@ impl Editor {
             x + 31,
             y + 62,
             Font::Body,
-            if shown.is_empty() { ui.muted } else { ui.fg },
+            ink,
             if shown.is_empty() {
                 tr!(
                     "空欄で既定の名前に戻す",
@@ -196,13 +202,14 @@ impl Editor {
             } else {
                 c.emoji(x + 28, y + 136, ui.fg, ui.side, &self.emoji);
             }
-            c.rect(x + 70, y + 130, 148, 36, 6, ui.line);
+            let (fill, ink) = ui.button(false, ui.line, ui.fg);
+            c.rect(x + 70, y + 130, 148, 36, 6, fill);
             let label = tr!("絵文字を選択", "Select emoji");
             c.text(
                 x + 144 - c.text_width(Font::Body, label) / 2,
                 y + 137,
                 Font::Body,
-                ui.fg,
+                ink,
                 label,
             );
             c.text(x + 379, y + 137, Font::Body, ui.accent, tr!("なし", "None"));
@@ -228,20 +235,22 @@ impl Editor {
                 },
             );
         }
-        c.rect(x + 204, bottom - 54, 116, 36, 6, ui.line);
+        let (fill, ink) = ui.button(false, ui.line, ui.fg);
+        c.rect(x + 204, bottom - 54, 116, 36, 6, fill);
         c.text(
             x + 214,
             bottom - 47,
             Font::Body,
-            ui.fg,
+            ink,
             tr!("キャンセル", "Cancel"),
         );
-        c.rect(x + 330, bottom - 54, 94, 36, 6, ui.accent);
+        let (fill, ink) = ui.button(true, ui.accent, ui.base);
+        c.rect(x + 330, bottom - 54, 94, 36, 6, fill);
         c.text(
             x + 377 - c.text_width(Font::Strong, tr!("保存", "Save")) / 2,
             bottom - 47,
             Font::Strong,
-            ui.base,
+            ink,
             tr!("保存", "Save"),
         );
     }

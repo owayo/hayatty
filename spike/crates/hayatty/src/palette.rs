@@ -251,6 +251,7 @@ impl Editor {
 
 pub fn draw(
     c: &mut impl Canvas,
+    ui: &Theme,
     x: i32,
     y: i32,
     editor: &Editor,
@@ -258,8 +259,24 @@ pub fn draw(
     error: Option<&str>,
 ) {
     // Keep controls readable even when the draft foreground matches the background.
-    let (fg, muted, accent, panel, surface) = (0xe8edf6, 0xa9b7cc, 0x63e6cb, 0x1b212a, 0x2b3543);
-    c.rect(x - 1, y - 1, 504, HEIGHT + 2, 12, 0x556478);
+    let contrast = ui.highlight_text().is_some();
+    let (fg, muted, accent, panel, surface, border, selection, error_ink) = if contrast {
+        (
+            ui.fg,
+            ui.muted,
+            ui.accent,
+            ui.panel,
+            ui.side,
+            ui.border,
+            ui.selection,
+            ui.negative,
+        )
+    } else {
+        (
+            0xe8edf6, 0xa9b7cc, 0x63e6cb, 0x1b212a, 0x2b3543, 0x556478, 0x375e71, 0xff929c,
+        )
+    };
+    c.rect(x - 1, y - 1, 504, HEIGHT + 2, 12, border);
     c.rect(x, y, 502, HEIGHT, 11, panel);
     let (title, components, field) = match &editor.subject {
         Subject::Theme { preview, field } => (
@@ -278,19 +295,31 @@ pub fn draw(
         130,
         35,
         6,
-        if valid { accent } else { 0xff929c },
+        if valid { accent } else { error_ink },
     );
     c.rect(x + 351, y + 13, 128, 33, 5, surface);
     if editor.replace {
-        c.rect(x + 386, y + 18, 63, 23, 2, 0x375e71);
+        c.rect(x + 386, y + 18, 63, 23, 2, selection);
     }
-    c.text(
-        x + 376,
-        y + 17,
-        Font::UiMono,
-        fg,
-        &format!("#{}", editor.code),
-    );
+    if editor.replace && contrast {
+        // The prefix is outside the selection.
+        c.text(x + 376, y + 17, Font::UiMono, fg, "#");
+        c.text(
+            x + 386,
+            y + 17,
+            Font::UiMono,
+            ui.on_highlight(fg),
+            &editor.code,
+        );
+    } else {
+        c.text(
+            x + 376,
+            y + 17,
+            Font::UiMono,
+            fg,
+            &format!("#{}", editor.code),
+        );
+    }
     if !editor.replace {
         c.rect(
             x + 386 + editor.code.len() as i32 * 10,
@@ -319,24 +348,16 @@ pub fn draw(
         } else {
             surface
         };
-        c.rect(left, y + 53, 148, 34, 6, color);
-        c.rect(
-            left + 1,
-            y + 54,
-            146,
-            32,
-            5,
+        let (fill, ink) = ui.button(
+            current,
             if current { 0x263d43 } else { surface },
+            if current { accent } else { fg },
         );
+        c.rect(left, y + 53, 148, 34, 6, color);
+        c.rect(left + 1, y + 54, 146, 32, 5, fill);
         c.rect(left + 12, y + 61, 18, 18, 3, 0x718094);
         c.rect(left + 13, y + 62, 16, 16, 2, *value);
-        c.text(
-            left + 40,
-            y + 59,
-            Font::Body,
-            if current { accent } else { fg },
-            label,
-        );
+        c.text(left + 40, y + 59, Font::Body, ink, label);
     }
     let rgb = editor.color();
     for i in 0..144 {
@@ -385,20 +406,19 @@ pub fn draw(
         } else {
             surface
         };
+        let (fill, ink) = ui.button(
+            primary || hover == Some(control),
+            fill,
+            if primary { panel } else { fg },
+        );
         c.rect(x + left, y + 304, width, 35, 6, fill);
         let offset = (width - c.text_width(Font::Body, label)) / 2;
-        c.text(
-            x + left + offset,
-            y + 311,
-            Font::Body,
-            if primary { panel } else { fg },
-            label,
-        );
+        c.text(x + left + offset, y + 311, Font::Body, ink, label);
     }
     if let Some(message) =
         error.or((!valid).then_some(tr!("6桁の16進数で入力", "Enter 6 hex digits")))
     {
         let left = if components.is_some() { 118 } else { 22 };
-        c.text(x + left, y + 312, Font::Small, 0xff929c, message);
+        c.text(x + left, y + 312, Font::Small, error_ink, message);
     }
 }

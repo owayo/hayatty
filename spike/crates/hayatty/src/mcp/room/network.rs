@@ -1,7 +1,7 @@
 //! Each new link introduces peers in both directions. Only the designated
 //! endpoint dials, after a local decision. No discovery service or relay.
 use super::{
-    Confirmation, Contact, Frame, Shared,
+    Confirmation, Contact, Departure, Failure, Frame, Shared,
     chat::{self, PEERS, Peer},
     wire::{self, Link},
 };
@@ -260,7 +260,24 @@ impl Node {
         if pin.is_some_and(|key| key != link.key) || !self.can_add(&id) {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        self.approve(&mut stream, &mut link, addr).await?;
+        if let Err(error) = self.approve(&mut stream, &mut link, addr).await {
+            // Only an initial join can fail the room. Before mutual approval
+            // the peer closes without disclosing whether it is full.
+            if initiator
+                && pin.is_none()
+                && matches!(
+                    error.kind(),
+                    ErrorKind::UnexpectedEof
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::NotConnected
+                )
+            {
+                self.shared.state.lock().unwrap().failure = Some(Failure::PairingInterrupted);
+            }
+            return Err(error);
+        }
         let room_id = self.shared.state.lock().unwrap().room_id.clone();
         link.send(
             &mut stream,
@@ -310,7 +327,12 @@ impl Node {
         self.shared.connect.notify_one();
         self.shared.notify();
         let result = self.pump(stream, link, &id, rx).await;
-        self.shared.state.lock().unwrap().chat.departed(&id);
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .chat
+            .departed(&id, Departure::from_link(&result));
         self.shared.notify();
         result
     }
@@ -318,8 +340,7 @@ impl Node {
     fn can_add(&self, id: &str) -> bool {
         let s = self.shared.state.lock().unwrap();
         s.me != id
-            && (s.chat.missing.contains_key(id)
-                || s.chat.peers.len() + s.chat.left.len() + s.chat.missing.len() < PEERS)
+            && (s.chat.missing.contains_key(id) || !s.full())
             && !s.chat.peers.contains_key(id)
             && !s.chat.left.contains_key(id)
     }
@@ -354,10 +375,10 @@ impl Node {
             match frame {
                 Frame::Ping => {}
                 Frame::Introduce(peer) => {
-                    if self.lan.permits(peer.addr) && peer.addr != self.listener {
+                    if peer.addr != self.listener {
                         let mut state = self.shared.state.lock().unwrap();
                         let super::State { chat, me, .. } = &mut *state;
-                        chat.introduce(me, id, peer);
+                        chat.introduce(me, id, peer, self.lan);
                         drop(state);
                         self.shared.connect.notify_one();
                         self.shared.notify();
