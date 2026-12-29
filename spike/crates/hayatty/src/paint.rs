@@ -852,6 +852,11 @@ impl NameBuffer {
                 high = mid;
             }
         }
+        // high が末尾なら、幅を超えたのは最初に測った元の名前だけ。
+        // Windows では短い名前でも一時的に起きるので、最後の1文字を「…」に替える前に確かめる。
+        if self.ends[high] == text.len() && fits(text) {
+            return text;
+        }
         if low == 0 && !fits("…") {
             return "";
         }
@@ -3514,6 +3519,31 @@ mod tests {
         }
         assert_eq!(names.fit_prefix("", |_| true), "");
         assert_eq!(names.fit_prefix("abc", |s| matches!(s, "a…" | "…")), "a…");
+    }
+
+    #[test]
+    fn a_single_width_outlier_does_not_replace_the_last_grapheme() {
+        use std::cell::Cell;
+
+        let mut names = NameBuffer::default();
+        for text in ["2", "test 2", "test e\u{301}", "longer than eight 👩‍💻"] {
+            let measured = Cell::new(0);
+            // 元の名前の初回計測だけが幅を超え、省略した候補はすべて収まる。
+            let fits = |candidate: &str| {
+                if candidate != text {
+                    return true;
+                }
+                measured.set(measured.get() + 1);
+                measured.get() > 1
+            };
+            assert_eq!(names.fit_prefix(text, fits), text);
+            assert_eq!(measured.get(), 2);
+            // 普段は1回で済む。
+            assert_eq!(names.fit_prefix(text, fits), text);
+            assert_eq!(measured.get(), 3);
+        }
+        // 末尾の字が「…」より広く、本当に収まらないときは省略する。
+        assert_eq!(names.fit_prefix("test 界", |s| s != "test 界"), "test …");
     }
 
     #[test]

@@ -2096,6 +2096,27 @@ mod tests {
             assert!(update_headers(&mut a, dpi, &mut repaint, &mut screen, &label).is_empty());
         }
     }
+
+    #[test]
+    fn a_numbered_tab_matches_full_paint_after_replacing_an_ellipsis() {
+        let dpi = 1.5;
+        for sidebar in [false, true] {
+            let mut a = app();
+            a.sidebar = sidebar;
+            a.resize(640, 360);
+            let width = (a.width as f32 * dpi) as usize;
+            let expected = pixels(&a, dpi, None);
+            assert_eq!(a.tab().display_name(), "test 2");
+
+            a.tab_mut().custom_name = Some("test …".into());
+            let mut screen = pixels(&a, dpi, None);
+            assert!(screen != expected);
+            a.tab_mut().custom_name = None;
+            apply_strip(&a, dpi, &mut screen, width, &Band::headers(&a, dpi, 1..2));
+            assert!(screen == expected, "sidebar {sidebar}");
+        }
+    }
+
     #[test]
     fn tab_headers_match_full_paint_alone_and_with_input() {
         // Without the monospaced font Windows substitutes one, and the marks still match.
