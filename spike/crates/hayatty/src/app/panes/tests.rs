@@ -243,6 +243,44 @@ fn divider_grab_preserves_offset_and_defers_hidden_tabs_until_release() {
 }
 
 #[test]
+#[ignore = "synthetic divider timings; run on an idle desktop"]
+fn divider_round_trips_during_output() {
+    let mut a = split_app();
+    assert!(a.pane_key('d', true));
+    let tx = connect_output(a.tab_mut());
+    let line = a.font.line_height();
+    let col = a.font.cell_width();
+    for (index, dx, dy) in [(0, 4 * col, 0), (1, 0, 3 * line)] {
+        for turn in 0..=3 {
+            let bar = a.dividers().nth(index).unwrap();
+            let (x, y) = (bar.left + 1, bar.top + 1);
+            let hidden = a.workspace().tabs[0].term.cols();
+            assert!(a.begin_divider(x, y));
+            let start = std::time::Instant::now();
+            for offset in [1, -1, 1, -1] {
+                tx.send(Output::from_bytes(b"output\r\n")).unwrap();
+                a.sync_output();
+                assert!(a.drag_divider(x + offset * dx, y + offset * dy));
+                assert_eq!(a.workspace().tabs[0].term.cols(), hidden);
+            }
+            let drag = start.elapsed();
+            let release = std::time::Instant::now();
+            assert!(a.finish_layout_drag(x, y));
+            let finish = release.elapsed();
+            let end = a.dividers().nth(index).unwrap();
+            assert_eq!((bar.left, bar.top), (end.left, end.top));
+            assert_eq!(
+                a.workspace().tabs[0].term.cols(),
+                a.workspace().tabs[1].term.cols()
+            );
+            if turn != 0 {
+                eprintln!("divider {index} round {turn} four moves {drag:?} release {finish:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn nested_horizontal_drag_snaps_to_rows_and_respects_the_minimum() {
     let mut a = split_app();
     a.pane_key('d', true);
