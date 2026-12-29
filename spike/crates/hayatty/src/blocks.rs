@@ -147,6 +147,8 @@ impl Filter {
                 scan.update(term, first, end, cols, &mut self.query.predicate());
             }
             Index::Buffered(buffer) => {
+                // バイト数の上限は索引を作り直す途中で分かる。更新前の表示行を控えておく。
+                let position = buffer.page_position(previous, first);
                 if buffer
                     .try_refresh(
                         term,
@@ -158,7 +160,9 @@ impl Filter {
                     )
                     .is_none()
                 {
-                    self.index = Index::Paged(Paged::new(first, end, cols, term.rows()));
+                    let visible = buffer.visible.unwrap_or_else(|| term.rows());
+                    self.index =
+                        Index::Paged(Paged::from_buffer(first, end, cols, visible, position));
                     self.step(term);
                 }
             }
@@ -310,6 +314,8 @@ impl Filter {
 #[derive(Default)]
 struct Buffered {
     offset: usize,
+    // 検索欄と見出しがあるため、フィルタに収まる行数は端末の行数とは異なる。
+    visible: Option<usize>,
     viewport: Option<Viewport>,
     anchor: Option<usize>,
     total: usize,
@@ -322,6 +328,12 @@ struct Buffered {
     width_bound: usize,
     output: Output,
     prefix: Option<FilterPrefix>,
+}
+
+enum PagePosition {
+    Start,
+    Byte(usize),
+    End,
 }
 
 // 画面上の行は CR やカーソル移動で書き換わる。履歴に確定した部分だけ再利用する。

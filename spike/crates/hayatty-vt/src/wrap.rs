@@ -5,6 +5,8 @@
 
 use crate::clusters::Clusters;
 use crate::width::char_width;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// 論理行を折り返したときの、表示上の 1 行。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,11 +24,19 @@ pub struct RowSeg {
     pub wraps: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Units {
+    Ascii,
+    Cells,
+    Detect,
+    Graphemes,
+}
+
 /// 論理行を先頭から順に折り返す反復子。空の論理行も、表示上は 1 行になる。
 pub struct Wrap<'a> {
     clusters: Clusters<'a>,
     text: &'a str,
-    ascii: bool,
+    units: Units,
     width: usize,
     byte: usize,
     cell: u32,
@@ -40,12 +50,22 @@ impl<'a> Wrap<'a> {
         Wrap {
             text,
             clusters: Clusters::default(),
-            ascii,
+            units: if ascii { Units::Ascii } else { Units::Cells },
             width: usize::from(width.max(1)),
             byte: 0,
             cell: 0,
             started: false,
         }
+    }
+
+    /// セルの情報が残っていない文字列を、端末の既定の書記素幅で折り返す。
+    pub fn from_text(text: &'a str, width: u16) -> Self {
+        let ascii = text.is_ascii();
+        let mut wrap = Self::new(text, ascii, width);
+        if !ascii {
+            wrap.units = Units::Detect;
+        }
+        wrap
     }
 
     pub fn with_clusters(mut self, clusters: Clusters<'a>) -> Self {
@@ -84,7 +104,7 @@ impl Iterator for Wrap<'_> {
         let start = self.byte;
         let cell_start = self.cell;
 
-        if self.ascii {
+        if self.units == Units::Ascii {
             let end = (start + self.width).min(len);
             self.byte = end;
             self.cell += (end - start) as u32;
@@ -112,19 +132,45 @@ impl Iterator for Wrap<'_> {
             end += bytes;
             true
         };
-        if self.clusters.is_empty() {
-            for ch in self.text[start..].chars() {
-                if !consume(ch.len_utf8(), usize::from(char_width(ch))) {
-                    break;
-                }
-            }
-        } else {
+        if !self.clusters.is_empty() {
             for (unit, width) in self
                 .clusters
                 .range(start as u32, len as u32)
                 .cells(&self.text[start..])
             {
                 if !consume(unit.len(), usize::from(width)) {
+                    break;
+                }
+            }
+        } else if self.units == Units::Detect {
+            for ch in self.text[start..].chars() {
+                // 結合の可能性がある文字に初めて出会ったときだけ、現在の
+                // 表示行の先頭から書記素単位で読み直す。通常の仮名や漢字は一度で済む。
+                let width = crate::width::run_width(ch, true);
+                if width == 0 || matches!(ch, '\u{1f1e6}'..='\u{1f1ff}' | '\u{1f3fb}'..='\u{1f3ff}')
+                {
+                    self.units = Units::Graphemes;
+                    return self.next();
+                }
+                if !consume(ch.len_utf8(), usize::from(width)) {
+                    break;
+                }
+            }
+        } else if self.units == Units::Graphemes {
+            for unit in self.text[start..].graphemes(true) {
+                let first = unit.chars().next().unwrap();
+                let mut width = char_width(first);
+                // 端末への書き込みと同様、結合で幅が広がっても最大 2 セル。
+                if width < 2 && unit.len() > first.len_utf8() && unit.width() >= 2 {
+                    width = 2;
+                }
+                if !consume(unit.len(), usize::from(width)) {
+                    break;
+                }
+            }
+        } else {
+            for ch in self.text[start..].chars() {
+                if !consume(ch.len_utf8(), usize::from(char_width(ch))) {
                     break;
                 }
             }
@@ -242,6 +288,25 @@ mod tests {
     fn zero_width_stays_with_its_base() {
         let text = "ab\u{0301}cd";
         assert_eq!(rows(text, 2), vec!["ab\u{0301}", "cd"]);
+    }
+
+    #[test]
+    fn plain_text_keeps_wide_graphemes_together_across_wraps() {
+        for unit in ["👩‍💻", "👍🏽", "🇯🇵", "か\u{3099}", "❤\u{fe0f}"] {
+            let text = format!("先頭abc{unit}{unit}x");
+            let mut rows = Wrap::from_text(&text, 4);
+            assert_eq!(rows.next().unwrap().cells, 4);
+            let before = rows.next().unwrap();
+            assert_eq!((before.cells, before.pad), (3, true), "{unit}");
+            let joined = rows.next().unwrap();
+            assert_eq!((joined.cell_start, joined.cells), (7, 4));
+            assert_eq!(
+                &text[joined.byte_start as usize..joined.byte_end as usize],
+                unit.repeat(2)
+            );
+            assert_eq!(rows.next().unwrap().cell_start, 11);
+            assert!(rows.next().is_none());
+        }
     }
 
     #[test]

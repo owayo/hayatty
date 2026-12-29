@@ -1,7 +1,7 @@
 //! 本文を保持できる間は、履歴に確定した部分の索引を次の更新でも使う。
 use super::{
-    Buffered, Continuation, FilterPrefix, Output, Query, Range, SplitLine, Terminal, TextPos,
-    VecDeque, Viewport, Wrap, line_content, paged,
+    Buffered, Continuation, FilterPrefix, Output, PagePosition, Query, Range, SplitLine, Terminal,
+    TextPos, VecDeque, Viewport, Wrap, line_content, paged,
 };
 
 impl FilterPrefix {
@@ -74,7 +74,7 @@ fn wrap_line(
         return line.len();
     }
     let mut width = 0;
-    for seg in Wrap::new(line, line.is_ascii(), cols as u16) {
+    for seg in Wrap::from_text(line, cols as u16) {
         if seg.byte_start != 0 {
             breaks.push_back(Continuation {
                 row: index + 1 + breaks.len() as isize,
@@ -94,6 +94,44 @@ fn trim_index<T>(items: &mut VecDeque<T>) {
 }
 
 impl Buffered {
+    pub(super) fn page_position(&self, previous: TextPos, first: TextPos) -> PagePosition {
+        if self.offset == 0 && self.viewport.is_none() && self.anchor.is_none() {
+            return PagePosition::Start;
+        }
+        if let Some(rows) = self.visible
+            && self.anchor.is_none()
+            && match self.viewport {
+                Some(view) => view.ranges(self).nth(rows).is_none(),
+                None => self.offset >= self.row_count().saturating_sub(rows),
+            }
+        {
+            return PagePosition::End;
+        }
+        let Some(top) = self
+            .anchor
+            .or_else(|| self.visible_ranges().next().map(|r| r.start))
+        else {
+            return PagePosition::Start;
+        };
+        // 区間検索のバイト位置は、残っている出力の先頭が 0 になる。
+        // 分割された論理行には、履歴の番号が変わっても改行が入らない。
+        let head = if first > previous {
+            match self.splits.binary_search_by_key(&first.line, |&(id, _)| id) {
+                Ok(i) => self.splits[i].1,
+                Err(n) => self
+                    .output
+                    .skip_lines((first.line - previous.line) as usize - n),
+            }
+        } else {
+            self.output.head
+        };
+        if top > head {
+            PagePosition::Byte(top - head)
+        } else {
+            PagePosition::Start
+        }
+    }
+
     // 上限を超えたら None を返す。呼び出し側が作成途中の索引ごと区間検索に切り替える。
     pub(super) fn try_refresh(
         &mut self,
@@ -137,7 +175,13 @@ impl Buffered {
         if let Some(byte) = top.filter(|&byte| byte >= self.output.head) {
             self.offset = self.row_at(byte);
         }
-        self.offset = self.offset.min(self.row_count().saturating_sub(1));
+        // 進捗表示でカーソルが上下しても、先頭の行が残っている間は動かさない。
+        // 履歴の消去などで先頭が範囲外になったときだけ、最終ページを埋める。
+        let rows = self.row_count();
+        if self.offset >= rows {
+            let visible = self.visible.unwrap_or_else(|| term.rows()).max(1);
+            self.offset = rows.saturating_sub(visible);
+        }
         Some(())
     }
 
@@ -411,6 +455,7 @@ impl Buffered {
         text
     }
     pub(super) fn scroll_by(&mut self, lines: i32, visible: usize) {
+        self.visible = Some(visible);
         self.anchor = None;
         if let Some(mut view) = self.viewport {
             view.scroll(self, lines, visible);
@@ -429,6 +474,7 @@ impl Buffered {
         }
     }
     pub(super) fn fit(&mut self, visible: usize) {
+        self.visible = Some(visible);
         if let Some(mut view) = self.viewport {
             if let Some(anchor) = self.anchor {
                 view.align(self, anchor);
