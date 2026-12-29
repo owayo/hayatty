@@ -28,7 +28,7 @@ fn shortcut(command: Command) -> (&'static str, Mods) {
         Equalize => ("e", option),
         PreviousTab => ("[", shift),
         NextTab => ("]", shift),
-        About => ("", Mods::empty()),
+        ClosePane | About => ("", Mods::empty()),
     }
 }
 
