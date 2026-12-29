@@ -4,12 +4,28 @@ use crate::shell::{
     Input, Output, Shell,
     conpty_tests::{CHILD_MODE, backends, echo_keys, start},
 };
-use std::sync::mpsc::{self, Receiver};
+use std::{
+    cell::Cell,
+    sync::mpsc::{self, Receiver},
+};
+
+thread_local! {
+    /// OS がメニューの操作待ちに入った回数。
+    static MENUS: Cell<usize> = const { Cell::new(0) };
+    /// OS が受け取ったシステムメニューの操作。
+    static COMMANDS: RefCell<Vec<(u32, isize)>> = const { RefCell::new(Vec::new()) };
+}
 
 unsafe extern "system" fn framed(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // SAFETY: OS から受け取った引数を、そのまま本体か OS に渡す。
     unsafe {
         match msg {
+            // 操作待ちは OS の中のループで動く。入ってしまったときに、試験が止まらないようにする。
+            WM_ENTERMENULOOP => {
+                MENUS.with(|n| n.set(n.get() + 1));
+                PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
+                0
+            }
             // 設定の保存と WM_QUIT は要らない。
             WM_DESTROY | WM_CLOSE => 0,
             _ => procedure(hwnd, msg, w, l),
@@ -230,4 +246,74 @@ fn backspace_reaches_the_console_as_it_was_pressed() {
             );
         });
     }
+}
+
+/// Alt を最後に離しても、OS はメニューの操作待ちに入らず、次のキーが端末に届く。
+#[test]
+fn keys_after_alt_reach_the_terminal() {
+    const B: u16 = b'B' as u16;
+    Pump::run(|_| {
+        let window = Framed::new();
+        let keys = input(0, 1);
+        for (name, events, expected) in [
+            ("Alt だけ", &[(VK_MENU, true), (VK_MENU, false)][..], ""),
+            (
+                "Alt + B で B が先",
+                &[(VK_MENU, true), (B, true), (B, false), (VK_MENU, false)],
+                "\x1bb",
+            ),
+            (
+                "Alt + B で Alt が先",
+                &[(VK_MENU, true), (B, true), (VK_MENU, false), (B, false)],
+                "\x1bb",
+            ),
+        ] {
+            for &(key, down) in events {
+                window.key(key, down);
+            }
+            assert_eq!(sent(&keys), expected, "{name}");
+            assert_eq!(MENUS.get(), 0, "{name}");
+            window.tap(VK_F5);
+            window.tap(b'X'.into());
+            assert_eq!(sent(&keys), "\x1b[15~x", "{name}");
+        }
+        with_app(App::toggle_history_search);
+        window.tap(VK_MENU);
+        window.tap(b'X'.into());
+        assert_eq!(with_app(|a| a.search_text()).unwrap(), "x");
+        assert_eq!((sent(&keys), MENUS.get()), (String::new(), 0));
+    });
+}
+
+/// 実際にはメニューを開かず、終了もせずに、OS に届いた操作だけを控える。
+unsafe extern "system" fn commands(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HCBT_SYSCOMMAND as i32 {
+        COMMANDS.with(|all| all.borrow_mut().push((w as u32, l)));
+        return 1;
+    }
+    // SAFETY: 受け取った引数を次のフックに渡す。
+    unsafe { CallNextHookEx(null_mut(), code, w, l) }
+}
+
+#[test]
+fn alt_space_and_alt_f4_still_reach_the_system() {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    Pump::run(|_| {
+        let window = Framed::new();
+        let keys = input(0, 1);
+        // SAFETY: このスレッドだけに付け、終わる前に外す。
+        let hook =
+            unsafe { SetWindowsHookExW(WH_CBT, Some(commands), null_mut(), GetCurrentThreadId()) };
+        assert!(!hook.is_null());
+        for key in [VK_SPACE, VK_F4] {
+            window.key(VK_MENU, true);
+            window.tap(key);
+            window.key(VK_MENU, false);
+        }
+        // SAFETY: 上で付けたフック。
+        unsafe { UnhookWindowsHookEx(hook) };
+        let expected = [(SC_KEYMENU, b' ' as isize), (SC_CLOSE, 0)];
+        assert_eq!(COMMANDS.with(|all| all.take()), expected);
+        assert_eq!(sent(&keys), "");
+    });
 }

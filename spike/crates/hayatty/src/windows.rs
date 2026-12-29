@@ -2821,6 +2821,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 PostQuitMessage(0);
                 return 0;
             }
+            // Alt を離すと、OS は選ぶ項目の無いメニューの操作待ちに入り、次のキーを受け取って
+            // しまう。Alt + Space では l に空白が入るので、システムメニューは開く。
+            WM_SYSCOMMAND if w & 0xfff0 == SC_KEYMENU as usize && l == 0 => return 0,
             WM_ERASEBKGND => return 1,
             WM_PAINT => {
                 if state(|s| {
