@@ -102,7 +102,9 @@ GitHub Actions の [Release](../.github/workflows/release.yml) では、`dry_run
 
 正式版を公開すると、[Update Homebrew](../.github/workflows/homebrew.yml) が Microsoft Store への提出と並行して [Homebrew の Cask](https://github.com/owayo/homebrew-hayatty/blob/main/Casks/hayatty.rb) を更新します。公開した DMG の SHA-256 が同じ版の `SHA256SUMS` と一致したときだけ、版とハッシュをまとめて変更します。`dry_run` では更新しません。
 
-Homebrew だけを復旧するときは、`main` で `gh workflow run homebrew.yml --ref main` を実行します。最新の正式版と一致すれば、コミットを作らずに `git push --dry-run` で書き込み権限を確認します。同じ版のハッシュが変わった場合や Cask の方が新しい場合は停止します。`make test-homebrew` で、Release からの呼び出しと Cask の更新処理を検査できます。
+公開直後に確認が失敗したら、同じ実行の **失敗したジョブだけ** を再実行してください。同じタグの正式版があれば、再公開せず、配布ファイル 5 点と SHA256SUMS の名前と SHA-256 をビルドの成果物と照合します。欠落や不一致があるときは、公開済みのファイルを変更せずに停止します。
+
+Homebrew だけを復旧するときは、`main` で `gh workflow run homebrew.yml --ref main` を実行します。最新の正式版と一致すれば、コミットを作らずに `git push --dry-run` で書き込み権限を確認します。同じ版のハッシュが変わった場合や Cask の方が新しい場合は停止します。`make test-homebrew` で、公開の再試行と Cask の更新処理を検査できます。
 
 書き込み用のデプロイキーは `owayo/homebrew-hayatty` 専用です。秘密鍵は `main` ブランチに限定した GitHub Actions の環境 `homebrew` に、`HOMEBREW_DEPLOY_KEY` として登録します。鍵を取得できないと、チェックアウト前に停止します。手動実行だけ成功する場合は、Release の `homebrew` ジョブが `secrets` でこの名前を指定しているか確認してください。
 
@@ -378,6 +380,8 @@ Release を本番で実行すると、GitHub Releases に公開した後、`stor
 - **Partner Center に下書きがある**　その下書きを提出するか削除してから再実行します。
 - **価格が無料でない、またはパッケージが x64 の 1 つだけでない**　Partner Center で提出します。
 - **同じ版か新しい版が公開済み**　提出は不要です。
+
+下書きの作成時に応答が届かないと、ジョブは申請の有無を読み直し、実行結果に Partner Center へのリンクを表示します。同時に別の人が作った可能性があるため、自動では削除しません。申請番号と内容を確かめ、この実行で残った不要な下書きだけを削除してから、失敗したジョブを再実行します。
 
 `CommitFailed` になった申請は、理由を調べられるよう残します。Partner Center で原因を確かめ、申請を削除してから再実行してください。ジョブが作った申請を画面で編集すると、[API から確定できなくなります](https://learn.microsoft.com/en-us/windows/uwp/monetize/create-and-manage-submissions-using-windows-store-services)。
 

@@ -130,9 +130,10 @@ class Product:
     def status(self, submission):
         return self.call("GET", f"/submissions/{submission}/status")
 
-    def page(self, submission):
+    def page(self, submission=None):
         products = "https://partner.microsoft.com/dashboard/products"
-        return f"{products}/{self.store_id}/submissions/{submission}"
+        app = f"{products}/{self.store_id}"
+        return f"{app}/submissions/{submission}" if submission else app
 
 
 def read_identity(package):
@@ -215,6 +216,27 @@ def upload(url, package):
         raise StoreError(f"Could not upload the package: {error}") from None
 
 
+def create_draft(product):
+    """A lost reply cannot prove ownership of a draft. Only read the app again."""
+    try:
+        draft = product.call("POST", "/submissions")
+        if not isinstance(draft, dict) or not draft.get("id"):
+            raise StoreError("POST /submissions returned no submission ID")
+        return draft
+    except StoreError as error:
+        try:
+            app = product.call("GET")
+        except StoreError:
+            app = {}
+        pending = app.get("pendingApplicationSubmission") or {}
+        submission = pending.get("id")
+        target = f"submission {submission}" if submission else "for a draft"
+        raise StoreError(
+            f"{error}. A draft may have been created. "
+            f"Check {target} in Partner Center before retrying: {product.page(submission)}"
+        ) from None
+
+
 def discard(product, submission):
     """Delete the draft that this run created. Left alone, it blocks the next run."""
     try:
@@ -295,7 +317,7 @@ def submit(package, version, store_id):
     for language in sorted(listings.keys() - stored):
         log(f"::notice::Add the {language} listing in Partner Center to publish it.")
 
-    draft = product.call("POST", "/submissions")
+    draft = create_draft(product)
     submission = draft["id"]
     log(f"Created the draft {submission}.")
     try:
