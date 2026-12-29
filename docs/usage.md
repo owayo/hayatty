@@ -223,6 +223,7 @@ Click an action or use the arrow keys and press Enter. Hold Ctrl, Alt (Option on
 | Equalize widths of side-by-side panes and heights of stacked panes | `Ctrl` + `Alt` + `E` | `⌥` + `⌘` + `E` |
 | Next or previous tab | `Ctrl` + `Tab` / `Ctrl` + `Shift` + `Tab` | `⌃` + `Tab` / `⌃` + `⇧` + `Tab` |
 | Toggle sidebar | `Ctrl` + `Shift` + `B` | `⌘` + `B` |
+| Title bar menu | `Ctrl` + `Shift` + `P` | — |
 | Settings | `Ctrl` + `Shift` + `,` | `⌘` + `,` |
 | Copy or paste | `Ctrl` + `Shift` + `C` / `Ctrl` + `V` or `Ctrl` + `Shift` + `V` | `⌘` + `C` / `⌘` + `V` |
 | Paste text from clipboard history | Press `Win` + `V` and choose an item | — |
@@ -233,6 +234,14 @@ Click an action or use the arrow keys and press Enter. Hold Ctrl, Alt (Option on
 | Previous or next command | `Ctrl` + `Shift` + `↑` / `Ctrl` + `Shift` + `↓` | `⌘` + `↑` / `⌘` + `↓` |
 
 Workspace and tab shortcuts follow [cmux](https://cmux.com/docs/keyboard-shortcuts). Block actions follow [Warp](https://docs.warp.dev/terminal/blocks/block-actions/).
+
+### Use the keyboard on Windows
+
+Press `Ctrl` + `Shift` + `P` to open the title bar menu. Use the arrow keys to navigate and Enter to choose a command. F10 still goes to the terminal. If you already assigned this shortcut to another action, Hayatty keeps that assignment. You can set a different shortcut for **Title bar menu** in **Settings → Keys**.
+
+- Choose **Window → Rename Tab** or **Rename Workspace** to edit the name. When editing a workspace name, press Tab to reach the emoji field and Space to open the picker.
+- In Settings, press Ctrl + Tab to change pages and Tab to move between controls. Add Shift to go back. Press Enter or Space to activate the outlined control. Press Esc to go back.
+- In the color editor, press Ctrl + Tab to change which color you edit. Use the arrow keys and Enter to choose a swatch. Use the left and right arrows to adjust the RGB values.
 
 ## Send keys and paste text in terminal apps
 

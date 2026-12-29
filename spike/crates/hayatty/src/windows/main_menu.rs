@@ -71,14 +71,22 @@ impl Popup {
     }
 }
 
+fn prepare(app: &App, menu: Option<Menu>, maximized: bool) -> Option<(i32, Popup)> {
+    // The keyboard opens every section under the first title bar button,
+    // whether the window shows four separate buttons or one compact button.
+    let button = app
+        .menu_buttons()
+        .find(|b| menu.is_none() || b.menu == menu)?;
+    Some((button.x, Popup::build(app, menu, maximized)?))
+}
+
 pub(super) fn show(hwnd: HWND, menu: Option<Menu>) {
     let maximized = unsafe { IsZoomed(hwnd) != 0 };
     let Some((x, popup)) = state(|s| {
         if s.composing {
             return None;
         }
-        let button = s.app.menu_buttons().find(|b| b.menu == menu)?;
-        Some((button.x, Popup::build(&s.app, menu, maximized)?))
+        prepare(&s.app, menu, maximized)
     })
     .flatten() else {
         return;
@@ -108,5 +116,17 @@ pub(super) fn show(hwnd: HWND, menu: Option<Menu>) {
         && let Some(action) = with_app(|a| a.menu_action(command))
     {
         act(hwnd, action);
+    }
+}
+
+#[test]
+fn keyboard_menu_contains_all_sections_at_both_title_bar_widths() {
+    let mut a = crate::app::tests::app();
+    for width in [1000, 560] {
+        a.width = width;
+        let (x, popup) = prepare(&a, None, false).unwrap();
+        assert_eq!(x, a.menu_buttons().next().unwrap().x);
+        // SAFETY: this test owns the temporary popup and never displays it.
+        assert_eq!(unsafe { GetMenuItemCount(popup.0) }, Menu::ALL.len() as i32);
     }
 }

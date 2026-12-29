@@ -2135,6 +2135,8 @@ fn open_link(hwnd: HWND, destination: Destination) {
 
 #[path = "windows/main_menu.rs"]
 mod main_menu;
+#[path = "windows/settings.rs"]
+mod settings;
 
 fn act(hwnd: HWND, action: Action) {
     unsafe {
@@ -2397,6 +2399,7 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
     }
     if with_app(|a| {
         a.settings
+            && a.shortcuts.recording
             && !matches!(k, VK_CONTROL | VK_SHIFT | VK_MENU)
             && a.shortcut_editor(chord, repeat)
     }) == Some(true)
@@ -2439,6 +2442,17 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
             match k {
                 VK_RETURN => a.finish_rename(true),
                 VK_TAB => a.rename.as_mut().unwrap().switch(),
+                VK_SPACE
+                    if !ctrl
+                        && !alt
+                        && a.rename
+                            .as_ref()
+                            .is_some_and(crate::rename::Editor::icon_field_active) =>
+                {
+                    a.rename.as_mut().unwrap().open_picker();
+                    a.hover = Target::None;
+                    a.marked.clear();
+                }
                 VK_A if ctrl => a.rename.as_mut().unwrap().selected = true,
                 VK_DELETE | VK_BACK => {
                     a.write(b"\x08");
@@ -2470,26 +2484,30 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
                 })
                 .unwrap_or(false);
             }
-        } else if with_app(|a| a.editor.is_some()) == Some(true) {
-            if ctrl && matches!(k, VK_V | VK_C) {
-                clipboard(hwnd, k == VK_C, None);
-            } else {
-                with_app(|a| match k {
-                    VK_RETURN => a.edit_color(Control::Apply, 0),
+        } else if ctrl && matches!(k, VK_V | VK_C) && with_app(|a| a.editor.is_some()) == Some(true)
+        {
+            clipboard(hwnd, k == VK_C, None);
+        } else if let Some(action) = with_app(|a| {
+            if a.editor.is_some() {
+                match k {
                     VK_BACK | VK_DELETE => {
                         a.write(b"\x08");
                     }
                     VK_A if ctrl => a.edit_color(Control::Hex, 0),
-                    VK_TAB => a.next_color_field(shift),
                     VK_NUMPAD0..=VK_NUMPAD9 => {
                         a.write([b'0' + (k - VK_NUMPAD0) as u8]);
                     }
                     _ if !ctrl && !alt && (k as u8).is_ascii_hexdigit() => {
                         a.write([k as u8]);
                     }
-                    _ => {}
-                });
+                    _ => return settings::navigate(a, k, mods, repeat),
+                }
+                a.settings_focus = None;
+                return Action::None;
             }
+            settings::navigate(a, k, mods, repeat)
+        }) {
+            act(hwnd, action);
         }
         return true;
     }

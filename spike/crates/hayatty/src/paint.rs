@@ -602,6 +602,24 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
     }
     status_bar(app, c);
     overlays(app, c);
+    #[cfg(windows)]
+    if app.settings
+        && app.font.menu.is_none()
+        && let Some([left, top, width, height]) = app.settings_focus
+    {
+        let (x, y) = app.settings_origin();
+        let (x, y) = (x + left, y + top);
+        // Keep the keyboard focus distinct from a selected tab, swatch or toggle.
+        let ink = if app.editor.is_some() {
+            0xffffff
+        } else {
+            ui.fg
+        };
+        c.rect(x, y, width, 2, 0, ink);
+        c.rect(x, y + height - 2, width, 2, 0, ink);
+        c.rect(x, y + 2, 2, height - 4, 0, ink);
+        c.rect(x + width - 2, y + 2, 2, height - 4, 0, ink);
+    }
     if let Some(panel) = &app.mcp_panel {
         panel.draw(app, c);
     }
@@ -2214,6 +2232,13 @@ fn settings_hint(app: &App) -> &str {
             );
         }
         _ => {}
+    }
+    #[cfg(windows)]
+    if app.settings_focus.is_some() {
+        return tr!(
+            "Tab で移動　Enter で決定　Esc で閉じる",
+            "Tab to move   Enter to select   Esc to close"
+        );
     }
     tr!(
         "変更は自動で保存されます。Esc で閉じる",
@@ -4108,6 +4133,29 @@ mod tests {
             assert_eq!(app.hit(TOGGLE_X, BAR / 2), Target::Toggle);
             app.toggle();
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn settings_focus_ring_moves_with_the_panel_and_clears_on_click() {
+        let mut a = crate::app::tests::app();
+        a.open_settings();
+        let (left, width, ..) = crate::language::BUTTONS[0];
+        let top = crate::language::TOP;
+        a.settings_focus = Some([left, top, width, crate::language::HEIGHT]);
+        for (w, h) in [(1000, 600), (580, 370)] {
+            a.resize(w, h);
+            let (x, y) = a.settings_origin();
+            let mut grid = Grid::default();
+            draw(&a, &mut grid);
+            assert!(
+                grid.rects
+                    .contains(&(x + left, y + top, width, 2, a.colors().fg))
+            );
+        }
+        let (x, y) = a.settings_origin();
+        a.click(x + 25, y + 55);
+        assert!(a.settings_focus.is_none());
     }
 
     #[test]

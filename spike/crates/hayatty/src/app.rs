@@ -1110,6 +1110,9 @@ pub struct App {
     #[cfg(windows)]
     pub maximized: bool,
     pub settings: bool,
+    /// Keyboard focus within the settings panel, in panel coordinates.
+    #[cfg(windows)]
+    pub(crate) settings_focus: Option<[i32; 4]>,
     pub shortcuts: shortcuts::Shortcuts,
     pub page: Page,
     pub language: crate::language::Choice,
@@ -1233,6 +1236,8 @@ impl App {
             #[cfg(windows)]
             maximized: false,
             settings: false,
+            #[cfg(windows)]
+            settings_focus: None,
             shortcuts: shortcuts::Shortcuts::load(&config),
             page: Page::General,
             language,
@@ -2510,6 +2515,10 @@ impl App {
         let up = -(lines as isize);
         if self.settings && self.page == Page::Keys {
             self.hover = Target::None;
+            #[cfg(windows)]
+            {
+                self.settings_focus = None;
+            }
             return self.shortcuts.scroll(up);
         }
         if let Some(panel) = &mut self.mcp_panel {
@@ -3042,6 +3051,10 @@ impl App {
         self.local_click(x, y, clicks, MouseModifiers::default())
     }
     pub fn local_click(&mut self, x: i32, y: i32, clicks: usize, mods: MouseModifiers) -> Action {
+        #[cfg(windows)]
+        {
+            self.settings_focus = None;
+        }
         self.cancel_reorder();
         self.selecting = false;
         self.focus_pane_on_click(x, y);
@@ -3382,6 +3395,10 @@ impl App {
         None
     }
     pub fn open_settings(&mut self) {
+        #[cfg(windows)]
+        {
+            self.settings_focus = None;
+        }
         self.cancel_reorder();
         self.close_search();
         self.grid_picker = None;
@@ -3799,6 +3816,10 @@ impl App {
             return true;
         }
         if self.editor.take().is_some() {
+            #[cfg(windows)]
+            {
+                self.settings_focus = None;
+            }
             self.message = None;
             return true;
         }

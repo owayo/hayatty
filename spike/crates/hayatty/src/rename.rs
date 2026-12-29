@@ -61,6 +61,13 @@ impl Editor {
         }
         self.selected = true;
     }
+    #[cfg(windows)]
+    pub(crate) fn icon_field_active(&self) -> bool {
+        self.icon_field && self.picker.is_none()
+    }
+    pub(crate) fn open_picker(&mut self) {
+        self.picker = Some(Box::new(Picker::new(&self.emoji)));
+    }
     pub fn input(&mut self, text: &str) {
         if let Some(p) = &mut self.picker {
             p.input(text);
@@ -214,7 +221,11 @@ impl Editor {
                 bottom - 45,
                 Font::Small,
                 ui.muted,
-                tr!("Enter で保存", "Enter to save"),
+                if cfg!(windows) && self.icon_field {
+                    tr!("Space で絵文字を選択", "Space to pick emoji")
+                } else {
+                    tr!("Enter で保存", "Enter to save")
+                },
             );
         }
         c.rect(x + 204, bottom - 54, 116, 36, 6, ui.line);
@@ -324,7 +335,7 @@ impl App {
                 edit.emoji.clear();
                 edit.emoji_edited = true;
             } else if (70..218).contains(&x) {
-                edit.picker = Some(Box::new(Picker::new(&edit.emoji)));
+                edit.open_picker();
                 self.hover = Target::None;
                 self.marked.clear();
             }
