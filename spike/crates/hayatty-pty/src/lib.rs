@@ -79,6 +79,7 @@ pub enum PtyError {
     },
     MissingExport(String),
     HostTimeout,
+    HostExited,
     StartupPanicked,
     TerminalPanicked,
     InvalidHandle(&'static str),
@@ -110,6 +111,7 @@ impl std::fmt::Display for PtyError {
                 "ConPTY version mismatch (conpty.dll {dll_sha256}, OpenConsole.exe {exe_sha256})"
             ),
             Self::MissingExport(name) => write!(f, "Missing conpty.dll export {name}"),
+            Self::HostExited => f.write_str("OpenConsole exited during startup"),
             Self::HostTimeout => f.write_str("OpenConsole startup timed out"),
             Self::StartupPanicked => f.write_str("Shell startup panicked"),
             Self::TerminalPanicked => f.write_str("Terminal callback panicked"),

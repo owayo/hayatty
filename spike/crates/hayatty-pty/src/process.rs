@@ -637,7 +637,9 @@ pub fn spawn(pc: &PseudoConsole, options: &SpawnOptions<'_>) -> io::Result<Child
     // への参照から作ったポインタは、その欄の範囲しか読めないと見なされうる。構造体の全体から
     // 作ったポインタを、先頭の欄の型に読み替えて渡す。
     let startup_ptr = std::ptr::from_ref(&startup).cast::<STARTUPINFOW>();
-    let suspend = if pc.starting() { CREATE_SUSPENDED } else { 0 };
+    // 子を作る間に実体が終了しても、子の処理を二度実行しないよう再開前に確認する。
+    let host = pc.startup()?;
+    let suspend = if host.is_some() { CREATE_SUSPENDED } else { 0 };
     // SAFETY: コマンドラインは書き換えてよい NUL 終わりの領域である。環境のブロックは NUL 2 つで
     // 終わる UTF-16 で、その印（CREATE_UNICODE_ENVIRONMENT）を付けている。起動の情報は拡張版で、
     // その印（EXTENDED_STARTUPINFO_PRESENT）を付けている。ポインタは、拡張版の構造体の全体を
@@ -677,11 +679,11 @@ pub fn spawn(pc: &PseudoConsole, options: &SpawnOptions<'_>) -> io::Result<Child
         pid: info.dwProcessId,
         removed_env,
     };
-    if suspend != 0 {
+    if let Some(host) = host {
         let thread = thread.ok_or_else(|| {
             io::Error::other(crate::PtyError::InvalidHandle("CreateProcessW (hThread)"))
         });
-        let started = pc.wait_ready().and(thread).and_then(|thread| {
+        let started = host.wait_ready().and(thread).and_then(|thread| {
             // SAFETY: いま止めた状態で作った、子の最初のスレッドである。
             match unsafe { ResumeThread(thread.as_raw()) } {
                 u32::MAX => Err(io::Error::last_os_error()),
