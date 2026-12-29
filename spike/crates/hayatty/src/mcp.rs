@@ -233,6 +233,11 @@ impl Bridge {
             _ => return Some(error(id, -32601, "Method not found")),
         };
         if modern {
+            // Required on both results since 2026-07-28. Zero asks clients not to reuse them.
+            if matches!(method, Some("server/discover" | "tools/list")) {
+                result["ttlMs"] = json!(0);
+                result["cacheScope"] = json!("private");
+            }
             result["resultType"] = json!("complete");
             result["_meta"] = json!({"io.modelcontextprotocol/serverInfo":server_info()});
         }

@@ -137,8 +137,11 @@ fn run_git<T>(
         use std::os::windows::process::CommandExt;
         git.creation_flags(0x08000000);
     }
+    // `git diff` は --no-optional-locks を付けても、更新時刻だけが変わったファイルを見つけると
+    // 索引を書き直す。その間は index.lock を取り、利用者の `git add` などを失敗させる。
     let mut child = git
-        .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
+        .args(["-c", "diff.autoRefreshIndex=false", "-C"])
         .arg(path)
         .args(args)
         .env_remove("GIT_DIR")
@@ -896,6 +899,52 @@ mod tests {
         ] {
             assert_eq!(remote_host(url), None, "{url:?}");
         }
+    }
+
+    #[test]
+    fn counting_lines_leaves_the_index_to_the_user() {
+        let root = std::env::temp_dir().join(format!("hayatty-index-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let file = |name: &str, text: &str, age: u64| {
+            let path = root.join(name);
+            std::fs::write(&path, text).unwrap();
+            let time = std::time::SystemTime::now() - Duration::from_secs(age);
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        file("kept", "one\n", 60);
+        file("edited", "one\n", 60);
+        git(&root, &["init"]).unwrap();
+        git(&root, &["add", "."]).unwrap();
+        let commit = ["commit", "--no-gpg-sign", "-m", "initial"];
+        let user = [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ];
+        let hooks = ["-c", "core.hooksPath=.disabled"];
+        git(&root, &[&user[..], &hooks, &commit].concat()).unwrap();
+        // 整形ツールや上書き保存は、同じ内容のまま更新時刻だけを変える。
+        file("kept", "one\n", 30);
+        file("edited", "one\ntwo\n", 30);
+        let index = root.join(".git/index");
+        let state = || {
+            let time = std::fs::metadata(&index).unwrap().modified().unwrap();
+            (std::fs::read(&index).unwrap(), time)
+        };
+        let before = state();
+        let request = Request {
+            path: root.clone(),
+            diff: true,
+        };
+        let counts = Changes {
+            added: 1,
+            removed: 0,
+        };
+        assert_eq!(read(&request).unwrap().changes, Some(counts));
+        assert!(state() == before, "the index was rewritten");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
