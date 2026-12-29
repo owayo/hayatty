@@ -301,6 +301,47 @@ unsafe extern "system" fn commands(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 }
 
 #[test]
+fn link_errors_belong_to_the_window_and_startup_errors_need_no_owner() {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    thread_local! {
+        static OWNER: Cell<Option<HWND>> = const { Cell::new(None) };
+    }
+    unsafe extern "system" fn cancel_dialog(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+        // SAFETY: HCBT_CREATEWND の間だけ有効な作成情報を読む。
+        if code == HCBT_CREATEWND as i32 {
+            let owner = unsafe { (*(*(l as *const CBT_CREATEWNDW)).lpcs).hwndParent };
+            OWNER.set(Some(owner));
+            return 1; // ダイアログは表示しない。
+        }
+        unsafe { CallNextHookEx(null_mut(), code, w, l) }
+    }
+    Pump::run(|_| {
+        let window = Framed::new();
+        let keys = input(0, 1);
+        // SAFETY: このテストのスレッドでダイアログを作る間だけ監視する。
+        unsafe {
+            let hook = SetWindowsHookExW(
+                WH_CBT,
+                Some(cancel_dialog),
+                null_mut(),
+                GetCurrentThreadId(),
+            );
+            assert!(!hook.is_null());
+            open_link(window.0, Destination::File("invalid\0path".into()));
+            let link = OWNER.take();
+            error("startup");
+            let startup = OWNER.take();
+            UnhookWindowsHookEx(hook);
+            assert_eq!(link, Some(window.0));
+            assert_eq!(startup, Some(null_mut()));
+        }
+        window.tap(VK_UP);
+        window.tap(VK_F5);
+        assert_eq!(sent(&keys), "\x1b[A\x1b[15~");
+    });
+}
+
+#[test]
 fn alt_space_and_alt_f4_still_reach_the_system() {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     Pump::run(|_| {

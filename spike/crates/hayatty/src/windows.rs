@@ -181,9 +181,14 @@ pub fn attach_console() {
     }
 }
 pub fn error(msg: &str) {
+    window_error(null_mut(), msg);
+}
+
+fn window_error(hwnd: HWND, msg: &str) {
+    // SAFETY: 起動前と終了後だけは所有者がない。文字列は表示が終わるまで有効。
     unsafe {
         MessageBoxW(
-            null_mut(),
+            hwnd,
             wide(msg).as_ptr(),
             w!("Hayatty"),
             MB_OK | MB_ICONERROR,
@@ -2027,10 +2032,13 @@ fn resize_grid(hwnd: HWND, cols: i32, rows: i32) -> Result<(), &'static str> {
 
 fn open_link(hwnd: HWND, destination: Destination) {
     let Some(destination) = destination.checked() else {
-        error(tr!(
-            "実行ファイル、またはアクセスできないリンク先です。",
-            "Executable or inaccessible link target."
-        ));
+        window_error(
+            hwnd,
+            tr!(
+                "実行ファイル、またはアクセスできないリンク先です。",
+                "Executable or inaccessible link target."
+            ),
+        );
         return;
     };
     // SAFETY: both strings remain alive for the synchronous call. The target is
@@ -2060,10 +2068,10 @@ fn open_link(hwnd: HWND, destination: Destination) {
         ) as isize
             <= 32
         {
-            error(tr!(
-                "リンク先を開けませんでした。",
-                "Could not open the link."
-            ));
+            window_error(
+                hwnd,
+                tr!("リンク先を開けませんでした。", "Could not open the link."),
+            );
         }
     }
 }
@@ -2148,7 +2156,7 @@ fn act(hwnd: HWND, action: Action) {
                 ) == IDYES
                 {
                     if let Err(e) = associations::set(on) {
-                        error(&e.to_string());
+                        window_error(hwnd, &e.to_string());
                     }
                     with_app(|a| {
                         if let Some(value) = a.options.get_mut(i) {
