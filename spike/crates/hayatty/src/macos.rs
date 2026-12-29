@@ -31,7 +31,8 @@ use objc2_core_text::{CTFont, CTFontSymbolicTraits};
 use objc2_foundation::{
     MainThreadMarker, NSAppleEventDescriptor as Descriptor, NSArray, NSAttributedString,
     NSCharacterSet, NSData, NSDictionary, NSNotification, NSNumber, NSObject, NSObjectProtocol,
-    NSPoint, NSRange, NSRect, NSScriptCommand, NSSet, NSSize, NSString, NSURL, ns_string,
+    NSPoint, NSRange, NSRect, NSScriptCommand, NSSet, NSSize, NSString, NSURL, NSUserDefaults,
+    ns_string,
 };
 use session_end::SessionEnd;
 use std::{
@@ -3639,6 +3640,28 @@ pub(crate) fn finish(app: &RefCell<App>, size: NSSize) {
     }
 }
 
+// Register a process-local fallback. Explicit app or system preferences take precedence.
+fn register_key_repeat(defaults: &NSUserDefaults) {
+    let values = NSDictionary::<NSString, AnyObject>::from_slices(
+        &[ns_string!("ApplePressAndHoldEnabled")],
+        &[&NSNumber::new_bool(false)],
+    );
+    // SAFETY: the dictionary contains an NSString key and a property-list boolean.
+    unsafe { defaults.registerDefaults(&values) };
+}
+
+#[test]
+fn key_repeat_uses_the_volatile_registration_domain() {
+    let defaults = NSUserDefaults::new();
+    register_key_repeat(&defaults);
+    // SAFETY: Foundation exports this immutable domain name.
+    let values = defaults.volatileDomainForName(unsafe { objc2_foundation::NSRegistrationDomain });
+    let value = values
+        .objectForKey(ns_string!("ApplePressAndHoldEnabled"))
+        .unwrap();
+    assert!(!value.downcast_ref::<NSNumber>().unwrap().boolValue());
+}
+
 pub fn run(launch: Launch) -> ExitCode {
     if !launch.transient() {
         let single = crate::preferences::read(crate::preferences::Setting::SingleWindow);
@@ -3661,6 +3684,7 @@ pub fn run(launch: Launch) -> ExitCode {
     }
     let mtm = MainThreadMarker::new().expect("AppKit needs the main thread");
     autoreleasepool(|_| {
+        register_key_repeat(&NSUserDefaults::standardUserDefaults());
         // Cocoa looks up the command class by its name in Hayatty.sdef.
         HayattyScriptCommand::class();
         let ns = NSApplication::sharedApplication(mtm);
