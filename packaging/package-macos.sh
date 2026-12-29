@@ -16,10 +16,24 @@ bash packaging/bundle-macos.sh "$1" "$app"
 archive=dist/hayatty-macos-arm64.tar.gz
 pkg=dist/hayatty-macos-arm64.pkg
 tar -czf "$archive" -C "$stage/image" Hayatty.app
-pkgbuild --component "$app" --install-location /Applications --identifier dev.owayo.hayatty \
+components="$stage/components.plist"
+pkgbuild --analyze --root "$stage/image" "$components"
+[[ $(plutil -extract 0.RootRelativeBundlePath raw "$components") == Hayatty.app ]]
+plutil -replace 0.BundleIsRelocatable -bool NO "$components"
+pkgbuild --root "$stage/image" --component-plist "$components" \
+    --install-location /Applications --identifier dev.owayo.hayatty \
     --version "${HAYATTY_VERSION:-0.0.0}" "$pkg"
 pkgutil --payload-files "$pkg" > "$stage/payload"
 awk '/Hayatty.app\/Contents\/MacOS\/hayatty$/ { found=1 } END { exit !found }' "$stage/payload"
+
+# An empty <relocate/> is normal. A child would allow updating a copy elsewhere.
+pkgutil --expand "$pkg" "$stage/expanded"
+fixed='boolean(/pkg-info[@install-location="/Applications" and not(@relocatable="true")
+    and not(relocate/*) and bundle[@id="dev.owayo.hayatty" and @path="./Hayatty.app"]])'
+[[ $(xmllint --xpath "$fixed" "$stage/expanded/PackageInfo") == true ]] || {
+    echo "Expected a fixed installation at /Applications/Hayatty.app" >&2
+    exit 1
+}
 
 ln -s /Applications "$stage/image/Applications"
 dmg="$stage/hayatty-macos-arm64.dmg"
