@@ -79,6 +79,31 @@ fn store_build_rejects_installer_verbs_and_passes_msix_validation() {
 }
 
 #[cfg(windows)]
+#[test]
+fn setup_version_defaults_to_the_binary_and_accepts_a_numeric_release() {
+    let version = |release: Option<&str>| {
+        let mut command = packaging_script("windows-version.ps1");
+        command.arg(CLI).env_remove("HAYATTY_VERSION");
+        if let Some(value) = release {
+            command.env("HAYATTY_VERSION", value);
+        }
+        command.output().unwrap()
+    };
+    for (release, expected) in [
+        (
+            None,
+            option_env!("HAYATTY_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+        ),
+        (Some("27.1.2"), "27.1.2"),
+    ] {
+        let output = version(release);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
+    }
+    assert!(!version(Some("27.1.2-beta")).status.success());
+}
+
+#[cfg(windows)]
 fn failure(command: &mut Command) -> Option<String> {
     let output = command.output().unwrap();
     // PowerShell can break an error message in the middle of a word.
@@ -473,6 +498,17 @@ fn installs_updates_and_removes_only_the_managed_binary() {
         assert_eq!(fs::read(&bin).unwrap(), fs::read(CLI).unwrap());
         #[cfg(target_os = "macos")]
         {
+            let expected = option_env!("HAYATTY_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+            for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+                let output = Command::new("/usr/libexec/PlistBuddy")
+                    .arg("-c")
+                    .arg(format!("Print :{key}"))
+                    .arg(app.join("Contents/Info.plist"))
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
+            }
             let resources = app.join("Contents/Resources");
             assert!(resources.join("app.icns").is_file());
             for lang in ["en", "ja"] {

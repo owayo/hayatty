@@ -16,13 +16,14 @@ bash packaging/bundle-macos.sh "$1" "$app"
 archive=dist/hayatty-macos-arm64.tar.gz
 pkg=dist/hayatty-macos-arm64.pkg
 tar -czf "$archive" -C "$stage/image" Hayatty.app
+version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")
 components="$stage/components.plist"
 pkgbuild --analyze --root "$stage/image" "$components"
 [[ $(plutil -extract 0.RootRelativeBundlePath raw "$components") == Hayatty.app ]]
 plutil -replace 0.BundleIsRelocatable -bool NO "$components"
 pkgbuild --root "$stage/image" --component-plist "$components" \
     --install-location /Applications --identifier dev.owayo.hayatty \
-    --version "${HAYATTY_VERSION:-0.0.0}" "$pkg"
+    --version "$version" "$pkg"
 pkgutil --payload-files "$pkg" > "$stage/payload"
 awk '/Hayatty.app\/Contents\/MacOS\/hayatty$/ { found=1 } END { exit !found }' "$stage/payload"
 

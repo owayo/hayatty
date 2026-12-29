@@ -1,12 +1,18 @@
 #!/bin/bash
 set -euo pipefail
 bin=$1
+[[ $bin == */* ]] || bin="./$bin"
 app=$2
 identity=${3:--}
 base=$(cd "$(dirname "$0")/.." && pwd)
-version=${HAYATTY_VERSION:-0.0.0}
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 [[ $(lipo -archs "$bin") == arm64 ]] || { echo "Expected an arm64 executable" >&2; exit 1; }
+version=${HAYATTY_VERSION:-}
+if [[ -z $version ]]; then
+    output=$("$bin" --version)
+    [[ $output == "hayatty "* ]] || { echo "Cannot read the Hayatty version" >&2; exit 1; }
+    version=${output#hayatty }
+fi
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a numeric version" >&2; exit 1; }
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 755 "$bin" "$app/Contents/MacOS/hayatty"
 install -m 644 "$base/assets/icons/app.icns" "$base/LICENSE" "$app/Contents/Resources/"
