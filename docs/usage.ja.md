@@ -115,6 +115,8 @@ Windows では日本語に BIZ UDゴシック、英数字に Cascadia Mono を�
 
 設定は両 OS とも `~/.config/hayatty/config.toml` に保存し、初回に旧版の設定を引き継ぎます。`XDG_CONFIG_HOME` に絶対パスを指定すると、そこが `~/.config` の代わりになります。同じフォルダに `window-size.json` と、復元を有効にした場合は `workspaces.json` が入ります。通常版ではエクスプローラーとの連携に Windows のレジストリを使います。
 
+起動時に設定を読み込めない場合は「一般」に理由を表示し、既定値で起動します。前回の配置を保護するため、その回は配置を保存しません。設定ファイルの書式と文字コード（UTF-8）を確認してから再起動してください。
+
 ```toml
 ui-font-size = 14
 terminal-font-size = 13

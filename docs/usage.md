@@ -115,6 +115,8 @@ Emoji sequences such as 👩‍💻 occupy two cells by default. Terminal applic
 
 Hayatty imports older settings on first use and writes `~/.config/hayatty/config.toml` on both systems. An absolute `XDG_CONFIG_HOME` overrides `~/.config`. The same folder holds `window-size.json` and, when enabled, `workspaces.json`. The standalone edition stores Explorer associations in the Windows registry.
 
+If Hayatty cannot read the settings at startup, it shows the reason in General and uses the defaults. It skips saving the layout for that session to protect the previous layout. Check the file syntax and UTF-8 encoding, then restart Hayatty.
+
 ```toml
 ui-font-size = 14
 terminal-font-size = 13

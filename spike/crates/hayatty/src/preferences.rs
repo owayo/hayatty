@@ -325,11 +325,18 @@ fn migrate(old: &Path) -> DocumentMut {
     doc
 }
 
-fn config() -> io::Result<DocumentMut> {
+pub(crate) fn config() -> io::Result<DocumentMut> {
     load_config(
         &settings_dir()?,
         || Ok(migrate(&legacy_dir()?)),
         !cfg!(test),
+    )
+}
+
+pub(crate) fn config_syntax_message() -> &'static str {
+    tr!(
+        "config.toml の書式と UTF-8 を確認してください。",
+        "Check config.toml syntax and UTF-8 encoding."
     )
 }
 
@@ -339,7 +346,17 @@ fn load_config(
     create: bool,
 ) -> io::Result<DocumentMut> {
     let file = dir.join("config.toml");
-    let text = match fs::read_to_string(&file) {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, config_syntax_message());
+    let read = || {
+        fs::read_to_string(&file).map_err(|e| {
+            if e.kind() == io::ErrorKind::InvalidData {
+                invalid()
+            } else {
+                e
+            }
+        })
+    };
+    let text = match read() {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let doc = initial()?;
@@ -361,18 +378,13 @@ fn load_config(
             match result {
                 Ok(()) => return Ok(doc),
                 // A dangling symlink also occupies the name. Retry the read only once.
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => fs::read_to_string(file)?,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read()?,
                 Err(e) => return Err(e),
             }
         }
         Err(e) => return Err(e),
     };
-    text.parse().map_err(|_| {
-        io::Error::other(tr!(
-            "config.toml の書式を確認してください。",
-            "Check the syntax of config.toml."
-        ))
-    })
+    text.parse().map_err(|_| invalid())
 }
 
 fn write_config_temp(file: &Path, doc: &DocumentMut) -> io::Result<PathBuf> {
@@ -915,6 +927,24 @@ impl Fonts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_toml_and_non_utf8_report_the_same_actionable_error() {
+        let dir =
+            std::env::temp_dir().join(format!("hayatty-invalid-{}", getrandom::u64().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        for bytes in [
+            b"cursor-color = #FF8000".as_slice(),
+            b"# \x82\xa0",
+            b"\xff\xfe#\0",
+        ] {
+            fs::write(dir.join("config.toml"), bytes).unwrap();
+            let err = load_config(&dir, || unreachable!(), false).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(err.to_string(), config_syntax_message());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

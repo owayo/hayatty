@@ -20,6 +20,8 @@ const MAX_TABS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LayoutError {
+    ConfigSyntax,
+    ConfigRead,
     Read,
     Invalid,
     TooLarge,
@@ -29,6 +31,10 @@ pub(crate) enum LayoutError {
 impl LayoutError {
     fn reason(self) -> String {
         match self {
+            Self::ConfigSyntax => preferences::config_syntax_message().into(),
+            Self::ConfigRead => {
+                tr!("config.toml を読み込めません。", "Cannot read config.toml.").into()
+            }
             Self::Read => tr!("配置を読み込めません", "Cannot read layout").into(),
             Self::Invalid => tr!("配置が不正です", "Invalid layout").into(),
             Self::TooLarge => tr!("配置は 1 MiB までです", "Layout over 1 MiB").into(),
@@ -38,6 +44,12 @@ impl LayoutError {
 
     pub(crate) fn warning(self) -> String {
         let reason = self.reason();
+        if matches!(self, Self::ConfigSyntax | Self::ConfigRead) {
+            return tr_format!(
+                "{reason} 配置の保存を停止中です。",
+                "{reason} Layout saving paused."
+            );
+        }
         tr_format!(
             "{reason}。保存停止中。復元オフで配置を削除",
             "{reason}. Saving paused. Disable restore to delete it."
@@ -318,14 +330,22 @@ pub fn save(app: &App) -> io::Result<()> {
 }
 
 fn save_at(app: &App, time: SystemTime) -> io::Result<()> {
-    if !app.transient && app.restore_error.is_none() && preferences::read(Setting::Restore) {
+    if app.transient || app.restore_error.is_some() {
+        return Ok(());
+    }
+    let enabled = match preferences::config() {
+        Ok(doc) => preferences::read_from(&doc, Setting::Restore),
+        Err(_) if app.session.active.is_none() => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if enabled {
         let now = time
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_millis() as u64;
         let mut lock = transaction()?;
         // Disabling restore may have deleted the file while we waited.
-        if !preferences::read(Setting::Restore) {
+        if !preferences::read_from(&preferences::config()?, Setting::Restore) {
             return Ok(());
         }
         let mut windows = read_windows()?;
@@ -497,8 +517,20 @@ fn try_restore(
 }
 
 pub fn restore(app: &mut App, activate: bool) -> bool {
-    if app.transient || !preferences::read(Setting::Restore) {
+    if app.transient {
         return false;
+    }
+    match preferences::config() {
+        Err(e) => {
+            app.restore_error = Some(if e.kind() == io::ErrorKind::InvalidData {
+                LayoutError::ConfigSyntax
+            } else {
+                LayoutError::ConfigRead
+            });
+            return false;
+        }
+        Ok(doc) if !preferences::read_from(&doc, Setting::Restore) => return false,
+        Ok(_) => {}
     }
     let child = std::env::args_os()
         .nth(1)
@@ -747,6 +779,45 @@ mod tests {
         assert!(child.remove_space(0));
         close(&child, 62_000);
         assert!(!dir.join(FILE).exists());
+    }
+
+    #[test]
+    fn config_errors_preserve_the_layout_at_launch_and_exit() {
+        let Some(dir) = session_dir("bad-config") else {
+            return;
+        };
+        let file = dir.join(FILE);
+        let config = dir.join("config.toml");
+        save(&deferred_app(&[1])).unwrap();
+        let saved = fs::read(&file).unwrap();
+        let mut active = deferred_app(&[]);
+        assert!(restore(&mut active, false));
+        active.spaces[0].custom_name = Some("changed".into());
+        for bytes in [
+            b"cursor-color = #FF8000".as_slice(),
+            b"# \x82\xa0",
+            b"\xff\xfe#\0",
+        ] {
+            fs::write(&config, bytes).unwrap();
+            assert_eq!(
+                save(&active).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            let mut provisional = deferred_app(&[1]);
+            assert!(!restore(&mut provisional, false));
+            provisional.open_settings();
+            assert_eq!(
+                provisional.message,
+                Some(LayoutError::ConfigSyntax.warning())
+            );
+            fs::write(&config, "restore-workspaces = true\n").unwrap();
+            save(&provisional).unwrap();
+            assert_eq!(fs::read(&file).unwrap(), saved);
+        }
+        fs::write(&config, "restore-workspaces = false\n").unwrap();
+        let mut disabled = deferred_app(&[]);
+        assert!(!restore(&mut disabled, false));
+        assert!(disabled.restore_error.is_none());
     }
 
     #[test]
