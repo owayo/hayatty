@@ -1,0 +1,2 @@
+"NSLocalNetworkUsageDescription" = "Commands you run in Hayatty, such as ssh and curl, and LAN agent chat can connect to devices on your local network.";
+"NSAppleEventsUsageDescription" = "Scripts you run in Hayatty can send Apple events to control other apps.";

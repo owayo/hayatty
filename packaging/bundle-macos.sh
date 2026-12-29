@@ -11,6 +11,12 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 755 "$bin" "$app/Contents/MacOS/hayatty"
 install -m 644 "$base/assets/icons/app.icns" "$base/LICENSE" "$app/Contents/Resources/"
 install -m 644 "$base/packaging/Hayatty.sdef" "$app/Contents/Resources/"
+for lang in en ja; do
+    locale="$app/Contents/Resources/$lang.lproj"
+    mkdir -p "$locale"
+    install -m 644 "$base/packaging/$lang.lproj/InfoPlist.strings" "$locale/"
+    plutil -lint "$locale/InfoPlist.strings"
+done
 fonts="$app/Contents/Resources/fonts"
 mkdir -p "$fonts"
 install -m 644 "$base/assets/fonts/"{FiraCode-Regular.ttf,FiraCode-Bold.ttf,SymbolsNerdFontMono-Regular.ttf,NOTICES.txt,SHA256SUMS} "$fonts/"

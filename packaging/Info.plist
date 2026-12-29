@@ -10,7 +10,9 @@
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>CFBundleVersion</key><string>@VERSION@</string>
     <key>CFBundleShortVersionString</key><string>@VERSION@</string>
-    <key>NSLocalNetworkUsageDescription</key><string>Connect to the computers you approve for LAN agent chat.</string>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Commands you run in Hayatty, such as ssh and curl, and LAN agent chat can connect to devices on your local network.</string>
+    <key>NSAppleEventsUsageDescription</key><string>Scripts you run in Hayatty can send Apple events to control other apps.</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSAppleScriptEnabled</key><true/>
     <key>OSAScriptingDefinition</key><string>Hayatty.sdef</string>

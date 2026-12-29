@@ -1,0 +1,2 @@
+"NSLocalNetworkUsageDescription" = "Hayatty で実行する ssh や curl などのコマンドと「LAN で AI 会話」が、ローカルネットワーク上の機器に接続します。";
+"NSAppleEventsUsageDescription" = "Hayatty で実行するスクリプトが、Apple イベントを送信してほかのアプリを操作します。";

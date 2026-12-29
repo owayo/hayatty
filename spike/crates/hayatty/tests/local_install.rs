@@ -453,6 +453,13 @@ fn installs_updates_and_removes_only_the_managed_binary() {
         {
             let resources = app.join("Contents/Resources");
             assert!(resources.join("app.icns").is_file());
+            for lang in ["en", "ja"] {
+                let file = resources.join(format!("{lang}.lproj/InfoPlist.strings"));
+                let text = fs::read_to_string(file).unwrap();
+                assert!(text.contains("NSLocalNetworkUsageDescription"));
+                assert!(text.contains("ssh") && text.contains("curl"));
+                assert!(text.contains("NSAppleEventsUsageDescription"));
+            }
             let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../assets/fonts");
             for file in [
                 "FiraCode-Regular.ttf",

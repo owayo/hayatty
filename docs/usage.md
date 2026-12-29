@@ -399,6 +399,12 @@ Each session supports up to eight participants including yourself, 64 sends per 
 
 If the connection fails, check that both PCs can reach each other on the same private IPv4 subnet. Check macOS Local Network permissions or Windows Firewall. For multiple interfaces, specify the preferred local IPv4 address in `local_ip` when calling `room_open`.
 
+## If you can’t connect to a LAN device on macOS
+
+On macOS 15 and later, running `ssh` or `curl` in Hayatty to connect to a device on your LAN may prompt you to allow Hayatty to access your local network. LAN agent chat uses the same permission.
+
+If you can’t connect, check Hayatty under **System Settings → Privacy & Security → Local Network**.
+
 ## AppleScript on macOS
 
 If you omit `working folder` from `create tab`, the new tab inherits the working directory of the selected tab in the target workspace. An explicit path takes precedence.
