@@ -600,6 +600,11 @@ impl App {
         self.search.is_some()
     }
 
+    #[cfg(all(test, windows))]
+    pub(crate) fn search_text(&self) -> String {
+        self.search.as_ref().unwrap().query.clone()
+    }
+
     pub(crate) fn search_range(&self) -> Option<(Point, Point)> {
         let (a, b) = self.search.as_ref()?.hit?;
         let tab = self.tab();
