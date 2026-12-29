@@ -140,6 +140,47 @@ fn close_button_confirms_only_the_clicked_pane_without_switching_focus() {
 }
 
 #[test]
+fn closing_a_pane_focuses_the_expanding_sibling_on_either_axis() {
+    for vertical in [true, false] {
+        for (four, closing, expected) in [
+            (true, 2, 4),
+            (true, 4, 2),
+            (true, 3, 5),
+            (true, 5, 3),
+            (false, 2, 4),
+            (false, 4, 2),
+            (false, 3, 2),
+        ] {
+            let mut a = app();
+            grid(&mut a, 150, 40);
+            a.pane_key('d', vertical);
+            a.select_tab(1);
+            a.pane_key('d', !vertical);
+            if four {
+                a.select_tab(2);
+                a.pane_key('d', !vertical);
+            }
+            let index = a
+                .workspace()
+                .tabs
+                .iter()
+                .position(|t| t.id == closing)
+                .unwrap();
+            a.select_tab(index);
+            let Action::ConfirmClose(request) = a.menu_action(Command::ClosePane) else {
+                panic!()
+            };
+            assert!(!a.apply_close(request));
+            assert_eq!(
+                a.tab().id,
+                expected,
+                "vertical={vertical}, closing={closing}"
+            );
+        }
+    }
+}
+
+#[test]
 fn menu_and_last_tab_share_confirmation_and_recheck_the_target() {
     let mut a = app();
     grid(&mut a, 120, 40);
@@ -833,6 +874,84 @@ fn inactive_history_offsets_live_rows_and_moves_when_old_lines_are_lost() {
 }
 
 #[test]
+fn split_alternate_screen_and_wraps_update_actions_and_guide_rows() {
+    let mut a = split_app();
+    let mut damage = OutputDamage::default();
+    a.tab_mut()
+        .term
+        .feed(b"one\r\ntwo\r\nthree\r\n\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07out\r\n");
+    damage.presented(&mut a, 1.);
+    for bytes in [b"\x1b[?1049h", b"\x1b[?1049l"] {
+        a.tab_mut().term.feed(bytes);
+        assert!(a.pane_changes(&damage).is_none());
+        damage.presented(&mut a, 1.);
+        a.spaces[0].tabs[1].term.feed(bytes);
+        let bands = a.pane_changes(&damage).unwrap();
+        assert_eq!(bands.len(), 1);
+        assert_eq!(bands[0].index, 1);
+        damage.presented(&mut a, 1.);
+    }
+    let cols = a.tab().term.cols();
+    for (text, expected) in [
+        (
+            format!("\x1b7\x1b[H{}\x1b8", "x".repeat(cols + 5)),
+            vec![0, 1, 3, 4],
+        ),
+        (format!("\x1b7\x1b[1;{cols}Hx\x1b8"), vec![3, 4]),
+        ("y".repeat(cols + 5), vec![5, 6]),
+    ] {
+        a.tab_mut().term.feed(text.as_bytes());
+        let bands = a.pane_changes(&damage).unwrap();
+        assert_eq!(
+            bands.into_iter().flat_map(|b| b.rows).collect::<Vec<_>>(),
+            expected
+        );
+        damage.presented(&mut a, 1.);
+    }
+}
+
+#[test]
+fn active_shell_exit_updates_the_status_bar_once_in_split_view() {
+    for (named, title, run) in [
+        (false, false, false),
+        (false, false, true),
+        (true, true, true),
+        (false, true, false),
+    ] {
+        let mut a = split_app();
+        let active = connect_output(a.tab_mut());
+        let other = connect_output(&mut a.spaces[0].tabs[1]);
+        a.tab_mut().custom_name = named.then(|| "named".into());
+        if title {
+            active.send(Output::from_bytes(b"\x1b]2;app\x07")).unwrap();
+        }
+        if run {
+            active
+                .send(Output::from_bytes(
+                    b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07",
+                ))
+                .unwrap();
+        }
+        a.sync_output();
+        let mut damage = OutputDamage::default();
+        damage.presented(&mut a, 1.);
+        active.send(Output::End("Exit 1".into())).unwrap();
+        a.sync_output();
+        assert_eq!(a.tab().exit_label().as_deref(), Some("終了 1"));
+        assert!(a.pane_changes(&damage).is_none());
+        damage.presented(&mut a, 1.);
+        other.send(Output::from_bytes(b"next")).unwrap();
+        a.sync_output();
+        assert!(a.pane_changes(&damage).is_some());
+        damage.presented(&mut a, 1.);
+        other.send(Output::End("Exit 2".into())).unwrap();
+        a.sync_output();
+        assert!(a.pane_changes(&damage).is_some());
+        assert_eq!(a.tab().exit_label().as_deref(), Some("終了 1"));
+    }
+}
+
+#[test]
 fn split_mouse_status_changes_request_a_full_repaint() {
     let mut a = app();
     a.mouse_enabled = true;
@@ -879,6 +998,38 @@ fn unchanged_split_mouse_status_keeps_partial_repaints() {
         a.sync_output();
         assert_eq!(a.mouse_status(), Some("マウス送信中"));
         assert!(a.pane_changes(&damage).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn revealing_panes_clears_only_visible_output_marks_before_the_first_paint() {
+    for action in ["switch", "zoom", "hide", "filter"] {
+        let mut a = split_app();
+        let left = connect_output(&mut a.spaces[0].tabs[1]);
+        let hidden = connect_output(&mut a.spaces[0].tabs[0]);
+        a.tab_mut()
+            .term
+            .feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07done\r\n\x1b]133;D;0\x07");
+        let show = |a: &mut App, visible: bool| match action {
+            "switch" => a.select(usize::from(!visible)),
+            "zoom" => assert!(a.pane_key('z', false)),
+            "hide" => a.change_visibility(visible),
+            _ => a.toggle_filter(),
+        };
+        show(&mut a, false);
+        left.send(Output::from_bytes(b"built\x07\x1b]9;done\x07"))
+            .unwrap();
+        hidden.send(Output::from_bytes(b"hidden")).unwrap();
+        a.sync_output();
+        assert!(a.spaces[0].tabs[1].unread, "{action}");
+        show(&mut a, true);
+        assert!(!a.workspace().tabs[1].unread, "{action}");
+        assert!(a.workspace().tabs[0].unread);
+        assert!(a.workspace().tabs[1].term.has_bell());
+        assert!(a.notices.unread((1, 2)));
+        a.select_tab(1);
+        assert!(!a.tab().term.has_bell());
+        assert!(!a.notices.unread((1, 2)));
     }
 }
 

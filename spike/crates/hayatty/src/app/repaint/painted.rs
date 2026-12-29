@@ -310,7 +310,7 @@ mod tests {
             damage.presented(&mut a, 1.);
             assert_eq!(damage.panes.len(), 2);
             assert_eq!(damage.painted.bytes, 0);
-            assert!(damage.panes.iter().all(|p| p.rows.len() == 40));
+            assert!(damage.panes.iter().all(|p| p.text.rows.len() == 40));
         }
         let active = a.workspace().active;
         let text = "x".repeat(4096);
@@ -326,7 +326,7 @@ mod tests {
             damage
                 .panes
                 .iter()
-                .all(|p| p.bytes > 0 && p.bytes <= MAX_BYTES / 2)
+                .all(|p| p.text.bytes > 0 && p.text.bytes <= MAX_BYTES / 2)
         );
         damage.release();
         assert_eq!(damage.panes.capacity(), 0);

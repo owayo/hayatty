@@ -685,7 +685,13 @@ impl Repaint {
                 shifted |= moved;
                 moved
             }) {
-                let changed = !parts.is_empty();
+                // A blink delayed until the next output frame can be in a different pane.
+                let changed = !parts.is_empty() || self.cursor.is_some();
+                if let Some(cell) = &self.cursor
+                    && unsafe { InvalidateRect(hwnd, &cell.rect, 0) } == 0
+                {
+                    return unsafe { InvalidateRect(hwnd, null(), 0) != 0 };
+                }
                 for part in parts {
                     let band = Band::pane(app, dpi, part.index, part.area, part.rows);
                     if unsafe { InvalidateRect(hwnd, &band.rect, 0) } == 0 {
@@ -753,7 +759,11 @@ impl Repaint {
         let row = app.display_cursor().0.0;
         Some(Band {
             rows: row..row + 1,
-            part: Section::Rows,
+            part: if app.split_view() {
+                Section::Pane(app.workspace().active, app.pane_area())
+            } else {
+                Section::Rows
+            },
             rect: RECT {
                 left: px(x),
                 top: grid.device(y),
@@ -767,7 +777,9 @@ impl Repaint {
     pub(super) fn invalidate_cursor(&mut self, hwnd: HWND, app: &App, now: bool) {
         let dpi = scale(hwnd);
         self.cursor = Self::cursor_cell(app, dpi);
-        self.include_cursor(app, dpi);
+        if !app.split_view() {
+            self.include_cursor(app, dpi);
+        }
         if now && let Some(cell) = &self.cursor {
             // SAFETY: Windows copies the rectangle into its update region.
             unsafe { InvalidateRect(hwnd, &cell.rect, 0) };
@@ -789,9 +801,6 @@ impl Repaint {
         app: &mut App,
         resources: &mut RenderResources,
     ) -> bool {
-        if app.split_view() {
-            return false;
-        }
         let Some(cell) = self.cursor.take() else {
             return false;
         };
@@ -2907,6 +2916,43 @@ mod tests {
             let mut rows = Vec::new();
             repaint.changes(&a, &band, None, |_| true, |r| rows.extend(r));
             assert_eq!(rows, [5, 8], "{selected}");
+        }
+    }
+
+    #[test]
+    fn split_blink_matches_full_paint_over_wide_characters_in_offset_panes() {
+        for dpi in [1., 1.25, 1.5] {
+            for down in [true, false] {
+                let mut a = app();
+                a.set_display_scale(dpi);
+                assert!(a.pane_key('d', down));
+                let _tx = connect_output(a.tab_mut());
+                a.focused = true;
+                a.tab_mut()
+                    .term
+                    .feed("\x1b[1 q\x1b[3;4H文字\x1b[3;5H".as_bytes());
+                let mut resources = RenderResources::default();
+                let mut repaint = Repaint::default();
+                let width = (a.width as f32 * dpi).round() as i32;
+                let height = (a.height as f32 * dpi).round() as i32;
+                let mut screen = pixels_with(&a, dpi, None, &mut resources);
+                let cell = Repaint::cursor_cell(&a, dpi).unwrap();
+                let r = cell.rect;
+                for omit in [true, false, true, false] {
+                    a.omit_cursor = omit;
+                    let strip = capture(width, height, |dc| {
+                        repaint.copy_cursor(dc, &mut resources, &mut a, dpi, &cell);
+                    });
+                    for y in r.top..r.bottom {
+                        let range = (y * width + r.left) as usize..(y * width + r.right) as usize;
+                        screen[range.clone()].copy_from_slice(&strip[range]);
+                    }
+                    assert!(
+                        screen == pixels(&a, dpi, None),
+                        "dpi={dpi} down={down} omit={omit}"
+                    );
+                }
+            }
         }
     }
 

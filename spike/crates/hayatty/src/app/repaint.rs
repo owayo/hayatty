@@ -104,27 +104,35 @@ const DOTS: u8 = 8;
 
 /// 表示している行ごとの、コマンドの印の見た目。
 pub(crate) fn marks(app: &App) -> impl Iterator<Item = u8> {
-    let selected = app.tab().selected;
+    pane_marks(app, app.workspace().active)
+}
+
+pub(super) fn pane_marks(app: &App, index: usize) -> impl Iterator<Item = u8> {
+    let tab = &app.workspace().tabs[index];
+    let selected = tab.selected;
+    let active = index == app.workspace().active;
     let mut previous = None;
-    app.visible_blocks().enumerate().map(move |(row, block)| {
-        let Some(block) = block else {
-            previous = None;
-            return 0;
-        };
-        let mut mark = LINE;
-        if block.status.is_some_and(|s| s != 0) {
-            mark |= FAILED;
-        }
-        if selected == Some(block.prompt) {
-            mark |= SELECTED;
-        }
-        if previous.replace(block.prompt) != Some(block.prompt)
-            || matches!(app.hover, Target::More(r) if r == row)
-        {
-            mark |= DOTS;
-        }
-        mark
-    })
+    app.pane_blocks(index, 0..tab.term.rows())
+        .enumerate()
+        .map(move |(row, block)| {
+            let Some(block) = block else {
+                previous = None;
+                return 0;
+            };
+            let mut mark = LINE;
+            if block.status.is_some_and(|s| s != 0) {
+                mark |= FAILED;
+            }
+            if selected == Some(block.prompt) {
+                mark |= SELECTED;
+            }
+            if previous.replace(block.prompt) != Some(block.prompt)
+                || (active && matches!(app.hover, Target::More(r) if r == row))
+            {
+                mark |= DOTS;
+            }
+            mark
+        })
 }
 
 impl App {
@@ -407,6 +415,12 @@ impl View {
 }
 
 #[derive(Default)]
+pub(super) struct PaneDamage {
+    pub(super) text: PaintedRows,
+    pub(super) marks: Vec<u8>,
+}
+
+#[derive(Default)]
 pub(crate) struct OutputDamage {
     view: Option<View>,
     reverse_video: bool,
@@ -415,7 +429,7 @@ pub(crate) struct OutputDamage {
     pub(crate) scroll: Option<u64>,
     painted: PaintedRows,
     // 表示中のペインの順。タブやワークスペースには写しを持たせない。
-    pub(super) panes: Vec<PaintedRows>,
+    pub(super) panes: Vec<PaneDamage>,
 }
 
 impl OutputDamage {

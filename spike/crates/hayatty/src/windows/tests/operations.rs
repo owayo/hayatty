@@ -548,6 +548,39 @@ fn an_exposed_corner_does_not_hide_other_changes() {
 }
 
 #[test]
+fn split_cursor_blinks_never_repaint_the_window_or_lose_pending_output() {
+    Pump::run(|p| {
+        with_app(|a| {
+            let active = a.workspace().active;
+            assert!(a.pane_key('d', true));
+            a.select_tab(active);
+        });
+        p.redraw();
+        p.show("\x1b[2 q\x1b[2;4H文字\x1b[2;4H");
+        let cell = with_app(|a| a.cursor_cell()).unwrap();
+        let text = (cell.0 + 100, cell.1);
+        p.stain(&[text]);
+        let before = state(|s| s.repaint.full_paints);
+        for omit in [true, false, true, false] {
+            state(|s| {
+                s.app.omit_cursor = omit;
+                s.repaint.invalidate_cursor(p.hwnd, &s.app, true);
+            });
+            p.settle();
+            assert_eq!(state(|s| s.repaint.full_paints), before);
+            assert!(p.stained(text));
+        }
+        p.redraw();
+        state(|s| {
+            s.app.omit_cursor = true;
+            s.repaint.invalidate_cursor(p.hwnd, &s.app, true);
+        });
+        p.feed_now("\x1b7\x1b[4;1Hnew output\x1b8");
+        p.check("split blink and output together");
+    });
+}
+
+#[test]
 fn output_that_changes_nothing_still_lights_the_cursor() {
     Pump::run(|p| {
         p.show(&(STEADY.to_owned() + "\x1b[6;3H"));
@@ -774,5 +807,54 @@ fn mixed_operations_match_a_full_repaint() {
                 }
             }
         }
+    });
+    // Keep the original output channel on the focused side. The second pane
+    // receives independent screen switches while the first owns the status bar.
+    Pump::run(|p| {
+        let other = with_app(|a| {
+            let original = a.workspace().active;
+            assert!(a.pane_key('d', false));
+            let other = connect_output(a.tab_mut());
+            a.select_tab(original);
+            other
+        })
+        .unwrap();
+        p.redraw();
+        p.show("\x1b[2 qone\r\ntwo\r\nthree\r\n\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07out\r\n");
+        let cols = with_app(|a| a.tab().term.cols()).unwrap();
+        for text in [
+            "\x1b[?1049h".to_owned(),
+            "\x1b[?1049l".to_owned(),
+            format!("\x1b7\x1b[H{}\x1b8", "x".repeat(cols + 5)),
+            format!("\x1b7\x1b[1;{cols}Hx\x1b8"),
+        ] {
+            p.feed(&text);
+            p.check(&format!("split {text:?}"));
+        }
+        let mut bits = 0x6197_8052u32;
+        for step in 0..48 {
+            bits = bits.wrapping_mul(1664525).wrapping_add(1013904223);
+            let text = OUTPUT[bits as usize % OUTPUT.len()];
+            if bits & 0x100 != 0 {
+                other.send(Output::from_bytes(text.as_bytes())).unwrap();
+                p.feed("");
+            } else {
+                p.feed(text);
+            }
+            with_app(App::extend_held_frame);
+            p.catch_up();
+            p.check(&format!("split step {step} {text:?}"));
+        }
+        other.send(Output::from_bytes(b"\x1b[?2026l")).unwrap();
+        p.show("\x1b[?2026l\x1b[?1049l");
+        other.send(Output::End("Exit 1".into())).unwrap();
+        p.feed("");
+        p.check("neighbor exited");
+        with_app(|a| {
+            let tx = connect_output(a.tab_mut());
+            tx.send(Output::End("Exit 1".into())).unwrap();
+        });
+        p.send(DATA, 0, 0);
+        p.check("active shell exited");
     });
 }
