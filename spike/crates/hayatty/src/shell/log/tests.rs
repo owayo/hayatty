@@ -115,7 +115,13 @@ fn drains_both_streams_in_pipe_order_through_the_unterminated_tail() {
 
     fs::write(dir.join("first"), "start\n").unwrap();
     fs::write(dir.join("second"), "\x1b[32m日本語\x1b[0m\r\n").unwrap();
-    let mut app = App::new(800, 600, Arc::new(|| {}), launch);
+    let mut app = App::new(
+        800,
+        600,
+        Arc::new(|| {}),
+        launch,
+        crate::preferences::StartupConfig::load(),
+    );
     assert!(app.transient);
     let start = Instant::now();
     while app.tab().status.is_none() {

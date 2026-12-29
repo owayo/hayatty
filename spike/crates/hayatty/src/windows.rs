@@ -3719,15 +3719,10 @@ pub fn sync_language(_: crate::language::Choice) -> Result<(), String> {
     associations::refresh_titles().map_err(|err| err.to_string())
 }
 
-pub fn run(launch: Launch) -> ExitCode {
-    // Read first so migration can create the settings directory before lookup.
-    // Batch and log windows skip this lookup. Don't add a settings read for them.
+pub fn run(launch: Launch, config: crate::preferences::StartupConfig) -> ExitCode {
     let transient = launch.transient();
     let open_folder = launch.explicit && !transient;
-    let config = (!transient).then(crate::preferences::snapshot);
-    let single = config.as_ref().is_some_and(|doc| {
-        crate::preferences::read_from(doc, crate::preferences::Setting::SingleWindow)
-    });
+    let single = !transient && config.single_window();
     let name = if transient {
         "Hayatty.Batch".to_owned()
     } else {
@@ -3744,7 +3739,11 @@ pub fn run(launch: Launch) -> ExitCode {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let dpi = GetDpiForSystem() as f32 / 96.0;
-        let font_warmup = config.and_then(|doc| font_warmup::start(&doc, dpi));
+        let font_warmup = if transient {
+            None
+        } else {
+            font_warmup::start(&config.doc, dpi)
+        };
         let instance = GetModuleHandleW(null());
         let class = WNDCLASSEXW {
             style: CS_DBLCLKS,
@@ -3817,6 +3816,7 @@ pub fn run(launch: Launch) -> ExitCode {
             (rc.bottom as f32 / dpi) as i32,
             wake,
             launch,
+            config,
         );
         app.set_display_scale(dpi);
         app.set_caret(system_caret());

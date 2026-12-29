@@ -3649,12 +3649,10 @@ fn key_repeat_uses_the_volatile_registration_domain() {
     assert!(!value.downcast_ref::<NSNumber>().unwrap().boolValue());
 }
 
-pub fn run(launch: Launch) -> ExitCode {
+pub fn run(launch: Launch, config: crate::preferences::StartupConfig) -> ExitCode {
     if !launch.transient() {
-        let config = crate::preferences::snapshot();
-        crate::language::Choice::read(&config).apply();
-        let single =
-            crate::preferences::read_from(&config, crate::preferences::Setting::SingleWindow);
+        crate::language::Choice::read(&config.doc).apply();
+        let single = config.single_window();
         match crate::window_launch::register_or_forward(
             &launch.dir,
             single,
@@ -3683,7 +3681,7 @@ pub fn run(launch: Launch) -> ExitCode {
         let frame = rect(0, 0, width, height);
         // 保存したサイズで端末を先に開き、ウィンドウの生成中にシェルを起動する。
         MCP_WINDOW.set(crate::mcp::WindowGuard::register().ok());
-        let mut app = App::new(width, height, Arc::new(wake), launch);
+        let mut app = App::new(width, height, Arc::new(wake), launch, config);
         app.set_caret(cursor::system_caret());
         main_menu::install(&ns, mtm, &app.shortcuts);
         // SAFETY: the view and window are main-thread objects retained throughout the run loop.

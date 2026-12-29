@@ -1,7 +1,7 @@
 //! One fresh process per sample. All hooks live behind the measure-ui feature.
 use super::{CHANGED, Counts, START, Samples, now_ns, samples};
 use crate::{
-    measure_window, platform,
+    measure_window,
     shell::{Launch, Output, Shell},
 };
 use hayatty_vt::{HistoryConfig, Terminal};
@@ -615,7 +615,7 @@ pub fn trial(stage: &str) -> ExitCode {
     };
     let result = if is("window") || is("hidden") {
         START.set(now_ns()).unwrap();
-        if platform::run(launch) != ExitCode::SUCCESS {
+        if crate::open_window(launch) != ExitCode::SUCCESS {
             return ExitCode::FAILURE;
         }
         samples().report.take()

@@ -510,6 +510,7 @@ fn claim(lock: &mut File, pid: u32) -> io::Result<u64> {
 fn try_restore(
     app: &mut App,
     activate: bool,
+    single_window: bool,
     child: Option<u32>,
     mut spawn: impl FnMut() -> io::Result<u32>,
 ) -> Result<bool, LayoutError> {
@@ -539,7 +540,7 @@ fn try_restore(
     let mut window = windows.remove(index);
     let mut count = 1;
     if child.is_none() && !windows.is_empty() {
-        if preferences::read(Setting::SingleWindow) {
+        if single_window {
             count += windows.len();
             for other in windows {
                 window.layout.spaces.extend(other.layout.spaces);
@@ -560,31 +561,41 @@ fn try_restore(
     Ok(true)
 }
 
+#[cfg(test)]
 pub fn restore(app: &mut App, activate: bool) -> bool {
+    restore_with_config(app, activate, &preferences::StartupConfig::load())
+}
+
+pub fn restore_with_config(
+    app: &mut App,
+    activate: bool,
+    config: &preferences::StartupConfig,
+) -> bool {
     if app.transient {
         return false;
     }
-    match preferences::config() {
-        Err(e) => {
-            app.restore_error = Some(if e.kind() == io::ErrorKind::InvalidData {
-                LayoutError::ConfigSyntax
-            } else {
-                LayoutError::ConfigRead
-            });
-            return false;
-        }
-        Ok(doc) if !preferences::read_from(&doc, Setting::Restore) => return false,
-        Ok(_) => {}
+    if let Some(kind) = config.error {
+        app.restore_error = Some(if kind == io::ErrorKind::InvalidData {
+            LayoutError::ConfigSyntax
+        } else {
+            LayoutError::ConfigRead
+        });
+        return false;
+    }
+    if !preferences::read_from(&config.doc, Setting::Restore) {
+        return false;
     }
     let child = std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == CHILD_FLAG)
         .then(process::id);
-    try_restore(app, activate, child, spawn_window).unwrap_or_else(|error| {
-        // A fresh workspace must not replace the one we failed to load on exit.
-        app.restore_error = Some(error);
-        false
-    })
+    try_restore(app, activate, config.single_window(), child, spawn_window).unwrap_or_else(
+        |error| {
+            // A fresh workspace must not replace the one we failed to load on exit.
+            app.restore_error = Some(error);
+            false
+        },
+    )
 }
 
 #[cfg(test)]
@@ -684,14 +695,16 @@ mod tests {
                 let file = preferences::settings_dir().unwrap().join(FILE);
                 let saved = fs::read(&file).unwrap();
                 assert_eq!(
-                    try_restore(&mut app, false, None, || Err(io::ErrorKind::Other.into())),
+                    try_restore(&mut app, false, false, None, || Err(
+                        io::ErrorKind::Other.into()
+                    )),
                     Err(LayoutError::Read)
                 );
                 assert!(app.spaces.is_empty());
                 assert_eq!(fs::read(&file).unwrap(), saved);
                 let mut child = None;
                 assert!(
-                    try_restore(&mut app, false, None, || {
+                    try_restore(&mut app, false, false, None, || {
                         assert!(child.is_none());
                         let process = command("child").spawn()?;
                         let pid = process.id();
@@ -706,11 +719,15 @@ mod tests {
                 save(&app).unwrap();
             } else if role == "child" {
                 let pid = Some(process::id());
-                assert!(try_restore(&mut app, false, pid, || panic!("recursive launch")).unwrap());
+                assert!(
+                    try_restore(&mut app, false, false, pid, || panic!("recursive launch"))
+                        .unwrap()
+                );
                 assert_eq!(app.spaces.len(), 1);
                 assert_eq!(app.workspace().active, 1);
                 assert!(
-                    try_restore(&mut deferred_app(&[]), false, pid, || unreachable!()).is_err()
+                    try_restore(&mut deferred_app(&[]), false, false, pid, || unreachable!())
+                        .is_err()
                 );
                 let mut extra = deferred_app(&[]);
                 assert!(!restore(&mut extra, false));
@@ -784,12 +801,12 @@ mod tests {
             close(&app, [0, 1, 10_001][i]);
         }
         let mut parent = deferred_app(&[]);
-        assert!(try_restore(&mut parent, false, None, || Ok(42)).unwrap());
+        assert!(try_restore(&mut parent, false, false, None, || Ok(42)).unwrap());
         assert_eq!(parent.workspace().display_name(), "window 1");
         assert!(parent.remove_space(0));
         close(&parent, 30_000);
         let mut child = deferred_app(&[]);
-        assert!(try_restore(&mut child, false, Some(42), || unreachable!()).unwrap());
+        assert!(try_restore(&mut child, false, false, Some(42), || unreachable!()).unwrap());
         assert_eq!(child.workspace().display_name(), "window 2");
         close(&deferred_app(&[1]), 40_000);
         close(&deferred_app(&[1]), 51_000);
@@ -858,6 +875,21 @@ mod tests {
         fs::write(&config, "restore-workspaces = false\n").unwrap();
         enable(&mut deferred_app(&[1])).unwrap();
         assert_eq!(fs::read(&file).unwrap(), saved);
+    }
+
+    #[test]
+    fn restore_uses_the_settings_that_opened_the_window() {
+        let Some(dir) = session_dir("startup-snapshot") else {
+            return;
+        };
+        save(&deferred_app(&[1])).unwrap();
+        let startup = preferences::StartupConfig::load();
+        fs::write(dir.join("config.toml"), "restore-workspaces = false").unwrap();
+        let mut app = deferred_app(&[]);
+        assert!(restore_with_config(&mut app, false, &startup));
+        assert_eq!(app.spaces.len(), 1);
+        drop(app);
+        assert!(!restore(&mut deferred_app(&[]), false));
     }
 
     #[test]
@@ -1124,7 +1156,13 @@ mod tests {
 
     #[test]
     fn layout_round_trip_never_replays_terminal_input() {
-        let mut app = App::new(800, 500, Arc::new(|| {}), Launch::shell());
+        let mut app = App::new(
+            800,
+            500,
+            Arc::new(|| {}),
+            Launch::shell(),
+            crate::preferences::StartupConfig::load(),
+        );
         app.spaces[0].custom_name = Some("開発".into());
         app.spaces[0].emoji = "🧑‍💻".into();
         app.add();
