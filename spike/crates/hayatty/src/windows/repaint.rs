@@ -1853,6 +1853,36 @@ mod tests {
             }
         }
     }
+    /// 全面を描いた画面と違う所。CI でだけ起きる失敗を、場所と値と、描き直しても同じかで絞り込む。
+    fn difference(a: &App, dpi: f32, screen: &[u32], width: usize) -> Option<String> {
+        let expected = pixels(a, dpi, None);
+        let wrong: Vec<_> = (0..screen.len())
+            .filter(|&i| screen[i] != expected[i])
+            .map(|i| (i % width, i / width))
+            .collect();
+        let &(x, y) = wrong.first()?;
+        let (left, right) = (
+            wrong.iter().map(|p| p.0).min()?,
+            wrong.iter().map(|p| p.0).max()?,
+        );
+        let bottom = wrong.last()?.1;
+        let steady = pixels(a, dpi, None) == expected;
+        let row = |from: &[u32]| {
+            let colors = from[y * width + left..=y * width + right].iter().take(24);
+            colors
+                .map(|c| format!(" {:06x}", c & 0xff_ffff))
+                .collect::<String>()
+        };
+        Some(format!(
+            "({x},{y}): {} pixels in x {left}..={right}, y {y}..={bottom}, a second full paint is {}\n\
+             partial{}\nfull   {}",
+            wrong.len(),
+            if steady { "the same" } else { "different" },
+            row(screen),
+            row(&expected),
+        ))
+    }
+
     // Paint only the changed bars, headers and rows, and compare the window with a full paint.
     fn update_headers(
         a: &mut App,
@@ -1869,9 +1899,8 @@ mod tests {
         let painted = parts.clone();
         let mut resources = RenderResources::default();
         apply_updates(a, dpi, screen, &band, slide, parts, &mut resources);
-        let expected = pixels(a, dpi, None);
-        if let Some(i) = screen.iter().zip(expected).position(|(a, b)| *a != b) {
-            panic!("{label}, ({},{})", i % w, i / w);
+        if let Some(wrong) = difference(a, dpi, screen, w) {
+            panic!("{label}, {wrong}");
         }
         repaint.presented_rows(a, dpi, painted.into_iter().flatten());
         assert!(a.headers.ranges().next().is_none());
