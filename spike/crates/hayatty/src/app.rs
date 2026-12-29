@@ -1430,10 +1430,19 @@ impl App {
                 });
             }
             #[cfg(windows)]
-            if let (Some(a), Some(b)) = (first.to_str(), dir.to_str()) {
-                return a.eq_ignore_ascii_case(b);
+            {
+                // Path components ignore trailing separators and "." without allocating a copy.
+                let mut requested = dir.iter();
+                first.iter().all(|part| {
+                    requested
+                        .next()
+                        .is_some_and(|p| part.eq_ignore_ascii_case(p))
+                }) && requested.next().is_none()
             }
-            first == dir
+            #[cfg(target_os = "macos")]
+            {
+                first == dir
+            }
         };
         std::iter::once(self.current)
             .chain(0..self.spaces.len())
@@ -1911,6 +1920,7 @@ impl App {
     pub fn remove_space(&mut self, i: usize) -> bool {
         self.cancel_reorder();
         if self.spaces.len() == 1 {
+            self.session.discard = true;
             return true;
         }
         let active = self.workspace().id;
@@ -3099,9 +3109,10 @@ impl App {
             Target::Theme(i) => self.apply_theme(THEMES[i]),
             Target::CustomTheme => {
                 self.message = None;
-                self.editor = Some(Editor::new(
-                    self.appearance.custom.unwrap_or(self.appearance.selected),
-                ));
+                let custom = preferences::config()
+                    .map(|doc| preferences::load_theme(&doc).custom)
+                    .unwrap_or(self.appearance.custom);
+                self.editor = Some(Editor::new(custom.unwrap_or(self.appearance.selected)));
             }
             Target::AccentCursor => self.apply_cursor_color(None),
             Target::CustomCursor => {
@@ -3305,9 +3316,27 @@ impl App {
         }
     }
     fn restore_warning(&self) -> Option<String> {
-        self.restore_error
-            .filter(|_| self.page == Page::General)
-            .map(|error| error.warning())
+        if self.page != Page::General {
+            return None;
+        }
+        if let Some(error) = self.restore_error {
+            return Some(error.warning());
+        }
+        if SETTINGS
+            .iter()
+            .zip(&self.options)
+            .any(|((key, _), enabled)| *key == Setting::Restore && !enabled)
+            && crate::session::layout_exists()
+        {
+            return Some(
+                tr!(
+                    "復元はオフですが、workspaces.json が残っています。",
+                    "Restore is off, but workspaces.json still exists."
+                )
+                .into(),
+            );
+        }
+        None
     }
     pub fn open_settings(&mut self) {
         self.cancel_reorder();
@@ -3326,10 +3355,17 @@ impl App {
         self.selection = None;
         self.options.clear();
         if self.settings {
-            self.message = self.restore_warning();
-            let config = preferences::snapshot();
+            let config = preferences::config().unwrap_or_else(|e| {
+                if self.restore_error.is_none() && e.kind() == std::io::ErrorKind::InvalidData {
+                    self.message = Some(e.to_string());
+                }
+                Default::default()
+            });
             self.options
                 .extend(SETTINGS.iter().map(|(key, _)| read_from(&config, *key)));
+            if self.message.is_none() {
+                self.message = self.restore_warning();
+            }
             #[cfg(all(windows, feature = "store"))]
             self.store_integration(None);
         }
@@ -3491,7 +3527,12 @@ impl App {
         if key == Setting::Batch {
             return Action::Associate(i, on);
         }
-        if let Err(e) = save(key, on) {
+        let result = if key == Setting::Restore && on {
+            crate::session::enable(self)
+        } else {
+            save(key, on)
+        };
+        if let Err(e) = result {
             self.message = Some(e.to_string());
             return Action::None;
         }
@@ -5713,6 +5754,34 @@ pub(crate) mod tests {
         a.current = 1;
         assert_eq!(a.matching_space(&dir), Some(1));
     }
+    #[cfg(windows)]
+    #[test]
+    fn folder_matching_ignores_case_slashes_and_trailing_separators() {
+        let mut a = app();
+        a.spaces[1].tabs[0].dir = r"C:\work".into();
+        let config = "single-window = true\nmatch-first-tab-folder = true"
+            .parse()
+            .unwrap();
+        for dir in [
+            r"C:\work\",
+            r"C:\work/",
+            "C:/work",
+            r"c:\WORK",
+            r"C:\work\.",
+        ] {
+            let mut launch = Launch::shell();
+            launch.dir = dir.into();
+            let tabs = a.spaces[1].tabs.len();
+            a.reopen_with_config(launch, &config);
+            assert_eq!(a.spaces.len(), 2);
+            assert_eq!(a.current, 1);
+            assert_eq!(a.workspace().tabs.len(), tabs + 1);
+        }
+        for other in [r"C:\", r"C:\work2", r"C:\work\sub", r"D:\work"] {
+            assert_eq!(a.matching_space(other.as_ref()), None);
+        }
+    }
+
     #[test]
     fn reopening_a_matching_directory_adds_a_tab_only_with_both_settings_enabled() {
         let dir = std::env::temp_dir();

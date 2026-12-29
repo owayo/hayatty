@@ -83,9 +83,9 @@ In **General**, single-window mode is on by default. On Windows, launching Hayat
 
 Enable **Restore workspaces on startup** to restore workspace and tab names, order, emoji, directories and selections. It starts off. Only the selected tab starts a shell at launch. Other tabs start a fresh shell when you first select them or send them a command via AppleScript. Hayatty saves neither commands nor output. A batch file opens separately.
 
-Hayatty saves the layout of each window you close. On the next launch, single-window mode brings all saved workspaces together in one window. Turn it off to restore separate windows.
+Hayatty restores the last window you closed and any windows you closed in the preceding 10 seconds. If you explicitly close the last workspace in a window, Hayatty leaves that window out. On the next launch, single-window mode brings all saved workspaces together in one window. Turn it off to restore separate windows.
 
-Hayatty can save and restore up to 256 tabs across all workspaces in a layout file of up to 1 MiB. If you exceed either limit, Hayatty warns you on exit and keeps the last saved layout. If it cannot read a layout at startup, it displays the reason in **General** and pauses automatic saves to protect the file. Turning off workspace restoration deletes the saved layout.
+Hayatty can save and restore up to 256 tabs across all workspaces in a layout file of up to 1 MiB. If you exceed either limit, Hayatty warns you on exit and keeps the last saved layout. If it cannot read a layout at startup, it displays the reason in **General** and pauses automatic saves to protect the file. Turning off restore in Settings deletes the saved layout. Setting `restore-workspaces = false` in `config.toml` leaves it in place. When you turn restore back on in Settings, Hayatty deletes the old layout if no window is using it.
 
 **Theme** covers themes, the cursor color and the sidebar. **Input** covers copying and filtering. **Windows** only appears on Windows.
 
@@ -114,6 +114,8 @@ Emoji sequences such as 👩‍💻 occupy two cells by default. Terminal applic
 ## Configuration file
 
 Hayatty imports older settings on first use and writes `~/.config/hayatty/config.toml` on both systems. An absolute `XDG_CONFIG_HOME` overrides `~/.config`. The same folder holds `window-size.json` and, when enabled, `workspaces.json`. The standalone edition stores Explorer associations in the Windows registry.
+
+If Hayatty cannot read the settings at startup, it shows the reason in General and uses the defaults. It skips saving the layout for that session to protect the previous layout. Check the file syntax and UTF-8 encoding, then restart Hayatty.
 
 ```toml
 ui-font-size = 14

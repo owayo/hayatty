@@ -2726,6 +2726,13 @@ unsafe fn dropped_paths(files: HDROP) -> Option<DroppedPaths> {
 }
 
 /// 最大化していても、元に戻したときの大きさを保存する。
+fn startup_size((width, height): (i32, i32), dpi: f32, screen: (i32, i32)) -> (i32, i32) {
+    (
+        ((width as f32 * dpi).round() as i32).min(screen.0 - 50),
+        ((height as f32 * dpi).round() as i32).min(screen.1 - 70),
+    )
+}
+
 fn save_window_size(hwnd: HWND) {
     let mut placement = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as u32,
@@ -3589,7 +3596,9 @@ pub fn run(launch: Launch) -> ExitCode {
             error(&std::io::Error::last_os_error().to_string());
             return ExitCode::FAILURE;
         }
-        let (width, height) = crate::session::window_size().unwrap_or((1120, 710));
+        let saved = crate::session::window_size().unwrap_or((1120, 710));
+        let screen = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        let initial = startup_size(saved, dpi, screen);
         let hwnd = CreateWindowExW(
             WS_EX_ACCEPTFILES,
             class.lpszClassName,
@@ -3597,8 +3606,8 @@ pub fn run(launch: Launch) -> ExitCode {
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            ((width as f32 * dpi).round() as i32).min(GetSystemMetrics(SM_CXSCREEN) - 50),
-            ((height as f32 * dpi).round() as i32).min(GetSystemMetrics(SM_CYSCREEN) - 70),
+            initial.0,
+            initial.1,
             null_mut(),
             null_mut(),
             instance,
@@ -3619,14 +3628,18 @@ pub fn run(launch: Launch) -> ExitCode {
             (&dark as *const i32).cast(),
             4,
         );
+        // The system DPI can still be the one from sign-in. Use the same scale as save_window_size.
+        let dpi = scale(hwnd);
+        let actual = startup_size(saved, dpi, screen);
+        let size_flag = if initial == actual { SWP_NOSIZE } else { 0 };
         SetWindowPos(
             hwnd,
             null_mut(),
             0,
             0,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            actual.0,
+            actual.1,
+            size_flag | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
         );
         let mut rc = RECT::default();
         GetClientRect(hwnd, &mut rc);
@@ -3634,7 +3647,6 @@ pub fn run(launch: Launch) -> ExitCode {
         let wake = Arc::new(move || {
             PostMessageW(addr as HWND, DATA, 0, 0);
         });
-        let dpi = scale(hwnd);
         let mut app = App::new(
             (rc.right as f32 / dpi) as i32,
             (rc.bottom as f32 / dpi) as i32,
@@ -3700,7 +3712,7 @@ pub fn run(launch: Launch) -> ExitCode {
             DispatchMessageW(&msg);
         }
         if let Some(Err(err)) = with_app(|app| crate::session::save(app)) {
-            error(&err.to_string());
+            error(&crate::session::save_error(&err));
         }
         #[cfg(feature = "measure-ui")]
         with_app(crate::measure::offscreen);
@@ -3840,6 +3852,25 @@ pub fn fonts(target: FontTarget) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_size_stays_stable_when_the_primary_monitor_changes() {
+        let screen = (2560, 1440);
+        for (system, actual) in [(1.5, 1.), (1., 1.5), (1.25, 1.25)] {
+            let mut saved = (1120, 710);
+            for _ in 0..3 {
+                let initial = startup_size(saved, system, screen);
+                let size = startup_size(saved, actual, screen);
+                assert_eq!(initial == size, system == actual);
+                saved = (
+                    (size.0 as f32 / actual).round() as i32,
+                    (size.1 as f32 / actual).round() as i32,
+                );
+                assert_eq!(saved, (1120, 710));
+            }
+        }
+        assert_eq!(startup_size((3000, 1800), 1.5, screen), (2510, 1370));
+    }
 
     #[test]
     fn clipboard_retries_only_user_requests_and_stops_at_the_first_success() {

@@ -3,7 +3,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
 };
-use toml_edit::{DocumentMut, Item, value};
+use toml_edit::{Decor, DocumentMut, Item, RawString, Value, value};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Setting {
@@ -276,21 +276,68 @@ fn initial(key: Setting) -> bool {
         Setting::Case | Setting::MatchFolder | Setting::Restore | Setting::MouseMotion
     )
 }
+fn set_value(doc: &mut DocumentMut, key: &str, new: impl Into<Value>) {
+    let mut new = new.into();
+    if let Some(old) = doc.get(key).and_then(Item::as_value) {
+        *new.decor_mut() = old.decor().clone();
+    }
+    doc[key] = Item::Value(new);
+}
+
+fn raw(text: Option<&RawString>) -> &str {
+    text.and_then(RawString::as_str).unwrap_or_default()
+}
+
+fn prepend(decor: &mut Decor, comments: &str) {
+    decor.set_prefix(format!("{comments}{}", raw(decor.prefix())));
+}
+
+fn remove_value(doc: &mut DocumentMut, key: &str) {
+    let Some(index) = doc.iter().position(|(name, _)| name == key) else {
+        return;
+    };
+    let Some((key, item)) = doc.remove_entry(key) else {
+        return;
+    };
+    let mut comments = raw(key.leaf_decor().prefix()).to_owned();
+    if let Some(value) = item.as_value() {
+        let suffix = raw(value.decor().suffix());
+        if suffix.contains('#') {
+            comments.push_str(suffix.trim_start());
+            comments.push('\n');
+        }
+    }
+    if !comments.contains('#') {
+        return;
+    }
+    // Leave the comments at the same position, even for the first or last key.
+    if let Some((mut next, item)) = doc.iter_mut().nth(index) {
+        if let Some(table) = item.as_table_mut() {
+            prepend(table.decor_mut(), &comments);
+        } else {
+            prepend(next.leaf_decor_mut(), &comments);
+        }
+        return;
+    }
+    comments.push_str(raw(Some(doc.trailing())));
+    doc.set_trailing(comments);
+}
+
 const COLORS: [&str; 3] = ["custom-background", "custom-foreground", "custom-accent"];
 fn write_theme(doc: &mut DocumentMut, theme: Appearance) {
-    doc["theme"] = value(theme.selected.id);
+    set_value(doc, "theme", theme.selected.id);
     if let Some(custom) = theme.custom {
         for (key, color) in COLORS.into_iter().zip(custom.components()) {
-            doc[key] = value(format!("#{color:06X}"));
+            set_value(doc, key, format!("#{color:06X}"));
         }
     }
 }
 const CURSOR_COLOR: &str = "cursor-color";
 fn write_cursor_color(doc: &mut DocumentMut, color: Option<u32>) {
     if let Some(color) = color {
-        doc[CURSOR_COLOR] = value(format!("#{color:06X}"));
+        set_value(doc, CURSOR_COLOR, format!("#{color:06X}"));
     } else {
-        doc.remove(CURSOR_COLOR);
+        remove_value(doc, CURSOR_COLOR);
     }
 }
 const DEFAULT_UI_SIZE: i64 = 14;
@@ -325,11 +372,18 @@ fn migrate(old: &Path) -> DocumentMut {
     doc
 }
 
-fn config() -> io::Result<DocumentMut> {
+pub(crate) fn config() -> io::Result<DocumentMut> {
     load_config(
         &settings_dir()?,
         || Ok(migrate(&legacy_dir()?)),
         !cfg!(test),
+    )
+}
+
+pub(crate) fn config_syntax_message() -> &'static str {
+    tr!(
+        "config.toml の書式と UTF-8 を確認してください。",
+        "Check config.toml syntax and UTF-8 encoding."
     )
 }
 
@@ -339,7 +393,17 @@ fn load_config(
     create: bool,
 ) -> io::Result<DocumentMut> {
     let file = dir.join("config.toml");
-    let text = match fs::read_to_string(&file) {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, config_syntax_message());
+    let read = || {
+        fs::read_to_string(&file).map_err(|e| {
+            if e.kind() == io::ErrorKind::InvalidData {
+                invalid()
+            } else {
+                e
+            }
+        })
+    };
+    let text = match read() {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let doc = initial()?;
@@ -348,7 +412,7 @@ fn load_config(
             }
             fs::create_dir_all(dir)?;
             // Publish only a complete file, without replacing a concurrent launch's config.
-            let temp = write_config_temp(&file, &doc)?;
+            let temp = write_config_temp(&file, &doc.to_string())?;
             let result = fs::hard_link(&temp, &file).or_else(|error| {
                 if error.kind() == io::ErrorKind::AlreadyExists {
                     return Err(error);
@@ -361,24 +425,23 @@ fn load_config(
             match result {
                 Ok(()) => return Ok(doc),
                 // A dangling symlink also occupies the name. Retry the read only once.
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => fs::read_to_string(file)?,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read()?,
                 Err(e) => return Err(e),
             }
         }
         Err(e) => return Err(e),
     };
-    text.parse().map_err(|_| {
-        io::Error::other(tr!(
-            "config.toml の書式を確認してください。",
-            "Check the syntax of config.toml."
-        ))
-    })
+    text.parse().map_err(|_| invalid())
 }
 
-fn write_config_temp(file: &Path, doc: &DocumentMut) -> io::Result<PathBuf> {
-    use std::io::Write;
+fn write_config_temp(file: &Path, text: &str) -> io::Result<PathBuf> {
     let id = getrandom::u64().map_err(io::Error::other)?;
     let temp = file.with_file_name(format!(".config.{id:016x}.tmp"));
+    write_temp(temp, text.as_bytes())
+}
+
+pub(crate) fn write_temp(temp: PathBuf, data: &[u8]) -> io::Result<PathBuf> {
+    use std::io::Write;
     let mut options = fs::OpenOptions::new();
     #[cfg(unix)]
     {
@@ -386,7 +449,7 @@ fn write_config_temp(file: &Path, doc: &DocumentMut) -> io::Result<PathBuf> {
         options.mode(0o600);
     }
     let mut output = options.create_new(true).write(true).open(&temp)?;
-    if let Err(error) = output.write_all(doc.to_string().as_bytes()) {
+    if let Err(error) = output.write_all(data) {
         drop(output);
         let _ = fs::remove_file(&temp);
         return Err(error);
@@ -410,7 +473,15 @@ fn save_config_at(path: &Path, doc: &DocumentMut) -> io::Result<()> {
     if !metadata.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let temp = write_config_temp(&file, doc)?;
+    // toml_edit normalizes line endings. Detect the existing style only when saving.
+    use io::BufRead;
+    let mut first_line = String::new();
+    io::BufReader::new(fs::File::open(&file)?).read_line(&mut first_line)?;
+    let mut text = doc.to_string();
+    if first_line.ends_with("\r\n") {
+        text = text.replace('\n', "\r\n");
+    }
+    let temp = write_config_temp(&file, &text)?;
     let result = replace_config(&temp, &file, metadata);
     if result.is_err() {
         let _ = fs::remove_file(temp);
@@ -446,7 +517,7 @@ pub fn sidebar_width(doc: &DocumentMut) -> i32 {
 }
 
 pub fn save_sidebar_width(width: i32) -> io::Result<()> {
-    edit(|doc| doc[SIDEBAR_WIDTH] = value(i64::from(width)))
+    edit(|doc| set_value(doc, SIDEBAR_WIDTH, i64::from(width)))
 }
 
 const SIZE_KEY: &str = "window-sizes";
@@ -502,11 +573,40 @@ pub fn scrollback(doc: &DocumentMut) -> Scrollback {
 }
 
 fn set_sizes(doc: &mut DocumentMut, sizes: &[(i32, i32)]) {
-    let mut list = toml_edit::Array::new();
-    for (cols, rows) in sizes {
-        list.push(format!("{cols}x{rows}"));
+    let Some(mut previous) = window_sizes(doc) else {
+        return;
+    };
+    if !doc.contains_key(SIZE_KEY) {
+        doc[SIZE_KEY] = value(toml_edit::Array::new());
     }
-    doc[SIZE_KEY] = value(list);
+    let Some(list) = doc[SIZE_KEY].as_array_mut() else {
+        return;
+    };
+    // The picker appends, replaces or removes one entry. Preserve untouched literals.
+    for i in (0..list.len()).rev() {
+        if list.len() > sizes.len() && !sizes.contains(&previous[i]) {
+            previous.remove(i);
+            let old = list.remove(i);
+            let comments = format!("{}{}", raw(old.decor().prefix()), raw(old.decor().suffix()));
+            if comments.contains('#') {
+                if let Some(next) = list.get_mut(i) {
+                    prepend(next.decor_mut(), &comments);
+                } else {
+                    list.set_trailing(format!("{comments}{}", raw(Some(list.trailing()))));
+                }
+            }
+        }
+    }
+    if list.is_empty() {
+        list.set_trailing_comma(false);
+    }
+    for (i, (cols, rows)) in sizes.iter().enumerate() {
+        if i >= list.len() {
+            list.push(format!("{cols}x{rows}"));
+        } else if previous[i] != (*cols, *rows) {
+            list.replace(i, format!("{cols}x{rows}"));
+        }
+    }
 }
 
 pub fn save_sizes(previous: &[(i32, i32)], sizes: &[(i32, i32)]) -> Result<(), &'static str> {
@@ -531,7 +631,13 @@ pub fn load_theme(doc: &DocumentMut) -> Appearance {
     }
 }
 pub fn save_theme(theme: Appearance) -> io::Result<()> {
-    edit(|doc| write_theme(doc, theme))
+    edit(|doc| {
+        if theme.selected.id == "custom" {
+            write_theme(doc, theme);
+        } else {
+            set_value(doc, "theme", theme.selected.id);
+        }
+    })
 }
 pub fn save_cursor_color(color: Option<u32>) -> io::Result<()> {
     edit(|doc| write_cursor_color(doc, color))
@@ -559,10 +665,10 @@ pub fn save(key: Setting, on: bool) -> io::Result<()> {
     }
     let name = key_name(key)
         .ok_or_else(|| io::Error::other(tr!("Windows の設定です。", "Windows setting only.")))?;
-    edit(|doc| doc[name] = value(on))
+    edit(|doc| set_value(doc, name, on))
 }
 pub fn save_language(choice: crate::language::Choice) -> io::Result<()> {
-    edit(|doc| doc[crate::language::KEY] = value(choice.key()))
+    edit(|doc| set_value(doc, crate::language::KEY, choice.key()))
 }
 
 pub fn init_language() {
@@ -710,18 +816,18 @@ pub fn prefer_bundled_fonts(doc: &DocumentMut) -> bool {
 #[cfg(target_os = "macos")]
 fn write_prefer_bundled(doc: &mut DocumentMut, on: bool) {
     if on {
-        doc[PREFER_BUNDLED] = value(true);
+        set_value(doc, PREFER_BUNDLED, true);
     } else {
-        doc.remove(PREFER_BUNDLED);
+        remove_value(doc, PREFER_BUNDLED);
     }
 }
 
 fn reset_terminal_fonts(doc: &mut DocumentMut) {
-    doc.remove(FontTarget::Japanese.key());
-    doc.remove(FontTarget::Latin.key());
+    remove_value(doc, FontTarget::Japanese.key());
+    remove_value(doc, FontTarget::Latin.key());
     #[cfg(target_os = "macos")]
     write_prefer_bundled(doc, false);
-    doc["terminal-font-size"] = value(DEFAULT_TERMINAL_SIZE);
+    set_value(doc, "terminal-font-size", DEFAULT_TERMINAL_SIZE);
 }
 
 pub struct Fonts {
@@ -749,6 +855,10 @@ impl Fonts {
         #[cfg(target_os = "macos")]
         crate::platform::bundled_fonts::prefer(fonts.prefer_bundled);
         // 他の OS で保存した名前も設定ファイルに残し、この起動時だけ既定に戻す。
+        #[cfg(windows)]
+        if fonts.family != DEFAULT_FONT && !crate::platform::installed(&fonts.family) {
+            fonts.family = DEFAULT_FONT.into();
+        }
         for name in [&mut fonts.japanese, &mut fonts.latin] {
             if name
                 .as_deref()
@@ -819,7 +929,7 @@ impl Fonts {
     pub fn change_terminal_size(&mut self, delta: i32) -> io::Result<()> {
         let size = i64::from(self.terminal_size + delta)
             .clamp(*TERMINAL_RANGE.start(), *TERMINAL_RANGE.end());
-        edit(|doc| doc["terminal-font-size"] = value(size))?;
+        edit(|doc| set_value(doc, "terminal-font-size", size))?;
         self.terminal_size = size as i32;
         Ok(())
     }
@@ -865,9 +975,9 @@ impl Fonts {
         let target = menu.target;
         edit(|doc| {
             if index == 0 {
-                doc.remove(target.key());
+                remove_value(doc, target.key());
             } else {
-                doc[target.key()] = value(family);
+                set_value(doc, target.key(), family);
             }
         })?;
         match target {
@@ -906,15 +1016,92 @@ impl Fonts {
     }
     pub fn change_ui_size(&mut self, delta: i32) -> io::Result<()> {
         let size = i64::from(self.size + delta).clamp(*UI_RANGE.start(), *UI_RANGE.end());
-        edit(|doc| doc["ui-font-size"] = value(size))?;
+        edit(|doc| set_value(doc, "ui-font-size", size))?;
         self.size = size as i32;
         Ok(())
     }
 }
 
 #[cfg(test)]
+pub(crate) fn test_settings(tag: &str) -> Option<PathBuf> {
+    // Only the child reads these settings. Other tests may run concurrently.
+    const CHILD: &str = "HAYATTY_TEST_SESSION_DIR";
+    let Some(dir) = std::env::var_os(CHILD) else {
+        let root = std::env::temp_dir().join(format!("hayatty-{tag}-{}", std::process::id()));
+        let dir = root.join("hayatty");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("config.toml"), "restore-workspaces = true\n").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, &dir)
+            .env(TEST_CONFIG_HOME, &root)
+            .output()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return None;
+    };
+    let dir = PathBuf::from(dir);
+    assert_eq!(settings_dir().unwrap(), dir);
+    Some(dir)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_to_a_preset_preserves_and_reloads_external_custom_colors() {
+        let Some(dir) = test_settings("colors") else {
+            return;
+        };
+        let stale = Appearance::decode("blue #000000 #ffffff #ff0000");
+        let latest = Appearance::decode("custom #123456 #abcdef #00ff00");
+        let mut app = crate::app::tests::app();
+        app.appearance = stale;
+        for manual in [false, true] {
+            if manual {
+                fs::write(dir.join("config.toml"), "theme = 'custom'\ncustom-background = '#123456'\ncustom-foreground = '#abcdef'\ncustom-accent = '#00ff00' # edited\n").unwrap();
+            } else {
+                save_theme(latest).unwrap();
+            }
+            save_theme(stale).unwrap();
+            let doc = config().unwrap();
+            assert_eq!(doc["theme"].as_str(), Some("blue"));
+            assert_eq!(load_theme(&doc).custom, latest.custom);
+            if manual {
+                assert!(doc.to_string().contains("'#00ff00' # edited"));
+            }
+        }
+        app.open_settings();
+        app.page = Page::Appearance;
+        let (x, y) = app.settings_origin();
+        app.click(x + 425, y + crate::app::THEME_Y + 15);
+        assert_eq!(app.colors().components(), latest.selected.components());
+    }
+
+    #[test]
+    fn malformed_toml_and_non_utf8_report_the_same_actionable_error() {
+        let dir =
+            std::env::temp_dir().join(format!("hayatty-invalid-{}", getrandom::u64().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        for bytes in [
+            b"cursor-color = #FF8000".as_slice(),
+            b"# \x82\xa0",
+            b"\xff\xfe#\0",
+        ] {
+            fs::write(dir.join("config.toml"), bytes).unwrap();
+            let err = load_config(&dir, || unreachable!(), false).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(err.to_string(), config_syntax_message());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
@@ -999,6 +1186,67 @@ mod tests {
         let doc = "show-sidebar = false\nsidebar-width = 342".parse().unwrap();
         assert_eq!(sidebar_width(&doc), 342);
         assert!(!read_from(&doc, Setting::Sidebar));
+    }
+
+    #[test]
+    fn edits_keep_comments_unknown_keys_order_and_crlf() {
+        let dir =
+            std::env::temp_dir().join(format!("hayatty-comments-{}", getrandom::u64().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("config.toml");
+        let original = "\
+# heading
+cursor-color = 'blue' # cursor
+bundled-conpty = true # Windows
+ui-font-size = 14 # user interface
+unknown = 'unchanged'
+# Japanese
+terminal-font-japanese = 'Example' # font
+terminal-font-latin = 'Latin'
+terminal-font-size = 20 # points
+window-sizes = [
+    '80x24', # small
+    '100x30', # large
+] # list
+# end
+";
+        fs::write(&file, original.replace('\n', "\r\n")).unwrap();
+        let mut doc: DocumentMut = fs::read_to_string(&file).unwrap().parse().unwrap();
+        set_value(&mut doc, "bundled-conpty", false);
+        set_value(&mut doc, "ui-font-size", 15);
+        write_cursor_color(&mut doc, None);
+        reset_terminal_fonts(&mut doc);
+        for sizes in [
+            &[(80, 24), (100, 30), (120, 36)][..],
+            &[(80, 24), (99, 31), (120, 36)],
+            &[(80, 24), (120, 36)],
+            &[],
+        ] {
+            set_sizes(&mut doc, sizes);
+            save_config_at(&file, &doc).unwrap();
+            let text = fs::read_to_string(&file).unwrap();
+            assert!(!text.replace("\r\n", "").contains(['\r', '\n']));
+            assert!(text.starts_with("# heading\r\n# cursor\r\nbundled-conpty = false # Windows\r\nui-font-size = 15 # user interface\r\nunknown = 'unchanged'"), "{text}");
+            for marker in [
+                "# Japanese",
+                "# font",
+                "# points",
+                "# small",
+                "# large",
+                "# list",
+                "# end",
+            ] {
+                assert_eq!(text.matches(marker).count(), 1, "{text}");
+            }
+            doc = text.parse().unwrap();
+            assert_eq!(window_sizes(&doc).unwrap(), sizes);
+        }
+        fs::remove_dir_all(dir).unwrap();
+        let mut last: DocumentMut = "# header\ncursor-color = 'red' # note\n# tail\n"
+            .parse()
+            .unwrap();
+        write_cursor_color(&mut last, None);
+        assert_eq!(last.to_string(), "# header\n# note\n# tail\n");
     }
 
     #[test]
@@ -1100,6 +1348,21 @@ mod tests {
         doc[CURSOR_COLOR] = value("orange");
         write_theme(&mut doc, Appearance::decode("blue"));
         assert_eq!(doc[CURSOR_COLOR].as_str(), Some("orange"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_fonts_use_defaults_without_changing_shared_settings() {
+        let mut doc = DocumentMut::new();
+        doc["ui-font"] = value("システム標準");
+        doc["terminal-font-japanese"] = value("Hayatty Missing JP");
+        doc["terminal-font-latin"] = value("Hayatty Missing Latin");
+        let before = doc.to_string();
+        let fonts = Fonts::load(&doc);
+        for target in [FontTarget::Ui, FontTarget::Japanese, FontTarget::Latin] {
+            assert_eq!(fonts.name(target), target.default_name());
+        }
+        assert_eq!(doc.to_string(), before);
     }
 
     #[test]
