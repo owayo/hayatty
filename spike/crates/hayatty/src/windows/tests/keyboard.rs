@@ -118,7 +118,8 @@ impl Framed {
             assert_ne!(SetKeyboardState(keys.as_ptr()), 0);
             MapVirtualKeyW(key.into(), MAPVK_VK_TO_VSC)
         };
-        let alt = keys[usize::from(VK_MENU)] != 0;
+        // 最下位のビットは、押した回数の偶奇を示す。
+        let alt = keys[usize::from(VK_MENU)] & 0x80 != 0;
         let msg = match (down, alt || key == VK_MENU) {
             (true, false) => WM_KEYDOWN,
             (true, true) => WM_SYSKEYDOWN,
