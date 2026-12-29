@@ -4,7 +4,7 @@
 
 ## Display language
 
-Choose **Settings → General → Display language** (設定 → 一般 → 表示言語) and select **Auto**, **日本語** or **English**. The change takes effect in this window and persists after a restart. Reopen the Explorer menu to see its new title.
+Choose **Settings → General → Display language** (設定 → 一般 → 表示言語) and select **Auto**, **日本語** or **English**. Only this window switches languages immediately. Hayatty remembers your choice after a restart. Reopen the Explorer menu to see its new title.
 
 **Auto** checks the OS language list in order at startup or when you select it again. Hayatty uses the first Japanese or English entry, falling back to English if neither is present. New installations and older configurations without this setting use Auto. In `config.toml`, set `display-language` to `"auto"`, `"ja"` or `"en"`. Restart after manual edits. This setting leaves shell locale, terminal output, IME, cell widths and shortcuts unchanged.
 
@@ -12,7 +12,7 @@ Choose **Settings → General → Display language** (設定 → 一般 → 表�
 
 Choose **Hayatty** from the Windows Start menu or open `Hayatty.app` on Mac. Use New workspace in the sidebar to group sessions and **+** in the tab strip to add a shell. Each workspace remembers its selected tab.
 
-Drag the right edge of the sidebar to resize it. When you release the mouse button, Hayatty saves the width under `sidebar-width` in `config.toml` for the next launch. If you narrow the window, the sidebar takes up at most half of it. Widen the window to restore the saved width.
+Drag the right edge of the sidebar to resize it. When you release the mouse button, Hayatty saves the width under `sidebar-width` in `config.toml` for the next launch. The default width is `228` logical pixels. A value below `160` falls back to the default. If you narrow the window, the sidebar takes up at most half of it. Widen the window to restore the saved width.
 
 Choose **File → Split Right** or **Split Down** to keep a log in view while you type. Click a pane to focus it. A line on its left edge marks the input destination. Move the pointer over a divider to see which way it moves. Drag anywhere along it to change the width or height. If the window is too small to fit all panes, only the focused pane is shown until the window grows again.
 
@@ -32,7 +32,9 @@ In OSC 7 reports, `file://` treats `%20` as a space. With `kitty-shell-cwd://`, 
 
 Drag a workspace up or down, or drag a tab within its workspace. Pressing selects the item. Release it at the insertion line to move it. Hold it near the edge to scroll through hidden items. Press `Esc`, release far outside the strip, or switch to another app to cancel.
 
-To move an item without switching to it, right-click it and choose **Move up**, **Move down**, **Move left**, or **Move right**. Moves stop at the ends. Number shortcuts follow the new order. Workspace and tab IDs stay the same for the current session. On Windows, Hayatty uses `Ctrl` + `Shift` + `PageUp` / `PageDown` to move tabs and consumes those keys before they reach the shell. If the first tab changes, its folder determines future folder matches. A workspace keeps its emoji. If it has none, it can pick up the new first folder’s saved emoji.
+To move an item without switching to it, right-click it and choose **Move up**, **Move down**, **Move left**, or **Move right**. Moves stop at the ends. Number shortcuts follow the new order. Workspace and tab IDs stay the same for the current session. If the first tab changes, its folder determines future folder matches. A workspace keeps its emoji. If it has none, it can pick up the new first folder’s saved emoji.
+
+On Windows, `Ctrl` + `Shift` + `[` / `]` switch tabs and `Ctrl` + `Shift` + `PageUp` / `PageDown` reorder them by default. To send these keys to an app running in the terminal, change or clear their bindings under **Settings → Keys**.
 
 Right-click a workspace or its × in the sidebar to edit its name and emoji or close it. Opening the menu keeps the current workspace in view. **Close workspaces below** closes every row below the one you clicked. **Close other workspaces** keeps only the row you clicked. Both actions include rows outside the visible area.
 
@@ -83,7 +85,9 @@ On macOS, use the menu bar at the top of the screen. The **Hayatty** menu also o
 
 In **General**, single-window mode is on by default. On Windows, launching Hayatty again or choosing **Open with Hayatty** in Explorer adds a workspace to a window using the same settings directory. On Mac, launching the executable again adds a workspace to the last active window. On Mac, run `/Applications/Hayatty.app/Contents/MacOS/hayatty --directory "$PWD"` to open the current directory in the last active Hayatty window. Turning single-window mode off opens a separate window. On Mac, clicking the Dock icon brings the window with the selected tab to the front. Enable **Open as tab if first tab’s folder matches** to add a tab when the requested directory matches a workspace’s first tab. The active workspace takes priority. On Mac, AppleScript’s `open workspace` also follows these two settings.
 
-Enable **Restore workspaces on startup** to restore workspace and tab names, order, emoji, directories and selections. It starts off. Only the selected tab starts a shell at launch. Other tabs start a fresh shell when you first select them or send them a command via AppleScript. Hayatty saves neither commands nor output. A batch file opens separately.
+Enable **Restore workspaces on startup** to restore workspace and tab names, order, emoji, directories and selections. Hayatty also restores the layout and relative sizes of split panes and the tab displayed in each pane. This setting is off by default.
+
+Each visible tab starts a fresh shell at launch. Other tabs start a shell when you first display them or send them a command via AppleScript. Hayatty saves neither commands nor output. A batch file opens separately.
 
 Hayatty restores the last window you closed and any windows you closed in the preceding 10 seconds. If you explicitly close the last workspace in a window, Hayatty leaves that window out. On the next launch, single-window mode brings all saved workspaces together in one window. Turn it off to restore separate windows.
 
@@ -118,6 +122,8 @@ Emoji sequences such as 👩‍💻 occupy two cells by default. Terminal applic
 Hayatty imports older settings on first use and writes `~/.config/hayatty/config.toml` on both systems. An absolute `XDG_CONFIG_HOME` overrides `~/.config`. The same folder holds `window-size.json` and, when enabled, `workspaces.json`. The standalone edition stores Explorer associations in the Windows registry.
 
 If Hayatty cannot read the settings at startup, it shows the reason in General and uses the defaults. It skips saving the layout for that session to protect the previous layout. Check the file syntax and UTF-8 encoding, then restart Hayatty.
+
+This example shows the main settings. Hayatty also saves options such as `theme`, `ui-font` and `mouse-reporting` to `config.toml` when you change them in Settings.
 
 ```toml
 ui-font-size = 14
@@ -221,14 +227,18 @@ Click an action or use the arrow keys and press Enter. Hold Ctrl, Alt (Option on
 | Focus a neighboring pane | `Ctrl` + `Alt` + arrow | `⌥` + `⌘` + arrow |
 | Toggle pane zoom | `Ctrl` + `Alt` + `Z` | `⌥` + `⌘` + `Z` |
 | Equalize widths of side-by-side panes and heights of stacked panes | `Ctrl` + `Alt` + `E` | `⌥` + `⌘` + `E` |
-| Next or previous tab | `Ctrl` + `Tab` / `Ctrl` + `Shift` + `Tab` | `⌃` + `Tab` / `⌃` + `⇧` + `Tab` |
+| Previous tab | `Ctrl` + `Shift` + `Tab` or `Ctrl` + `Shift` + `[` | `⇧` + `⌘` + `[` or `⌃` + `⇧` + `Tab` |
+| Next tab | `Ctrl` + `Tab` or `Ctrl` + `Shift` + `]` | `⇧` + `⌘` + `]` or `⌃` + `Tab` |
 | Toggle sidebar | `Ctrl` + `Shift` + `B` | `⌘` + `B` |
 | Title bar menu | `Ctrl` + `Shift` + `P` | — |
+| Increase, decrease or reset the terminal font size | — | `⌘` + `+` / `⌘` + `-` / `⌘` + `0` |
 | Settings | `Ctrl` + `Shift` + `,` | `⌘` + `,` |
 | Copy or paste | `Ctrl` + `Shift` + `C` / `Ctrl` + `V` or `Ctrl` + `Shift` + `V` | `⌘` + `C` / `⌘` + `V` |
 | Paste text from clipboard history | Press `Win` + `V` and choose an item | — |
 | Copy output | `Ctrl` + `Alt` + `Shift` + `C` | `⌥` + `⇧` + `⌘` + `C` |
 | Open the command menu | `Ctrl` + `Shift` + `O` | `⇧` + `⌘` + `O` |
+| Open the MCP panel | `Ctrl` + `Shift` + `M` | `⇧` + `⌘` + `M` |
+| Scroll up or down one page in the history | `Shift` + `PageUp` / `Shift` + `PageDown` | `⇧` + `PageUp` / `⇧` + `PageDown` |
 | Find in tab history | `Ctrl` + `Shift` + `F` | `⌘` + `F` |
 | Filter output | `Alt` + `Shift` + `F` | `⌥` + `⇧` + `F` |
 | Previous or next command | `Ctrl` + `Shift` + `↑` / `Ctrl` + `Shift` + `↓` | `⌘` + `↑` / `⌘` + `↓` |
@@ -369,6 +379,8 @@ Open **Settings → MCP** and click **Copy settings** for [Codex config.toml](ht
 4. **Within five minutes of starting the invitation**, compare the six digits returned by the AI with the code in Hayatty. Check the permissions, then click **Codes match, allow** if the codes match. Click **Stop sharing tab** if the connection is unexpected or the codes differ.
 
 Approval lasts 15 minutes for that connection. Click the MCP icon on the tab to pause, resume or stop. Stop and reconnect to change permissions.
+
+You can share up to 8 tabs at a time across all workspaces in one window. Paused tabs and tabs waiting for a connection count toward the limit. To free a slot, open the panel on a tab you no longer need to share and click **Stop sharing tab**.
 
 Closing the last window also stops MCP bridges started from the same installation. If you cannot reconnect after reopening Hayatty, restart its MCP server in your AI client.
 

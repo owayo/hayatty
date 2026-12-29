@@ -85,7 +85,7 @@ The first build fetches the [emoji dictionaries](../spike/crates/hayatty/build/e
 | `make ci-linux` | Check all formatting and run Clippy and tests on portable crates |
 | `make help` | Show this help |
 
-`make release` builds the app and tools locally. `make installer` creates a per-user NSIS setup executable and ZIP on Windows, or an arm64 PKG and a tar.gz of Hayatty.app on Mac.
+`make release` builds the app and tools locally. `make installer` creates a per-user NSIS setup executable and ZIP on Windows. On Mac it creates an arm64 DMG (recommended), a PKG and a tar.gz of Hayatty.app.
 
 The Windows executables include the C runtime, so they start on PCs without the Visual C++ Redistributable. The setting is in [.cargo/config.toml](../.cargo/config.toml) and applies when Cargo runs inside the repository. Cargo ignores it while the `RUSTFLAGS` environment variable is set, so unset that variable before building.
 
@@ -413,9 +413,8 @@ The recorder uses `alacritty_terminal` by default to answer terminal queries. Th
 
 - Keep startup time, memory use, input latency and idle load below Ghostty's as the number of terminals and the length of scrollback grow.
 - Support Japanese IMEs, font fallback, JIS keyboards and Windows code pages without manual setup.
-- Add pane splitting and notifications to the workspace controls.
 
-See the [design decisions](adr/12-decisions.md) and [roadmap](adr/13-roadmap.md) in Japanese.
+Both platforms support pane splitting and notifications. See the [user guide](usage.md) for instructions and the [design decisions](adr/12-decisions.md) for implementation details in Japanese. The [roadmap](adr/13-roadmap.md) records the original plan.
 
 ## Further reading
 

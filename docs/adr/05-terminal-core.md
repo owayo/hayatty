@@ -532,7 +532,7 @@ Windows では、コマンドラインと環境変数の名前・値に NUL が�
 | `HAYATTY_TOKEN` | その端末の合言葉。CLI が、どの端末から呼ばれたかを本体に示すのに使う |
 | `LANG` | macOS で未設定のときだけ補う |
 
-`HAYATTY_SURFACE_ID` があるので、端末の中から `hayatty notify` を呼ぶと、対象を指定しなくてもその端末の通知になる。変数の名前は cmux classic の `CMUX_WORKSPACE_ID`、`CMUX_SURFACE_ID` に対応させた。
+表の CLI 用の環境変数は [10 CLI とソケット API](10-cli-ipc.md) の当初案に対応する。`HAYATTY_SURFACE_ID` で通知元を識別する `hayatty notify` は未実装である。
 
 ### 作業ディレクトリと実行中のプログラム
 

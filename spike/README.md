@@ -1,8 +1,8 @@
-# hayatty 端末コアの技術検証
+# Hayatty デスクトップアプリと検証ツール
 
-hayatty の端末コア（パーサ、画面、履歴）の試作と、その計測である。設計文書のロードマップにある技術検証（M0）にあたる。製品のコードではなく、設計の見込みを実測で確かめるために作った。
+この Rust ワークスペースには Windows 版と macOS 版の本体（`crates/hayatty`）、端末コア（`crates/hayatty-vt`）、検証・計測ツールが入っている。ビルドとテストの手順は[開発ガイド](../docs/development.ja.md)にある。
 
-結果は 2 つの文書にある。
+`spike` は、開発当初に端末コアの試作を置いたときの名前である。当時の計測結果は次の 2 つの文書にある。
 
 | 文書 | 内容 |
 |---|---|
@@ -13,7 +13,7 @@ hayatty の端末コア（パーサ、画面、履歴）の試作と、その計
 
 | 場所 | 内容 |
 |---|---|
-| `crates/hayatty-vt` | 端末コアの試作。OS に依存しないライブラリ |
+| `crates/hayatty-vt` | 本体と検証ツールが使う、OS に依存しない端末コア |
 | `crates/hayatty` | 自作コアを使うデスクトップ端末。`--check` で日本語、折り返し、圧縮した履歴を検証する。[Windows と Mac への導入手順](../README.md#インストール) |
 | `tools/icons` | 2 枚の PNG から README 用の画像と Windows・Mac のアイコンを書き出す |
 | `crates/hayatty-pty` | Windows の疑似コンソールの包み。OS 標準と、同梱できる版の両方を使える。振る舞いを調べる道具（`hayatty-ptyprobe`）と、計測用の子プロセス（`hayatty-emit`、`hayatty-ptychild`）を含む |
