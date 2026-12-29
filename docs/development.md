@@ -50,7 +50,7 @@ Windows source installs, installation tests and packaging scripts fetch `Microso
 
 Regular dependency updates include ConPTY. To preview just NuGet updates, run `mise exec -- depup --nuget --dry-run --diff` at the repository root. Apply with `mise exec -- depup --nuget`. For eligible stable releases, depup updates the `PackageVersion` version and the three checksums under its custom `DepupSha256` element together. The dot denotes the entire archive. The other two lines identify members. Review paths and licensing, then run `make test-install` to check that the app accepts the updated files. The way OpenConsole is started is undocumented, so compare `src/winconpty/winconpty.cpp` from the matching [microsoft/terminal](https://github.com/microsoft/terminal) release with [launch.rs](../spike/crates/hayatty-pty/src/launch.rs). Finish with a 60-minute run of the [soak test](#keep-many-terminals-busy-on-windows) on the new version. On first use mise builds the NuGet-capable depup from source.
 
-The installer selects **Add "Open in Hayatty" to Explorer** by default. You can change this in Settings (右クリックに「Hayatty で開く」を追加). Updates retain your choice. For local builds, run `mise exec -- make install EXPLORER_MENU=0` to disable the menu or use `1` to enable it.
+The installer selects **Add "Open with Hayatty" to Explorer** by default. To change it, choose **Settings → Windows → Add “Open with Hayatty” to folder menu**. Updates retain your choice. For local builds, run `mise exec -- make install EXPLORER_MENU=0` to disable the menu or use `1` to enable it.
 
 ## Development
 

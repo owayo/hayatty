@@ -497,6 +497,6 @@ The desktop option shows as on whenever the **Hayatty** shortcut points to the S
 
 Right-click a folder or the empty space inside it and select **Open with Hayatty** to start PowerShell there. The installer registers the Windows 11 primary menu extension. Registering an [unsigned development package](https://learn.microsoft.com/en-us/windows/msix/package/unsigned-package) requires administrator approval. If the extension is unavailable, look under [Show more options](https://blogs.windows.com/blog/2021/07/19/extending-the-context-menu-and-share-dialog-in-windows-11/). From the command line, use `hayatty.exe --directory <folder>`.
 
-The installer selects **Add "Open in Hayatty" to Explorer** by default. You can change this in Settings (Add “Open with Hayatty” to folder menu). Updates retain your choice.
+The installer selects **Add "Open with Hayatty" to Explorer** by default. To change it, choose **Settings → Windows → Add “Open with Hayatty” to folder menu**. Updates retain your choice.
 
 In Settings, enable **Open .bat and .cmd in Hayatty** to run a file in its own folder by double-clicking it in Explorer. The window retains the output and exit code. Open only files you trust. This option starts off and can be disabled in the same place. It changes Explorer actions for the current user only. Your default Windows console host stays unchanged.
