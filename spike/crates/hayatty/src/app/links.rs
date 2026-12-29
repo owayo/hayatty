@@ -16,14 +16,12 @@ pub(crate) struct Link {
     tab: usize,
 }
 
-// Only the open context menu owns this snapshot. A terminal reset can reuse
-// a numeric ID, so check both the ID and the original URI before copying.
+// Only the open menu owns this snapshot. Output can replace the cell or reuse
+// its link ID before the user chooses Copy.
 pub(super) struct MenuLink {
     workspace: usize,
     tab: usize,
     alternate: bool,
-    cell: Point,
-    id: u16,
     url: String,
 }
 
@@ -36,11 +34,7 @@ impl MenuLink {
     }
 
     pub(super) fn into_url(self, app: &App) -> Option<String> {
-        if !self.same_screen(app) || !app.terminal_input_active() {
-            return None;
-        }
-        let (id, uri) = app.hyperlink_at(self.cell)?;
-        (id == self.id && uri == self.url).then_some(self.url)
+        (self.same_screen(app) && app.terminal_input_active()).then_some(self.url)
     }
 }
 
@@ -134,23 +128,10 @@ impl App {
         (row < self.tab().term.rows() && col < self.tab().term.cols()).then_some((row, col))
     }
 
-    // The context menu only needs the clicked cell, not the underline range.
-    fn hyperlink_at(&self, (row, col): Point) -> Option<(u16, &str)> {
-        let tab = self.tab();
-        let term = &tab.term;
-        if row >= term.rows() || col >= term.cols() {
-            return None;
-        }
-        let id = link_span(tab, (row, col))?.id;
-        if id == 0 {
-            return None;
-        }
-        Some((id, term.hyperlink(id)?))
-    }
-
     pub(super) fn menu_link(&self, x: i32, y: i32) -> Option<MenuLink> {
         let cell = self.pointer_cell(x, y)?;
-        let (id, uri) = self.hyperlink_at(cell)?;
+        let id = link_span(self.tab(), cell)?.id;
+        let uri = self.tab().term.hyperlink(id)?;
         let Destination::Web(url) = Destination::parse(uri)? else {
             return None;
         };
@@ -158,8 +139,6 @@ impl App {
             workspace: self.workspace().id,
             tab: self.tab().id,
             alternate: self.tab().term.alternate_screen(),
-            cell,
-            id,
             url,
         })
     }
@@ -172,7 +151,12 @@ impl App {
         let span = link_span(tab, (row, col))?;
         let id = span.id;
         let wraps = |r: usize| match tab.history.rows.get(r) {
-            Some(line) => line.wraps,
+            // History wrapping only accounts for rows already in scrollback.
+            Some(line) => {
+                line.wraps
+                    || (r + 1 == tab.history.rows.len()
+                        && Some(line.line) == tab.term.history().open_line_id())
+            }
             None => tab.term.row_meta(r - tab.history.rows.len()).is_wrapped(),
         };
         // Bound each side by whole rows, even for an unbroken line.
@@ -232,6 +216,8 @@ impl App {
             wide_chars = vec![' '; len];
             &mut wide_chars[..]
         };
+        // Keep one boundary character per column. Only clusters need extra text.
+        let mut tails = Vec::new();
         for r in first..=last {
             let offset = (r - first) * cols;
             let chars = &mut chars[offset..offset + cols];
@@ -250,9 +236,8 @@ impl App {
                         break;
                     }
                     let width = usize::from(width);
-                    let ch = text.chars().next().unwrap();
                     if width > 0 && chars[i] != '\x01' {
-                        chars[i] = ch;
+                        chars[i] = cell_head(text, offset + i, &mut tails);
                         if width == 2 && i + 1 < cols {
                             chars[i + 1] = '\0';
                         }
@@ -275,14 +260,17 @@ impl App {
                     }
                     if cell.kind() == hayatty_vt::WidthKind::WideRight {
                         chars[i] = '\0';
-                    } else if !cell.is_cluster() && cell.codepoint() != 0 {
+                    } else if cell.is_cluster() {
+                        let text = tab.term.row_extra(live)?.cluster(cell.codepoint());
+                        chars[i] = cell_head(text, offset + i, &mut tails);
+                    } else if cell.codepoint() != 0 {
                         chars[i] = char::from_u32(cell.codepoint()).unwrap_or(' ');
                     }
                 }
             }
         }
         let at = (row - first) * cols + col;
-        let (start, end, destination) = bare_target(chars, at, &tab.dir)?;
+        let (start, end, destination) = bare_target(chars, at, &tab.dir, &tails)?;
         let point = |i| (first + i / cols, i % cols);
         Some((point(start), point(end - 1), destination))
     }
@@ -372,34 +360,60 @@ fn link_row_range(tab: &Tab, row: usize, span: LinkSpan) -> (usize, usize) {
     (first, last)
 }
 
+fn cell_head<'a>(text: &'a str, column: usize, tails: &mut Vec<(usize, &'a str)>) -> char {
+    let mut chars = text.chars();
+    let head = chars.next().unwrap_or(' ');
+    if !chars.as_str().is_empty() {
+        tails.push((column, chars.as_str()));
+    }
+    head
+}
+
 // One character per terminal column; skip the right half of wide characters.
 // Explicit OSC 8 targets always take precedence over this fallback.
 fn bare_target(
     line: &[char],
     at: usize,
     cwd: &std::path::Path,
+    tails: &[(usize, &str)],
 ) -> Option<(usize, usize, Destination)> {
+    let token_text = |start: usize, end: usize| {
+        let mut text = String::with_capacity(end - start);
+        let mut extra = tails.partition_point(|&(i, _)| i < start);
+        for (i, &ch) in line[start..end].iter().enumerate() {
+            if ch != '\0' {
+                text.push(ch);
+                if let Some(&(column, tail)) = tails.get(extra)
+                    && column == start + i
+                {
+                    text.push_str(tail);
+                    extra += 1;
+                }
+                if text.len() > OSC_MAX_BYTES {
+                    return None;
+                }
+            }
+        }
+        Some(text)
+    };
+    let punctuation = |c| matches!(c, '：' | '『' | '』' | '【' | '】' | '，' | '；');
     let boundary = |c: char| {
         c.is_whitespace()
+            || punctuation(c)
             || matches!(
                 c,
                 '\x01' | '"' | '\'' | '<' | '>' | '\x60' | '。' | '、' | '「' | '」' | '（' | '）'
             )
     };
     // Quoted file paths may include spaces. Keep the quotes outside the hit area.
-    if let Some(left) = line[..at]
-        .iter()
-        .rposition(|c| matches!(c, '"' | '\'' | '\x60'))
-        && let Some(right) = line[at..].iter().position(|&c| c == line[left])
-        && right > 0
-    {
-        let token = &line[left + 1..at + right];
-        if token.contains(&' ') && !token.contains(&'\x01') {
-            let path: String = token.iter().copied().filter(|&c| c != '\0').collect();
+    if let Some((left, right)) = quoted_range(line, at) {
+        let token = &line[left..right];
+        if token.iter().any(|&c| c == ' ' || punctuation(c)) && !token.contains(&'\x01') {
+            let path = token_text(left, right)?;
             if !path.contains("://")
                 && let Some(file) = Destination::path(&path, cwd)
             {
-                return Some((left + 1, at + right, file));
+                return Some((left, right, file));
             }
         }
     }
@@ -414,7 +428,8 @@ fn bare_target(
         .iter()
         .position(|&c| boundary(c))
         .map_or(line.len(), |i| at + i);
-    while start < end && matches!(line[start], '(' | '[' | '{') {
+    // A wide separator leaves its second column immediately before the token.
+    while start < end && matches!(line[start], '\0' | '(' | '[' | '{') {
         start += 1;
     }
     let scheme = line[start..end]
@@ -465,20 +480,48 @@ fn bare_target(
         }
         end -= 1;
     }
+    let uri =
+        scheme.is_some() || line[start..end].starts_with(&['m', 'a', 'i', 'l', 't', 'o', ':']);
+    if !uri {
+        end = start + target::path_end(&line[start..end]);
+    }
     if !(start..end).contains(&at) {
         return None;
     }
-    let text: String = line[start..end]
-        .iter()
-        .copied()
-        .filter(|&ch| ch != '\0')
-        .collect();
-    let destination = if scheme.is_some() || text.starts_with("mailto:") {
+    let text = token_text(start, end)?;
+    let destination = if uri {
         Destination::parse(&text)?
     } else {
         Destination::path(&text, cwd)?
     };
     Some((start, end, destination))
+}
+
+// Match pairs from the start so a closing quote cannot open a second path.
+fn quoted_range(line: &[char], at: usize) -> Option<(usize, usize)> {
+    let mut open = None;
+    for (i, &ch) in line.iter().enumerate() {
+        if i >= at && open.is_none() {
+            break;
+        }
+        if !matches!(ch, '"' | '\'' | '\x60') {
+            continue;
+        }
+        if let Some((start, quote)) = open {
+            if ch == quote {
+                if i >= at {
+                    return ((start..i).contains(&at)
+                        && !line[start].is_whitespace()
+                        && !line[i - 1].is_whitespace())
+                    .then_some((start, i));
+                }
+                open = None;
+            }
+        } else if i == 0 || !line[i - 1].is_alphanumeric() {
+            open = Some((i + 1, ch));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -586,14 +629,7 @@ mod tests {
                 a.scroll(false, history as i32);
             }
             assert_eq!(a.tab().history.rows.len(), history);
-            // A partial history line ends at the live screen unless its
-            // displayed row actually wraps.
-            let ranges: &[_] = if history == 1 {
-                assert!(!a.tab().history.rows[0].wraps);
-                &[(6, 7), (9, 11), (12, 15), (16, 23), (24, 25)]
-            } else {
-                &[(6, 7), (9, 15), (16, 23), (24, 25)]
-            };
+            let ranges: &[_] = &[(6, 7), (9, 15), (16, 23), (24, 25)];
             for &(from, to) in ranges {
                 let pos = |i: usize| (i / 12, i % 12);
                 for i in from..=to {
@@ -752,12 +788,197 @@ mod tests {
         let cwd = std::env::temp_dir();
         let chars: Vec<_> = "see \"./a b.md\" now".chars().collect();
         for at in 5..13 {
-            let (start, end, link) = bare_target(&chars, at, &cwd).unwrap();
+            let (start, end, link) = bare_target(&chars, at, &cwd, &[]).unwrap();
             assert_eq!((start, end), (5, 13));
             assert_eq!(std::path::Path::new(link.preview()), cwd.join("a b.md"));
         }
-        assert!(bare_target(&chars, 4, &cwd).is_none());
-        assert!(bare_target(&chars, 13, &cwd).is_none());
+        assert!(bare_target(&chars, 4, &cwd, &[]).is_none());
+        assert!(bare_target(&chars, 13, &cwd, &[]).is_none());
+    }
+
+    #[test]
+    fn bare_links_cross_the_last_history_row_but_stop_at_a_newline() {
+        for text in [
+            "https://example.com/docs/guide/install?lang=ja",
+            "./documentation/terminal/reference/shortcuts.md",
+        ] {
+            for history in 0..=3 {
+                let mut a = app();
+                let tab = a.tab_mut();
+                tab.dir = std::env::temp_dir();
+                tab.term = Terminal::new(20, 4, Default::default());
+                tab.term.feed(text.as_bytes());
+                tab.term.feed(b"\r\nnext");
+                tab.term.feed(&b"\r\nmore".repeat(history));
+                a.scroll(false, history as i32);
+                assert_eq!(a.tab().history.rows.len(), history);
+                for row in 0..3 {
+                    let (x, y) = point(&a, row, 1);
+                    let link = a.link_at(x, y).unwrap();
+                    assert_eq!(link.start, (0, 0));
+                    assert_eq!(link.end, (2, (text.len() - 1) % 20));
+                    if text.starts_with("https:") {
+                        assert_eq!(link.destination.preview(), text);
+                    } else {
+                        assert_eq!(
+                            std::path::Path::new(link.destination.preview()),
+                            a.tab().dir.join(text)
+                        );
+                    }
+                }
+                let (x, y) = point(&a, 3, 0);
+                assert!(a.link_at(x, y).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn contractions_and_separate_code_spans_do_not_quote_prose() {
+        for (line, name) in [
+            (
+                "I've updated ./src/app.rs because it did not work",
+                "./src/app.rs",
+            ),
+            (
+                "I've updated ./src/app.rs because it didn't work",
+                "./src/app.rs",
+            ),
+            (
+                "\x60foo\x60 を docs/usage.ja.md に追記し、\x60bar\x60 を直した",
+                "docs/usage.ja.md",
+            ),
+            ("I've opened './my file.txt' today", "./my file.txt"),
+            ("see \x60docs/a b.md\x60 now", "docs/a b.md"),
+            #[cfg(windows)]
+            (
+                r"see 'C:\Program Files\a.txt' now",
+                r"C:\Program Files\a.txt",
+            ),
+        ] {
+            let mut a = app();
+            a.tab_mut().dir = std::env::temp_dir();
+            a.tab_mut().term.feed(line.as_bytes());
+            let col = if line.starts_with('\x60') {
+                9
+            } else {
+                line.find(name).unwrap() as i32
+            };
+            let (x, y) = point(&a, 0, col);
+            let link = a.link_at(x, y).unwrap();
+            assert_eq!(
+                std::path::Path::new(link.destination.preview()),
+                a.tab().dir.join(name)
+            );
+            if let Some(i) = line.find("because") {
+                let (x, y) = point(&a, 0, i as i32);
+                assert!(a.link_at(x, y).is_none());
+                a.click_count(x, y, 2);
+                assert_eq!(a.copy(), "because");
+            }
+        }
+    }
+
+    #[test]
+    fn double_click_skips_both_halves_of_a_wide_separator() {
+        for (prefix, cols, name) in [
+            ("「", 2, "src/app.rs"),
+            ("（", 2, "src/app.rs"),
+            ("変更した。", 10, "./README.md"),
+            ("、", 2, "./日本語.md"),
+            ("　", 2, "日本語/file.md"),
+            ("(", 1, "src/app.rs"),
+            ("「", 2, "https://example.com/a"),
+        ] {
+            let mut a = app();
+            a.tab_mut().dir = std::env::temp_dir();
+            a.tab_mut()
+                .term
+                .feed(format!("{prefix}{name}」").as_bytes());
+            let (x, y) = point(&a, 0, cols + 1);
+            assert_eq!(a.link_at(x, y).unwrap().start, (0, cols as usize));
+            a.click_count(x, y, 2);
+            assert_eq!(a.copy(), name);
+            let (x, y) = point(&a, 0, cols - 1);
+            assert!(a.link_at(x, y).is_none());
+        }
+    }
+
+    #[test]
+    fn paths_preserve_every_codepoint_of_live_and_scrolled_clusters() {
+        for name in [
+            "./カ\u{3099}イト\u{3099}.md",
+            "./cafe\u{301}.md",
+            "./👍🏽.txt",
+            "./ガイド.md",
+        ] {
+            let mut a = app();
+            a.tab_mut().dir = std::env::temp_dir();
+            a.tab_mut().term = Terminal::new(48, 2, Default::default());
+            a.tab_mut()
+                .term
+                .feed(format!("{name}\r\nhttps://example.com/aカ\u{3099}").as_bytes());
+            for history in [false, true] {
+                if history {
+                    a.tab_mut().term.feed(b"\r\nx\r\ny");
+                    a.scroll(false, 2);
+                }
+                let (x, y) = point(&a, 0, 2);
+                let link = a.link_at(x, y).unwrap();
+                assert_eq!(
+                    std::path::Path::new(link.destination.preview()),
+                    a.tab().dir.join(name)
+                );
+                let (x, y) = point(&a, 1, 0);
+                let url = a.link_at(x, y).unwrap();
+                assert_eq!(url.destination.preview(), "https://example.com/a");
+                assert_eq!(url.end, (1, 20));
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostics_and_japanese_punctuation_select_only_the_path() {
+        for (line, col, path) in [
+            ("src/app.rs:3:use std::fs;", 2, "src/app.rs"),
+            ("src/app.rs:120:5", 2, "src/app.rs"),
+            ("src/app.rs(12,5): error C2065", 2, "src/app.rs"),
+            ("対象：src/app.rs", 7, "src/app.rs"),
+            ("『src/app.rs』", 3, "src/app.rs"),
+            ("【src/app.rs】", 3, "src/app.rs"),
+            ("src/app.rs，src/main.rs", 2, "src/app.rs"),
+            ("src/app.rs，src/main.rs", 13, "src/main.rs"),
+            ("src/app.rs；src/main.rs", 13, "src/main.rs"),
+            ("\"./src/名：前.rs\"", 3, "./src/名：前.rs"),
+            #[cfg(windows)]
+            (r".\src", 2, r".\src"),
+            #[cfg(windows)]
+            (r"..\src", 3, r"..\src"),
+            #[cfg(windows)]
+            (r"C:\src\app.rs:4:code", 4, r"C:\src\app.rs"),
+        ] {
+            let mut a = app();
+            a.tab_mut().dir = std::env::temp_dir();
+            a.tab_mut().term.feed(line.as_bytes());
+            let (x, y) = point(&a, 0, col);
+            let link = a.link_at(x, y).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(
+                std::path::Path::new(link.destination.preview()),
+                a.tab().dir.join(path)
+            );
+            a.click_count(x, y, 2);
+            assert_eq!(a.copy(), path);
+        }
+        let mut a = app();
+        a.tab_mut()
+            .term
+            .feed(b"https://example.com:8080/a 12:34:56");
+        let (x, y) = point(&a, 0, 10);
+        assert_eq!(
+            a.link_at(x, y).unwrap().destination.preview(),
+            "https://example.com:8080/a"
+        );
+        let (x, y) = point(&a, 0, 29);
+        assert!(a.link_at(x, y).is_none());
     }
 
     #[test]

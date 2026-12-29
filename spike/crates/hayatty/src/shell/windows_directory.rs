@@ -13,6 +13,19 @@ use windows_sys::Win32::{
     },
 };
 
+pub(crate) fn local_hostname() -> String {
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNameDnsHostname, GetComputerNameExW,
+    };
+    let mut name = [0u16; 256];
+    let mut len = name.len() as u32;
+    // SAFETY: len is the buffer capacity in WCHARs. On success it excludes the NUL.
+    if unsafe { GetComputerNameExW(ComputerNameDnsHostname, name.as_mut_ptr(), &mut len) } == 0 {
+        return String::new();
+    }
+    String::from_utf16(&name[..len as usize]).unwrap_or_default()
+}
+
 // A drive letter can denote a network redirector or an alias to another path.
 // Check the current DOS device mapping before opening even the root.
 fn local_drive(letter: u8) -> bool {

@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-fn local_hostname() -> String {
+pub(crate) fn local_hostname() -> String {
     let mut bytes = [0u8; 256];
     // SAFETY: the buffer is writable for its entire length. Reject a truncated name.
     if unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) } == 0

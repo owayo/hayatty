@@ -51,6 +51,10 @@ pub fn wait_for_shutdown() {
 mod console;
 #[cfg(target_os = "macos")]
 mod directory;
+#[cfg(target_os = "macos")]
+pub(crate) use directory::local_hostname;
+#[cfg(windows)]
+pub(crate) use windows_directory::local_hostname;
 mod log;
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests;
