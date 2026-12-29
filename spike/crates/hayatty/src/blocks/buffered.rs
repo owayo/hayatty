@@ -27,37 +27,7 @@ impl SplitLine {
     fn advance(&mut self, output: &Output, end: usize, query: &Query) {
         let Some(from) = self.search else { return };
         let text = output.reader()(&(from..end));
-        // Σ の小文字化には前後の文脈が必要。σ・ς を探すときは、単語の途中で
-        // 語末の判定を確定しない。再開位置の側にも文脈を残す。
-        let sigma = !query.case && query.text.contains(['Σ', 'σ', 'ς']);
-        let boundary = |ch: char| {
-            ch.is_ascii_alphanumeric()
-                || ch.is_ascii_whitespace()
-                || matches!(ch, 'Α'..='Ρ' | 'Τ'..='Ω' | 'α'..='ω' | '一'..='鿿')
-        };
-        let fixed = if sigma {
-            text.rfind(boundary)
-                .map_or("", |i| &text[..text.ceil_char_boundary(i + 1)])
-        } else {
-            text
-        };
-        if query.text.is_empty() || query.matcher()(fixed) {
-            self.search = None;
-        } else {
-            // 小文字化で文字数が増える İ も、元の UTF-8 のバイト数以内に収まる。
-            let overlap = fixed
-                .char_indices()
-                .rev()
-                .nth(query.text.len() - 1)
-                .map_or(0, |(i, _)| i);
-            self.search = Some(
-                from + if sigma {
-                    fixed[..overlap].rfind(boundary).unwrap_or(0)
-                } else {
-                    overlap
-                },
-            );
-        }
+        self.search = query.resume_at(text).map(|byte| from + byte);
     }
 }
 
@@ -277,7 +247,8 @@ impl Buffered {
         query: &Query,
     ) -> Option<()> {
         let from = self.output.end();
-        let remaining = paged::BYTES.saturating_sub(from - self.output.head);
+        let stored = from - self.output.head;
+        let remaining = paged::BYTES.saturating_sub(stored);
         // 改行のない出力の追従中は、すでに照合した長い行の先頭を読み直さない。
         let split = live
             && self
@@ -285,7 +256,11 @@ impl Buffered {
                 .as_ref()
                 .and_then(|p| p.split)
                 .is_some_and(|s| s.start == self.output.head);
-        let budget = if split { paged::BYTES } else { remaining };
+        let budget = if split {
+            paged::BYTES.min((2 * paged::BYTES).saturating_sub(stored))
+        } else {
+            remaining
+        };
         let mut tail = term
             .extract_text_bounded(start, end, budget, paged::LINES)
             .filter(|text| text.len() <= remaining || !text.contains('\n'))?;
@@ -309,9 +284,10 @@ impl Buffered {
     ) -> Option<usize> {
         let mut id = start.line;
         term.visit_text(start, next, |newline, text| {
-            if (!live || newline || last != self.output.head)
-                && self.output.end() - self.output.head + text.len() + usize::from(newline)
-                    > paged::BYTES
+            let size = self.output.end() - self.output.head + text.len() + usize::from(newline);
+            // 改行がなくても、全文と表示行の索引を際限なく複製しない。
+            if size > 2 * paged::BYTES
+                || (size > paged::BYTES && (!live || newline || last != self.output.head))
             {
                 return None;
             }

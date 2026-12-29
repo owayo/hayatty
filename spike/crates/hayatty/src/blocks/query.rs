@@ -43,6 +43,39 @@ impl Query {
         }
     }
 
+    // 一致が確定すれば None。区間検索でも同じ文脈を残して照合を再開する。
+    pub(super) fn resume_at(&self, text: &str) -> Option<usize> {
+        // Σ の小文字化には前後の文脈が必要。σ・ς を探すときは、単語の途中で
+        // 語末の判定を確定しない。再開位置の側にも文脈を残す。
+        let sigma = !self.case && self.text.contains(['Σ', 'σ', 'ς']);
+        let boundary = |ch: char| {
+            ch.is_ascii_alphanumeric()
+                || ch.is_ascii_whitespace()
+                || matches!(ch, 'Α'..='Ρ' | 'Τ'..='Ω' | 'α'..='ω' | '一'..='鿿')
+        };
+        let fixed = if sigma {
+            text.rfind(boundary)
+                .map_or("", |i| &text[..text.ceil_char_boundary(i + 1)])
+        } else {
+            text
+        };
+        if self.text.is_empty() || self.matcher()(fixed) {
+            None
+        } else {
+            // 小文字化で文字数が増える İ も、元の UTF-8 のバイト数以内に収まる。
+            let overlap = fixed
+                .char_indices()
+                .rev()
+                .nth(self.text.len() - 1)
+                .map_or(0, |(i, _)| i);
+            Some(if sigma {
+                fixed[..overlap].rfind(boundary).unwrap_or(0)
+            } else {
+                overlap
+            })
+        }
+    }
+
     pub(super) fn includes(&self, found: impl FnOnce() -> bool) -> bool {
         self.text.is_empty() || found() != self.exclude
     }
@@ -51,6 +84,93 @@ impl Query {
         let mut matches = self.matcher();
         move |line| self.includes(|| matches(line))
     }
+}
+
+// 長い行では一致が確定したら None。そうでなければ境界をまたぐ照合だけを残す。
+pub(super) enum PrefixSearch {
+    Plain(Option<String>),
+    // Σ の後ろに結合記号などが続くと語末かどうかをまだ決められない。
+    // 後続の文字に大文字・小文字の区別がない場合とある場合の両方を控え、
+    // 文脈の確定を待つために任意の長さの本文を持ち続けずに済むようにする。
+    Sigma {
+        cased: bool,
+        suffixes: [Option<String>; 2],
+    },
+}
+
+impl PrefixSearch {
+    pub(super) fn new(query: &Query) -> Self {
+        if !query.case && query.text.contains(['Σ', 'σ', 'ς']) {
+            Self::Sigma {
+                cased: false,
+                suffixes: [Some(String::new()), Some(String::new())],
+            }
+        } else {
+            Self::Plain((!query.text.is_empty()).then(String::new))
+        }
+    }
+
+    pub(super) fn push(&mut self, query: &Query, text: &str) {
+        match self {
+            Self::Plain(suffix) => {
+                if let Some(mut joined) = suffix.take() {
+                    joined.push_str(text);
+                    *suffix = query
+                        .resume_at(&joined)
+                        .map(|from| joined[from..].to_owned());
+                }
+            }
+            Self::Sigma { cased, suffixes } => {
+                let before = if *cased { 'a' } else { ' ' };
+                *suffixes =
+                    [' ', 'a'].map(|after| sigma_suffix(query, suffixes, before, text, after));
+                *cased = format!("{before}{text}Σ").to_lowercase().ends_with('ς');
+            }
+        }
+    }
+
+    pub(super) fn includes(&self, query: &Query, text: &str) -> bool {
+        query.includes(|| match self {
+            Self::Plain(suffix) => suffix.as_ref().is_none_or(|previous| {
+                let mut joined = previous.clone();
+                joined.push_str(text);
+                query.matcher()(&joined)
+            }),
+            Self::Sigma { cased, suffixes } => {
+                let before = if *cased { 'a' } else { ' ' };
+                sigma_suffix(query, suffixes, before, text, ' ').is_none()
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Plain(suffix) => suffix.as_ref().map_or(0, String::capacity),
+            Self::Sigma { suffixes, .. } => suffixes.iter().flatten().map(String::capacity).sum(),
+        }
+    }
+}
+
+fn sigma_suffix(
+    query: &Query,
+    suffixes: &[Option<String>; 2],
+    before: char,
+    text: &str,
+    after: char,
+) -> Option<String> {
+    // 語末判定で無視される文字の表は Rust の小文字化と共有する。
+    // 先頭の Σ が σ に変わるときだけ、前の区間の「後続あり」を選ぶ。
+    let follows = format!("aΣ{text}{after}").to_lowercase().starts_with("aσ");
+    let mut joined = suffixes[usize::from(follows)].clone()?;
+    let folded = format!("{before}{text}{after}").to_lowercase();
+    joined.push_str(&folded[1..folded.len() - 1]);
+    let needle = query.text.to_lowercase();
+    if joined.contains(&needle) {
+        return None;
+    }
+    let from = joined.ceil_char_boundary(joined.len().saturating_sub(needle.len() - 1));
+    Some(joined[from..].to_owned())
 }
 
 // 小文字に変換しても変わらず、別の文字の小文字化でも現れない範囲に限る。
@@ -116,6 +236,26 @@ impl LowercaseQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paged_sigma_search_bounds_the_context_across_combining_marks() {
+        let marks = "\u{301}".repeat(4096);
+        for needle in ["οσ", "ος", "σ", "ς", "αΣ"] {
+            let query = Query {
+                text: needle.into(),
+                ..Query::default()
+            };
+            let mut search = PrefixSearch::new(&query);
+            for chunk in ["Ο", &marks, "Σ", &marks, &marks] {
+                search.push(&query, chunk);
+                assert!(search.retained_bytes() <= 2 * needle.len());
+            }
+            for tail in ["", " ", "α", "Σ"] {
+                let whole = format!("Ο{marks}Σ{marks}{marks}{tail}");
+                assert_eq!(search.includes(&query, tail), query.predicate()(&whole));
+            }
+        }
+    }
 
     #[test]
     fn lowercase_shortcuts_hold_for_all_unicode_scalars() {
