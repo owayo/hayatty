@@ -31,7 +31,8 @@ use objc2_core_text::{CTFont, CTFontSymbolicTraits};
 use objc2_foundation::{
     MainThreadMarker, NSAppleEventDescriptor as Descriptor, NSArray, NSAttributedString,
     NSCharacterSet, NSData, NSDictionary, NSNotification, NSNumber, NSObject, NSObjectProtocol,
-    NSPoint, NSRange, NSRect, NSScriptCommand, NSSet, NSSize, NSString, NSURL, ns_string,
+    NSPoint, NSRange, NSRect, NSScriptCommand, NSSet, NSSize, NSString, NSURL, NSUserDefaults,
+    ns_string,
 };
 use session_end::SessionEnd;
 use std::{
@@ -2607,6 +2608,18 @@ define_class!(
         }
     }
     unsafe impl NSWindowDelegate for View {
+        #[unsafe(method(windowWillEnterFullScreen:))]
+        fn will_enter_full_screen(&self, _note: &NSNotification) {
+            WINDOWED_SIZE.set(Some(self.bounds().size));
+        }
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn did_exit_full_screen(&self, _note: &NSNotification) {
+            WINDOWED_SIZE.set(None);
+        }
+        #[unsafe(method(windowDidFailToEnterFullScreen:))]
+        fn failed_to_enter_full_screen(&self, _window: &NSWindow) {
+            WINDOWED_SIZE.set(None);
+        }
         #[unsafe(method(windowWillStartLiveResize:))]
         fn will_resize(&self, _note: &NSNotification) {
             self.ivars().borrow_mut().begin_live_resize();
@@ -2898,21 +2911,34 @@ define_class!(
         }
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
-            menubar::Command::from_id(item.tag() as usize).is_some_and(|command| {
-                self.ivars().try_borrow().is_ok_and(|app| app.menu_enabled(command))
-            })
+            if item.action() == Some(sel!(hayattyQuit:)) {
+                self.can_quit()
+            } else {
+                self.menu_target(item).is_some()
+            }
+        }
+        #[unsafe(method(hayattyQuit:))]
+        fn quit_from_menu(&self, _sender: &NSMenuItem) {
+            if self.can_quit() && let Some(window) = self.window() {
+                if window.isMiniaturized() {
+                    self.show_window(&NSApplication::sharedApplication(self.mtm()));
+                }
+                window.performClose(None);
+            }
         }
         #[unsafe(method(hayattyMenu:))]
         fn menu_item(&self, item: &NSMenuItem) {
-            if let Some(command) = menubar::Command::from_id(item.tag() as usize) {
-                let action = {
-                    let mut app = self.ivars().borrow_mut();
-                    let action = app.menu_action(command);
-                    self.update_drag_timer(&mut app);
-                    action
-                };
-                self.act(action);
+            let Some((command, destination)) = self.menu_target(item) else { return };
+            if destination == main_menu::Destination::Restore {
+                self.show_window(&NSApplication::sharedApplication(self.mtm()));
             }
+            let action = {
+                let Ok(mut app) = self.ivars().try_borrow_mut() else { return };
+                let action = app.menu_action(command);
+                self.update_drag_timer(&mut app);
+                action
+            };
+            self.act(action);
         }
         #[unsafe(method(performKeyEquivalent:))]
         fn equivalent(&self,event:&NSEvent)->bool{
@@ -2998,6 +3024,21 @@ impl View {
             NSDragOperation::None
         }
     }
+    fn can_quit(&self) -> bool {
+        self.window().is_some()
+            && NSApplication::sharedApplication(self.mtm())
+                .modalWindow()
+                .is_none()
+    }
+
+    fn menu_target(&self, item: &NSMenuItem) -> Option<(menubar::Command, main_menu::Destination)> {
+        let command = menubar::Command::from_id(item.tag() as usize)?;
+        let destination = main_menu::destination(command, self.window()?.isMiniaturized());
+        (destination != main_menu::Destination::Disabled
+            && self.ivars().try_borrow().ok()?.menu_enabled(command))
+        .then_some((command, destination))
+    }
+
     fn show_window(&self, sender: &NSApplication) {
         if let Some(window) = self.window() {
             if sender.isHidden() {
@@ -3204,6 +3245,10 @@ impl View {
     }
     fn shortcut(&self, event: &NSEvent) -> bool {
         let m = event.modifierFlags();
+        // Leave minimized-window key equivalents to the validated menu actions.
+        if m.contains(Mods::Command) && self.window().is_some_and(|w| w.isMiniaturized()) {
+            return false;
+        }
         let (cmd, ctrl, shift) = (
             m.contains(Mods::Command),
             m.contains(Mods::Control),
@@ -3550,6 +3595,8 @@ pub(crate) fn spawn_window(dir: Option<std::path::PathBuf>) -> std::io::Result<u
 }
 
 thread_local! {
+    // One window per process. Keep the content size throughout the full-screen transition.
+    static WINDOWED_SIZE: std::cell::Cell<Option<NSSize>> = const { std::cell::Cell::new(None) };
     // runModal 中にもう一度終了を求められても、保存エラーの画面を重ねない。
     static SAVE_WARNING_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // applicationWillTerminate: の後は run から戻らないので、run の変数には持たせない。
@@ -3568,23 +3615,42 @@ pub fn update_main_menu() {
     }
 }
 
+fn size_to_save(current: NSSize) -> NSSize {
+    WINDOWED_SIZE.get().unwrap_or(current)
+}
+
+#[test]
+fn full_screen_does_not_replace_the_windowed_size() {
+    let windowed = NSSize::new(1000., 600.);
+    let full = NSSize::new(1920., 1080.);
+    assert_eq!(size_to_save(windowed), windowed);
+    WINDOWED_SIZE.set(Some(windowed));
+    assert_eq!(size_to_save(full), windowed);
+    WINDOWED_SIZE.set(None);
+    let resized = NSSize::new(900., 550.);
+    assert_eq!(size_to_save(resized), resized);
+}
+
 /// ウィンドウの大きさと配置を保存し、全タブのシェルを終わらせる。
 pub(crate) fn finish(app: &RefCell<App>, size: NSSize) {
-    crate::session::save_size(size.width.round() as i32, size.height.round() as i32);
-    let saved = app
-        .try_borrow()
-        .map_or(Ok(()), |app| crate::session::save(&app));
+    let Ok(mut app) = app.try_borrow_mut() else {
+        return;
+    };
     // シェルを待つ間に起動した Hayatty は、このウィンドウに頼らず自分で開く。
     LAUNCH_ENDPOINT.take();
-    if let Ok(mut app) = app.try_borrow_mut() {
-        // この後に AppKit がもう一度描いてもよいように、タブは残す。
-        for tab in app.spaces.iter_mut().flat_map(|space| &mut space.tabs) {
-            tab.share = None;
-            tab.shell = None;
-        }
-        drop(app);
-        crate::shell::wait_for_shutdown();
+    let size = size_to_save(size);
+    let saved = crate::session::finish_window(
+        &mut app,
+        size.width.round() as i32,
+        size.height.round() as i32,
+    );
+    // この後に AppKit がもう一度描いてもよいように、タブは残す。
+    for tab in app.spaces.iter_mut().flat_map(|space| &mut space.tabs) {
+        tab.share = None;
+        tab.shell = None;
     }
+    drop(app);
+    crate::shell::wait_for_shutdown();
     MCP_WINDOW.take();
     if let Err(err) = saved {
         let message = err.to_string();
@@ -3604,6 +3670,28 @@ pub(crate) fn finish(app: &RefCell<App>, size: NSSize) {
             alert.runModal();
         }
     }
+}
+
+// Register a process-local fallback. Explicit app or system preferences take precedence.
+fn register_key_repeat(defaults: &NSUserDefaults) {
+    let values = NSDictionary::<NSString, AnyObject>::from_slices(
+        &[ns_string!("ApplePressAndHoldEnabled")],
+        &[&NSNumber::new_bool(false)],
+    );
+    // SAFETY: the dictionary contains an NSString key and a property-list boolean.
+    unsafe { defaults.registerDefaults(&values) };
+}
+
+#[test]
+fn key_repeat_uses_the_volatile_registration_domain() {
+    let defaults = NSUserDefaults::new();
+    register_key_repeat(&defaults);
+    // SAFETY: Foundation exports this immutable domain name.
+    let values = defaults.volatileDomainForName(unsafe { objc2_foundation::NSRegistrationDomain });
+    let value = values
+        .objectForKey(ns_string!("ApplePressAndHoldEnabled"))
+        .unwrap();
+    assert!(!value.downcast_ref::<NSNumber>().unwrap().boolValue());
 }
 
 pub fn run(launch: Launch) -> ExitCode {
@@ -3628,6 +3716,7 @@ pub fn run(launch: Launch) -> ExitCode {
     }
     let mtm = MainThreadMarker::new().expect("AppKit needs the main thread");
     autoreleasepool(|_| {
+        register_key_repeat(&NSUserDefaults::standardUserDefaults());
         // Cocoa looks up the command class by its name in Hayatty.sdef.
         HayattyScriptCommand::class();
         let ns = NSApplication::sharedApplication(mtm);
