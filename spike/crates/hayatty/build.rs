@@ -22,6 +22,15 @@ fn main() {
             .file("src/emoji.cpp")
             .compile("hayatty_emoji");
         println!("cargo:rustc-link-lib=dwrite");
+        println!("cargo:rerun-if-changed=src/windows/accessibility.cpp");
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .file("src/windows/accessibility.cpp")
+            .compile("hayatty_accessibility");
+        println!("cargo:rustc-link-lib=uiautomationcore");
+        println!("cargo:rustc-link-lib=ole32");
+        println!("cargo:rustc-link-lib=oleaut32");
         println!("cargo:rerun-if-changed=app.rc");
         println!("cargo:rerun-if-changed=app.manifest");
         println!("cargo:rerun-if-changed=../../../assets/icons/app.ico");
@@ -46,8 +55,21 @@ fn main() {
 #[cfg(windows)]
 fn delay_load() {
     for dll in [
-        "advapi32", "comctl32", "dwmapi", "dwrite", "gdi32", "gdiplus", "imm32", "iphlpapi",
-        "msimg32", "shell32", "user32", "userenv",
+        "advapi32",
+        "comctl32",
+        "dwmapi",
+        "dwrite",
+        "gdi32",
+        "gdiplus",
+        "imm32",
+        "iphlpapi",
+        "msimg32",
+        "ole32",
+        "oleaut32",
+        "shell32",
+        "uiautomationcore",
+        "user32",
+        "userenv",
     ] {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
     }

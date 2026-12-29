@@ -119,6 +119,9 @@ fn activate_folder_window(hwnd: HWND) {
     }
 }
 
+#[path = "windows/accessibility.rs"]
+mod accessibility;
+pub(crate) use accessibility::selected_tab_changed;
 #[path = "windows/cell_cache.rs"]
 mod cell_cache;
 #[path = "windows/delay_load.rs"]
@@ -222,6 +225,7 @@ pub(crate) use color_emoji::missing_emoji;
 
 #[derive(Default)]
 struct RenderResources {
+    field_caret: Option<(i32, i32)>,
     cells: cell_cache::CellCache,
     #[cfg(test)]
     sequential: bool,
@@ -280,6 +284,7 @@ struct GdiFonts {
 }
 
 struct Surface<'a> {
+    field_caret: &'a mut Option<(i32, i32)>,
     cells: &'a mut cell_cache::CellCache,
     dib: Option<&'a mut cell_cache::Bitmap>,
     cache_ascii: bool,
@@ -528,6 +533,10 @@ impl<'a> Surface<'a> {
         resources: &'a mut RenderResources,
         band: Option<std::ops::Range<i32>>,
     ) -> Self {
+        // 全面を描き直すときは閉じた入力欄の位置も忘れる。行だけの更新なら欄はそのまま。
+        if band.is_none() {
+            resources.field_caret = None;
+        }
         if let Some(renderer) = &mut resources.emoji {
             renderer.begin(band);
         }
@@ -555,6 +564,7 @@ impl<'a> Surface<'a> {
             #[cfg(test)]
             sequential: resources.sequential,
             graphics: &resources.graphics,
+            field_caret: &mut resources.field_caret,
             cells: &mut resources.cells,
             dib: None,
             cache_ascii: false,
@@ -579,11 +589,16 @@ impl<'a> Surface<'a> {
     }
 }
 impl GdiFonts {
+    /// GDI の負の高さは行間を含まない文字の高さを指定する。
+    fn height(dpi: f32, size: i32) -> i32 {
+        -(size as f32 * dpi).round() as i32
+    }
+
     fn make_font(dpi: f32, size: i32, weight: i32, name: &str, quality: u32) -> HFONT {
         // SAFETY: the face name is NUL-terminated and lives through CreateFontW.
         unsafe {
             CreateFontW(
-                -(size as f32 * dpi).round() as i32,
+                Self::height(dpi, size),
                 0,
                 0,
                 0,
@@ -1009,6 +1024,10 @@ unsafe fn copy_pixels(dc: HDC, [x, y, w, h]: [i32; 4], bits: *const u8, stride: 
 
 impl Canvas for Surface<'_> {
     const IMAGES: bool = true;
+
+    fn field_caret(&mut self, x: i32, y: i32) {
+        *self.field_caret = Some((x, y));
+    }
 
     fn image(&mut self, part: &paint::ImagePart<'_>) {
         let bitmap = part.bitmap;
@@ -1672,6 +1691,7 @@ impl DoubleClick {
 
 struct State {
     app: App,
+    native_caret: Option<NativeCaret>,
     double_click: Option<DoubleClick>,
     frames: frames::Frames,
     repaint: repaint::Repaint,
@@ -1690,6 +1710,12 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     state(|s| f(&mut s.app))
 }
 impl State {
+    fn update_caret(&mut self, hwnd: HWND) {
+        if let Some(caret) = &mut self.native_caret {
+            caret.update(hwnd, &self.app, self.resources.field_caret);
+        }
+    }
+
     /// 前回の描画から変わった所だけを無効にする。何も変わっていなければ false を返す。
     fn invalidate(&mut self, hwnd: HWND) -> bool {
         self.repaint
@@ -1733,6 +1759,87 @@ impl State {
             self.repaint.invalidate_cursor(hwnd, &self.app, now);
         }
     }
+}
+
+/// 拡大鏡などに入力位置を伝える。描画と点滅は引き続きアプリが担当する。
+#[derive(Default)]
+struct NativeCaret {
+    size: Option<(i32, i32)>,
+    position: Option<(i32, i32)>,
+}
+
+impl NativeCaret {
+    fn update(&mut self, hwnd: HWND, app: &App, field: Option<(i32, i32)>) {
+        let px = |n: i32| (n as f32 * app.display_scale()).round() as i32;
+        let grid = app.row_grid();
+        let size = (px(app.bar_width), grid.pixels());
+        if self.size != Some(size) {
+            // SAFETY: the focused window belongs to this UI thread. CreateCaret
+            // replaces the previous caret and leaves the new one hidden.
+            if unsafe { CreateCaret(hwnd, null_mut(), size.0, size.1) } == 0 {
+                return;
+            }
+            self.size = Some(size);
+            self.position = None;
+        }
+        let position = if let Some((x, y)) = field {
+            (px(x), px(y))
+        } else {
+            let (x, y) = app.cursor_cell();
+            (px(x), grid.device(y))
+        };
+        // SAFETY: client coordinates of the caret owned by this thread.
+        if self.position != Some(position) && unsafe { SetCaretPos(position.0, position.1) } != 0 {
+            self.position = Some(position);
+        }
+    }
+}
+
+impl Drop for NativeCaret {
+    fn drop(&mut self) {
+        if self.size.is_some() {
+            // SAFETY: the UI thread releases its own caret when focus leaves.
+            unsafe { DestroyCaret() };
+        }
+    }
+}
+
+fn system_bar_width() -> i32 {
+    let mut width = 0u32;
+    // SAFETY: SPI_GETCARETWIDTH writes one DWORD to the supplied buffer.
+    if unsafe { SystemParametersInfoW(SPI_GETCARETWIDTH, 0, (&raw mut width).cast(), 0) } == 0 {
+        return 2;
+    }
+    i32::try_from(width).unwrap_or(2).max(2)
+}
+
+fn system_contrast_theme() -> Option<crate::theme::Theme> {
+    use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+
+    let mut contrast = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: The buffer is local, sized for SPI_GETHIGHCONTRAST. No pointer is retained.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            contrast.cbSize,
+            (&raw mut contrast).cast(),
+            0,
+        )
+    };
+    if ok == 0 || contrast.dwFlags & HCF_HIGHCONTRASTON == 0 {
+        return None;
+    }
+    // SAFETY: all four indices are system colors. COLORREF uses BGR byte order.
+    let color = |index| rgb(unsafe { GetSysColor(index) });
+    Some(crate::theme::Theme::high_contrast(
+        color(COLOR_WINDOW),
+        color(COLOR_WINDOWTEXT),
+        color(COLOR_HIGHLIGHT),
+        color(COLOR_HIGHLIGHTTEXT),
+    ))
 }
 
 // コントロール パネルで選んだ点滅の速さと、点滅をやめるまでの時間。
@@ -2663,22 +2770,50 @@ fn mouse_button(msg: u32) -> MouseButton {
         _ => MouseButton::Middle,
     }
 }
+/// フィルタは端末のセルに描く。検索・名前の変更・書体選択の入力欄は UI 本文と同じ。
+fn composition_font(app: &App) -> LOGFONTW {
+    let fonts = &app.font;
+    let (target, size) = if app.searching() || app.rename.is_some() || fonts.menu.is_some() {
+        (FontTarget::Ui, fonts.size)
+    } else {
+        (FontTarget::Japanese, fonts.terminal_size)
+    };
+    let mut font = LOGFONTW {
+        lfHeight: GdiFonts::height(app.display_scale(), size),
+        lfWeight: 400,
+        lfCharSet: DEFAULT_CHARSET,
+        lfQuality: CLEARTYPE_QUALITY,
+        ..Default::default()
+    };
+    let face = wide(fonts.name(target));
+    // 終端まで収まらない名前は途中で切らず、書体の選択を OS に任せる。
+    if let Some(dest) = font.lfFaceName.get_mut(..face.len()) {
+        dest.copy_from_slice(&face);
+    }
+    font
+}
+
 fn ime(hwnd: HWND) {
-    let Some((x, y)) = with_app(|a| a.cursor()) else {
+    let Some(((x, y), d, font)) = state(|s| {
+        let at = s.resources.field_caret.unwrap_or_else(|| s.app.cursor());
+        (at, s.app.display_scale(), composition_font(&s.app))
+    }) else {
         return;
     };
-    let d = scale(hwnd);
+    // SAFETY: the window owns this input context. Both descriptors are valid
+    // through the calls, and no State borrow spans the IME notifications.
     unsafe {
         let h = ImmGetContext(hwnd);
         if !h.is_null() {
             let form = COMPOSITIONFORM {
                 dwStyle: CFS_POINT,
                 ptCurrentPos: POINT {
-                    x: (x as f32 * d) as i32,
-                    y: (y as f32 * d) as i32,
+                    x: (x as f32 * d).round() as i32,
+                    y: (y as f32 * d).round() as i32,
                 },
                 ..Default::default()
             };
+            ImmSetCompositionFontW(h, &font);
             ImmSetCompositionWindow(h, &form);
             ImmReleaseContext(hwnd, h);
         }
@@ -2765,6 +2900,11 @@ fn save_window_size(hwnd: HWND) {
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_GETOBJECT => return accessibility::object(hwnd, w, l),
+            accessibility::TAB_CHANGED => {
+                accessibility::notify(hwnd);
+                return 0;
+            }
             WM_DROPFILES => {
                 let files = w as HDROP;
                 if files.is_null() {
@@ -2897,6 +3037,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 return 0;
             }
             WM_DESTROY => {
+                state(|s| s.native_caret = None);
+                accessibility::disconnect(hwnd);
                 save_window_size(hwnd);
                 PostQuitMessage(0);
                 return 0;
@@ -2924,6 +3066,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     s.frames.painting(hwnd);
                     s.sync_cursor(hwnd, false);
                     s.repaint.paint(hwnd, &mut s.app, &mut s.resources);
+                    s.update_caret(hwnd);
                     if s.font_warmup.is_some() && s.resources.fonts.is_some() {
                         s.font_warmup = None;
                     }
@@ -2936,6 +3079,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 .is_some()
                 {
                     return 0;
+                }
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
+            WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_SETTINGCHANGE => {
+                let theme = system_contrast_theme();
+                if with_app(|app| app.set_contrast_theme(theme)) == Some(true) {
+                    InvalidateRect(hwnd, null(), 0);
                 }
                 return DefWindowProcW(hwnd, msg, w, l);
             }
@@ -3257,6 +3407,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             WM_SETFOCUS | WM_KILLFOCUS => {
                 if msg == WM_KILLFOCUS {
                     state(|s| {
+                        s.native_caret = None;
                         s.double_click = None;
                         s.composing = false;
                         s.app.set_composing(false);
@@ -3266,8 +3417,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 if state(|s| {
                     if msg == WM_SETFOCUS {
                         s.app.set_caret(system_caret());
+                        s.app.bar_width = system_bar_width();
+                        s.native_caret = Some(NativeCaret::default());
                     }
                     s.app.set_focused(msg == WM_SETFOCUS);
+                    s.update_caret(hwnd);
                     update_drag_timer(hwnd, &mut s.app);
                     s.refresh(hwnd);
                 })
@@ -3666,9 +3820,11 @@ pub fn run(launch: Launch) -> ExitCode {
         );
         app.set_display_scale(dpi);
         app.set_caret(system_caret());
+        app.set_contrast_theme(system_contrast_theme());
         STATE.with(|s| {
             *s.borrow_mut() = Some(State {
                 app,
+                native_caret: None,
                 double_click: None,
                 frames: frames::Frames::new(),
                 repaint: repaint::Repaint::default(),
@@ -4327,6 +4483,7 @@ mod tests {
             let output = connect_output(app.tab_mut());
             let ready = State {
                 app,
+                native_caret: None,
                 double_click: None,
                 frames: frames::Frames::new(),
                 repaint: repaint::Repaint::default(),

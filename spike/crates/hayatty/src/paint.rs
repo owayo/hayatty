@@ -3,7 +3,7 @@ use crate::{
     images::{Bitmap, Fit},
     palette,
     preferences::{FONT_ROWS, PAGES, Page, SETTINGS, Setting},
-    theme::{SwitchColors, THEMES},
+    theme::{SwitchColors, THEMES, Theme},
 };
 use hayatty_vt::{
     Color, CursorShape, Placeholder, Style, WidthKind,
@@ -186,6 +186,9 @@ pub trait Canvas {
     const IMAGES: bool = false;
     /// 並んだ半分のブロック文字をまとめて描けるか。描かない描画先では色も集めない。
     const HALF_BLOCKS: bool = false;
+
+    /// 実際に表示した文字列の末尾。入力欄の切り詰めやプロポーショナルフォントの幅を反映する。
+    fn field_caret(&mut self, _x: i32, _y: i32) {}
 
     /// 画素を拡大も縮小もせずに写す。
     fn image(&mut self, _part: &ImagePart<'_>) {}
@@ -468,7 +471,7 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
     c.rect(0, 0, w, h, 0, ui.base);
     if app.sidebar {
         c.rect(0, 0, left, h, 0, ui.side);
-        c.rect(left - 1, 0, 1, h, 0, ui.line);
+        c.rect(left - 1, 0, 1, h, 0, ui.separator());
         c.text(
             18,
             BAR + 14,
@@ -476,6 +479,7 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
             ui.muted,
             names.fit_name(c, tr!("ワークスペース", "Workspaces"), left - 30),
         );
+        let selected_row = ui.highlighted_row();
         for (i, space) in app
             .spaces
             .iter()
@@ -485,6 +489,7 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
         {
             let y = LIST + ITEM * (i - app.first) as i32;
             let active = i == app.current;
+            let ui = selected_row.as_ref().filter(|_| active).unwrap_or(ui);
             let hover = app.hover == Target::Workspace(i)
                 || app.hover == Target::CloseWorkspace(i)
                 || app
@@ -530,7 +535,7 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
             use hayatty_vt::ProgramState::{Idle, Working};
             let (detail, ink) = match (space.program_state(), preview) {
                 (None | Some(Idle | Working), Some(message)) => (message, ui.warning),
-                (Some(state), _) => (program_label(state), program_color(app, state)),
+                (Some(state), _) => (program_label(state), program_color(ui, state)),
                 (None, None) => (space.tab().display_folder(), ui.muted),
             };
             let detail = names.fit_prefix(detail, |s| c.text_width(Font::Small, s) <= left - 90);
@@ -551,7 +556,7 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
                 c.rect(left - 32, y + 22, 7, 7, 4, ui.accent);
             }
         }
-        c.rect(13, h - 54, left - 26, 1, 0, ui.line);
+        c.rect(13, h - 54, left - 26, 1, 0, ui.separator());
         if app.hover == Target::NewWorkspace {
             c.rect(9, h - 48, left - 18, 41, 7, ui.hover);
         }
@@ -578,7 +583,7 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
     }
     titlebar(app, c);
     c.rect(left, BAR, w - left, 42, 0, ui.side);
-    c.rect(left, BAR + 41, w - left, 1, 0, ui.line);
+    c.rect(left, BAR + 41, w - left, 1, 0, ui.separator());
     if app.searching() {
         app.draw_search(c);
     } else {
@@ -610,7 +615,7 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
         let (x, y) = app.settings_origin();
         let (x, y) = (x + left, y + top);
         // Keep the keyboard focus distinct from a selected tab, swatch or toggle.
-        let ink = if app.editor.is_some() {
+        let ink = if app.editor.is_some() && ui.highlight_text().is_none() {
             0xffffff
         } else {
             ui.fg
@@ -638,9 +643,8 @@ pub(crate) fn headers(app: &App, c: &mut impl Canvas, slots: std::ops::Range<usi
     }
 }
 
-fn program_color(app: &App, state: hayatty_vt::ProgramState) -> u32 {
+fn program_color(ui: &Theme, state: hayatty_vt::ProgramState) -> u32 {
     use hayatty_vt::ProgramState::*;
-    let ui = app.colors();
     match state {
         Idle => ui.muted,
         Working => ui.accent,
@@ -657,6 +661,7 @@ fn draw_tabs(
     slots: std::ops::Range<usize>,
 ) {
     let ui = app.colors();
+    let selected_row = ui.highlighted_row();
     let ws = app.workspace();
     let width = app.tab_width();
     let mut x = app.header_x(slots.start);
@@ -668,6 +673,7 @@ fn draw_tabs(
         .take(slots.len())
     {
         let active = i == ws.active;
+        let ui = selected_row.as_ref().filter(|_| active).unwrap_or(ui);
         let hover = app.hover == Target::Tab(i)
             || app.hover == Target::Close(i)
             || app.menu.as_ref().is_some_and(|menu| menu.targets_tab(i));
@@ -697,7 +703,13 @@ fn draw_tabs(
                     Some(Notice::Approval) => {
                         c.text(x + 27, BAR + 9, Font::Strong, ui.warning, "?")
                     }
-                    Some(Notice::Retry) => c.text(x + 27, BAR + 9, Font::Strong, ui.warning, "!"),
+                    Some(Notice::Check { unread }) => c.text(
+                        x + 27,
+                        BAR + 9,
+                        Font::Strong,
+                        if unread { ui.accent } else { ui.warning },
+                        "!",
+                    ),
                     Some(Notice::Unread) => c.rect(x + 27, BAR + 16, 9, 9, 3, ui.accent),
                     None => c.rect(x + 28, BAR + 17, 7, 7, 4, ui.positive),
                 },
@@ -732,7 +744,7 @@ fn draw_tabs(
                     Error => "!",
                     Blocked(_) => "?",
                 };
-                (symbol, p.progress, program_color(app, p.state))
+                (symbol, p.progress, program_color(ui, p.state))
             } else {
                 match progress.unwrap() {
                     Progress::Running(n) => ("", Some(n), ui.accent),
@@ -783,7 +795,7 @@ fn draw_tabs(
         } else if t.unread {
             c.rect(x + width - 22, BAR + 17, 7, 7, 4, ui.accent);
         }
-        c.rect(x + width - 1, BAR + 10, 1, 21, 0, ui.line);
+        c.rect(x + width - 1, BAR + 10, 1, 21, 0, ui.separator());
         x += width;
     }
 }
@@ -1365,7 +1377,14 @@ fn terminal<C: Canvas>(app: &App, c: &mut C) {
             } else {
                 (0, area.height / 2, area.width, 1)
             };
-            c.rect(area.left + x, area.top + y, w, h, 0, app.colors().line);
+            c.rect(
+                area.left + x,
+                area.top + y,
+                w,
+                h,
+                0,
+                app.colors().separator(),
+            );
             // A short grip makes the draggable part visible on a quiet terminal.
             if w == 1 {
                 c.rect(
@@ -1597,6 +1616,7 @@ fn draw_rows<C: Canvas>(
                 }
                 if selected(col, cells) {
                     bg = ui.selection;
+                    fg = ui.on_highlight(fg);
                 }
                 if C::HALF_BLOCKS && (!halves.colors.is_empty() || matches!(text, "▀" | "▄")) {
                     let plain =
@@ -1833,7 +1853,7 @@ impl Cursor {
     fn thin(app: &App, (x, y): (i32, i32)) -> Self {
         let (cw, lh) = (app.font.cell_width(), app.font.line_height());
         let (area, color) = if app.focused {
-            ([x, y + 1, 2, lh - 2], app.colors().accent)
+            ([x, y + 1, app.bar_width, lh - 2], app.colors().accent)
         } else {
             ([x, y + lh - 2, cw, 2], app.colors().muted)
         };
@@ -2128,7 +2148,7 @@ fn draw_preedit(app: &App, c: &mut impl Canvas, mut row: usize, mut col: usize) 
                 (ui.accent, ui.base),
                 &text[..bytes],
             );
-            caret = (x.min(left + cols as i32 * cw - 2), y);
+            caret = (x.min(left + cols as i32 * cw - app.bar_width), y);
         }
         text = &text[bytes..];
         row += 1;
@@ -2261,7 +2281,7 @@ pub(crate) fn status_bar(app: &App, c: &mut impl Canvas) {
     let mut right = app.width - PAD;
     let repo = app.changes.value.as_ref();
     c.rect(left, y, app.width - left, BOTTOM, 0, ui.bar);
-    c.rect(left, y, app.width - left, 1, 0, ui.line);
+    c.rect(left, y, app.width - left, 1, 0, ui.separator());
 
     app.notices.button.set(None);
     if let Some(link) = app.hovered_link() {
@@ -2425,7 +2445,7 @@ pub(crate) fn titlebar(app: &App, c: &mut impl Canvas) {
     let ui = app.colors();
     let w = app.width;
     c.rect(0, 0, w, BAR, 0, ui.bar);
-    c.rect(0, BAR - 1, w, 1, 0, ui.line);
+    c.rect(0, BAR - 1, w, 1, 0, ui.separator());
     let x = TOGGLE_X;
     if app.hover == Target::About {
         c.rect(ABOUT_X, ABOUT_Y, ABOUT_SIZE, ABOUT_SIZE, 6, ui.line);
@@ -2486,7 +2506,8 @@ pub(crate) fn titlebar(app: &App, c: &mut impl Canvas) {
             pinned_end = pinned_end.max(x + width);
             let hover = app.hover == target;
             let ink = if hover { ui.fg } else { ui.accent };
-            c.rect(x, 5, width, 30, 6, if hover { ui.line } else { ui.hover });
+            let (fill, ink) = ui.button(hover, if hover { ui.line } else { ui.hover }, ink);
+            c.rect(x, 5, width, 30, 6, fill);
             if target == Target::PinnedMenu {
                 for dy in [-5, 0, 5] {
                     c.rect(x + width / 2 - 2, BAR / 2 + dy - 2, 4, 4, 2, ink);
@@ -2595,7 +2616,7 @@ fn cursor_samples(app: &App, c: &mut impl Canvas, color: u32) {
         terminal_line(app, c, start, y, (ui.fg, ui.base), "abc");
         let x = start + cw;
         match shape {
-            CursorShape::Bar => c.rect(x, y + 1, 2, lh - 2, 0, color),
+            CursorShape::Bar => c.rect(x, y + 1, app.bar_width, lh - 2, 0, color),
             CursorShape::Underline => c.rect(x, y + lh - 2, cw, 2, 0, color),
             CursorShape::Block => {
                 c.rect(x, y, cw, lh, 0, color);
@@ -2626,22 +2647,22 @@ fn shortcut_settings(app: &App, c: &mut impl Canvas, x: i32, y: i32) {
         }
         let key_x = x + CLEAR - 10 - c.text_width(Font::Small, &key);
         let name = fit_label(c, &name, key_x - x - 38);
-        c.text(x + 28, y + 5, Font::Status, ui.fg, &name);
-        c.text(key_x, y + 5, Font::Small, ui.accent, &key);
+        let row = if selected { ui.highlighted_row() } else { None };
+        let row = row.as_ref().unwrap_or(ui);
+        c.text(x + 28, y + 5, Font::Status, row.fg, &name);
+        c.text(key_x, y + 5, Font::Small, row.accent, &key);
         for (left, button, label) in [
             (CLEAR, Button::Clear(i), tr!("解除", "Clear")),
             (RESET, Button::Reset(i), tr!("戻す", "Reset")),
         ] {
-            if hovered(button) {
-                c.rect(x + left, y, 54, HEIGHT - 2, 4, ui.hover);
-            }
-            c.text(
-                x + left + 4,
-                y + 5,
-                Font::Small,
-                if hovered(button) { ui.accent } else { ui.fg },
-                label,
-            );
+            let ink = if hovered(button) {
+                let (fill, ink) = ui.button(!selected, ui.hover, ui.accent);
+                c.rect(x + left, y, 54, HEIGHT - 2, 4, fill);
+                ink
+            } else {
+                row.fg
+            };
+            c.text(x + left + 4, y + 5, Font::Small, ink, label);
         }
     }
     let range = keys.range();
@@ -2657,19 +2678,14 @@ fn shortcut_settings(app: &App, c: &mut impl Canvas, x: i32, y: i32) {
         (402, Button::Next, tr!("次へ ›", "Next ›")),
     ] {
         if keys.hit(left, NAV).is_some() {
-            c.rect(
-                x + left,
-                y + NAV,
-                78,
-                29,
-                5,
-                if hovered(button) { ui.hover } else { ui.side },
-            );
+            let hover = hovered(button);
+            let (fill, ink) = ui.button(hover, if hover { ui.hover } else { ui.side }, ui.fg);
+            c.rect(x + left, y + NAV, 78, 29, 5, fill);
             c.text(
                 x + left + (78 - c.text_width(Font::Small, label)) / 2,
                 y + NAV + 4,
                 Font::Small,
-                ui.fg,
+                ink,
                 label,
             );
         }
@@ -2716,7 +2732,7 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 Target::Palette(control) => Some(control),
                 _ => None,
             };
-            palette::draw(c, x, y, editor, hover, app.message.as_deref());
+            palette::draw(c, ui, x, y, editor, hover, app.message.as_deref());
             if let Some(color) = editor.cursor_color() {
                 cursor_samples(app, c, color);
             }
@@ -2759,7 +2775,11 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 px + (width - c.text_width(font, label)) / 2,
                 y + 58,
                 font,
-                if selected { ui.accent } else { ui.muted },
+                if selected {
+                    ui.on_highlight(ui.accent)
+                } else {
+                    ui.muted
+                },
                 label,
             );
         }
@@ -2778,20 +2798,15 @@ fn overlays(app: &App, c: &mut impl Canvas) {
             for (button, dy, label) in MCP_CONFIG {
                 let hover = app.hover == Target::McpButton(button);
                 c.text(x + 22, y + dy + text_y, Font::Body, ui.fg, label);
-                c.rect(
-                    x + 340,
-                    y + dy,
-                    140,
-                    36,
-                    6,
-                    if hover { ui.hover } else { ui.side },
-                );
+                let (fill, ink) =
+                    ui.button(hover, if hover { ui.hover } else { ui.side }, ui.accent);
+                c.rect(x + 340, y + dy, 140, 36, 6, fill);
                 let copy = tr!("設定をコピー", "Copy settings");
                 c.text(
                     x + 410 - c.text_width(Font::Body, copy) / 2,
                     y + dy + text_y,
                     Font::Body,
-                    ui.accent,
+                    ink,
                     copy,
                 );
             }
@@ -2821,28 +2836,26 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 let top = y + dy;
                 c.text(x + 22, top + text_y, Font::Body, ui.fg, target.label());
                 let hover = app.hover == Target::Fonts(target);
-                c.rect(
-                    x + 100,
-                    top,
-                    width,
-                    36,
-                    6,
-                    if hover { ui.active } else { ui.line },
-                );
+                let (fill, ink) = ui.button(hover, if hover { ui.active } else { ui.line }, ui.fg);
+                c.rect(x + 100, top, width, 36, 6, fill);
                 let name = app.font.name(target);
                 let label = font_label(name, app.font.bundled(target, name));
                 c.text(
                     x + 111,
                     top + text_y,
                     Font::Body,
-                    ui.fg,
+                    ink,
                     names.fit_name(c, &label, width - 47),
                 );
                 c.text(
                     x + 100 + width - 26,
                     top + text_y,
                     Font::Body,
-                    ui.muted,
+                    if ui.highlight_text().is_some() {
+                        ink
+                    } else {
+                        ui.muted
+                    },
                     "▾",
                 );
             }
@@ -2856,26 +2869,21 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 tr!("端末のフォント", "Terminal font"),
             );
             let hover = app.hover == Target::ResetTerminalFonts;
-            c.rect(
-                x + 222,
-                top,
-                128,
-                36,
-                6,
-                if hover { ui.active } else { ui.line },
-            );
+            let (fill, ink) = ui.button(hover, if hover { ui.active } else { ui.line }, ui.accent);
+            c.rect(x + 222, top, 128, 36, 6, fill);
             let reset = tr!("既定に戻す", "Reset");
             let offset = (128 - c.text_width(Font::Body, reset)) / 2;
-            c.text(x + 222 + offset, top + text_y, Font::Body, ui.accent, reset);
+            c.text(x + 222 + offset, top + text_y, Font::Body, ink, reset);
             for (dy, size) in [
                 (UI_FONT_Y, app.font.size),
                 (TERMINAL_FONT_Y, app.font.terminal_size),
             ] {
                 let top = y + dy;
                 for (dx, t) in [(360, "−"), (440, "+")] {
-                    c.rect(x + dx, top, 36, 36, 6, ui.line);
+                    let (fill, ink) = ui.button(false, ui.line, ui.fg);
+                    c.rect(x + dx, top, 36, 36, 6, fill);
                     let offset = (36 - c.text_width(Font::Strong, t)) / 2;
-                    c.text(x + dx + offset, top + text_y - 1, Font::Strong, ui.fg, t);
+                    c.text(x + dx + offset, top + text_y - 1, Font::Strong, ink, t);
                 }
                 let text = size.to_string();
                 let offset = (44 - c.text_width(Font::Body, &text)) / 2;
@@ -2899,38 +2907,36 @@ fn overlays(app: &App, c: &mut impl Canvas) {
             for (i, theme) in THEMES.iter().enumerate() {
                 let left = x + 100 + THEME_STEP * i as i32;
                 let top = y + THEME_Y;
-                let frame = if theme.id == ui.id {
+                let selected = theme.id == app.appearance.selected.id;
+                let frame = if selected {
                     ui.accent
                 } else if app.hover == Target::Theme(i) {
                     ui.muted
                 } else {
                     ui.border
                 };
-                c.theme_button(left, top, THEME_BUTTON, frame, theme.side);
+                let (fill, ink) = ui.button(selected, theme.side, theme.fg);
+                c.theme_button(left, top, THEME_BUTTON, frame, fill);
                 let offset = (THEME_BUTTON - c.text_width(Font::Body, theme.label.get())) / 2;
-                c.text(
-                    left + offset,
-                    top + 5,
-                    Font::Body,
-                    theme.fg,
-                    theme.label.get(),
-                );
+                c.text(left + offset, top + 5, Font::Body, ink, theme.label.get());
                 c.rect(left + 14, top + 29, THEME_BUTTON - 28, 2, 0, theme.accent);
             }
-            let frame = if ui.id == "custom" {
+            let custom = app.appearance.selected.id == "custom";
+            let frame = if custom {
                 ui.accent
             } else if app.hover == Target::CustomTheme {
                 ui.muted
             } else {
                 ui.border
             };
-            c.theme_button(x + 396, y + THEME_Y, 84, frame, ui.side);
+            let (fill, ink) = ui.button(custom, ui.side, ui.fg);
+            c.theme_button(x + 396, y + THEME_Y, 84, frame, fill);
             let offset = (84 - c.text_width(Font::Body, tr!("カスタム", "Custom"))) / 2;
             c.text(
                 x + 396 + offset,
                 y + THEME_Y + 8,
                 Font::Body,
-                ui.fg,
+                ink,
                 tr!("カスタム", "Custom"),
             );
             let top = y + CURSOR_Y;
@@ -2964,10 +2970,11 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 };
                 // 端末の背景色に置き、選んだ色の見え方をそのまま示す。
                 let left = x + left;
-                c.theme_button(left, top, width, frame, ui.base);
+                let (fill, ink) = ui.button(selected, ui.base, ui.fg);
+                c.theme_button(left, top, width, frame, fill);
                 let offset = (width - c.text_width(Font::Body, label)) / 2;
                 let text_top = top + if color.is_some() { 5 } else { 8 };
-                c.text(left + offset, text_top, Font::Body, ui.fg, label);
+                c.text(left + offset, text_top, Font::Body, ink, label);
                 if let Some(color) = color {
                     c.rect(left + 14, top + 29, width - 28, 2, 0, color);
                 }
@@ -2993,16 +3000,12 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 } else {
                     ui.line
                 };
+                let (fill, ink) =
+                    ui.button(selected, fill, if selected { ui.accent } else { ui.fg });
                 c.rect(x + left, top, width, HEIGHT, 6, fill);
                 let text = label.get();
                 let offset = (width - c.text_width(Font::Body, text)) / 2;
-                c.text(
-                    x + left + offset,
-                    top + text_y - 2,
-                    Font::Body,
-                    if selected { ui.accent } else { ui.fg },
-                    text,
-                );
+                c.text(x + left + offset, top + text_y - 2, Font::Body, ink, text);
             }
         }
         let row = app.preference_height();
@@ -3039,6 +3042,11 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 Setting::ClipboardWrite => Some(tr!(
                     "SSH 接続先も OSC 52 で書き込めます。読み出しは拒否します。",
                     "OSC 52 allows SSH writes. Reads are blocked."
+                )),
+                #[cfg(windows)]
+                Setting::FolderMenu if app.registering_folder_menu() => Some(tr!(
+                    "Windows 11 の右クリックメニューに登録しています…",
+                    "Registering the Windows 11 context menu…"
                 )),
                 #[cfg(windows)]
                 Setting::FolderMenu => Some(tr!(
@@ -3167,6 +3175,7 @@ fn overlays(app: &App, c: &mut impl Canvas) {
             } else {
                 c.text(x + 110, field + text_y - 1, Font::Body, ui.fg, shown);
             }
+            c.field_caret(caret, field + 7);
             c.rect(caret, field + 7, 1, 20, 0, ui.accent);
             c.text(x + 455, field + text_y - 1, Font::Body, ui.muted, "×");
             if menu.results.is_empty() {
@@ -3178,7 +3187,12 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                     tr!("該当する書体がありません", "No matching fonts"),
                 );
             }
+            let selected_row = ui.highlighted_row();
             for (j, &index) in menu.results.iter().enumerate().skip(first).take(FONT_ROWS) {
+                let ui = selected_row
+                    .as_ref()
+                    .filter(|_| j == menu.active)
+                    .unwrap_or(ui);
                 let family = &menu.list[index];
                 let label = font_label(family, app.font.bundled(menu.target, family));
                 let row = top + FONT_MENU_ROW * (j - first) as i32;
@@ -3290,26 +3304,19 @@ fn filtered(app: &App, c: &mut impl Canvas, f: &crate::blocks::Filter) {
     let marked_x = if app.focused { cx } else { cx + 2 };
     let end = terminal_line(app, c, marked_x, text_y, (ui.accent, ui.hover), marked);
     let caret = if app.focused { end } else { cx };
+    c.field_caret(caret, TOP + 34);
     c.rect(caret, TOP + 34, 2, 20, 1, ui.accent);
     for (dx, label, on) in [
         (118, "Aa", f.case_sensitive()),
         (70, tr!("除外", "Omit"), f.excluding()),
     ] {
-        c.rect(
-            w - dx,
-            TOP + 28,
-            42,
-            32,
-            6,
+        let (fill, ink) = ui.button(
+            on,
             if on { ui.active } else { ui.side },
-        );
-        c.text(
-            w - dx + 6,
-            TOP + 33,
-            Font::Body,
             if on { ui.accent } else { ui.muted },
-            label,
         );
+        c.rect(w - dx, TOP + 28, 42, 32, 6, fill);
+        c.text(w - dx + 6, TOP + 33, Font::Body, ink, label);
     }
     c.text(
         x,
@@ -3662,6 +3669,34 @@ mod tests {
             }
             true
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn contrast_mode_uses_the_system_text_on_selected_settings_and_terminal_cells() {
+        let mut a = crate::app::tests::app();
+        let (highlight, text) = (0x75efff, 0x101010);
+        let ui = crate::theme::Theme::high_contrast(0x202020, 0xffffff, highlight, text);
+        a.set_contrast_theme(Some(ui));
+        a.open_settings();
+        a.page = Page::General;
+        let mut grid = Grid::default();
+        overlays(&a, &mut grid);
+        let page = PAGES
+            .iter()
+            .find(|(page, _)| *page == a.page)
+            .unwrap()
+            .1
+            .get();
+        assert!(grid.glyphs.iter().any(|g| g.4 == page && g.3 == text));
+        assert!(grid.rects.iter().any(|r| r.4 == highlight));
+        a.settings = false;
+        a.tab_mut().term.feed(b"AB");
+        a.selection = Some(crate::app::Selection::Drag((0, 0), (0, 1)));
+        let mut grid = Grid::default();
+        terminal(&a, &mut grid);
+        assert!(grid.glyphs.iter().any(|g| g.4 == "A" && g.3 == text));
+        assert!(grid.glyphs.iter().any(|g| g.4 == "B" && g.3 == ui.fg));
     }
 
     #[cfg(target_os = "macos")]
@@ -4247,6 +4282,27 @@ mod tests {
         Choice::Japanese.apply();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn selected_shortcut_uses_the_system_highlight_text() {
+        let mut app = crate::app::tests::app();
+        app.open_settings();
+        app.page = Page::Keys;
+        let selected = 0x222222;
+        app.set_contrast_theme(Some(crate::theme::Theme::high_contrast(
+            0, 0xffffff, 0xfefe60, selected,
+        )));
+        let mut grid = Grid::default();
+        shortcut_settings(&app, &mut grid, 0, 0);
+        let row: Vec<_> = grid
+            .glyphs
+            .iter()
+            .filter(|g| g.1 == shortcuts::TOP + 5)
+            .collect();
+        assert_eq!(row.len(), 4);
+        assert!(row.iter().all(|g| g.3 == selected));
+    }
+
     #[test]
     fn shortcut_labels_and_buttons_hit_the_visible_rows_in_both_languages() {
         let mut app = crate::app::tests::app();
@@ -4463,6 +4519,18 @@ mod tests {
         a.tab_mut().term.feed(b"\x1b[?25h\x1b[6 q");
         assert_eq!(rect(&a), bar);
         assert_eq!(a.tab().term.row_text(0), "語");
+    }
+
+    #[test]
+    fn bar_width_does_not_widen_the_underline_or_block() {
+        let mut a = crate::app::tests::app();
+        a.focused = true;
+        a.bar_width = 5;
+        let cw = a.font.cell_width();
+        for (shape, width) in [("6", 5), ("4", cw), ("2", cw)] {
+            a.tab_mut().term.feed(format!("\x1b[{shape} q").as_bytes());
+            assert_eq!(Cursor::new(&a).unwrap().area[2], width);
+        }
     }
 
     #[test]

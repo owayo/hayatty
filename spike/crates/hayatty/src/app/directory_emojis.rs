@@ -119,7 +119,7 @@ mod tests {
     use super::*;
     use crate::{
         app::{
-            App, Target,
+            Action, App, CloseScope, Target,
             tests::{app, connect_output},
         },
         shell::{Launch, Output},
@@ -240,6 +240,50 @@ mod tests {
         a.move_by(Target::Tab(0), 1);
         assert_eq!(a.workspace().emoji, "🚀");
         assert_eq!(a.directory_emojis.entries, before);
+    }
+
+    #[test]
+    fn closing_the_first_or_other_tabs_fills_only_an_unset_emoji() {
+        let dir = std::env::temp_dir();
+        for others in [false, true] {
+            for (current, expected) in [("", "🌱"), ("🚀", "🚀")] {
+                let mut a = app();
+                a.spaces[0].tabs[1].dir = dir.clone();
+                a.spaces[0].emoji = current.into();
+                a.directory_emojis
+                    .entries
+                    .insert(key(&dir).into_owned(), "🌱".into());
+                let before = a.directory_emojis.entries.clone();
+                if others {
+                    let Action::ConfirmClose(request) = a.request_close(0, CloseScope::Others(1))
+                    else {
+                        panic!()
+                    };
+                    assert!(!a.apply_close(request));
+                } else {
+                    assert_eq!(a.close(0), Action::None);
+                }
+                assert_eq!(a.workspace().tabs[0].dir, dir);
+                assert_eq!(a.workspace().emoji, expected, "others={others}");
+                assert_eq!(a.directory_emojis.entries, before);
+            }
+        }
+    }
+
+    #[test]
+    fn closing_a_pane_uses_the_first_surviving_tab_for_the_emoji() {
+        let mut a = crate::app::panes::tests::split_app();
+        let dir = std::env::temp_dir();
+        a.spaces[0].tabs[2].dir = dir.clone();
+        a.directory_emojis
+            .entries
+            .insert(key(&dir).into_owned(), "🌱".into());
+        let Action::ConfirmClose(request) = a.close_pane(a.spaces[0].tabs[1].id) else {
+            panic!()
+        };
+        assert!(!a.apply_close(request));
+        assert_eq!(a.workspace().tabs[0].dir, dir);
+        assert_eq!(a.workspace().emoji, "🌱");
     }
 
     #[test]

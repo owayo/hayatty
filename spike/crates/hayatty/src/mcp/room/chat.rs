@@ -1,6 +1,6 @@
 //! Only approved, directly connected peers can enqueue text. The transport
 //! supplies the sender identity; there is no forwarding or terminal operation.
-use super::{Contact, Frame};
+use super::{Contact, Departure, Frame};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -88,6 +88,7 @@ pub(super) enum Progress {
     Dialing,
     WaitingForPeer,
     Retry,
+    Unreachable,
 }
 
 pub(super) struct Candidate {
@@ -109,8 +110,11 @@ enum Item {
 #[derive(Default)]
 pub(super) struct Chat {
     pub peers: BTreeMap<String, Peer>,
-    pub left: BTreeMap<String, String>,
+    pub left: BTreeMap<String, (String, Departure)>,
     pub missing: BTreeMap<String, Candidate>,
+    // These IDs and their introducers are for reporting only. They cannot
+    // reserve a peer slot, be dialled, or enable the retry button.
+    pub unreachable: BTreeMap<String, BTreeSet<String>>,
     sent: BTreeMap<String, Sent>,
     seen: BTreeMap<String, (Receipt, bool)>,
     inbox: VecDeque<Item>,
@@ -118,7 +122,7 @@ pub(super) struct Chat {
 }
 
 impl Chat {
-    pub fn introduce(&mut self, me: &str, via: &str, contact: Contact) {
+    pub fn introduce(&mut self, me: &str, via: &str, contact: Contact, lan: super::network::Lan) {
         let id = super::network::peer_id(&contact.key);
         if id == me || self.peers.contains_key(&id) || self.left.contains_key(&id) {
             return;
@@ -129,9 +133,18 @@ impl Chat {
             }
             return;
         }
-        if self.peers.len() + self.left.len() + self.missing.len() >= PEERS {
+        if !lan.permits(contact.addr)
+            || self.peers.len() + self.left.len() + self.missing.len() >= PEERS
+        {
+            if self.unreachable.len() < PEERS || self.unreachable.contains_key(&id) {
+                self.unreachable
+                    .entry(id)
+                    .or_default()
+                    .insert(via.to_owned());
+            }
             return;
         }
+        self.unreachable.remove(&id);
         let progress = if me < id.as_str() {
             Progress::Pending
         } else {
@@ -148,6 +161,12 @@ impl Chat {
     }
 
     pub fn withdraw(&mut self, via: &str, id: &str) {
+        if let Some(sources) = self.unreachable.get_mut(id) {
+            sources.remove(via);
+            if sources.is_empty() {
+                self.unreachable.remove(id);
+            }
+        }
         if let Some(c) = self.missing.get_mut(id) {
             c.via.remove(via);
             if c.via.is_empty() && c.progress != Progress::Dialing {
@@ -198,23 +217,29 @@ impl Chat {
         self.missing
             .iter()
             .map(|(id, c)| (id.clone(), c.progress))
+            .chain(
+                self.unreachable
+                    .keys()
+                    .map(|id| (id.clone(), Progress::Unreachable)),
+            )
             .collect()
     }
 
     pub fn joined(&mut self, id: String, peer: Peer) {
         self.missing.remove(&id);
+        self.unreachable.remove(&id);
         for other in self.peers.values() {
             let _ = peer.out.try_send(Frame::Introduce(other.contact.clone()));
             let _ = other.out.try_send(Frame::Introduce(peer.contact.clone()));
         }
-        self.event("joined", &id, &peer.name);
+        self.event(&id, &peer.name, None);
         self.peers.insert(id, peer);
     }
 
-    pub fn departed(&mut self, id: &str) {
+    pub fn departed(&mut self, id: &str, reason: Departure) {
         if let Some(peer) = self.peers.remove(id) {
-            self.event("left", id, &peer.name);
-            self.left.insert(id.to_owned(), peer.name);
+            self.event(id, &peer.name, Some(reason));
+            self.left.insert(id.to_owned(), (peer.name, reason));
             for sent in self.sent.values_mut() {
                 if let Some(r @ Receipt::Queued) = sent.receipts.get_mut(id) {
                     *r = Receipt::Unknown;
@@ -226,16 +251,23 @@ impl Chat {
                 c.via.remove(id);
                 !c.via.is_empty() || c.progress == Progress::Dialing
             });
+            self.unreachable.retain(|_, sources| {
+                sources.remove(id);
+                !sources.is_empty()
+            });
             for other in self.peers.values() {
                 let _ = other.out.try_send(Frame::Withdraw(id.to_owned()));
             }
         }
     }
 
-    fn event(&mut self, event: &str, id: &str, name: &str) {
+    fn event(&mut self, id: &str, name: &str, departure: Option<Departure>) {
         // Each of the seven peer slots can join and leave at most once.
-        self.inbox
-            .push_back(Item::Event(json!({"event":event,"peer_id":id,"name":name})));
+        let event = match departure {
+            Some(reason) => json!({"event":"left","peer_id":id,"name":name,"reason":reason}),
+            None => json!({"event":"joined","peer_id":id,"name":name}),
+        };
+        self.inbox.push_back(Item::Event(event));
     }
 
     pub fn unread(&self) -> usize {
@@ -259,9 +291,9 @@ impl Chat {
                     "peer_id":id,"name":p.name,"connected":true
                 })
             })
-            .chain(self.left.iter().map(|(id, name)| {
+            .chain(self.left.iter().map(|(id, (name, reason))| {
                 json!({
-                    "peer_id":id,"name":name,"connected":false
+                    "peer_id":id,"name":name,"connected":false,"reason":reason
                 })
             }))
             .collect();

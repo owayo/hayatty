@@ -249,9 +249,10 @@ impl ContextMenu {
             if matches!(item, Item::Close) {
                 c.rect(x + 12, top, width - 24, 1, 0, ui.border);
             }
-            if enabled && app.hover == Target::Menu(i) {
+            let selected = enabled && app.hover == Target::Menu(i);
+            if selected {
                 c.rect(x + 4, top, width - 8, ROW, 5, ui.active);
-                c.rect(x + 5, top + 7, 3, ROW - 14, 1, ui.accent);
+                c.rect(x + 5, top + 7, 3, ROW - 14, 1, ui.on_highlight(ui.accent));
             }
             let color = match item {
                 _ if !enabled => ui.muted,
@@ -263,7 +264,11 @@ impl ContextMenu {
                 x + 15,
                 top + (ROW - app.font.size - 4) / 2,
                 Font::Body,
-                color,
+                if selected {
+                    ui.on_highlight(color)
+                } else {
+                    color
+                },
                 label.get(),
             );
         }

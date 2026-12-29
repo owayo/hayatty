@@ -59,7 +59,10 @@ impl SharedTab {
             Phase::Verify => (tr!("許可待ち", "Pending"), ui.warning),
             Phase::Connected => match notice {
                 Some(Notice::Approval) => (tr!("許可待ち", "Pending"), ui.warning),
-                Some(Notice::Retry) => (tr!("要確認", "Check"), ui.warning),
+                Some(Notice::Check { unread: true }) => {
+                    (tr!("未読・要確認", "Check · New"), ui.accent)
+                }
+                Some(Notice::Check { unread: false }) => (tr!("要確認", "Check"), ui.warning),
                 Some(Notice::Unread) => (tr!("未読あり", "Unread"), ui.accent),
                 None => (tr!("接続中", "Connected"), ui.positive),
             },

@@ -10,6 +10,64 @@ const STEADY: &str = "\x1b[2 q";
 const NOTHING: (Vec<usize>, Vec<&str>) = (Vec::new(), Vec::new());
 const ALL_BARS: [&str; 4] = ["title", "sidebar", "tabs", "status"];
 
+#[test]
+fn explorer_registration_keeps_processing_window_messages_and_output() {
+    use crate::preferences::{Page, SETTINGS};
+    use std::fs;
+
+    Pump::run(|p| {
+        let root = std::env::temp_dir().join(format!("hayatty-menu-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let script = root.join("wait.ps1");
+        fs::write(
+            &script,
+            r#"param([switch] $Interactive)
+$deadline = [DateTime]::UtcNow.AddSeconds(30)
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'ready'), '1')
+while (-not [IO.File]::Exists((Join-Path $PSScriptRoot 'release'))) {
+    if ([DateTime]::UtcNow -gt $deadline) { exit 2 }
+    Start-Sleep -Milliseconds 10
+}
+exit 1223"#,
+        )
+        .unwrap();
+        with_app(|a| {
+            a.settings = true;
+            a.page = Page::Windows;
+            a.options = vec![false; SETTINGS.len()];
+            a.register_folder_menu(move || crate::associations::register_primary_menu(&script));
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !root.join("ready").exists() {
+            p.flush();
+            assert!(Instant::now() < deadline);
+            assert_eq!(with_app(|a| a.registering_folder_menu()), Some(true));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: このスレッドのウィンドウにデータを含まないメッセージを送る。
+        assert_ne!(unsafe { PostMessageW(p.hwnd, WM_NULL, 0, 0) }, 0);
+        while p.step().0 != WM_NULL {}
+        p.show("ready");
+        with_app(|a| {
+            assert!(a.tab().term.row_text(0).contains("ready"));
+            assert!(a.registering_folder_menu());
+            assert!(a.message.is_none());
+        })
+        .unwrap();
+        fs::write(root.join("release"), "").unwrap();
+        while with_app(|a| a.registering_folder_menu()) == Some(true) {
+            p.step();
+        }
+        fs::remove_dir_all(root).unwrap();
+        with_app(|a| {
+            let message = a.message.as_deref().unwrap();
+            assert!(message.contains(tr!("キャンセル", "Canceled")));
+        })
+        .unwrap();
+    });
+}
+
 impl Pump {
     /// 端末の行の外にある部分。
     fn bars() -> [(&'static str, [i32; 4]); 4] {
@@ -286,6 +344,207 @@ fn a_wheel_at_the_latest_row_repaints_only_what_it_clears() {
         assert_eq!(with_app(|a| a.holding_frame()), Some(false));
         assert_eq!(p.damage(), (vec![2], vec![]));
         p.check("held frame");
+    });
+}
+
+#[test]
+fn composition_font_matches_the_text_in_each_field() {
+    let mut app = crate::app::tests::app();
+    app.font.family = "Segoe UI".into();
+    app.font.size = 18;
+    app.font.terminal_size = 15;
+    app.set_display_scale(1.5);
+    let check = |app: &App, target, height| {
+        let font = composition_font(app);
+        let face = wide(app.font.name(target));
+        assert_eq!(&font.lfFaceName[..face.len()], face.as_slice());
+        assert_eq!(font.lfHeight, height);
+    };
+    check(&app, FontTarget::Japanese, -23);
+    app.tab_mut()
+        .term
+        .feed(b"\x1b]133;A\x07$ \x1b]133;B\x07one\r\n\x1b]133;C\x07abc\r\n\x1b]133;D;0\x07");
+    app.toggle_filter();
+    assert!(app.tab().filter.is_some());
+    check(&app, FontTarget::Japanese, -23);
+    app.toggle_history_search();
+    check(&app, FontTarget::Ui, -27);
+    app.toggle_history_search();
+    app.begin_rename(Target::Workspace(0));
+    check(&app, FontTarget::Ui, -27);
+    app.finish_rename(false);
+    check(&app, FontTarget::Japanese, -23);
+}
+
+#[test]
+fn composition_start_updates_the_windows_font_after_size_and_scale_changes() {
+    Pump::run(|p| {
+        // SAFETY: check availability on this thread without switching the user's IME.
+        unsafe {
+            let context = ImmGetContext(p.hwnd);
+            if context.is_null() {
+                eprintln!("入力コンテキストを利用できないため、OS の書体の確認を省略");
+                return;
+            }
+            ImmReleaseContext(p.hwnd, context);
+        }
+        let check = |target, height| {
+            p.send(WM_IME_STARTCOMPOSITION, 0, 0);
+            let mut font = LOGFONTW::default();
+            // SAFETY: Pump owns the window. Read the input context on this thread
+            // and release it before dispatching any further messages.
+            let read = unsafe {
+                let context = ImmGetContext(p.hwnd);
+                assert!(!context.is_null());
+                let read = ImmGetCompositionFontW(context, &mut font);
+                ImmReleaseContext(p.hwnd, context);
+                read
+            };
+            p.send(WM_IME_ENDCOMPOSITION, 0, 0);
+            assert_ne!(read, 0);
+            let face = with_app(|a| wide(a.font.name(target))).unwrap();
+            assert_eq!(&font.lfFaceName[..face.len()], face.as_slice());
+            assert_eq!(font.lfHeight, height);
+        };
+        for (size, heights) in [
+            (10, [-10, -15, -20]),
+            (15, [-15, -23, -30]),
+            (24, [-24, -36, -48]),
+        ] {
+            for (scale, height) in [1., 1.5, 2.].into_iter().zip(heights) {
+                with_app(|a| {
+                    a.font.terminal_size = size;
+                    a.set_display_scale(scale);
+                });
+                check(FontTarget::Japanese, height);
+            }
+        }
+        with_app(|a| {
+            a.font.family = "Segoe UI".into();
+            a.font.size = 18;
+            a.toggle_history_search();
+        });
+        check(FontTarget::Ui, -36);
+    });
+}
+
+#[test]
+fn system_caret_tracks_the_painted_cell_and_releases_on_blur() {
+    Pump::run(|p| {
+        p.show(&("log\r\n".repeat(80) + STEADY + "\x1b[6;3H"));
+        p.focus(true);
+        let check = |p: &Pump, row, column| {
+            let info = thread_caret();
+            assert_eq!(info.hwndCaret, p.hwnd);
+            let r = info.rcCaret;
+            let (x, y, h) = with_app(|a| {
+                let cw = a.font.cell_width();
+                let lh = a.font.line_height();
+                (a.left() + PAD + column * cw, TOP + row * lh, lh)
+            })
+            .unwrap();
+            assert_eq!((r.left, r.top, r.bottom - r.top), (x, y, h));
+        };
+        check(p, 5, 2);
+        p.show("abc");
+        check(p, 5, 5);
+        let at = Pump::cell(5, 5);
+        p.wheel(at, 1);
+        p.flush();
+        p.show("\x1b[12;8H");
+        p.wheel(at, -10);
+        p.flush();
+        check(p, 11, 7);
+        p.focus(false);
+        assert!(thread_caret().hwndCaret.is_null());
+        p.redraw();
+        assert!(thread_caret().hwndCaret.is_null());
+        with_app(|a| a.bar_width = 0);
+        p.focus(true);
+        check(p, 11, 7);
+        let r = thread_caret().rcCaret;
+        assert_eq!(r.right - r.left, system_bar_width());
+        assert!(r.right - r.left >= 2);
+        p.focus(false);
+    });
+}
+
+fn thread_caret() -> GUITHREADINFO {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Pump owns this thread's queue. Do not query the foreground thread.
+    assert_ne!(
+        unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut info) },
+        0
+    );
+    info
+}
+
+#[test]
+fn system_caret_uses_the_active_pane_and_device_row_grid() {
+    Pump::run(|p| {
+        let mut app = crate::app::panes::tests::split_app();
+        let mut caret = NativeCaret::default();
+        for scale in [1., 1.25, 1.5] {
+            app.set_display_scale(scale);
+            let px = |n: i32| (n as f32 * scale).round() as i32;
+            for (tab, col) in [(2, 1), (0, 2), (1, 3)] {
+                app.select_tab(tab);
+                app.tab_mut()
+                    .term
+                    .feed(format!("\x1b[10;{col}H").as_bytes());
+                caret.update(p.hwnd, &app, None);
+                let r = thread_caret().rcCaret;
+                let x = app.pane_area().left + PAD + (col - 1) * app.font.cell_width();
+                let h = app.row_grid().pixels();
+                assert_eq!(
+                    (r.left, r.top, r.bottom - r.top),
+                    (px(x), px(TOP) + 9 * h, h)
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn system_caret_follows_the_visible_text_in_each_input_field() {
+    Pump::run(|p| {
+        p.show("\x1b]133;A\x07$ \x1b]133;B\x07one\r\n\x1b]133;C\x07abc\r\n\x1b]133;D;0\x07");
+        p.focus(true);
+        with_app(App::toggle_filter);
+        with_app(|a| a.write("ab"));
+        p.redraw();
+        let r = thread_caret().rcCaret;
+        let x = with_app(|a| a.left() + PAD + 9 + 2 * a.font.cell_width()).unwrap();
+        assert_eq!((r.left, r.top), (x, TOP + 34));
+        with_app(App::toggle_filter);
+        with_app(App::toggle_history_search);
+        p.redraw();
+        let empty = thread_caret().rcCaret;
+        with_app(|a| a.write("Wi"));
+        p.redraw();
+        let search = thread_caret().rcCaret;
+        assert_eq!(search.top, BAR + 10);
+        assert!(search.left > empty.left);
+        with_app(App::toggle_history_search);
+        let (x, y) = with_app(|a| {
+            a.begin_rename(Target::Workspace(0));
+            a.write("Wi");
+            a.rename.as_ref().unwrap().origin(a.width, a.height)
+        })
+        .unwrap();
+        p.redraw();
+        let rename = thread_caret().rcCaret;
+        assert_eq!(rename.top, y + 62);
+        assert_eq!(rename.left - (x + 31), search.left - empty.left);
+        with_app(|a| a.finish_rename(false));
+        p.redraw();
+        let r = thread_caret().rcCaret;
+        assert_eq!((r.left, r.top), with_app(|a| a.cursor_cell()).unwrap());
+        p.focus(false);
     });
 }
 

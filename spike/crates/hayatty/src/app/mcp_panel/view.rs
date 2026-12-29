@@ -3,7 +3,7 @@ use super::{
     App, Button, HEIGHT, McpButton, Panel, Permission, Phase, Review, ReviewStatus, Target, WIDTH,
     command_preview,
 };
-use crate::mcp::room::{Confirmation, View};
+use crate::mcp::room::{Confirmation, Departure, Failure, View};
 use crate::paint::{Canvas, Font, UiIcon};
 
 impl Permission {
@@ -455,7 +455,7 @@ impl Panel {
                 ui.muted,
                 tr!("↑ ↓ スクロール  ·  Tab 移動", "↑ ↓ Scroll  ·  Tab Move"),
             );
-            c.rect(x + 20, y + 84, WIDTH - 40, 1, 0, ui.line);
+            c.rect(x + 20, y + 84, WIDTH - 40, 1, 0, ui.separator());
             self.draw_preview(app, c, &text);
         } else {
             c.text(
@@ -500,7 +500,7 @@ impl Panel {
             return;
         }
         if self.review.is_none() && self.inspecting.is_none() {
-            c.rect(x + 20, y + 97, WIDTH - 40, 1, 0, ui.line);
+            c.rect(x + 20, y + 97, WIDTH - 40, 1, 0, ui.separator());
         }
         let review = self.review.as_ref().map(Review::status);
         let review_note = review
@@ -897,10 +897,20 @@ impl Panel {
             );
             line(
                 114,
-                tr!(
-                    "接続先と LAN の許可を確認してください",
-                    "Check LAN access and the peer address."
-                ),
+                match view.failure {
+                    Some(Failure::PairingInterrupted) => tr!(
+                        "照合が中断しました。拒否、時間切れ、満員の可能性があります",
+                        "Pairing stopped. Possible refusal, timeout or full room."
+                    ),
+                    Some(Failure::ApprovalDeclinedOrExpired) => tr!(
+                        "許可されなかったか、確認の期限が切れました",
+                        "Approval was declined or expired."
+                    ),
+                    _ => tr!(
+                        "接続先と LAN の許可を確認してください",
+                        "Check LAN access and the peer address."
+                    ),
+                },
                 ui.fg,
             );
             line(
@@ -933,8 +943,49 @@ impl Panel {
             ),
             ui.fg,
         );
+        // Unreachable introductions can coexist with all seven member rows.
+        let spacing = if view.full && missing > 0 { 18 } else { 21 };
         for (index, member) in view.members.iter().enumerate() {
-            line(101 + index as i32 * 21, member, ui.fg);
+            line(101 + index as i32 * spacing, member, ui.fg);
+        }
+        let mut disconnected = false;
+        for (index, (member, reason)) in view.departed.iter().enumerate() {
+            let (status, color) = match reason {
+                Departure::Closed => (tr!("退出", "Left"), ui.muted),
+                Departure::Timeout => (
+                    tr!("切断（応答なし）", "Disconnected (timeout)"),
+                    ui.warning,
+                ),
+                Departure::ConnectionError => (tr!("切断", "Disconnected"), ui.warning),
+            };
+            disconnected |= *reason != Departure::Closed;
+            line(
+                101 + (count + index) as i32 * spacing,
+                &format!("{member}   ·   {status}"),
+                color,
+            );
+        }
+        if view.full || disconnected {
+            line(
+                if missing > 0 { 227 } else { 251 },
+                if view.full && disconnected {
+                    tr!(
+                        "退出者を含め満員です。共有を停止して新しいルームへ",
+                        "Full including past members. Stop sharing and start over."
+                    )
+                } else if disconnected {
+                    tr!(
+                        "このタブの共有を停止して参加し直してください",
+                        "To reconnect, stop sharing this tab and rejoin."
+                    )
+                } else {
+                    tr!(
+                        "満員のため新規参加はできません。退出した人も数えます",
+                        "Room full. People who left still count."
+                    )
+                },
+                ui.warning,
+            );
         }
         if view.retry {
             line(
@@ -954,7 +1005,7 @@ impl Panel {
                 ),
                 ui.warning,
             );
-        } else {
+        } else if !view.full && !disconnected {
             line(
                 251,
                 tr!(
@@ -1048,22 +1099,32 @@ impl Panel {
                 McpButton::Access(permission) => self.permission == permission,
                 _ => false,
             };
-            c.rect(
-                x + bx,
-                y + by,
-                w,
-                32,
-                6,
-                if hover {
-                    ui.hover
-                } else if selected {
-                    ui.active
-                } else {
-                    ui.side
-                },
-            );
+            let fill = if hover {
+                ui.hover
+            } else if selected {
+                ui.active
+            } else {
+                ui.side
+            };
+            let (fill, ink) = if entry.is_none() {
+                ui.button(
+                    selected || hover || self.focus.get() == Some(button),
+                    fill,
+                    ink,
+                )
+            } else {
+                (fill, ink)
+            };
+            c.rect(x + bx, y + by, w, 32, 6, fill);
             if selected {
-                c.rect(x + bx + 9, y + by + 29, w - 18, 2, 1, ui.accent);
+                c.rect(
+                    x + bx + 9,
+                    y + by + 29,
+                    w - 18,
+                    2,
+                    1,
+                    ui.on_highlight(ui.accent),
+                );
             }
             if let Some((row, phase)) = entry {
                 row.draw_row(app, c, x + bx, y + by, phase);

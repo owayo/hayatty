@@ -200,7 +200,7 @@ impl Picker {
             ui.muted,
             tr!("サイズ一覧", "Saved sizes"),
         );
-        c.rect(x + 192, y + 50, 1, 214, 0, ui.line);
+        c.rect(x + 192, y + 50, 1, 214, 0, ui.separator());
         c.text(
             x + 208,
             y + 54,
@@ -246,7 +246,7 @@ impl Picker {
                 ink = ui.base;
                 if hover { ui.fg } else { ui.accent }
             } else if selected || (focused && self.replace) {
-                ink = ui.accent;
+                ink = ui.on_highlight(ui.accent);
                 ui.active
             } else if hover {
                 ui.hover
@@ -271,6 +271,11 @@ impl Picker {
                     },
                 );
             }
+            let (fill, ink) = if enabled && !field {
+                ui.button(selected || hover || control == Apply, fill, ink)
+            } else {
+                (fill, ink)
+            };
             c.rect(left, top, w, 33, 5, fill);
             let size;
             let text = match control {

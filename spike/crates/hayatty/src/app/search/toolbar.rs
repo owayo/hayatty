@@ -112,18 +112,21 @@ impl App {
         if !marked.is_empty() {
             c.text(x, y, Font::Body, ui.accent, marked);
         }
+        c.field_caret(x + marked_width, y);
         if self.focused {
             c.rect(x + marked_width, y, 2, 20, 0, ui.accent);
         }
         for (x, width, action, label) in self.search_buttons() {
-            if self.hover == Target::Search(action) {
-                c.rect(x, BAR + 5, width, 31, 5, ui.hover);
+            let selected = action == SearchAction::Kana && search.kana;
+            let hover = self.hover == Target::Search(action);
+            let (fill, ink) = ui.button(
+                selected || hover,
+                ui.hover,
+                if selected { ui.accent } else { ui.fg },
+            );
+            if hover || ui.highlight_text().is_some() {
+                c.rect(x, BAR + 5, width, 31, 5, fill);
             }
-            let ink = if action == SearchAction::Kana && search.kana {
-                ui.accent
-            } else {
-                ui.fg
-            };
             let offset = (width - c.text_width(Font::Body, label)) / 2;
             c.text(x + offset, y, Font::Body, ink, label);
         }

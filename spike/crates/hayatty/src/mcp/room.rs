@@ -93,18 +93,64 @@ struct Pending {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Notice {
     Approval,
-    Retry,
+    Check { unread: bool },
     Unread,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Departure {
+    Closed,
+    Timeout,
+    ConnectionError,
+}
+
+impl Departure {
+    fn from_link(result: &io::Result<()>) -> Self {
+        match result {
+            Ok(()) => Self::Closed,
+            // A normal TCP close ends the read waiting for the next frame.
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Self::Closed,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Self::Timeout,
+            Err(_) => Self::ConnectionError,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Failure {
+    ApprovalDeclinedOrExpired,
+    PairingInterrupted,
+    InterfaceUnavailable,
+    ConnectionTimeout,
+    ConnectionRefused,
+    ConnectionFailed,
+}
+
+impl From<io::ErrorKind> for Failure {
+    fn from(kind: io::ErrorKind) -> Self {
+        match kind {
+            io::ErrorKind::PermissionDenied => Self::ApprovalDeclinedOrExpired,
+            io::ErrorKind::AddrNotAvailable => Self::InterfaceUnavailable,
+            io::ErrorKind::TimedOut => Self::ConnectionTimeout,
+            io::ErrorKind::ConnectionRefused => Self::ConnectionRefused,
+            _ => Self::ConnectionFailed,
+        }
+    }
 }
 
 pub(crate) struct View {
     pub name: String,
     pub address: Option<SocketAddrV4>,
     pub members: Vec<String>,
+    pub departed: Vec<(String, Departure)>,
     pub unread: usize,
     pub prompt: Option<(u64, Confirmation)>,
     pub can_reopen: bool,
     pub ended: bool,
+    pub failure: Option<Failure>,
+    pub full: bool,
     pub missing: usize,
     pub retry: bool,
 }
@@ -118,8 +164,25 @@ struct State {
     prompt: Option<Pending>,
     serial: u64,
     stopped: bool,
-    failure: Option<&'static str>,
+    failure: Option<Failure>,
     changed: bool,
+}
+
+impl State {
+    fn full(&self) -> bool {
+        self.chat.peers.len() + self.chat.left.len() + self.chat.missing.len() >= chat::PEERS
+    }
+
+    fn connection_error(&self) -> bool {
+        self.failure.is_some()
+            || self.chat.retryable()
+            || !self.chat.unreachable.is_empty()
+            || self
+                .chat
+                .left
+                .values()
+                .any(|(_, reason)| *reason != Departure::Closed)
+    }
 }
 
 pub(super) struct Shared {
@@ -262,13 +325,9 @@ impl Room {
                     });
                 {
                     let mut s = task.state.lock().unwrap();
-                    s.failure = result.err().map(|e| match e.kind() {
-                        io::ErrorKind::PermissionDenied => "approval_declined_or_expired",
-                        io::ErrorKind::AddrNotAvailable => "interface_unavailable",
-                        io::ErrorKind::TimedOut => "connection_timeout",
-                        io::ErrorKind::ConnectionRefused => "connection_refused",
-                        _ => "connection_failed",
-                    });
+                    if let Err(error) = result {
+                        s.failure.get_or_insert_with(|| error.kind().into());
+                    }
                     s.stopped = true;
                     s.prompt = None;
                     s.chat = Chat::default();
@@ -294,10 +353,18 @@ impl Room {
                 .iter()
                 .map(|(id, p)| format!("{}  ·  {}", p.name, &id[..8]))
                 .collect(),
+            departed: s
+                .chat
+                .left
+                .iter()
+                .map(|(id, (name, reason))| (format!("{name}  ·  {}", &id[..8]), *reason))
+                .collect(),
             prompt: s.prompt.as_ref().map(|p| (p.token, p.check)),
             can_reopen: s.stopped && s.room_id.is_none(),
             ended: s.stopped,
-            missing: s.chat.missing.len(),
+            failure: s.failure,
+            full: s.full(),
+            missing: s.chat.missing.len() + s.chat.unreachable.len(),
             retry: s.chat.retryable(),
         }
     }
@@ -315,8 +382,10 @@ impl Room {
         let s = self.shared.state.lock().unwrap();
         if s.prompt.is_some() {
             Some(Notice::Approval)
-        } else if s.chat.retryable() || s.failure.is_some() {
-            Some(Notice::Retry)
+        } else if s.connection_error() {
+            Some(Notice::Check {
+                unread: s.chat.unread() > 0,
+            })
         } else if s.chat.unread() > 0 {
             Some(Notice::Unread)
         } else {
@@ -351,7 +420,11 @@ impl Room {
         let State { me, chat, addr, .. } = &mut *s;
         let unread = chat.unread();
         let mut result = match call {
-            Call::Open { .. } => return json!({"error":"Room already requested."}),
+            Call::Open { .. } => {
+                return json!({
+                    "error":"Room already requested. To rejoin, stop sharing this tab, reconnect and request room_open again."
+                });
+            }
             Call::Wait { .. } => unreachable!("wait releases the tab lock"),
             Call::Ack { message_id } => chat.acknowledge(&message_id),
             Call::Send {
@@ -374,7 +447,7 @@ impl Room {
                 info["peer_id"] = json!(me);
                 info["name"] = json!(self.shared.name);
                 info["pending_approval"] = json!(s.prompt.is_some());
-                info["connection_error"] = json!(s.chat.retryable());
+                info["connection_error"] = json!(s.connection_error());
                 info["ended"] = json!(false);
                 info
             }

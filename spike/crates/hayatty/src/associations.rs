@@ -157,13 +157,30 @@ fn register(script: &std::path::Path) -> io::Result<std::process::Command> {
 // Settings can be used after a silent installation or a declined Windows consent prompt.
 pub fn enable_primary_menu() -> io::Result<()> {
     let script = std::env::current_exe()?.with_file_name("Hayatty.Explorer.ps1");
-    if script.is_file() && register(&script)?.status()?.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(tr!(
+    register_primary_menu(&script)
+}
+
+pub(crate) fn register_primary_menu(script: &std::path::Path) -> io::Result<()> {
+    if !script.is_file() {
+        return Err(io::Error::other(tr!(
             "「その他のオプションを確認」から開けます。",
             "Available under “Show more options”."
-        )))
+        )));
+    }
+    registration_result(register(script)?.status()?.code())
+}
+
+fn registration_result(code: Option<i32>) -> io::Result<()> {
+    match code {
+        Some(0) => Ok(()),
+        Some(1223) => Err(io::Error::other(tr!(
+            "登録をキャンセルしました。「その他のオプションを確認」から開けます。",
+            "Canceled. Use “Show more options”."
+        ))),
+        _ => Err(io::Error::other(tr!(
+            "登録に失敗しました。「その他のオプションを確認」から開けます。",
+            "Registration failed. Use “Show more options”."
+        ))),
     }
 }
 
@@ -291,6 +308,15 @@ fn notify_explorer() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_registration_distinguishes_canceling_consent_from_a_failure() {
+        registration_result(Some(0)).unwrap();
+        let canceled = registration_result(Some(1223)).unwrap_err();
+        let failed = registration_result(Some(1)).unwrap_err();
+        assert!(canceled.to_string().contains(tr!("キャンセル", "Canceled")));
+        assert!(failed.to_string().contains(tr!("失敗", "failed")));
+    }
 
     #[test]
     fn the_explorer_script_runs_under_the_default_policy_of_windows_11() {
