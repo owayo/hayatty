@@ -569,10 +569,41 @@ fn output_that_changes_nothing_still_lights_the_cursor() {
     });
 }
 
+/// 画面の全部の行を下へ動かしても、最後の行の下の余白には何も残らない。
+#[test]
+fn rows_pushed_off_the_bottom_leave_nothing_below_the_last_row() {
+    Pump::run(|p| {
+        p.fit();
+        let rows = with_app(|a| a.size().1).unwrap();
+        let lines: String = (1..=60).map(|n| format!("line {n}\r\n")).collect();
+        p.show(&(STEADY.to_owned() + &lines));
+        for up in 1..=3 {
+            p.wheel(Pump::cell(5, 5), 1);
+            // 履歴に入った後は、空いた行と、その隣の行だけを描く。
+            if up > 1 {
+                let (rows, bars) = p.damage();
+                assert!(
+                    rows.len() <= 4 && bars.is_empty(),
+                    "wheel {up}: {rows:?} {bars:?}"
+                );
+            }
+            p.check(&format!("wheel {up}"));
+        }
+        let screen: String = (1..=rows).map(|n| format!("\x1b[{n};1Hrow {n}")).collect();
+        p.show(&format!("\x1b[?1049h{screen}\x1b[H"));
+        for text in [
+            "\x1bM", "\x1b[2T", "\x1b[L", "\x1b[?5h", "\x1bM", "\x1b[?5l", "\x1bM",
+        ] {
+            p.show(text);
+            p.check(&format!("{text:?}"));
+        }
+    });
+}
+
 /// 操作と出力を無作為に混ぜても、変わった所だけを描いた画面は、全面を描いた画面と同じになる。
 #[test]
 fn mixed_operations_match_a_full_repaint() {
-    const OUTPUT: [&str; 37] = [
+    const OUTPUT: [&str; 40] = [
         "\r\n",
         "\r\nline\r\n",
         "x",
@@ -580,7 +611,10 @@ fn mixed_operations_match_a_full_repaint() {
         "\x1b[2;3Hedit\x1b[19;20Hpos",
         "\x1b[5;1H\x1b[2K\x1b[3mfgj日\x1b[m✅",
         "https://example.invalid/a ",
-        "\x1b[20;1H\r\n一\r\n二\r\n三",
+        "\x1b[999;1H\r\n一\r\n二\r\n三",
+        "\x1b[H\x1bM\x1bM上",
+        "\x1b[?5h",
+        "\x1b[?5l",
         "\x1b[3;17r\x1b[17;1H\n\x1b[r",
         "\x1b[?25l",
         "\x1b[?25h",
@@ -624,6 +658,7 @@ fn mixed_operations_match_a_full_repaint() {
     Pump::run(|p| {
         let hwnd = p.hwnd;
         let background = with_app(|a| connect_output(&mut a.spaces[0].tabs[0])).unwrap();
+        p.fit();
         for seed in 1..=3u64 {
             let mut bits = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
             let mut random = |limit: i32| {
