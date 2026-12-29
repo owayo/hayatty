@@ -1778,22 +1778,78 @@ fn update_drag_timer(hwnd: HWND, app: &mut App) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ClipboardRequest {
+    User,
+    Osc52,
+}
+
+impl ClipboardRequest {
+    fn open(self, hwnd: HWND) -> bool {
+        self.try_open(
+            // SAFETY: 呼び出し元がこのウィンドウを所有し、成功時だけ閉じる。
+            || unsafe { OpenClipboard(hwnd) != 0 },
+            std::thread::sleep,
+        )
+    }
+
+    fn try_open(self, mut open: impl FnMut() -> bool, mut wait: impl FnMut(Duration)) -> bool {
+        if open() {
+            return true;
+        }
+        // 端末の出力が連続しても、メッセージループを止めない。
+        if matches!(self, Self::Osc52) {
+            return false;
+        }
+        // Windows のタイマーの分解能が約 16 ms でも待つのは最大 3 回。
+        for _ in 0..3 {
+            wait(Duration::from_millis(5));
+            if open() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn copy_text(hwnd: HWND, text: &str) {
+    if !text.is_empty() && !put_text(hwnd, text, ClipboardRequest::User) {
+        window_error(
+            hwnd,
+            tr!(
+                "コピーできませんでした。もう一度お試しください",
+                "Copy failed. Try again."
+            ),
+        );
+    }
+}
+
 fn clipboard(hwnd: HWND, copy: bool, part: Option<Part>) {
     if copy {
         if let Some(text) = with_app(|a| match part {
             Some(p) => a.copy_part(p),
             None => a.copy(),
         }) {
-            put_text(hwnd, &text);
+            copy_text(hwnd, &text);
         }
         return;
     }
     paste(hwnd);
 }
 
-/// 貼り付けるものが無いか、読み出せなければ false。
+/// 貼り付けるものが無いときだけ、Ctrl + V を端末内のアプリに渡す。
 fn paste(hwnd: HWND) -> bool {
-    if let Some(text) = read_clipboard(hwnd).filter(|text| !text.is_empty()) {
+    let Ok(text) = read_clipboard(hwnd) else {
+        window_error(
+            hwnd,
+            tr!(
+                "貼り付けられませんでした。もう一度お試しください",
+                "Paste failed. Try again."
+            ),
+        );
+        return true;
+    };
+    if let Some(text) = text.filter(|text| !text.is_empty()) {
         paste_text(hwnd, text);
         return true;
     }
@@ -1805,11 +1861,11 @@ fn paste(hwnd: HWND) -> bool {
     image && with_app(App::paste_image) == Some(true)
 }
 
-fn read_clipboard(hwnd: HWND) -> Option<String> {
+fn read_clipboard(hwnd: HWND) -> Result<Option<String>, ()> {
+    if !ClipboardRequest::User.open(hwnd) {
+        return Err(());
+    }
     unsafe {
-        if OpenClipboard(hwnd) == 0 {
-            return None;
-        }
         let mut text = None;
         {
             let mem = GetClipboardData(UNICODE_TEXT);
@@ -1823,8 +1879,9 @@ fn read_clipboard(hwnd: HWND) -> Option<String> {
                 }
             }
         }
+        let failed = text.is_none() && IsClipboardFormatAvailable(UNICODE_TEXT) != 0;
         CloseClipboard();
-        text
+        if failed { Err(()) } else { Ok(text) }
     }
 }
 
@@ -1851,7 +1908,7 @@ fn confirm_paste(hwnd: HWND, pending: PendingPaste) {
     }
 }
 
-fn put_text(hwnd: HWND, text: &str) -> bool {
+fn put_text(hwnd: HWND, text: &str, request: ClipboardRequest) -> bool {
     use crate::clipboard_text::{clipboard_layout, encode_clipboard};
     if text.is_empty() {
         return false;
@@ -1875,7 +1932,7 @@ fn put_text(hwnd: HWND, text: &str) -> bool {
         let out = std::slice::from_raw_parts_mut(p, layout.size() / size_of::<u16>());
         let encoded = encode_clipboard(text, out);
         GlobalUnlock(mem);
-        if !encoded || OpenClipboard(hwnd) == 0 {
+        if !encoded || !request.open(hwnd) {
             GlobalFree(mem);
             return false;
         }
@@ -2097,13 +2154,11 @@ fn act(hwnd: HWND, action: Action) {
                 }
             }
             Action::Copy(part) => clipboard(hwnd, true, Some(part)),
-            Action::CopyText(text) => {
-                put_text(hwnd, &text);
-            }
+            Action::CopyText(text) => copy_text(hwnd, &text),
             Action::Paste => clipboard(hwnd, false, None),
             Action::CopyMcp(button) => {
                 let text = with_app(|a| a.mcp_copy(button)).flatten();
-                let ok = text.is_some_and(|value| put_text(hwnd, &value));
+                let ok = text.is_some_and(|value| put_text(hwnd, &value, ClipboardRequest::User));
                 with_app(|a| a.mcp_copied(button, ok));
             }
             Action::About => {
@@ -3296,7 +3351,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
                 match copy {
                     Some((Some(text), _)) => {
-                        put_text(hwnd, &text);
+                        put_text(hwnd, &text, ClipboardRequest::Osc52);
                     }
                     None if !timer => {
                         // ネストしたウィンドウ処理で、予約済みの通知を失わない。
@@ -3780,6 +3835,30 @@ pub fn fonts(target: FontTarget) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_retries_only_user_requests_and_stops_at_the_first_success() {
+        use ClipboardRequest::*;
+        for (source, available, success, attempts) in [
+            (User, 1, true, 1),
+            (User, 3, true, 3),
+            (User, 5, false, 4),
+            (Osc52, 1, true, 1),
+            (Osc52, 2, false, 1),
+        ] {
+            let mut count = 0;
+            let mut delays = Vec::new();
+            let opened = source.try_open(
+                || {
+                    count += 1;
+                    count == available
+                },
+                |delay| delays.push(delay),
+            );
+            assert_eq!((opened, count), (success, attempts));
+            assert_eq!(delays, vec![Duration::from_millis(5); attempts - 1]);
+        }
+    }
 
     #[test]
     fn wheel_delta_maps_right_to_negative_x_and_up_to_positive_y() {
