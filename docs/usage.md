@@ -85,7 +85,7 @@ Enable **Restore workspaces on startup** to restore workspace and tab names, ord
 
 Hayatty restores the last window you closed and any windows you closed in the preceding 10 seconds. If you explicitly close the last workspace in a window, Hayatty leaves that window out. On the next launch, single-window mode brings all saved workspaces together in one window. Turn it off to restore separate windows.
 
-Hayatty can save and restore up to 256 tabs across all workspaces in a layout file of up to 1 MiB. If you exceed either limit, Hayatty warns you on exit and keeps the last saved layout. If it cannot read a layout at startup, it displays the reason in **General** and pauses automatic saves to protect the file. Turning off workspace restoration deletes the saved layout.
+Hayatty can save and restore up to 256 tabs across all workspaces in a layout file of up to 1 MiB. If you exceed either limit, Hayatty warns you on exit and keeps the last saved layout. If it cannot read a layout at startup, it displays the reason in **General** and pauses automatic saves to protect the file. Turning off restore in Settings deletes the saved layout. Setting `restore-workspaces = false` in `config.toml` leaves it in place. When you turn restore back on in Settings, Hayatty deletes the old layout if no window is using it.
 
 **Theme** covers themes, the cursor color and the sidebar. **Input** covers copying and filtering. **Windows** only appears on Windows.
 

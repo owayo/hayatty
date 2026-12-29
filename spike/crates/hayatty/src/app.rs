@@ -3497,7 +3497,12 @@ impl App {
         if key == Setting::Batch {
             return Action::Associate(i, on);
         }
-        if let Err(e) = save(key, on) {
+        let result = if key == Setting::Restore && on {
+            crate::session::enable(self)
+        } else {
+            save(key, on)
+        };
+        if let Err(e) = result {
             self.message = Some(e.to_string());
             return Action::None;
         }

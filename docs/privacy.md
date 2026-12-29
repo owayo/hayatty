@@ -8,7 +8,7 @@ Hayatty の開発者は、アプリから端末の入出力、利用統計、個
 
 - Hayatty は入力をシェルや実行中のプログラムに渡し、出力とスクロール履歴をメモリに保持します。端末の出力をワークスペースの復元用ファイルには保存しません。シェルやコマンドが独自に履歴を保存する場合があります。
 - Git の状態を表示するために、作業フォルダのリポジトリ、ブランチ、リモートのホスト名、変更行数を調べます。コピーや貼り付けには OS のクリップボードを使います。選択時の自動コピーは設定でオフにできます。
-- 設定とウィンドウサイズは `~/.config/hayatty` に保存します。`XDG_CONFIG_HOME` が絶対パスの場合はその下の `hayatty` を使います。復元を有効にすると、ワークスペースやタブの名前、作業フォルダなども保存します。復元をオフにすると保存したレイアウトを削除します。設定も消すにはアプリを終了してこのフォルダを削除してください。
+- 設定とウィンドウサイズは `~/.config/hayatty` に保存します。`XDG_CONFIG_HOME` が絶対パスの場合はその下の `hayatty` を使います。復元を有効にすると、ワークスペースやタブの名前、作業フォルダなども保存します。設定画面で復元をオフにすると保存した配置を削除します。設定ファイルを直接編集してオフにした場合は、設定画面で再びオンにするときに、使用中のウィンドウがなければ古い配置を削除します。設定も消すにはアプリを終了してこのフォルダを削除してください。
 
 ## 他のプログラムと共有する情報
 
@@ -30,7 +30,7 @@ The developer does not collect terminal input, output, usage analytics or person
 
 Hayatty passes input to the shell or running program and keeps terminal output and scrollback in memory. Restoring a workspace does not restore its output. Shells and commands may keep their own history. Hayatty reads local Git information to show the repository, branch, remote host and line counts. Copy and paste use the system clipboard. You can turn off automatic copying on selection.
 
-Settings and window size are stored in `~/.config/hayatty`, or in `hayatty` under an absolute `XDG_CONFIG_HOME`. Optional session restore saves workspace and tab names, working directories and layout. Disabling restore removes the saved layout. To remove settings, quit Hayatty and delete this folder.
+Settings and window size are stored in `~/.config/hayatty`, or in `hayatty` under an absolute `XDG_CONFIG_HOME`. Optional session restore saves workspace and tab names, working directories and layout. Turning off restore in Settings deletes the saved layout. If you disable it by editing the file, the layout stays until you turn restore back on in Settings with no window using it. To remove settings, quit Hayatty and delete this folder.
 
 ## Sharing with other programs
 

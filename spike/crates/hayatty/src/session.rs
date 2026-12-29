@@ -283,9 +283,33 @@ fn transaction() -> io::Result<File> {
 }
 
 pub fn forget() -> io::Result<()> {
-    let lock = transaction()?;
+    forget_locked(&transaction()?)
+}
+
+fn forget_locked(lock: &File) -> io::Result<()> {
     lock.set_len(0)?;
     remove_layout()
+}
+
+pub(crate) fn enable(app: &mut App) -> io::Result<()> {
+    let lock = transaction()?;
+    if app.session.active.is_some() || app.session.owned.get().is_some() {
+        return preferences::save(Setting::Restore, true);
+    }
+    let (active, first) = join_session()?;
+    // A manual edit can leave the previous layout behind. Never erase an active session.
+    if first
+        && app.restore_error.is_none()
+        && preferences::config()?
+            .get("restore-workspaces")
+            .and_then(|value| value.as_bool())
+            == Some(false)
+    {
+        forget_locked(&lock)?;
+    }
+    preferences::save(Setting::Restore, true)?;
+    app.session.active = Some(active);
+    Ok(())
 }
 
 fn remove_layout() -> io::Result<()> {
@@ -782,6 +806,37 @@ mod tests {
     }
 
     #[test]
+    fn reenable_after_manual_disable_discards_only_an_inactive_layout() {
+        let Some(dir) = session_dir("reenable") else {
+            return;
+        };
+        let config = dir.join("config.toml");
+        let file = dir.join(FILE);
+        save(&deferred_app(&[1])).unwrap();
+        let saved = fs::read(&file).unwrap();
+        let mut today = deferred_app(&[1]);
+        today.spaces[0].custom_name = Some("today".into());
+        fs::write(&config, "[").unwrap();
+        assert!(enable(&mut today).is_err());
+        assert_eq!(fs::read(&file).unwrap(), saved);
+        fs::write(&config, "restore-workspaces = false\n").unwrap();
+        assert!(!restore(&mut today, false));
+        enable(&mut today).unwrap();
+        assert!(!file.exists());
+        save(&today).unwrap();
+        drop(today);
+
+        let mut restored = deferred_app(&[]);
+        assert!(restore(&mut restored, false));
+        assert_eq!(restored.spaces.len(), 1);
+        assert_eq!(restored.workspace().display_name(), "today");
+        let saved = fs::read(&file).unwrap();
+        fs::write(&config, "restore-workspaces = false\n").unwrap();
+        enable(&mut deferred_app(&[1])).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), saved);
+    }
+
+    #[test]
     fn config_errors_preserve_the_layout_at_launch_and_exit() {
         let Some(dir) = session_dir("bad-config") else {
             return;
@@ -931,6 +986,8 @@ mod tests {
         assert!(!file.exists());
         app.click(x + 460, y);
         save(&app).unwrap();
+        assert!(!restore(&mut deferred_app(&[]), false));
+        drop(app);
         assert!(restore(&mut deferred_app(&[]), false));
     }
 
