@@ -2,11 +2,9 @@ param([Parameter(Mandatory)][string] $Binary, [switch] $SetupOnly)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\conpty.ps1"
 . "$PSScriptRoot\imports.ps1"
-$version = $env:HAYATTY_VERSION
-if (-not $version) { $version = '0.0.0' }
-if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a numeric version.' }
 $bin = (Get-Item -LiteralPath $Binary).FullName
 Assert-HayattyImport $bin
+$version = & "$PSScriptRoot\windows-version.ps1" -Binary $bin
 & $bin --check | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Desktop checks failed.' }
 $dist = [IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot '../dist')).FullName
