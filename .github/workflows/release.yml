@@ -215,6 +215,8 @@ jobs:
             if ($expectedDesktop -and $shell.CreateShortcut($desktop).TargetPath -ne "$root\hayatty.exe") { throw 'Wrong desktop shortcut target' }
             Test-HayattyMenu $expectedMenu
           }
+          # Windows 11 blocks script files by default. Windows Server does not.
+          $env:PSExecutionPolicyPreference = 'Restricted'
           Test-HayattySetup '/S' $true $true
           Test-HayattySetup '/S /DESKTOP=0' $false $true
           Test-HayattySetup '/S /EXPLORER=0' $false $false

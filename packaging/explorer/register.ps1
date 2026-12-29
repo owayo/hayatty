@@ -1,18 +1,13 @@
-param(
-    [Parameter(Mandatory)][ValidateSet('Enable','Remove')][string] $Action,
-    [switch] $Interactive
-)
+param([switch] $Interactive)
 $ErrorActionPreference = 'Stop'
+# PowerShell 7 passes its own module search path to the installer and Hayatty.
+Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1" -Force
 if ([Environment]::OSVersion.Version.Build -lt 22000) { exit 0 }
 $root = Join-Path $env:LOCALAPPDATA 'Programs\Hayatty'
 if ($PSScriptRoot -ne $root) { throw 'Explorer requires the managed Hayatty installation.' }
 $package = Join-Path $root 'Hayatty.Explorer.msix'
 $name = 'owayo.Hayatty.Explorer'
 $current = Get-AppxPackage -Name $name
-if ($Action -eq 'Remove') {
-    if ($current) { Remove-AppxPackage -Package $current.PackageFullName }
-    exit 0
-}
 if ($current -and $current.Status -eq 'Ok' -and [version]$current.Version -ge [version]'1.0.1.0') { exit 0 }
 $signature = Get-AuthenticodeSignature -LiteralPath $package
 if ($signature.Status -eq 'Valid') {
