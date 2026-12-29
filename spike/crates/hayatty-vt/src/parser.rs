@@ -1438,9 +1438,13 @@ impl Terminal {
         })
     }
 
-    /// 端末の種類（DA1）。VT220 相当で、色が使えると答える。
+    /// 端末の種類（DA1）。起動時に一度だけ尋ねるアプリもあるので、フォーカスに依存させない。
     fn reply_primary_attributes(&mut self) -> Outcome {
-        self.reply(b"\x1b[?62;22c")
+        self.reply(if self.reply_config.advertise_osc52 {
+            b"\x1b[?62;22;52c"
+        } else {
+            b"\x1b[?62;22c"
+        })
     }
 
     /// カーソルの位置（CPR）。`private` が真なら DECXCPR の形にする。

@@ -300,6 +300,10 @@ Search works across soft wraps and ignores differences in case, full-width and h
 
 An app in the focused tab can copy text to your clipboard using OSC 52. Screen wrapping adds no line breaks. Programs running over SSH can also overwrite the clipboard. To block writes, turn off **Allow terminal clipboard writes** under **Settings → General**. Writes are on by default and limited to 1 MiB of UTF-8 text. Hayatty never answers clipboard read requests.
 
+When Neovim on an SSH host detects OSC 52, select text in Visual mode and press `"+y` to copy it to your local clipboard without extra setup. Other clipboard tools or custom settings may take precedence. Restart Neovim after changing the write permission.
+
+To paste local text in Insert mode, press `⌘` + `V` on Mac or `Ctrl` + `Shift` + `V` on Windows. When Neovim uses OSC 52, `"+p` waits up to 10 seconds for a clipboard read response. Press `Ctrl` + `C` to cancel the wait.
+
 Drag to select a range, double-click to select a word, or triple-click to select the entire line, including wrapped text. For Japanese, a change of script between kanji, hiragana, and katakana marks a word boundary. Hold `Shift` while selecting if an app such as Vim handles the mouse.
 
 To copy columns, hold `Alt` on Windows or `Option` on Mac when you start dragging. Also hold `Shift` if a terminal app captures the mouse. The rectangle includes only the selected columns, with a line break for each displayed row, including soft wraps. Selecting either half of a wide character copies the whole character.
