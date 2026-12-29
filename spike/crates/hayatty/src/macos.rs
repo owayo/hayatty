@@ -3570,21 +3570,23 @@ pub fn update_main_menu() {
 
 /// ウィンドウの大きさと配置を保存し、全タブのシェルを終わらせる。
 pub(crate) fn finish(app: &RefCell<App>, size: NSSize) {
-    crate::session::save_size(size.width.round() as i32, size.height.round() as i32);
-    let saved = app
-        .try_borrow()
-        .map_or(Ok(()), |app| crate::session::save(&app));
+    let Ok(mut app) = app.try_borrow_mut() else {
+        return;
+    };
     // シェルを待つ間に起動した Hayatty は、このウィンドウに頼らず自分で開く。
     LAUNCH_ENDPOINT.take();
-    if let Ok(mut app) = app.try_borrow_mut() {
-        // この後に AppKit がもう一度描いてもよいように、タブは残す。
-        for tab in app.spaces.iter_mut().flat_map(|space| &mut space.tabs) {
-            tab.share = None;
-            tab.shell = None;
-        }
-        drop(app);
-        crate::shell::wait_for_shutdown();
+    let saved = crate::session::finish_window(
+        &mut app,
+        size.width.round() as i32,
+        size.height.round() as i32,
+    );
+    // この後に AppKit がもう一度描いてもよいように、タブは残す。
+    for tab in app.spaces.iter_mut().flat_map(|space| &mut space.tabs) {
+        tab.share = None;
+        tab.shell = None;
     }
+    drop(app);
+    crate::shell::wait_for_shutdown();
     MCP_WINDOW.take();
     if let Err(err) = saved {
         let message = err.to_string();

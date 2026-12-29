@@ -208,6 +208,8 @@ struct Window {
 pub(crate) struct Session {
     // Keep only the lock and the identity of the saved window while the UI runs.
     active: Option<File>,
+    #[cfg(target_os = "macos")]
+    finished: bool,
     // A merged window replaces the original prefix once, leaving later additions intact.
     owned: Cell<Option<(u64, usize)>>,
 }
@@ -312,6 +314,20 @@ pub fn save(app: &App) -> io::Result<()> {
         app.session.owned.set(Some((id, 1)));
     }
     Ok(())
+}
+
+/// AppKit can keep the view alive while shells exit, or ask it to finish again.
+#[cfg(target_os = "macos")]
+pub(crate) fn finish_window(app: &mut App, width: i32, height: i32) -> io::Result<()> {
+    if app.session.finished {
+        return Ok(());
+    }
+    app.session.finished = true;
+    save_size(width, height);
+    let result = save(app);
+    // A new process may own and update the restored layout as soon as this lock drops.
+    app.session.active.take();
+    result
 }
 
 pub const CHILD_FLAG: &str = "--restore-window";
@@ -613,6 +629,21 @@ mod tests {
         let mut migrated = deferred_app(&[]);
         assert!(restore(&mut migrated, false));
         assert_eq!((migrated.current, migrated.workspace().active), (1, 1));
+        #[cfg(target_os = "macos")]
+        {
+            finish_window(&mut migrated, 900, 600).unwrap();
+            let mut reopened = deferred_app(&[]);
+            assert!(restore(&mut reopened, false));
+            reopened.spaces[0].custom_name = Some("reopened".into());
+            save(&reopened).unwrap();
+            finish_window(&mut migrated, 1200, 800).unwrap();
+            assert_eq!(window_size(), Some((900, 600)));
+            assert_eq!(
+                read_windows().unwrap()[0].layout.spaces[0].name.as_deref(),
+                Some("reopened")
+            );
+        }
+        #[cfg(windows)]
         save(&migrated).unwrap();
         drop(migrated);
         assert_eq!(read_windows().unwrap().len(), 1);
