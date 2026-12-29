@@ -157,6 +157,27 @@ fn a_function_replaced_after_the_start_keeps_the_records() {
     }
 }
 
+// ConPTY can advance the cursor over the last blank instead of writing a space.
+fn user_prompt_ready(term: &Terminal) -> bool {
+    term.cursor() == (0, "mine> ".len()) && term.row_text(0).trim_end_matches(' ') == "mine>"
+}
+
+#[test]
+fn user_prompt_requires_both_the_text_and_the_input_position() {
+    for suffix in [b" ".as_slice(), b"\x1b[1C"] {
+        let mut term = Terminal::new(120, 40, Default::default());
+        term.feed(b"mine>");
+        assert!(!user_prompt_ready(&term));
+        term.feed(suffix);
+        assert!(user_prompt_ready(&term));
+        term.feed(b"\x1b[1C");
+        assert!(!user_prompt_ready(&term));
+    }
+    let mut term = Terminal::new(120, 40, Default::default());
+    term.feed(b"else> ");
+    assert!(!user_prompt_ready(&term));
+}
+
 /// App control policies run the script in this mode, where it cannot write the marks.
 #[test]
 fn constrained_language_keeps_the_prompt_of_the_user() {
@@ -169,7 +190,7 @@ fn constrained_language_keeps_the_prompt_of_the_user() {
     );
     for exe in shells() {
         let mut s = Session::start(&exe, PROMPT, &load);
-        s.wait("prompt", |raw, _| raw.contains("> "));
+        s.wait("prompt", |_, term| user_prompt_ready(term));
         s.keys("\"errors=$($Error.Count)\"\r");
         s.wait("answer", |_, term| {
             (0..40).any(|r| term.row_text(r).starts_with("errors="))
