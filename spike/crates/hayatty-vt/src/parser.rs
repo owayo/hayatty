@@ -89,6 +89,13 @@ pub const REPLY_BUFFER_MAX: usize = 4096;
 /// 1 つの OSC 4 または OSC 21 で答える色の数の上限。
 const MAX_PALETTE_ANSWERS: usize = 16;
 
+// 未対応の色名は元のバイト列を返さず、パディングなしの Base64 に限る。
+const OSC21_MAX_KEY: usize = 48;
+const OSC21_MAX_FIELD: usize = b";unknown=".len() + (OSC21_MAX_KEY * 4).div_ceil(3);
+const OSC21_MAX_REPLY: usize = b"\x1b]21\x1b\\".len() + MAX_PALETTE_ANSWERS * OSC21_MAX_FIELD;
+const _: () = assert!(OSC21_MAX_FIELD >= b";foreground=rgb:ff/ff/ff".len());
+const _: () = assert!(OSC21_MAX_REPLY <= REPLY_BUFFER_MAX);
+
 // 通常は OSC 4 の 16 色分を残して PTY に渡す。1 つの CSI で 2048 を繰り返す
 // 場合は、これより長い応答を作り得るため、モードの実行前にも確かめる。
 const REPLY_RESERVE: usize = MAX_PALETTE_ANSWERS * b"\x1b]4;255;rgb:ffff/ffff/ffff\x1b\\".len();
@@ -542,18 +549,56 @@ impl Terminal {
                 _ => b"\x1b]0;",
             }
         }
-        let mut head = match self.parser.state {
-            State::Ground if bytes.first() == Some(&0x1b) && self.parser.utf8_need == 0 => {
-                status(bytes.iter().skip(2))
+        // CSI 22/23 t の途中で受信が切れても、表示行や未読印を変えない。
+        // 他の終端バイトや制御文字が来たら、通常の描画経路へ戻す。
+        fn title_end(bytes: &[u8], mut mode: u32, mut selector: bool) -> Option<&[u8]> {
+            for (i, &b) in bytes.iter().enumerate() {
+                match b {
+                    b'0'..=b'9' if !selector => {
+                        mode = mode * 10 + u32::from(b - b'0');
+                        if !matches!(mode, 0 | 2 | 22 | 23) {
+                            return None;
+                        }
+                    }
+                    b';' if !selector => selector = true,
+                    b'0'..=b'2' if selector => {}
+                    b't' if matches!(mode, 22 | 23) => return Some(&bytes[i + 1..]),
+                    _ => return None,
+                }
             }
-            State::Escape => &status(bytes.iter().skip(1))[1..],
+            Some(&[])
+        }
+        let p = &self.parser;
+        let mut head = match p.state {
+            State::Ground if bytes.first() == Some(&0x1b) && p.utf8_need == 0 => None,
+            State::Escape if bytes.starts_with(b"[") => {
+                let Some(rest) = title_end(&bytes[1..], 0, false) else {
+                    return false;
+                };
+                bytes = rest;
+                None
+            }
+            State::Escape => Some(&status(bytes.iter().skip(1))[1..]),
+            State::Csi if p.private == 0 && p.ninterm == 0 && p.nparams <= 1 => {
+                let selector = p.nparams == 1;
+                let mode = if selector {
+                    u32::from(p.params[0])
+                } else {
+                    p.cur
+                };
+                let Some(rest) = title_end(bytes, mode, selector) else {
+                    return false;
+                };
+                bytes = rest;
+                None
+            }
             State::Osc if !self.parser.osc_overflow => {
                 let seen = &self.parser.osc;
                 let prefix = status(seen.iter().chain(bytes));
                 if seen.starts_with(&prefix[2..]) {
-                    &[]
+                    Some(&[][..])
                 } else if prefix[2..].starts_with(seen) {
-                    &prefix[2 + seen.len()..]
+                    Some(&prefix[2 + seen.len()..])
                 } else {
                     return false;
                 }
@@ -568,13 +613,23 @@ impl Terminal {
                     return false;
                 };
                 bytes = rest;
-                status(bytes.iter().skip(2))
+                None
             }
             _ => return false,
         };
         while !bytes.is_empty() {
-            let Some(body) = bytes.strip_prefix(head) else {
-                return head.starts_with(bytes);
+            if head.is_none()
+                && let Some(csi) = bytes.strip_prefix(b"\x1b[")
+            {
+                let Some(rest) = title_end(csi, 0, false) else {
+                    return false;
+                };
+                bytes = rest;
+                continue;
+            }
+            let prefix = head.take().unwrap_or_else(|| status(bytes.iter().skip(2)));
+            let Some(body) = bytes.strip_prefix(prefix) else {
+                return prefix.starts_with(bytes);
             };
             let Some(end) = body.iter().position(|&b| b < 0x20) else {
                 return true;
@@ -584,7 +639,6 @@ impl Terminal {
                 [27] => return true,
                 _ => return false,
             };
-            head = status(bytes.iter().skip(2));
         }
         true
     }
@@ -1049,11 +1103,11 @@ impl Terminal {
                     }
                 }
                 State::Csi => i += self.advance_csi(&input[i..], drain),
-                State::Osc => i += self.advance_osc(&input[i..]),
+                State::Osc => i += self.advance_osc(&input[i..], drain),
                 State::OscEscape => {
                     if b == b'\\' {
                         i += 1;
-                        self.osc_end(false);
+                        self.osc_end(false, drain);
                         self.parser.state = State::Ground;
                     } else {
                         // OSC は打ち切る。この ESC から新しいシーケンスが始まるので、b は読み直す。
@@ -1257,7 +1311,7 @@ impl Terminal {
     }
 
     /// OSC の中身を集める。終端（BEL か ST）が来たら戻る。
-    fn advance_osc(&mut self, input: &[u8]) -> usize {
+    fn advance_osc(&mut self, input: &[u8], drain: &mut dyn FnMut(&mut Self)) -> usize {
         let mut i = 0;
         while i < input.len() {
             // 次の制御文字までをまとめて取り込む。
@@ -1288,7 +1342,7 @@ impl Terminal {
             i += 1;
             match b {
                 0x07 => {
-                    self.osc_end(true);
+                    self.osc_end(true, drain);
                     self.parser.state = State::Ground;
                     return i;
                 }
@@ -1534,7 +1588,7 @@ impl Terminal {
     }
 
     /// OSC を読み終えた。`bel` は、終端が BEL だったか（偽なら ST）。
-    fn osc_end(&mut self, bel: bool) {
+    fn osc_end(&mut self, bel: bool, drain: &mut dyn FnMut(&mut Self)) {
         let clipboard = self.pext.clipboard.finish();
         let overflow = self.parser.osc_overflow;
         let number = if overflow {
@@ -1550,6 +1604,10 @@ impl Terminal {
             Outcome::Dropped
         } else {
             self.counters.osc_accepted += 1;
+            // 未対応の色名を含む応答は通常の予約量より長くなることがある。
+            if number == 21 && self.replies.len() > REPLY_BUFFER_MAX - OSC21_MAX_REPLY {
+                drain(self);
+            }
             clipboard.unwrap_or_else(|| self.osc_dispatch(number, bel))
         };
         if number == 99 && outcome != Outcome::Executed {
@@ -1710,53 +1768,62 @@ impl Terminal {
 
     /// OSC 21 は照会時点の色を質問順に並べ、1 つの応答として渡す。
     fn osc_kitty_colors(&mut self, rest: &[u8], end: &str) -> Outcome {
+        use base64::{display::Base64Display, engine::general_purpose::STANDARD_NO_PAD};
+
         const NAMES: [&str; 3] = ["foreground", "background", "cursor"];
-        const MAX_REPLY: usize =
-            b"\x1b]21\x1b\\".len() + MAX_PALETTE_ANSWERS * b";foreground=rgb:ff/ff/ff".len();
-        const _: () = assert!(MAX_REPLY <= REPLY_RESERVE);
 
         let mut seen = Seen::default();
         let mut answers = 0;
         let mut dropped = false;
-        let mut bytes = [0; MAX_REPLY];
+        let mut bytes = [0; OSC21_MAX_REPLY];
         let mut out = io::Cursor::new(bytes.as_mut_slice());
         for field in rest.split(|&b| b == b';') {
             let mut pair = field.splitn(2, |&b| b == b'=');
             let key = pair.next().unwrap_or_default();
-            let Some(value) = pair.next() else {
+            if key.is_empty() {
                 seen.add(Outcome::Malformed);
                 continue;
-            };
-            let slot = if let Some(i) = palette_index(key) {
-                usize::from(i)
-            } else if let Some(i) = NAMES.iter().position(|name| name.as_bytes() == key) {
-                FOREGROUND + i
-            } else {
-                seen.add(Outcome::Unsupported);
-                continue;
-            };
+            }
+            // キーだけなら既定色に戻す。空の値も従来どおり上書きを解除する。
+            let value = pair.next().unwrap_or_default();
+            let slot = palette_index(key).map(usize::from).or_else(|| {
+                NAMES
+                    .iter()
+                    .position(|name| name.as_bytes() == key)
+                    .map(|i| FOREGROUND + i)
+            });
             if value == b"?" {
-                if answers == MAX_PALETTE_ANSWERS {
+                if answers == MAX_PALETTE_ANSWERS || (slot.is_none() && key.len() > OSC21_MAX_KEY) {
                     dropped = true;
                     continue;
                 }
                 let prefix = if answers == 0 { "\x1b]21;" } else { ";" };
-                let [_, r, g, b] = self.palette_rgb(slot).to_be_bytes();
-                // 入力のキーを転記せず、色番号か既知の名前から組み立てる。
-                if slot < FOREGROUND {
-                    write!(out, "{prefix}{slot}")
+                if let Some(slot) = slot {
+                    let [_, r, g, b] = self.palette_rgb(slot).to_be_bytes();
+                    if slot < FOREGROUND {
+                        write!(out, "{prefix}{slot}")
+                    } else {
+                        write!(out, "{prefix}{}", NAMES[slot - FOREGROUND])
+                    }
+                    .and_then(|_| write!(out, "=rgb:{r:02x}/{g:02x}/{b:02x}"))
                 } else {
-                    write!(out, "{prefix}{}", NAMES[slot - FOREGROUND])
+                    let encoded = Base64Display::new(key, &STANDARD_NO_PAD);
+                    write!(out, "{prefix}unknown={encoded}")
                 }
-                .and_then(|_| write!(out, "=rgb:{r:02x}/{g:02x}/{b:02x}"))
                 .expect("bounded OSC 21 response");
                 answers += 1;
-            } else if value.is_empty() {
-                self.palette.set(slot, Color::DEFAULT);
-            } else if let Some(color) = parse_color(value) {
+            } else if let Some(slot) = slot {
+                let color = if value.is_empty() {
+                    Color::DEFAULT
+                } else if let Some(color) = parse_color(value) {
+                    color
+                } else {
+                    seen.add(Outcome::Malformed);
+                    continue;
+                };
                 self.palette.set(slot, color);
             } else {
-                seen.add(Outcome::Malformed);
+                seen.add(Outcome::Unsupported);
                 continue;
             }
             seen.add(Outcome::Executed);
@@ -2095,7 +2162,15 @@ impl Terminal {
                     18 => self.reply_fmt(format_args!("\x1b[8;{rows};{cols}t")),
                     // 画面全体の文字数は Ghostty と同じく現在の端末の行列数で答える。
                     19 if n == 1 => self.reply_fmt(format_args!("\x1b[9;{rows};{cols}t")),
-                    // タイトルの出し入れ、ウィンドウの操作。タイトルの報告には答えない。
+                    22 | 23 if n <= 2 && matches!(arg(1, 0), 0 | 2) => {
+                        if mode == 22 {
+                            self.save_title();
+                        } else {
+                            self.restore_title();
+                        }
+                        Outcome::Executed
+                    }
+                    // アイコン名とウィンドウの操作。タイトルの報告には答えない。
                     _ => Outcome::Ignored,
                 };
             }

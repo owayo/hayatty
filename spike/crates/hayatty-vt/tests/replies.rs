@@ -1692,13 +1692,50 @@ fn osc21_keeps_query_order_and_uses_current_defaults() {
 }
 
 #[test]
-fn osc21_only_reports_known_keys() {
+fn osc21_bare_keys_restore_current_defaults_and_release_overrides() {
+    let mut t = term();
+    let before = t.screen_allocated_bytes();
+    t.feed(b"\x1b]21;foreground=#fff;background=#102030;cursor=#456;2=#123\x07");
+    assert!(t.screen_allocated_bytes() > before);
+    assert_eq!(
+        ask(
+            &mut t,
+            "\x1b]21;background=?;foreground=green;cursor=;background;background=?;\
+             foreground;foreground=?;cursor=#123;cursor;cursor=?;2;2=?\x07"
+        ),
+        "\x1b]21;background=rgb:10/20/30;background=rgb:1e/1e/1e;\
+         foreground=rgb:d0/d0/d0;cursor=rgb:d0/d0/d0;2=rgb:00/cd/00\x07"
+    );
+    assert_eq!(t.screen_allocated_bytes(), before);
+}
+
+#[test]
+fn osc21_encodes_unknown_queries_in_order_during_sync_at_every_split() {
+    let input = b"\x1b]21;2=#abc;2=?;nonsense=?;2;selection_background=?;2=?\x1b\\";
+    for cut in 0..=input.len() {
+        let mut t = term();
+        t.feed(b"\x1b[?2026h");
+        t.feed(&input[..cut]);
+        t.feed(&input[cut..]);
+        assert!(t.modes().sync_output);
+        assert_eq!(
+            t.take_replies(),
+            b"\x1b]21;2=rgb:aa/bb/cc;unknown=bm9uc2Vuc2U;\
+              unknown=c2VsZWN0aW9uX2JhY2tncm91bmQ;2=rgb:00/cd/00\x1b\\",
+            "split {cut}"
+        );
+    }
+}
+
+#[test]
+fn osc21_does_not_echo_unrecognized_input_verbatim() {
     let mut t = term();
     t.feed(b"\x1b]21;2=#fff;2=?\x18\x1b]21;2=#fff;fore\nground=?\x07");
     t.feed(b"\x1b]21;unknown=?;256=?;+2=?;-1=?;=?;2;2==;2=#ggg;2=??;002=?;2=?\x07");
     assert_eq!(
         t.take_replies(),
-        b"\x1b]21;2=rgb:00/cd/00;2=rgb:00/cd/00\x07"
+        b"\x1b]21;unknown=dW5rbm93bg;unknown=MjU2;unknown=KzI;unknown=LTE;\
+          2=rgb:00/cd/00;2=rgb:00/cd/00\x07"
     );
     assert_eq!(t.unhandled().count(SeqKey::osc(21), Outcome::Partly), 1);
 }
@@ -1714,6 +1751,34 @@ fn osc21_limits_answers_but_keeps_later_changes() {
         t.feed(b"\x1b]104\x07");
     }
     assert_eq!(t.unhandled().count(SeqKey::osc(21), Outcome::Dropped), 1);
+}
+
+#[test]
+fn osc21_bounds_unknown_names_and_flushes_before_a_long_response() {
+    let mut t = term();
+    let key = "abc".repeat(16);
+    let field = format!(";unknown={}", "YWJj".repeat(16));
+    assert_eq!(
+        ask(&mut t, &format!("\x1b]21;{key}x=?;{key}=?;1=?\x07")),
+        format!("\x1b]21{field};1=rgb:cd/00/00\x07")
+    );
+    let query = format!("\x1b]21{};1=?;2=#abc\x1b\\", format!(";{key}=?").repeat(16));
+    let reply = format!("\x1b]21{}\x1b\\", field.repeat(16));
+    // Space for the usual 16 OSC 4 answers but not for 16 encoded names.
+    let count = (REPLY_BUFFER_MAX - 512) / 4;
+    t.feed(&b"\x1b[5n".repeat(count));
+    let mut stream = Vec::new();
+    t.feed_with_replies(query.as_bytes(), |bytes| {
+        assert!(bytes.len() <= REPLY_BUFFER_MAX);
+        stream.extend(bytes);
+    });
+    assert_eq!(
+        stream,
+        format!("{}{reply}", "\x1b[0n".repeat(count)).as_bytes()
+    );
+    assert_eq!(t.palette().indexed(2), 0xaabbcc);
+    assert_eq!(t.counters().replies_dropped, 0);
+    assert_eq!(t.unhandled().count(SeqKey::osc(21), Outcome::Dropped), 2);
 }
 
 #[test]
