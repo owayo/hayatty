@@ -92,6 +92,12 @@ impl App {
             self.search_key(key, mods);
             return true;
         }
+        if let Keypad(ch) = key
+            && ch != b'\r'
+            && self.filtering()
+        {
+            return self.write([ch]);
+        }
         if matches!(key, Character('c' | 'C'))
             && mods.ctrl
             && !mods.alt
@@ -387,6 +393,21 @@ mod tests {
                 (Character(':'), CTRL, ":"),
             ],
         );
+    }
+
+    #[test]
+    fn filter_accepts_keypad_text_in_every_terminal_mode() {
+        for mode in ["", "\x1b=", "\x1b[>1u", "\x1b=\x1b[>1u"] {
+            let mut a = app();
+            let term = &mut a.tab_mut().term;
+            term.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x075\r\n\x1b]133;D;0\x07");
+            term.feed(mode.as_bytes());
+            a.toggle_filter();
+            a.send_key(Keypad(b'5'), PLAIN);
+            a.send_key(Keypad(b'\r'), PLAIN);
+            a.send_key(Cursor('A'), PLAIN);
+            assert_eq!(a.tab().filter.as_ref().unwrap().query(), "5", "{mode:?}");
+        }
     }
 
     #[test]
