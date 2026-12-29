@@ -173,7 +173,7 @@ When PowerShell or zsh suggests `git status --short` after you type `git st`, pr
 
 At the end of a line, `→` also accepts one directory at a time. For example, with `cd proj` typed and `cd projects/demo` suggested, the first press fills in `cd projects/`. Spaces inside quotes stay in the same word. Without a suggestion or in the middle of a line, `Tab` and `→` keep their usual completion and navigation functions.
 
-Windows uses PSReadLine with inline predictions. Older versions without prediction support keep their usual keys. On Mac, zsh uses zsh-turbo or zsh-autosuggestions if loaded. Otherwise, Hayatty suggests a matching command from the last 200 history entries. These bindings apply only to shell prompts in Hayatty.
+Windows uses PSReadLine with inline predictions. Older versions without prediction support keep their usual keys. If `$PROFILE` binds `Tab` or `→` to another function, that function runs when there is no suggestion. Keys bound to a script block stay as they are, and predictions stay off if `PredictionSource` is `None`. On Mac, zsh uses zsh-turbo or zsh-autosuggestions if loaded. Otherwise, Hayatty suggests a matching command from the last 200 history entries. These bindings apply only to shell prompts in Hayatty.
 
 ## Tab progress
 
@@ -309,6 +309,8 @@ On the primary screen, keep dragging past the top or bottom of the terminal to s
 Releasing the mouse copies the selection by default. Turn off **Copy on selection** in **Settings → Input** to disable automatic copying. Manual copy is always available with `Ctrl` + `Shift` + `C` on Windows or `⌘` + `C` on Mac.
 
 In PowerShell and zsh, hold `Shift` and right-click a command or its output, or use **⋮** on the right. Copy the command, output, both, prompt or working directory.
+
+If app control (App Control for Business or AppLocker) restricts PowerShell, for example on a work PC, Hayatty cannot record commands, pass on the working directory or accept suggestions with these keys. Your usual prompt still appears.
 
 Hold `Shift` and right-click a labeled link (OSC 8), then choose **Copy link address** to copy its `http`, `https` or `mailto` address without opening it. Selecting and copying the text still copies the label.
 
