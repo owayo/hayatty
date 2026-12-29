@@ -198,6 +198,10 @@ jobs:
           sudo installer -pkg dist/hayatty-macos-arm64.pkg -target /
           codesign --verify --strict /Applications/Hayatty.app
           /Applications/Hayatty.app/Contents/MacOS/hayatty --check
+          notices=/Applications/Hayatty.app/Contents/Resources/THIRD-PARTY-NOTICES.txt
+          cmp THIRD-PARTY-NOTICES.txt "$notices"
+          license=$(/Applications/Hayatty.app/Contents/MacOS/hayatty --license)
+          [[ $license == *"$notices"* ]]
       - name: Add the release version to the verified packages
         shell: bash
         working-directory: dist

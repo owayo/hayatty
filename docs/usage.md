@@ -95,6 +95,10 @@ Hayatty can save and restore up to 256 tabs across all workspaces in a layout fi
 
 **Theme** covers themes, the cursor color and the sidebar. **Input** covers copying and filtering. **Windows** only appears on Windows.
 
+## View licenses
+
+Run `hayatty --license` to read the app license and locate the copyright notices and licenses for its Rust libraries. Packaged builds include `THIRD-PARTY-NOTICES.txt` next to the executable on Windows and in `Contents/Resources` inside the app on macOS.
+
 ## Log windows
 
 `hayatty --log <program> [args...]` opens a separate window even in single-window mode. Arguments go directly to the program. Hayatty does not interpret shell syntax such as pipelines or redirections. See the [Windows and Mac examples](../README.en.md#view-build-logs-directly).

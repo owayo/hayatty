@@ -59,6 +59,28 @@ fn version_label() -> String {
     tr_format!("バージョン {}", "Version {}", version())
 }
 
+fn notices_path(executable: &std::path::Path) -> Option<std::path::PathBuf> {
+    let directory = executable.parent()?;
+    #[cfg(target_os = "macos")]
+    let directory = directory.parent()?.join("Resources");
+    Some(directory.join("THIRD-PARTY-NOTICES.txt"))
+}
+
+fn notices_message(path: Option<&std::path::Path>) -> String {
+    match path {
+        Some(path) => tr_format!(
+            "ライブラリの著作権表示とライセンスはこちらをご覧ください。\n{}",
+            "Find library copyright notices and licenses in this file.\n{}",
+            path.display()
+        ),
+        None => tr!(
+            "ライブラリの著作権表示とライセンスは、ソースツリー直下の THIRD-PARTY-NOTICES.txt にあります。",
+            "See THIRD-PARTY-NOTICES.txt at the root of the source tree for library copyright notices and licenses."
+        )
+        .to_owned(),
+    }
+}
+
 fn japanese() -> bool {
     let mut term = Terminal::new(12, 2, HistoryConfig::default());
     // PTY の読み取り境界が UTF-8 の途中に来ても、1 字を 2 セルとして扱う。
@@ -204,7 +226,14 @@ fn main() -> ExitCode {
     match args.as_slice() {
         [flag] if flag == "--check" => preferences::init_language(),
         [flag] if flag == "--license" => {
+            preferences::init_language();
             print!("{}", include_str!("../../../../LICENSE"));
+            let path = std::env::current_exe()
+                .ok()
+                .as_deref()
+                .and_then(notices_path)
+                .filter(|path| path.is_file());
+            println!("\n{}", notices_message(path.as_deref()));
             return ExitCode::SUCCESS;
         }
         [flag] if flag == "--help" || flag == "-h" => {
@@ -276,5 +305,37 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn license_points_to_the_bundled_notices_in_both_languages() {
+        #[cfg(windows)]
+        let (binary, expected) = (
+            "App Folder/hayatty.exe",
+            "App Folder/THIRD-PARTY-NOTICES.txt",
+        );
+        #[cfg(target_os = "macos")]
+        let (binary, expected) = (
+            "Hayatty.app/Contents/MacOS/hayatty",
+            "Hayatty.app/Contents/Resources/THIRD-PARTY-NOTICES.txt",
+        );
+        let path = notices_path(Path::new(binary)).unwrap();
+        assert_eq!(path, Path::new(expected));
+        for (language, marker) in [
+            (language::Choice::Japanese, "著作権"),
+            (language::Choice::English, "copyright"),
+        ] {
+            language.apply();
+            let message = notices_message(Some(&path));
+            assert!(message.contains(marker));
+            assert!(message.contains(&path.display().to_string()));
+            assert!(notices_message(None).contains("THIRD-PARTY-NOTICES.txt"));
+        }
     }
 }

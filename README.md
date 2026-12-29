@@ -295,4 +295,4 @@ Windows では、Hayatty に同梱した ConPTY でシェルを動かします�
 
 ## ライセンス
 
-[MIT ライセンス](LICENSE)で配布しています。アイコン、絵文字辞書、X11 の色名の利用条件も同じファイルに記載しています。
+[MIT ライセンス](LICENSE)で配布しています。アイコン、絵文字辞書、X11 の色名の利用条件も同じファイルに記載しています。Rust のライブラリの著作権表示とライセンスは [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) にまとめています。

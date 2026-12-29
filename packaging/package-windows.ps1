@@ -21,10 +21,26 @@ try {
     if ($SetupOnly) { return }
     Copy-Item -LiteralPath $bin -Destination "$stage\hayatty.exe"
     Copy-Item -LiteralPath "$PSScriptRoot\..\LICENSE" -Destination $stage
-    Compress-Archive -Path "$stage\*" -DestinationPath "$dist\hayatty-windows-x64.zip" -Force
+    Copy-Item -LiteralPath "$PSScriptRoot\..\THIRD-PARTY-NOTICES.txt" -Destination $stage
+    $zip = "$dist\hayatty-windows-x64.zip"
+    Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        $entry = $archive.GetEntry('THIRD-PARTY-NOTICES.txt')
+        if (!$entry) { throw 'Missing third-party notices in the ZIP.' }
+        $stream = $entry.Open()
+        try {
+            if ((Get-FileHash -InputStream $stream).Hash -ne
+                (Get-FileHash -LiteralPath "$PSScriptRoot\..\THIRD-PARTY-NOTICES.txt").Hash) {
+                throw 'Unexpected third-party notices in the ZIP.'
+            }
+        } finally { $stream.Dispose() }
+    } finally { $archive.Dispose() }
 } finally {
     if ([IO.Directory]::Exists("$stage\ConPTY")) { Remove-HayattyConPty "$stage\ConPTY" }
     [IO.File]::Delete("$stage\hayatty.exe")
     [IO.File]::Delete("$stage\LICENSE")
+    [IO.File]::Delete("$stage\THIRD-PARTY-NOTICES.txt")
     [IO.Directory]::Delete($stage)
 }

@@ -295,4 +295,4 @@ See the [privacy policy](docs/privacy.md#hayatty-privacy-policy) for local setti
 
 ## License
 
-Hayatty is available under the [MIT License](LICENSE). The same file includes the terms for the icons, emoji dictionaries and X11 color names.
+Hayatty is available under the [MIT License](LICENSE). The same file includes the terms for the icons, emoji dictionaries and X11 color names. See [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) for copyright notices and licenses for the Rust libraries.

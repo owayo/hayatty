@@ -17,6 +17,8 @@ archive=dist/hayatty-macos-arm64.tar.gz
 pkg=dist/hayatty-macos-arm64.pkg
 tar -czf "$archive" -C "$stage/image" Hayatty.app
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")
+notices=Hayatty.app/Contents/Resources/THIRD-PARTY-NOTICES.txt
+tar -xOzf "$archive" "$notices" | cmp THIRD-PARTY-NOTICES.txt -
 components="$stage/components.plist"
 pkgbuild --analyze --root "$stage/image" "$components"
 [[ $(plutil -extract 0.RootRelativeBundlePath raw "$components") == Hayatty.app ]]
@@ -26,6 +28,7 @@ pkgbuild --root "$stage/image" --component-plist "$components" \
     --version "$version" "$pkg"
 pkgutil --payload-files "$pkg" > "$stage/payload"
 awk '/Hayatty.app\/Contents\/MacOS\/hayatty$/ { found=1 } END { exit !found }' "$stage/payload"
+awk '/Hayatty\.app\/Contents\/Resources\/THIRD-PARTY-NOTICES\.txt$/ { found=1 } END { exit !found }' "$stage/payload"
 
 # An empty <relocate/> is normal. A child would allow updating a copy elsewhere.
 pkgutil --expand "$pkg" "$stage/expanded"
@@ -49,6 +52,7 @@ hdiutil verify -quiet "$dmg"
 hdiutil attach -quiet -nobrowse -readonly -noautoopen -mountpoint "$stage/mount" "$dmg"
 mounted=true
 codesign --verify --strict "$stage/mount/Hayatty.app"
+cmp THIRD-PARTY-NOTICES.txt "$stage/mount/$notices"
 [[ $(readlink "$stage/mount/Applications") == /Applications ]]
 [[ $(lipo -archs "$stage/mount/Hayatty.app/Contents/MacOS/hayatty") == arm64 ]]
 hdiutil detach -quiet "$stage/mount"
