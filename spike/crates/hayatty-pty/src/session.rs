@@ -463,7 +463,7 @@ impl Session {
             Some(input) => write_all(input, bytes),
             None => Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "入力のパイプは閉じてある",
+                crate::PtyError::InputClosed,
             )),
         }
     }

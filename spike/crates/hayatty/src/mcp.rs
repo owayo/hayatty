@@ -33,7 +33,14 @@ const MAX_REQUEST: u64 = 64 * 1024;
 
 pub fn run() -> ExitCode {
     if ipc::lifetime::watch_for_shutdown().is_err() {
-        eprintln!("Could not watch for Hayatty shutdown.");
+        crate::preferences::init_language();
+        eprintln!(
+            "{}",
+            tr!(
+                "Hayatty の終了を監視できませんでした。",
+                "Could not watch for Hayatty shutdown."
+            )
+        );
         return ExitCode::FAILURE;
     }
     match serve(io::stdin().lock(), io::stdout().lock()) {

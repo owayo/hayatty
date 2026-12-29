@@ -48,7 +48,8 @@ fn check(status: NTSTATUS, handle: HANDLE) -> io::Result<OwnedHandle> {
         return Err(io::Error::from_raw_os_error(code as i32));
     }
     // SAFETY: 成功したので、いま作った自分のハンドルである。
-    unsafe { OwnedHandle::from_raw(handle) }.ok_or_else(|| io::Error::other("無効なハンドル"))
+    unsafe { OwnedHandle::from_raw(handle) }
+        .ok_or_else(|| io::Error::other(crate::PtyError::InvalidHandle("ConPTY")))
 }
 
 /// 返り値は（自分の端、相手の端）。`readable` なら自分が読み、相手が書く。

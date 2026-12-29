@@ -202,7 +202,7 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     platform::attach_console();
     match args.as_slice() {
-        [flag] if flag == "--check" => {}
+        [flag] if flag == "--check" => preferences::init_language(),
         [flag] if flag == "--license" => {
             print!("{}", include_str!("../../../../LICENSE"));
             return ExitCode::SUCCESS;
@@ -247,10 +247,25 @@ fn main() -> ExitCode {
     }
 
     let checks = [
-        ("日本語  A日本語B は 8 セル", japanese()),
-        ("折り返し  x日本語の行 を空白や改行なしでコピー", wrapping()),
         (
-            "履歴  圧縮後に幅を 8 桁から 13 桁に変えて復元",
+            tr!(
+                "日本語  A日本語B は 8 セル",
+                "Japanese text  Two Latin letters and three Japanese characters occupy 8 cells"
+            ),
+            japanese(),
+        ),
+        (
+            tr!(
+                "折り返し  x日本語の行 を空白や改行なしでコピー",
+                "Wrapping  Copy wrapped text without extra spaces or line breaks"
+            ),
+            wrapping(),
+        ),
+        (
+            tr!(
+                "履歴  圧縮後に幅を 8 桁から 13 桁に変えて復元",
+                "Scrollback  Restore compressed text after resizing from 8 to 13 columns"
+            ),
             scrollback(),
         ),
     ];

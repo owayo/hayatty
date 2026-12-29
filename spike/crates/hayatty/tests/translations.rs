@@ -41,7 +41,7 @@ fn check(tokens: TokenStream, path: &Path) {
             }
             TokenTree::Literal(literal) => {
                 let text = literal.to_string();
-                // --check exercises real Japanese cells and has fixed installer output.
+                // --check feeds and compares Japanese text in both languages.
                 if path.ends_with("main.rs")
                     && matches!(
                         text.trim_matches('"'),
@@ -51,9 +51,6 @@ fn check(tokens: TokenStream, path: &Path) {
                             | "x日本語"
                             | "の行"
                             | "履歴に残す日本語の行"
-                            | "日本語  A日本語B は 8 セル"
-                            | "折り返し  x日本語の行 を空白や改行なしでコピー"
-                            | "履歴  圧縮後に幅を 8 桁から 13 桁に変えて復元"
                     )
                 {
                     continue;
@@ -94,6 +91,10 @@ fn visit(dir: &Path) {
         ) {
             continue;
         }
+        // These standalone measurement tools do not supply application UI text.
+        if path == Path::new("../hayatty-pty/src/bin") {
+            continue;
+        }
         if path.is_dir() {
             visit(&path);
         } else if path.extension().is_some_and(|ext| ext == "rs") {
@@ -106,6 +107,7 @@ fn visit(dir: &Path) {
 #[test]
 fn ui_strings_are_paired() {
     visit(Path::new("src"));
+    visit(Path::new("../hayatty-pty/src"));
 }
 
 #[test]
@@ -125,6 +127,25 @@ fn fresh_process_uses_saved_override_without_modifying_config() {
             .unwrap();
         assert!(help.status.success());
         assert!(String::from_utf8(help.stdout).unwrap().contains(heading));
+        let check = std::process::Command::new(env!("CARGO_BIN_EXE_hayatty"))
+            .arg("--check")
+            .env("XDG_CONFIG_HOME", &root)
+            .output()
+            .unwrap();
+        let report = String::from_utf8(check.stdout).unwrap();
+        assert_eq!(check.status.code(), Some(0), "{report}");
+        let labels = if key == "en" {
+            assert!(!japanese(&report), "{report}");
+            ["Japanese", "Wrapping", "Scrollback"]
+        } else {
+            ["日本語", "折り返し", "履歴"]
+        };
+        let mut lines = report.lines();
+        for label in labels {
+            let line = lines.next().unwrap();
+            assert!(line.starts_with("OK") && line.contains(label), "{line}");
+        }
+        assert!(lines.next().is_none());
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
     fs::remove_dir_all(root).unwrap();

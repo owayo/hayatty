@@ -7,7 +7,7 @@ use super::{
     paste_mode::{Paste, Question, Reply, Review, Step, confirmed},
 };
 use hayatty_pty::{
-    Backend, EnvPlan, SessionOptions, command_line, console_failed,
+    Backend, EnvPlan, PtyError, SessionOptions, command_line, console_failed,
     hub::{Action, Client, Connection, Flow, Handle, Hub},
 };
 use std::{
@@ -189,7 +189,7 @@ pub(super) fn start(
     let hub = match hub() {
         Ok(hub) => hub,
         Err(err) => {
-            outbox.send(Output::End(err.to_string()));
+            outbox.send(Output::End(error_message(&err)));
             return Console {
                 output,
                 more: Cell::new(false),
@@ -393,6 +393,102 @@ impl Terminal {
     }
 }
 
+fn error_message(err: &io::Error) -> String {
+    let Some(cause) = PtyError::from_io(err) else {
+        return err.to_string();
+    };
+    match cause {
+        PtyError::Create(hr) => tr_format!(
+            "疑似コンソールを作成できませんでした（HRESULT {hr:#010x}）。",
+            "Could not create the pseudoconsole (HRESULT {hr:#010x})."
+        ),
+        PtyError::Resize(hr) => tr_format!(
+            "疑似コンソールのサイズを変更できませんでした（HRESULT {hr:#010x}）。",
+            "Could not resize the pseudoconsole (HRESULT {hr:#010x})."
+        ),
+        PtyError::Release(hr) => tr_format!(
+            "疑似コンソールの参照を解放できませんでした（HRESULT {hr:#010x}）。",
+            "Could not release the pseudoconsole reference (HRESULT {hr:#010x})."
+        ),
+        PtyError::BundleMismatch {
+            dll_sha256,
+            exe_sha256,
+        } => tr_format!(
+            "同梱の ConPTY が確認済みの版と異なります（conpty.dll {dll_sha256}、OpenConsole.exe {exe_sha256}）。",
+            "The bundled ConPTY does not match the expected version (conpty.dll {dll_sha256}, OpenConsole.exe {exe_sha256})."
+        ),
+        PtyError::MissingExport(name) => tr_format!(
+            "conpty.dll に {name} がありません。",
+            "The function {name} is missing from conpty.dll."
+        ),
+        PtyError::HostTimeout => tr!(
+            "OpenConsole の起動が時間内に完了しませんでした。",
+            "OpenConsole did not start in time."
+        )
+        .into(),
+        PtyError::StartupPanicked => tr!(
+            "シェルの起動処理が異常終了しました。",
+            "Shell startup stopped unexpectedly."
+        )
+        .into(),
+        PtyError::TerminalPanicked => tr!(
+            "端末の処理が異常終了しました。",
+            "Terminal processing stopped unexpectedly."
+        )
+        .into(),
+        PtyError::InvalidHandle(source) => tr_format!(
+            "{source} のハンドルが無効です。",
+            "Invalid handle from {source}."
+        ),
+        PtyError::PipeClosed => tr!(
+            "パイプの接続先が閉じています。",
+            "The other end of the pipe is closed."
+        )
+        .into(),
+        PtyError::InputClosed => tr!(
+            "入力用のパイプが閉じています。",
+            "The input pipe is closed."
+        )
+        .into(),
+        PtyError::WriteZero => tr!(
+            "WriteFile が 0 バイトを返しました。",
+            "WriteFile returned 0 bytes."
+        )
+        .into(),
+        PtyError::UnexpectedWait(result) => tr_format!(
+            "WaitForSingleObject が予期しない値 {result} を返しました。",
+            "WaitForSingleObject returned an unexpected value ({result})."
+        ),
+        PtyError::CommandNul => tr!(
+            "コマンドラインに NUL が含まれています。",
+            "The command line contains a NUL character."
+        )
+        .into(),
+        PtyError::DirectoryNul => tr!(
+            "作業ディレクトリに NUL が含まれています。",
+            "The working directory contains a NUL character."
+        )
+        .into(),
+        PtyError::EmptyEnvName => tr!(
+            "環境変数の名前が空です。",
+            "An environment variable has an empty name."
+        )
+        .into(),
+        PtyError::EnvNameNul(name) => tr_format!(
+            "環境変数 {name:?} の名前に NUL が含まれています。",
+            "The environment variable name {name:?} contains a NUL character."
+        ),
+        PtyError::EnvValueNul(name) => tr_format!(
+            "環境変数 {name:?} の値に NUL が含まれています。",
+            "The value of environment variable {name:?} contains a NUL character."
+        ),
+        PtyError::EnvNameEquals(name) => tr_format!(
+            "環境変数 {name:?} の名前に = が含まれています。",
+            "The environment variable name {name:?} contains '='."
+        ),
+    }
+}
+
 impl Client for Terminal {
     fn started(&mut self, pid: u32) {
         self.pid = pid;
@@ -502,7 +598,7 @@ impl Client for Terminal {
         let status = match result {
             Ok(Some(code)) => format!("Exit {code}"),
             Ok(None) => "Exited".into(),
-            Err(err) => err.to_string(),
+            Err(err) => error_message(&err),
         };
         self.output.send(Output::End(status));
     }
@@ -595,6 +691,53 @@ mod tests {
     use crate::shell::{Motion, MotionReport};
     use hayatty_pty::hub::Flush;
     use std::sync::mpsc;
+
+    #[test]
+    fn pty_failures_follow_the_display_language_and_keep_diagnostics() {
+        use crate::language::Choice;
+        for (choice, create, startup, terminal, directory) in [
+            (
+                Choice::English,
+                "create the pseudoconsole",
+                "Shell startup",
+                "Terminal processing",
+                "working directory",
+            ),
+            (
+                Choice::Japanese,
+                "疑似コンソール",
+                "起動",
+                "端末",
+                "作業ディレクトリ",
+            ),
+        ] {
+            choice.apply();
+            let reason = |cause| error_message(&io::Error::other(cause));
+            for (cause, expected) in [
+                (PtyError::Create(0x8007_0005), create),
+                (PtyError::StartupPanicked, startup),
+                (PtyError::TerminalPanicked, terminal),
+                (PtyError::DirectoryNul, directory),
+            ] {
+                let message = reason(cause);
+                assert!(message.contains(expected), "{message}");
+                if choice == Choice::English {
+                    assert!(message.is_ascii(), "{message}");
+                }
+            }
+            for cause in [
+                PtyError::Create(0x8007_0005),
+                PtyError::Resize(0x8007_0005),
+                PtyError::Release(0x8007_0005),
+            ] {
+                assert!(reason(cause).contains("HRESULT 0x80070005"));
+            }
+            assert_eq!(
+                error_message(&io::Error::other("external error")),
+                "external error"
+            );
+        }
+    }
 
     struct Tab {
         outbox: Outbox,

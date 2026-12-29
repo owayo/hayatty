@@ -37,13 +37,15 @@ fn checks_all_three_behaviors_and_rejects_unknown_options() {
     let result = Command::new(CLI).arg("--check").output().unwrap();
     let report = String::from_utf8(result.stdout).unwrap();
     assert!(result.status.success(), "{report}");
-    for label in ["日本語", "折り返し", "履歴"] {
-        assert!(
-            report
-                .lines()
-                .any(|line| line.starts_with("OK") && line.contains(label)),
-            "{report}"
-        );
+    // The explicit language overrides are covered in translations.rs.
+    let labels = if report.contains("日本語") {
+        ["日本語", "折り返し", "履歴"]
+    } else {
+        ["Japanese", "Wrapping", "Scrollback"]
+    };
+    assert_eq!(report.lines().count(), labels.len(), "{report}");
+    for (line, label) in report.lines().zip(labels) {
+        assert!(line.starts_with("OK") && line.contains(label), "{report}");
     }
     for flag in ["--help", "--version"] {
         let output = Command::new(CLI).arg(flag).output().unwrap();
