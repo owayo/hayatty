@@ -982,6 +982,7 @@ mod tests {
     /// 合図があるまで、最初の書き込みで止まる書き先。書いたバイト列は、外から読める。
     struct Stalled {
         release: std::sync::mpsc::Receiver<()>,
+        progress: std::sync::mpsc::Sender<()>,
         released: bool,
         out: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     }
@@ -989,10 +990,14 @@ mod tests {
     impl io::Write for Stalled {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             if !self.released {
-                let _ = self.release.recv();
+                self.progress.send(()).unwrap();
+                self.release
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("書き込み再開の合図");
                 self.released = true;
             }
             self.out.lock().unwrap().extend_from_slice(buf);
+            self.progress.send(()).unwrap();
             Ok(buf.len())
         }
 
@@ -1011,8 +1016,10 @@ mod tests {
         Writer::new(&mut header_bytes, &Header::default()).unwrap();
         out.lock().unwrap().extend_from_slice(&header_bytes);
         let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (progress_tx, progress_rx) = std::sync::mpsc::channel();
         let stalled = Stalled {
             release: release_rx,
+            progress: progress_tx,
             released: false,
             out: out.clone(),
         };
@@ -1020,15 +1027,23 @@ mod tests {
         let writer = Writer::resume(stalled, 0);
         let mut sink = Sink::with_writer(writer, 4).unwrap();
 
-        // 書き先が止まっている間に、待ち行列より多く積む。
-        for i in 0..20u8 {
+        // 最初の 1 件を取り出して書き先で止まった後、待ち行列 4 件を埋めてさらに積む。
+        let timeout = Duration::from_secs(15);
+        sink.push(0, EventBody::Output(vec![0; 10]));
+        progress_rx.recv_timeout(timeout).expect("最初の書き込み");
+        for i in 1..20u8 {
             sink.push(i64::from(i), EventBody::Output(vec![i; 10]));
         }
-        assert!(sink.dropped_events > 0);
         let dropped = sink.dropped_events;
-        // 書き先が動き出す。次に積んだ出来事の前に、抜けの出来事が入る。
+        assert_eq!(dropped, 15);
+        // 受理した 5 件が書かれ、待ち行列が空になってから次の出力を積む。
         release_tx.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        let deadline = Instant::now() + timeout;
+        while Recording::parse(&out.lock().unwrap()).unwrap().events.len() < 5 {
+            progress_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("受理した 5 件の書き込み");
+        }
         sink.push(100, EventBody::Output(b"after".to_vec()));
         sink.push_blocking(
             101,

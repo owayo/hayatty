@@ -406,6 +406,8 @@ send \"exit\\r\"
 
 #[test]
 fn the_time_limit_holds_while_output_keeps_coming() {
+    // 記録の制限時間は cmd の初期化中にも進む。終了処理を含めた試験の上限は 20 秒。
+    let limit = Duration::from_secs(5);
     for backend in backends() {
         let name = backend.name();
         // 止まらずに出力を続けるコマンド。出力が途切れなくても、最長の時間で終わる。
@@ -413,20 +415,25 @@ fn the_time_limit_holds_while_output_keeps_coming() {
         let (summary, rec) = record_limited(
             &backend,
             "flood",
-            "cmd /c \"for /L %i in (1,0,2) do @echo flood-line-%i\"",
+            "cmd /d /c \"for /L %i in (1,0,2) do @echo flood-line-%i\"",
             Some("expect \"no-such-text-in-cmd\" 60000\nsend \"must-not-be-sent\\r\"\n"),
             None,
-            Duration::from_secs(2),
+            limit,
         );
         let _ = std::fs::remove_file(&summary.screen_path);
         assert_eq!(exit_of(&rec).0, ExitReason::MaxDuration, "{name}");
-        assert!(summary.duration >= Duration::from_secs(2), "{name}");
+        assert!(summary.duration >= limit, "{name}");
         assert!(
             summary.duration < Duration::from_secs(20),
             "{name}: {:?}",
             summary.duration
         );
-        assert!(summary.output_bytes > 1000, "{name}");
+        assert!(
+            summary.output_bytes > 1000,
+            "{name}: {} bytes",
+            summary.output_bytes
+        );
+        assert!(output_text(&rec).contains("flood-line-"), "{name}");
         assert_eq!(input_bytes(&rec), 0, "{name}");
         assert_ne!(exit_of(&rec).2 & completeness::CHILD_KILLED, 0, "{name}");
     }
