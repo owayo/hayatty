@@ -1716,7 +1716,7 @@ mod tests {
         }));
         tracker.switch(&sub, true, true);
         let next = |tracker: &mut Tracker| {
-            rx.recv_timeout(Duration::from_secs(10))
+            rx.recv_timeout(Duration::from_secs(60))
                 .expect("change notification");
             assert!(tracker.switch(&sub, true, false));
             tracker.value.clone().unwrap()

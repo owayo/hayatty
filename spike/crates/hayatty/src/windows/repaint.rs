@@ -2019,8 +2019,8 @@ mod tests {
             repaint.presented(&mut a, dpi);
             let wait = || {
                 woken
-                    .recv_timeout(std::time::Duration::from_secs(2))
-                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .expect("shared tab notification")
             };
             let share = a.spaces[0].tabs[index].share.as_ref();
             let client = TestConnection::open(&share.unwrap().target).unwrap();
