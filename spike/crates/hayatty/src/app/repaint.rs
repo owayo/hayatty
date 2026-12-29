@@ -227,6 +227,7 @@ impl Tab {
         budget: &mut OutputBudget,
         filter_rows: Option<usize>,
         muted: u32,
+        keys: &super::shortcuts::Shortcuts,
     ) -> TabUpdate {
         let before = ReadingView::new(self);
         let history = self.history.rows.len();
@@ -236,7 +237,14 @@ impl Tab {
         if mixed {
             self.term.clear_dirty_rows();
         }
-        let mut update = self.update(Some(screen), OutputBudget::EVENTS, budget, None, muted);
+        let mut update = self.update(
+            Some(screen),
+            OutputBudget::EVENTS,
+            budget,
+            None,
+            muted,
+            keys,
+        );
         // 圧縮の結果だけが届いた回も、古い行が消えて表示位置が動いていないかを比べる。
         update.repaint |= filter_rows.is_some_and(|rows| self.refresh_shown_filter(rows))
             || update.prompt

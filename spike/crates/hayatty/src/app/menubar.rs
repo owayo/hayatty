@@ -195,11 +195,15 @@ impl App {
     }
 
     pub(crate) fn menu_action(&mut self, command: Command) -> Action {
-        use Command::*;
         // メニューの追跡中にも端末の状態が変わり得る。
         if !self.menu_enabled(command) {
             return Action::None;
         }
+        self.invoke_command(command)
+    }
+
+    pub(super) fn invoke_command(&mut self, command: Command) -> Action {
+        use Command::*;
         match command {
             #[cfg(target_os = "macos")]
             About => return Action::About,

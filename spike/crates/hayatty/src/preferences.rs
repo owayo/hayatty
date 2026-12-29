@@ -161,6 +161,7 @@ pub enum Page {
     Appearance,
     Fonts,
     Controls,
+    Keys,
     Mcp,
     #[cfg(windows)]
     Windows,
@@ -170,6 +171,7 @@ pub const PAGES: &[(Page, crate::language::Label)] = &[
     (Page::Appearance, label!("外観", "Theme")),
     (Page::Fonts, label!("フォント", "Fonts")),
     (Page::Controls, label!("操作", "Input")),
+    (Page::Keys, label!("キー", "Keys")),
     (Page::Mcp, label!("MCP", "MCP")),
     #[cfg(windows)]
     (Page::Windows, label!("Windows 連携", "Windows")),
@@ -325,7 +327,7 @@ fn migrate(old: &Path) -> DocumentMut {
     doc
 }
 
-fn config() -> io::Result<DocumentMut> {
+pub(crate) fn config() -> io::Result<DocumentMut> {
     load_config(
         &settings_dir()?,
         || Ok(migrate(&legacy_dir()?)),
@@ -399,7 +401,7 @@ fn edit(change: impl FnOnce(&mut DocumentMut)) -> io::Result<()> {
     change(&mut doc);
     save_config(&doc)
 }
-fn save_config(doc: &DocumentMut) -> io::Result<()> {
+pub(crate) fn save_config(doc: &DocumentMut) -> io::Result<()> {
     save_config_at(&settings_dir()?.join("config.toml"), doc)
 }
 
@@ -1239,7 +1241,7 @@ theme = "blue"
     #[cfg(target_os = "macos")]
     #[test]
     fn mac_settings_only_include_supported_controls() {
-        assert_eq!(PAGES.len(), 5);
+        assert_eq!(PAGES.len(), 6);
         assert!(SETTINGS.iter().all(|(key, _)| key_name(*key).is_some()));
     }
 }

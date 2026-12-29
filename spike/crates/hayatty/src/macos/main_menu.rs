@@ -42,36 +42,6 @@ fn minimized_window_rejects_commands_that_act_on_hidden_content() {
     }
 }
 
-fn shortcut(command: Command) -> (&'static str, Mods) {
-    use Command::*;
-    let cmd = Mods::Command;
-    let shift = cmd | Mods::Shift;
-    let option = cmd | Mods::Option;
-    match command {
-        Settings => (",", cmd),
-        NewWindow => ("n", shift),
-        NewWorkspace => ("n", cmd),
-        NewTab => ("t", cmd),
-        SplitRight => ("d", cmd),
-        SplitDown => ("d", shift),
-        CloseTab => ("w", cmd),
-        CloseWorkspace => ("w", shift),
-        Copy => ("c", cmd),
-        CopyOutput => ("c", shift | Mods::Option),
-        Paste => ("v", cmd),
-        Find => ("f", cmd),
-        Larger => ("+", cmd),
-        Smaller => ("-", cmd),
-        ResetSize => ("0", cmd),
-        Sidebar => ("b", cmd),
-        ZoomPane => ("z", option),
-        Equalize => ("e", option),
-        PreviousTab => ("[", shift),
-        NextTab => ("]", shift),
-        ClosePane | About => ("", Mods::empty()),
-    }
-}
-
 fn item(
     mtm: MainThreadMarker,
     title: &str,
@@ -91,7 +61,7 @@ fn item(
     item
 }
 
-pub(super) fn install(ns: &NSApplication, mtm: MainThreadMarker) {
+pub(super) fn install(ns: &NSApplication, mtm: MainThreadMarker, keys: &shortcuts::Shortcuts) {
     let bar = NSMenu::new(mtm);
     for &menu in Menu::ALL {
         let title = NSString::from_str(menu.label());
@@ -101,7 +71,8 @@ pub(super) fn install(ns: &NSApplication, mtm: MainThreadMarker) {
                 sub.addItem(&NSMenuItem::separatorItem(mtm));
             }
             for &command in *group {
-                let entry = item(mtm, command.label(), sel!(hayattyMenu:), shortcut(command));
+                let (key, mods) = keys.menu_key(command).unwrap_or_default().equivalent();
+                let entry = item(mtm, command.label(), sel!(hayattyMenu:), (&key, mods));
                 entry.setTag(command.id() as isize);
                 sub.addItem(&entry);
             }

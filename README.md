@@ -242,6 +242,8 @@ PowerShell や zsh で `git st` と入力し、`git status --short` が候補に
 
 ### ショートカットキー
 
+Windows の新規タブは `Ctrl` + `T`、macOS は `⌘` + `T` です。Windows で Claude Code のタスク一覧や fzf のファイル選択に `Ctrl` + `T` を使う場合は、「設定」→「キー」で「新規タブ」をクリックし、従来の `Ctrl` + `Shift` + `T` を押してください。
+
 | 操作 | Windows | macOS |
 |---|---|---|
 | 補完候補をすべて受け入れる | `Tab` | `Tab` |
@@ -251,7 +253,7 @@ PowerShell や zsh で `git st` と入力し、`git status --short` が候補に
 | ワークスペースを選択 | `Ctrl` + `Alt` + `1`…`9` | `⌘` + `1`…`9` |
 | 前後のワークスペース | `Ctrl` + `Alt` + `[` / `Ctrl` + `Alt` + `]` | `⌃` + `⌘` + `[` / `⌃` + `⌘` + `]` |
 | ワークスペースを閉じる | `Ctrl` + `Shift` + `Alt` + `W` | `⇧` + `⌘` + `W` |
-| タブを追加、閉じる | `Ctrl` + `Shift` + `T` / `Ctrl` + `Shift` + `W` | `⌘` + `T` / `⌘` + `W` |
+| タブを追加、閉じる | `Ctrl` + `T` / `Ctrl` + `Shift` + `W` | `⌘` + `T` / `⌘` + `W` |
 | タブを選択 | `Ctrl` + `1`…`9` | `⌃` + `1`…`9` |
 | 最新の通知元へ移動 | `Ctrl` + `Shift` + `U` | `⇧` + `⌘` + `U` |
 | ペインを右、下に追加 | `Ctrl` + `Alt` + `D` / `Ctrl` + `Alt` + `Shift` + `D` | `⌘` + `D` / `⇧` + `⌘` + `D` |
