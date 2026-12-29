@@ -39,6 +39,11 @@ impl Terminal {
 
     #[cfg(windows)]
     pub(crate) fn osc_windows_directory(&mut self, bytes: &[u8]) -> Outcome {
+        // The documentation of ConEmu and of Windows Terminal puts the path in quotes.
+        let bytes = match bytes {
+            [b'"', path @ .., b'"'] => path,
+            _ => bytes,
+        };
         if self
             .directory_report()
             .is_some_and(|d| d.raw.as_bytes() == bytes)
@@ -190,9 +195,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn conemu_directory_reports_survive_splits_and_leave_notifications_alone() {
-        for end in ["\x07", "\x1b\\"] {
-            let path = r"C:\demo\猫 next%20dir";
-            let report = format!("\x1b]9;9;{path}{end}");
+        let path = r"C:\demo\猫 next%20dir";
+        let quoted = format!("\"{path}\"");
+        for (end, sent) in [
+            ("\x07", path),
+            ("\x1b\\", path),
+            ("\x07", &quoted),
+            ("\x1b\\", &quoted),
+        ] {
+            let report = format!("\x1b]9;9;{sent}{end}");
             for i in 0..=report.len() {
                 let mut t = Terminal::new(20, 3, Default::default());
                 t.feed(b"\x1b]9;Done\x07\x1b]9;4;1;42\x07");
@@ -230,6 +241,12 @@ mod tests {
             b"\x1b]9;9;D:\\bad\xff\x1b\\",
             b"\x1b]9;9;D:\\bad\x18",
             b"\x1b]9;9;\\\\other\\share\x07",
+            b"\x1b]9;9;\"\\\\other\\share\"\x07",
+            b"\x1b]9;9;\"D:\\bad\x07",
+            b"\x1b]9;9;D:\\bad\"\x07",
+            b"\x1b]9;9;\"\"D:\\bad\"\"\x07",
+            b"\x1b]9;9;\"\"\x07",
+            b"\x1b]9;9;\"\x07",
             format!("\x1b]9;9;D:\\{}\x07", "a".repeat(crate::OSC_MAX_BYTES)).as_bytes(),
         ] {
             t.feed(invalid);

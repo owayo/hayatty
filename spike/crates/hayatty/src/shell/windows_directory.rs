@@ -57,10 +57,24 @@ fn open_directory(path: &Path) -> Option<File> {
     (info.is_dir() && info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0).then_some(dir)
 }
 
+/// CreateProcessW takes a starting directory of up to 258 UTF-16 units. It adds a separator and the
+/// terminator to the path.
+fn fits(path: &Path) -> bool {
+    path.as_os_str().encode_wide().count() <= MAX_PATH as usize - 2
+}
+
+/// Whether the next shell can start in the folder of this one. The UI thread asks, so a shared
+/// folder is turned down by its name, without reaching for the network.
+pub(crate) fn can_start_in(path: &Path) -> bool {
+    let first = path.components().next();
+    matches!(first, Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
+        && fits(path)
+}
+
 // Open one component at a time without following its final link. Deny renames
 // and writes to every checked component until the child has started.
 fn checked_directories(path: &Path) -> Option<Vec<File>> {
-    if path.as_os_str().encode_wide().count() >= MAX_PATH as usize {
+    if !fits(path) {
         return None;
     }
     let mut parts = path.components();
