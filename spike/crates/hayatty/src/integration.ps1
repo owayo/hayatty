@@ -39,9 +39,13 @@ function global:Write-HayattyPromptMark([bool]$ok) {
     }
     $esc = [char]27
     $bel = [char]7
+    # Path can start with the name of a provider or of a drive that only PowerShell knows.
+    $folder = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
     # Keep the OSC payload ASCII across ConPTY, including for non-ASCII folder names.
-    $cwd = [Uri]::EscapeDataString($ExecutionContext.SessionState.Path.CurrentFileSystemLocation.Path)
-    [Console]::Write("$esc]133;D;$code$bel$esc]133;A;cwd-uri=$cwd$bel")
+    $cwd = ';cwd-uri=' + [Uri]::EscapeDataString($folder)
+    # The terminal ignores a mark of more than 4096 bytes. Record the command without its folder.
+    if ($cwd.Length -gt 4000) { $cwd = '' }
+    [Console]::Write("$esc]133;D;$code$bel$esc]133;A$cwd$bel")
     $global:HayattyMarked = $true
 }
 # A later prompt can call this wrapper as the previous one. Each wrapper keeps the function that it

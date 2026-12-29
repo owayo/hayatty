@@ -324,7 +324,11 @@ impl Tab {
             launch.inherit_directory(report);
             return launch;
         }
-        if self.dir.is_absolute() && self.dir.is_dir() {
+        #[cfg(windows)]
+        let usable = crate::shell::can_start_in(&self.dir);
+        #[cfg(not(windows))]
+        let usable = true;
+        if usable && self.dir.is_absolute() && self.dir.is_dir() {
             launch.dir.clone_from(&self.dir);
         }
         #[cfg(windows)]
@@ -4330,6 +4334,43 @@ pub(crate) mod tests {
         a.tab_mut().dir = std::env::temp_dir().join("hayatty-missing-test-folder");
         a.add();
         assert_eq!(a.tab().dir, Launch::shell().dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn new_tab_uses_default_when_no_shell_can_start_in_the_directory() {
+        let root = std::env::temp_dir().join(format!("hayatty-long-{}", std::process::id()));
+        // 256 文字以下の名前を重ねて、全体の長さを合わせる。
+        let folder = |length: usize| {
+            let rest = length - root.as_os_str().len() - 1;
+            let (first, last) = (rest / 2, rest - rest / 2 - 1);
+            root.join("a".repeat(first)).join("b".repeat(last))
+        };
+        let mut a = app();
+        let default = Launch::shell().dir;
+        for (length, starts) in [(258, true), (259, false), (330, false)] {
+            let dir = folder(length);
+            assert_eq!(dir.as_os_str().len(), length);
+            std::fs::create_dir_all(&dir).unwrap();
+            a.tab_mut().dir.clone_from(&dir);
+            let launch = a.tab().shell_launch();
+            assert_eq!(
+                launch.dir,
+                if starts { dir } else { default.clone() },
+                "{length}"
+            );
+            // 引き継ぐと決めた場所では、OS がプロセスを始められる。
+            let mut child = std::process::Command::new("cmd.exe");
+            let status = child
+                .args(["/d", "/c", "exit 0"])
+                .current_dir(launch.dir)
+                .status();
+            assert!(status.unwrap().success(), "{length}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        // 名前だけで断る。`server` には問い合わせない。
+        a.tab_mut().dir = r"\\server.invalid\share\folder".into();
+        assert_eq!(a.tab().shell_launch().dir, default);
     }
 
     #[cfg(any(target_os = "macos", windows))]

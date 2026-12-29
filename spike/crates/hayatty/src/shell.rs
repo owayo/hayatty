@@ -54,7 +54,7 @@ mod directory;
 #[cfg(target_os = "macos")]
 pub(crate) use directory::local_hostname;
 #[cfg(windows)]
-pub(crate) use windows_directory::local_hostname;
+pub(crate) use windows_directory::{can_start_in, local_hostname};
 mod log;
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests;
@@ -338,14 +338,15 @@ impl Launch {
     pub fn shell() -> Self {
         #[cfg(windows)]
         let command = {
-            let pwsh = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default())
-                .join(r"PowerShell\7\pwsh.exe");
-            if pwsh.is_file() {
-                pwsh
-            } else {
-                PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default())
+            let folder = |name: &str| {
+                let path = std::env::var_os(name).map(PathBuf::from);
+                path.filter(|path| path.is_absolute())
+            };
+            newest_powershell(folder("ProgramFiles"), folder("LOCALAPPDATA")).unwrap_or_else(|| {
+                folder("SystemRoot")
+                    .unwrap_or_default()
                     .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
-            }
+            })
         };
         #[cfg(target_os = "macos")]
         let command = std::env::var_os("SHELL")
@@ -706,6 +707,23 @@ mod powershell_tests;
 #[cfg(windows)]
 pub mod paste_mode;
 
+/// PowerShell 7 from the MSI package, or else the alias of the MSIX package, which winget and Microsoft
+/// Store install. Only these two places are trusted. A search of PATH could find another program.
+#[cfg(windows)]
+fn newest_powershell(
+    program_files: Option<PathBuf>,
+    local_data: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let msi = program_files.map(|root| root.join(r"PowerShell\7\pwsh.exe"));
+    let alias = local_data.map(|root| {
+        root.join(r"Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe")
+    });
+    [msi, alias]
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_file())
+}
+
 #[cfg(windows)]
 fn conpty_backend(bundled: bool) -> hayatty_pty::Backend {
     use hayatty_pty::{Backend, BundledFiles, pinned_bundle};
@@ -846,6 +864,24 @@ mod tests {
             }
         }
         assert_eq!(previous, LAST);
+    }
+
+    #[test]
+    fn the_msi_package_of_powershell_comes_before_the_msix_package() {
+        let root = std::env::temp_dir().join(format!("hayatty-pwsh-{}", std::process::id()));
+        let (files, data) = (root.join("files"), root.join("data"));
+        let find = || newest_powershell(Some(files.clone()), Some(data.clone()));
+        assert_eq!(find(), None);
+        assert_eq!(newest_powershell(None, None), None);
+        for path in [
+            data.join(r"Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe"),
+            files.join(r"PowerShell\7\pwsh.exe"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            assert_eq!(find(), Some(path));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

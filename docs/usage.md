@@ -20,7 +20,9 @@ The tab strip lists all tabs in the workspace. `Ctrl` + `Tab` cycles through the
 
 Choose **Close** to close all tabs in that pane and end their running processes. The adjacent pane expands to fill the space. **Cancel** keeps the layout and focus unchanged. Hayatty asks for confirmation even if workspace close confirmation is off. This also applies when you close the last tab in a pane.
 
-New tabs open in the working directory of the selected tab in that workspace. After `cd`, Hayatty uses the latest directory reported by PowerShell or zsh. If the directory has been deleted, the new shell starts in its default directory.
+New tabs open in the working directory of the selected tab in that workspace. After `cd`, Hayatty uses the latest directory reported by PowerShell or zsh. If the directory has been deleted, the new shell starts in its default directory. On Windows, this also applies to shared folders (`\\server\share`) and to paths longer than 258 characters.
+
+On Windows, Hayatty opens PowerShell 7 if it is installed, or the built-in Windows PowerShell 5.1 otherwise. It looks for the MSI package first and then for the MSIX package that winget and Microsoft Store install.
 
 On Windows, the sidebar also shows the folder name when a shell sends only OSC 9;9. When you open a tab, Hayatty checks that the folder exists on a local disk. It keeps the previous starting directory if the check fails, including for network drives, paths through links and deleted folders.
 

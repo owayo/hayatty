@@ -314,3 +314,53 @@ fn a_wrapped_prompt_looks_like_the_one_of_the_user() {
         assert_eq!(s.rows(), ["A>"], "{}", s.name);
     }
 }
+
+/// A shared folder and a drive of `New-PSDrive` have names that only PowerShell understands.
+#[test]
+fn the_folder_is_the_one_that_other_programs_can_open() {
+    let root = std::env::var("SystemRoot").unwrap();
+    let shared = format!(r"\\localhost\{}", root.replacen(':', "$", 1));
+    let drives = "foreach ($name in 'proj', 'Q') { \
+        New-PSDrive -Name $name -PSProvider FileSystem -Root $env:SystemRoot | Out-Null }";
+    let deep = std::env::temp_dir().join(format!("hayatty-deep-{}", std::process::id()));
+    // Each character takes nine bytes in the mark.
+    let long = deep
+        .join("\u{6df1}".repeat(240))
+        .join("\u{3044}".repeat(240));
+    for exe in shells() {
+        let mut s = Session::start(&exe, &format!("{PROMPT}{drives}"), INTEGRATION);
+        s.wait("prompt", |raw, _| raw.contains("133;B"));
+        let folder = format!(r"{root}\System32");
+        let mut places = vec![
+            (r"proj:\System32".to_owned(), folder.clone()),
+            (r"Q:\System32".to_owned(), folder),
+        ];
+        // An account without administrative rights cannot open this share.
+        if std::path::Path::new(&shared).is_dir() {
+            places.push((shared.clone(), shared.clone()));
+        }
+        // Outside the file system, the last folder stays. A path of a share needs a folder to start from.
+        let last = places.last().unwrap().1.clone();
+        places.push(("HKCU:".to_owned(), last));
+        for (place, folder) in places {
+            s.run(&format!("cd '{place}'"));
+            let (seen, _) = s.term.shell_directory();
+            assert!(
+                seen.eq_ignore_ascii_case(&folder),
+                "{} {place}: {seen}",
+                s.name
+            );
+        }
+        std::fs::create_dir_all(&long).unwrap();
+        s.run(&format!("cd -LiteralPath '{}'; $?", long.display()));
+        // Windows can turn long paths off.
+        let moved = s.last().2.ends_with("True");
+        // No program can start in such a folder. The record of the shell itself goes on.
+        let line = "'here'; Write-Error x -ErrorAction SilentlyContinue";
+        s.run(line);
+        let expected = record("mine>", line, "here", 1);
+        assert_eq!(s.last(), expected, "{} {moved}", s.name);
+        s.run("cd C:/");
+        std::fs::remove_dir_all(&deep).unwrap();
+    }
+}
