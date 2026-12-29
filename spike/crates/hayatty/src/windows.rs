@@ -4403,7 +4403,7 @@ mod tests {
                 "--nocapture",
             ])
             .env(CHILD, "1")
-            .env("XDG_CONFIG_HOME", &root)
+            .env(crate::preferences::TEST_CONFIG_HOME, &root)
             .output()
             .unwrap();
         std::fs::remove_dir_all(root).unwrap();

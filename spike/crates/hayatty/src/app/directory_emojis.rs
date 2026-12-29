@@ -82,6 +82,11 @@ impl DirectoryEmojis {
 
     pub(crate) fn remember(&mut self, dir: &Path, emoji: &str) -> io::Result<()> {
         let Some(file) = &self.file else {
+            // A test that expects to save must supply its own store. A transient
+            // window in the application may still edit an emoji in memory.
+            #[cfg(test)]
+            return Err(io::ErrorKind::PermissionDenied.into());
+            #[cfg(not(test))]
             return Ok(());
         };
         if !dir.is_absolute() {
@@ -126,6 +131,12 @@ mod tests {
         editor.switch();
         editor.input(emoji);
         app.finish_rename(save);
+    }
+
+    #[test]
+    fn an_emoji_write_needs_a_test_store() {
+        let mut store = DirectoryEmojis::default();
+        assert!(store.remember(&std::env::temp_dir(), "🌱").is_err());
     }
 
     #[test]
@@ -254,7 +265,11 @@ mod tests {
         other.send(prompt()).unwrap();
         a.sync_output();
         assert_eq!(a.workspace().emoji, "🌱");
+        let root = dir.join(format!("hayatty-emoji-prompt-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        a.directory_emojis = DirectoryEmojis::new(Some(root.clone()));
         edit(&mut a, "🚀", true);
+        fs::remove_dir_all(root).unwrap();
         a.spaces[1].tabs[0].dir.clear();
         other.send(prompt()).unwrap();
         a.sync_output();

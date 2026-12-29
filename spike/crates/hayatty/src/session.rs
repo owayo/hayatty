@@ -425,6 +425,16 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    #[test]
+    fn settings_writes_require_an_explicit_test_directory() {
+        // Check the common guard first. Even a regression must not touch the user's files.
+        assert!(preferences::settings_dir().is_err());
+        assert!(preferences::save(Setting::Restore, true).is_err());
+        assert!(write(FILE, b"[]").is_err());
+        assert!(write("window-size.json", b"[900,600]").is_err());
+        assert!(forget().is_err());
+    }
+
     fn deferred_app(counts: &[usize]) -> App {
         let mut app = App::empty(800, 500, Arc::new(|| {}));
         app.show_git = false;
@@ -562,7 +572,12 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::create_dir(&dir).unwrap();
         let config = dir.join("config.toml");
-        let start = |role| command(role).env("XDG_CONFIG_HOME", &root).spawn().unwrap();
+        let start = |role| {
+            command(role)
+                .env(preferences::TEST_CONFIG_HOME, &root)
+                .spawn()
+                .unwrap()
+        };
         for (a, b, concurrent) in [("A", "B", false), ("B", "A", false), ("A", "B", true)] {
             fs::write(
                 &config,
@@ -598,7 +613,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(CHILD, &dir)
-                .env("XDG_CONFIG_HOME", &root)
+                .env(preferences::TEST_CONFIG_HOME, &root)
                 .output()
                 .unwrap();
             fs::remove_dir_all(root).unwrap();

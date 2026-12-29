@@ -1336,13 +1336,28 @@ mod tests {
 
     #[test]
     fn interactive_shell_marks_commands() {
-        let shell = Shell::open(Launch::shell(), 100, 26, Arc::new(|| {}));
+        let exe = Launch::shell().command;
+        let script = concat!(
+            "Import-Module PSReadLine -ErrorAction Stop\n",
+            "Set-PSReadLineOption -HistorySaveStyle SaveNothing -ErrorAction Stop\n",
+            include_str!("integration.ps1")
+        );
+        let command = hayatty_pty::command_line(&[
+            &exe.to_string_lossy(),
+            "-NoProfile",
+            "-NoLogo",
+            "-NoExit",
+            "-Command",
+            script,
+        ]);
+        let shell = Shell::command(&conpty_backend(true), command, &[], 100, Arc::new(|| {}));
         let mut raw = Vec::new();
         let mut sent = false;
         while let Ok(Output::Data(bytes)) = shell.recv_output(LIMIT) {
             raw.extend_from_slice(bytes.as_slice());
             let text = String::from_utf8_lossy(&raw);
-            if !sent && (text.contains("133;B") || text.contains("> ")) {
+            // 履歴を無効にしてシェル統合が読み込まれるまで、コマンドを送らない。
+            if !sent && text.contains("133;B") {
                 shell
                     .send(Input::Write(PtyBytes::copy(b"echo hello123\r")))
                     .unwrap();
