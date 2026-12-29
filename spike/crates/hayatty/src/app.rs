@@ -2509,7 +2509,7 @@ impl App {
         if let Some(f) = &mut tab.filter {
             let before = f.visible_key(visible);
             f.scroll_by(lines, visible);
-            if f.scanning() && !tab.term.alternate_screen() {
+            if f.scanning() {
                 f.step(&mut tab.term);
             }
             changed |= before != f.visible_key(visible);
@@ -3769,9 +3769,7 @@ impl App {
         }
     }
     fn filter_work(&self) -> bool {
-        !self.presentation.hidden
-            && self.tab().filter.as_ref().is_some_and(|f| f.scanning())
-            && !self.tab().term.alternate_screen()
+        !self.presentation.hidden && self.tab().filter.as_ref().is_some_and(|f| f.scanning())
     }
     fn wake_filter(&self) {
         if self.filter_work() {
@@ -4538,6 +4536,7 @@ pub(crate) mod tests {
         t.feed(b"last\r\n\x1b]133;D;0\x07");
         a.toggle_filter();
         assert!(a.filter_work() && a.wake_pending.load(Ordering::Acquire));
+        a.tab_mut().term.feed(b"\x1b[?1049h\x1b[Hother");
         a.write("o");
         a.handle_wake();
         a.write("ne");
@@ -4558,6 +4557,7 @@ pub(crate) mod tests {
         assert_eq!(f.visible_rows(1).next(), Some("one"));
         a.write("more");
         assert!(a.filter_work());
+        a.tab_mut().term.feed(b"\x1b[?1049l");
         assert!(a.escape());
         a.handle_wake();
         assert!(!a.filtering() && !a.wake_pending.load(Ordering::Acquire));

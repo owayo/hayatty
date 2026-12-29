@@ -139,6 +139,60 @@ fn finish_scan(f: &mut Filter, t: &mut Terminal) {
 }
 
 #[test]
+fn large_filter_rereads_primary_rows_while_a_pager_is_open() {
+    let mut t = Terminal::new(40, 20, Default::default());
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
+    let output = (0..2100)
+        .map(|i| format!("line {i:05}\n"))
+        .collect::<String>();
+    t.feed(output.replace('\n', "\r\n").as_bytes());
+    let block = t.commands()[0].clone();
+    let mut f = Filter::new(&mut t, &block, false, 40);
+    finish_scan(&mut f, &mut t);
+    t.feed(b"\x1b[?1049h\x1b[H");
+    t.feed(&b"pager\r\n".repeat(20));
+    let cursor = t.cursor_position();
+    let generation = t.scroll_generation();
+    assert_eq!(f.copy_result(&mut t), output.trim_end());
+    f.hide();
+    finish_scan(&mut f, &mut t);
+    assert_eq!(f.visible_rows(1).next(), Some("line 00000"));
+    f.scroll_by(-100, 10);
+    finish_scan(&mut f, &mut t);
+    assert_eq!(f.visible_rows(1).next(), Some("line 00100"));
+    f.extend_query("line 0209", 40);
+    finish_scan(&mut f, &mut t);
+    assert_eq!((f.matched(), f.total()), (10, 2100));
+    f.scroll_by(-3, 2);
+    finish_scan(&mut f, &mut t);
+    assert_eq!(f.visible_rows(1).next(), Some("line 02093"));
+    assert_eq!(t.cursor_position(), cursor);
+    assert_eq!(t.scroll_generation(), generation);
+    assert!(t.alternate_screen());
+    assert_eq!(t.row_text(0), "pager");
+    t.feed(b"\x1b[?1049l");
+    f.refresh(&mut t, &block, 40);
+    finish_scan(&mut f, &mut t);
+    assert_eq!((f.matched(), f.total()), (10, 2100));
+    assert_eq!(f.visible_rows(1).next(), Some("line 02093"));
+}
+
+#[test]
+fn running_output_joins_history_and_primary_screen_in_each_alternate_mode() {
+    for mode in [47, 1047, 1049] {
+        let mut t = Terminal::new(8, 2, Default::default());
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");
+        let output = "12345678abcdefgh日本e\u{301}";
+        t.feed(output.as_bytes());
+        let block = t.commands()[0].clone();
+        assert_eq!(extract(&mut t, &block, Part::Output), output);
+        t.feed(format!("\x1b[?{mode}h\x1b[Hother").as_bytes());
+        assert_eq!(extract(&mut t, &block, Part::Output), output, "{mode}");
+        assert_eq!(t.row_text(0), "other");
+    }
+}
+
+#[test]
 fn large_filter_limits_bytes_and_joins_split_history_before_matching() {
     let mut t = Terminal::new(120, 8, Default::default());
     t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07log\r\n\x1b]133;C\x07");

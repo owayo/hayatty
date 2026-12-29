@@ -140,6 +140,8 @@ pub(crate) struct SavedCursor {
 
 /// 表示していないほうの画面の中身。大きさは、表示しているほうと同じに保つ。
 struct OffScreen {
+    // 47 と 1047 では DECSC の保存位置は主画面の出力末尾と一致しない。
+    primary_cursor: TextPos,
     cells: Vec<Cell>,
     meta: Vec<RowMeta>,
     extras: Vec<Option<Box<RowExtra>>>,
@@ -160,6 +162,7 @@ fn extras_bytes(extras: &Vec<Option<Box<RowExtra>>>) -> usize {
 impl OffScreen {
     fn blank(cols: usize, rows: usize) -> Self {
         OffScreen {
+            primary_cursor: TextPos { line: 0, cell: 0 },
             cells: vec![Cell::EMPTY; cols * rows],
             meta: vec![RowMeta::default(); rows],
             extras: (0..rows).map(|_| None).collect(),
@@ -1714,7 +1717,9 @@ impl Terminal {
     pub(crate) fn enter_alt_screen(&mut self) {
         if !self.alternate_screen() {
             self.mouse.mark_changed();
+            let cursor = self.cursor_position();
             self.swap_screens();
+            self.off.as_mut().unwrap().primary_cursor = cursor;
             self.screen.0 |= ScreenState::ALT_ACTIVE;
             self.right_edge = RightEdge::Clear;
             // 代替画面の行は、履歴へ送らない。
@@ -2626,24 +2631,33 @@ impl Terminal {
     // ----- 文字列の取り出し -----
 
     /// 物理的な行の文字列を `out` に足す。取り出す範囲は `row_take_len` に従う。
-    fn append_row_text(
-        &self,
-        phys: usize,
+    fn append_row_text(&self, phys: usize, out: &mut String, clusters: Option<&mut Vec<Cluster>>) {
+        let cols = self.cols;
+        let row = &self.cells[phys * cols..(phys + 1) * cols];
+        Self::append_cells(
+            row,
+            &self.meta[phys],
+            self.extras[phys].as_deref(),
+            out,
+            clusters,
+        );
+    }
+
+    fn append_cells(
+        row: &[Cell],
+        meta: &RowMeta,
+        extra: Option<&RowExtra>,
         out: &mut String,
         mut clusters: Option<&mut Vec<Cluster>>,
     ) {
-        let cols = self.cols;
-        let row = &self.cells[phys * cols..(phys + 1) * cols];
-        let n = row_take_len(row, &self.meta[phys]);
+        let n = row_take_len(row, meta);
         for &c in &row[..n] {
             match c.kind() {
                 WidthKind::WideRight | WidthKind::WrapPad => continue,
                 _ => {}
             }
             if c.is_cluster() {
-                let s = self.extras[phys]
-                    .as_ref()
-                    .map_or("", |e| e.cluster(c.codepoint()));
+                let s = extra.map_or("", |e| e.cluster(c.codepoint()));
                 if let Some(list) = clusters.as_mut()
                     && !s.is_empty()
                 {
@@ -2673,9 +2687,23 @@ impl Terminal {
             // 先頭を捨てた行の残りだけが主画面にあるときも、その行の番号は使わない。
             return self.hist.next_id() + u64::from(self.hist.next_line_is_cut());
         }
+        self.first_primary_line_id()
+    }
+
+    /// 代替画面に切り替わっても、コマンド出力の読み出しには主画面の境界を使う。
+    pub fn first_primary_line_id(&self) -> u64 {
         self.hist
             .open_line_id()
             .unwrap_or_else(|| self.hist.next_id())
+    }
+
+    /// 実行中のコマンドが主画面に最後に出力した位置。
+    pub fn primary_cursor_position(&self) -> TextPos {
+        if self.alternate_screen() {
+            self.off.as_ref().unwrap().primary_cursor
+        } else {
+            self.cursor_position()
+        }
     }
 
     /// 履歴の開いた行のうち、画面の先頭の行へ続いているセルの数。
@@ -2870,10 +2898,34 @@ impl Terminal {
         &mut self,
         start: TextPos,
         end: TextPos,
+        visit: impl FnMut(bool, &str) -> Option<()>,
+    ) -> Option<()> {
+        self.visit_text_on(start, end, self.alternate_screen(), visit)
+    }
+
+    /// コマンド出力を読む。代替画面の表示中も、画面を切り替えず主画面のセルを参照する。
+    pub fn visit_primary_text(
+        &mut self,
+        start: TextPos,
+        end: TextPos,
+        visit: impl FnMut(bool, &str) -> Option<()>,
+    ) -> Option<()> {
+        self.visit_text_on(start, end, false, visit)
+    }
+
+    fn visit_text_on(
+        &mut self,
+        start: TextPos,
+        end: TextPos,
+        alternate: bool,
         mut visit: impl FnMut(bool, &str) -> Option<()>,
     ) -> Option<()> {
         let first = start.line.max(self.hist.first_id());
-        let screen = self.first_screen_line_id();
+        let screen = if alternate {
+            self.first_screen_line_id()
+        } else {
+            self.first_primary_line_id()
+        };
         let [start, end] = [start, end].map(|pos| TextPos {
             cell: self.hist.cell_in_text(pos),
             ..pos
@@ -2910,23 +2962,36 @@ impl Terminal {
         let mut id = screen;
         let mut line = String::new();
         let mut clusters = Vec::new();
-        if first <= screen && !self.alternate_screen() && self.hist.open_line_id().is_some() {
+        let mut continued = !alternate && id > first && self.hist.next_line_continues();
+        if first <= screen && !alternate && self.hist.open_line_id().is_some() {
             self.hist.with_line(screen, |l| {
                 line.push_str(l.text);
                 l.clusters.append_to(&mut clusters, 0);
+                continued = id > first && l.continues_previous();
             });
         }
-        let mut continued = id > first && self.line_continues_previous(id);
-        for row in 0..self.rows {
-            let p = self.phys(row);
+        let (cells, meta, extras, map, top) = if !alternate && self.alternate_screen() {
+            let off = self.off.as_ref().unwrap();
+            (&off.cells, &off.meta, &off.extras, &off.map, off.top)
+        } else {
+            (&self.cells, &self.meta, &self.extras, &self.map, self.top)
+        };
+        for (row, &physical) in map[top..].iter().chain(&map[..top]).enumerate() {
+            let p = usize::from(physical);
             let more = row + 1 < self.rows;
-            let joins = self.meta[p].joins_next() && more;
+            let joins = meta[p].joins_next() && more;
             if id >= first {
                 // セルの途中で切る行だけを連結する。全体を取る行は折り返しごとに渡せる。
                 let partial = (id == start.line && start.cell != 0)
                     || (id == end.line && end.cell != u32::MAX);
                 if id != end.line || end.cell != 0 {
-                    self.append_row_text(p, &mut line, partial.then_some(&mut clusters));
+                    Self::append_cells(
+                        &cells[p * self.cols..(p + 1) * self.cols],
+                        &meta[p],
+                        extras[p].as_deref(),
+                        &mut line,
+                        partial.then_some(&mut clusters),
+                    );
                 }
                 if !joins || !partial {
                     append(
@@ -2939,7 +3004,7 @@ impl Terminal {
                     clusters.clear();
                     line.clear();
                     // 長すぎて区切った所にも、改行は入れない。
-                    continued = self.meta[p].continues() && more;
+                    continued = meta[p].continues() && more;
                 }
             }
             if !joins {
