@@ -180,6 +180,19 @@ impl ContextMenu {
         }
     }
 
+    // An output block can expire while its link snapshot is still valid.
+    fn item_current(&self, app: &App, item: Item, current: bool) -> bool {
+        match (&self.subject, item) {
+            (
+                Subject::Output {
+                    link: Some(link), ..
+                },
+                Item::CopyLink,
+            ) => link.same_screen(app),
+            _ => current,
+        }
+    }
+
     fn enabled(&self, app: &App, item: Item) -> bool {
         match (&self.subject, item) {
             (Subject::Tab { index, .. } | Subject::Workspace { index, .. }, Item::Move(-1)) => {
@@ -204,7 +217,7 @@ impl ContextMenu {
             && dy >= 0
             && let Some((_, item)) = self.items().get((dy / ROW) as usize)
             && self.enabled(app, *item)
-            && self.current(app)
+            && self.item_current(app, *item, self.current(app))
         {
             Target::Menu((dy / ROW) as usize)
         } else {
@@ -232,7 +245,7 @@ impl ContextMenu {
         }
         for (i, &(label, item)) in self.items().iter().enumerate() {
             let top = y + HEADER + ROW * i as i32;
-            let enabled = current && self.enabled(app, item);
+            let enabled = self.item_current(app, item, current) && self.enabled(app, item);
             if matches!(item, Item::Close) {
                 c.rect(x + 12, top, width - 24, 1, 0, ui.border);
             }
@@ -395,7 +408,7 @@ impl App {
         self.hover = Target::None;
         if let Target::Menu(i) = target
             && let Some(&(_, item)) = menu.items().get(i)
-            && menu.current(self)
+            && menu.item_current(self, item, menu.current(self))
             && menu.enabled(self, item)
         {
             match (menu.subject, item) {
@@ -1024,11 +1037,32 @@ mod tests {
     }
 
     #[test]
-    fn link_menu_rejects_replacement_reset_and_expired_ids() {
+    fn link_snapshot_outlives_its_command_but_does_not_enable_stale_actions() {
+        let mut a = app();
+        feed(&mut a, "show", WEB_LINK);
+        shift_right_click(&mut a, 1, 1);
+        feed(&mut a, "next", "more");
+        let menu = a.menu.as_ref().unwrap();
+        assert!(!menu.current(&a));
+        assert!(!menu.item_current(&a, Item::Copy(Part::Command), false));
+        assert_eq!(
+            choose(&mut a, "リンク先をコピー"),
+            Action::CopyText(URL.into())
+        );
+    }
+
+    #[test]
+    fn link_menu_keeps_the_original_address_after_scroll_reset_and_id_eviction() {
         use crate::shell::Output;
 
-        for change in [b"\r".as_slice(), b"\x1bc"] {
+        for change in [
+            b"\r".as_slice(),
+            b"\x1bc",
+            b"\r\n\r\n\r\n",
+            b"\r\n\r\n\r\n\x1b[3J",
+        ] {
             let mut a = app();
+            a.tab_mut().term = hayatty_vt::Terminal::new(12, 3, Default::default());
             let tx = connect_output(a.tab_mut());
             a.tab_mut().term.feed(WEB_LINK.as_bytes());
             shift_right_click(&mut a, 0, 0);
@@ -1037,7 +1071,7 @@ mod tests {
             tx.send(Output::from_bytes(&[change, other].concat()))
                 .unwrap();
             a.handle_wake();
-            assert_eq!(a.overlay_key(Activate, false), Action::None);
+            assert_eq!(a.overlay_key(Activate, false), Action::CopyText(URL.into()));
             assert!(a.menu.is_none());
         }
 
@@ -1052,9 +1086,19 @@ mod tests {
                 .feed(format!("\x1b]8;;https://example.invalid/{i}\x07").as_bytes());
         }
         assert!(a.tab().term.hyperlink(id).is_none());
-        assert_eq!(a.overlay_key(Activate, false), Action::None);
+        assert_eq!(a.overlay_key(Activate, false), Action::CopyText(URL.into()));
         shift_right_click(&mut a, 0, 0);
         assert!(a.menu.is_none());
+    }
+
+    #[test]
+    fn link_menu_does_not_copy_across_screen_changes() {
+        let mut a = app();
+        a.tab_mut().term.feed(WEB_LINK.as_bytes());
+        shift_right_click(&mut a, 0, 0);
+        a.overlay_key(Home, false);
+        a.tab_mut().term.feed(b"\x1b[?1049h");
+        assert_eq!(a.overlay_key(Activate, false), Action::None);
     }
 
     #[test]

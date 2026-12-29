@@ -16,14 +16,12 @@ pub(crate) struct Link {
     tab: usize,
 }
 
-// Only the open context menu owns this snapshot. A terminal reset can reuse
-// a numeric ID, so check both the ID and the original URI before copying.
+// Only the open menu owns this snapshot. Output can replace the cell or reuse
+// its link ID before the user chooses Copy.
 pub(super) struct MenuLink {
     workspace: usize,
     tab: usize,
     alternate: bool,
-    cell: Point,
-    id: u16,
     url: String,
 }
 
@@ -36,11 +34,7 @@ impl MenuLink {
     }
 
     pub(super) fn into_url(self, app: &App) -> Option<String> {
-        if !self.same_screen(app) || !app.terminal_input_active() {
-            return None;
-        }
-        let (id, uri) = app.hyperlink_at(self.cell)?;
-        (id == self.id && uri == self.url).then_some(self.url)
+        (self.same_screen(app) && app.terminal_input_active()).then_some(self.url)
     }
 }
 
@@ -134,23 +128,10 @@ impl App {
         (row < self.tab().term.rows() && col < self.tab().term.cols()).then_some((row, col))
     }
 
-    // The context menu only needs the clicked cell, not the underline range.
-    fn hyperlink_at(&self, (row, col): Point) -> Option<(u16, &str)> {
-        let tab = self.tab();
-        let term = &tab.term;
-        if row >= term.rows() || col >= term.cols() {
-            return None;
-        }
-        let id = link_span(tab, (row, col))?.id;
-        if id == 0 {
-            return None;
-        }
-        Some((id, term.hyperlink(id)?))
-    }
-
     pub(super) fn menu_link(&self, x: i32, y: i32) -> Option<MenuLink> {
         let cell = self.pointer_cell(x, y)?;
-        let (id, uri) = self.hyperlink_at(cell)?;
+        let id = link_span(self.tab(), cell)?.id;
+        let uri = self.tab().term.hyperlink(id)?;
         let Destination::Web(url) = Destination::parse(uri)? else {
             return None;
         };
@@ -158,8 +139,6 @@ impl App {
             workspace: self.workspace().id,
             tab: self.tab().id,
             alternate: self.tab().term.alternate_screen(),
-            cell,
-            id,
             url,
         })
     }
