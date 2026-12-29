@@ -36,11 +36,32 @@ pub(super) fn signal(shared: &Shared) {
     }
 }
 
-pub(super) struct Watch(HANDLE);
+pub(super) struct Watch {
+    handle: HANDLE,
+    folder: Option<(u32, u64)>,
+}
+
+/// The numbers of the volume and of the folder. They stay the same under another name. The time of
+/// creation does not tell two folders apart, because NTFS can hand it on with a name.
+fn folder(path: &Path) -> Option<(u32, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let folder = std::fs::File::options()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle stays open during the call, and info is writable.
+    let read = unsafe { GetFileInformationByHandle(folder.as_raw_handle(), &mut info) } != 0;
+    let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
+    read.then_some((info.dwVolumeSerialNumber, index))
+}
+
 impl Watch {
     pub(super) fn new(path: &Path, shared: &Arc<Shared>, _: &Arc<Request>) -> Option<Self> {
         // Without the UI event, the monitor cannot wait on directory handles.
         shared.signal.as_ref()?;
+        let folder = folder(path);
         let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
         let filter = FILE_NOTIFY_CHANGE_FILE_NAME
             | FILE_NOTIFY_CHANGE_DIR_NAME
@@ -48,21 +69,24 @@ impl Watch {
             | FILE_NOTIFY_CHANGE_LAST_WRITE;
         // SAFETY: path is a NUL-terminated name. Only the monitor owns the handle.
         let handle = unsafe { FindFirstChangeNotificationW(path.as_ptr(), 1, filter) };
-        (handle != INVALID_HANDLE_VALUE && !handle.is_null())
-            .then_some(handle)
-            .map(Self)
+        (handle != INVALID_HANDLE_VALUE && !handle.is_null()).then_some(Self { handle, folder })
+    }
+
+    /// The watch stays on its folder when that gets another name, and reports nothing about it.
+    pub(super) fn is_on(&self, path: &Path) -> bool {
+        folder(path) == self.folder
     }
 
     pub(super) fn quiet(&self) -> bool {
         // The UI signal can win the wait when a file changes at the same time.
-        unsafe { WaitForSingleObject(self.0, 0) == WAIT_TIMEOUT }
+        unsafe { WaitForSingleObject(self.handle, 0) == WAIT_TIMEOUT }
     }
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
         unsafe {
-            FindCloseChangeNotification(self.0);
+            FindCloseChangeNotification(self.handle);
         }
     }
 }
@@ -72,7 +96,7 @@ pub(super) fn wait(event: &OwnedHandle, watches: &mut Vec<Watch>) -> bool {
     let mut handles = [event.as_raw_handle(); 3];
     assert!(watches.len() < handles.len());
     for (slot, watch) in handles[1..].iter_mut().zip(watches.iter()) {
-        *slot = watch.0;
+        *slot = watch.handle;
     }
     let count = 1 + watches.len() as u32;
     // SAFETY: neither the UI signal nor the watches can close while borrowed.
@@ -87,9 +111,9 @@ pub(super) fn wait(event: &OwnedHandle, watches: &mut Vec<Watch>) -> bool {
 
 pub(super) fn rearm(watches: &mut Vec<Watch>) {
     watches.retain(|watch| unsafe {
-        match WaitForSingleObject(watch.0, 0) {
+        match WaitForSingleObject(watch.handle, 0) {
             WAIT_TIMEOUT => true,
-            WAIT_OBJECT_0 => FindNextChangeNotification(watch.0) != 0,
+            WAIT_OBJECT_0 => FindNextChangeNotification(watch.handle) != 0,
             _ => false,
         }
     });

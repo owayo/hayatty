@@ -87,6 +87,11 @@ impl Watch {
         Some(Self { stream, target })
     }
 
+    /// FSEvents reports a watched folder that is moved or replaced.
+    pub(super) fn is_on(&self, _: &Path) -> bool {
+        true
+    }
+
     /// Also ask for the events that FSEvents still holds back to group them. Their
     /// notification can arrive just after this returns.
     pub(super) fn quiet(&self) -> bool {

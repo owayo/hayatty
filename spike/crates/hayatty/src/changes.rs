@@ -250,13 +250,24 @@ impl Monitor {
                 .target
                 .as_ref()
                 .is_some_and(|t| Arc::ptr_eq(t, request))
-            && self.watches.len() == self.roots.len()
             && self.watches.iter().all(watch::Watch::quiet)
             && request.path.is_dir()
             && self
                 .roots
                 .iter()
                 .all(|root| *root == request.path || root.is_dir())
+            && self.watching(&self.roots)
+    }
+
+    /// Whether each watch belongs to the folder that has the name now.
+    fn watching(&self, roots: &[PathBuf]) -> bool {
+        self.roots == roots
+            && self.watches.len() == roots.len()
+            && self
+                .watches
+                .iter()
+                .zip(roots)
+                .all(|(watch, root)| watch.is_on(root))
     }
 
     /// The common repository of a linked worktree. Ask Git only when the link changed.
@@ -291,8 +302,23 @@ impl Monitor {
         if trigger == Trigger::Prompt && self.can_skip_prompt(request) {
             return Inspection::Skipped;
         }
+        let (found, outdated) = self.check(request, shared);
+        if outdated {
+            // The watches are there by now, and report the next change.
+            return self.check(request, shared).0;
+        }
+        found
+    }
+
+    /// Also returns whether the branch changed after Git had read it, but before the watches started.
+    fn check(&mut self, request: &Arc<Request>, shared: &Arc<Shared>) -> (Inspection, bool) {
         watch::rearm(&mut self.watches);
+        let mut outdated = false;
         let status = read_status(request, |root, branch| {
+            #[cfg(test)]
+            if let Some(change) = tests::BEFORE_WATCHES.take() {
+                change();
+            }
             let dot = root.join(".git");
             // A linked worktree stores HEAD and index in the common repo's
             // worktrees directory. Ask Git for the location only in that case.
@@ -306,12 +332,18 @@ impl Monitor {
                 self.read_all = dot.is_dir();
                 (dot.clone(), dot)
             };
-            let mut roots = vec![root.to_owned()];
-            if !common.starts_with(root) {
+            // Every program writes somewhere on a drive. If all of it is the repository, watch only
+            // the data of Git, and count the changes at each prompt.
+            let drive = root.parent().is_none();
+            self.read_all &= !drive;
+            let mut roots = Vec::with_capacity(2);
+            if !drive {
+                roots.push(root.to_owned());
+            }
+            if drive || !common.starts_with(root) {
                 roots.push(common.clone());
             }
-            if self.roots != roots
-                || self.watches.len() != roots.len()
+            if !self.watching(&roots)
                 || !self
                     .target
                     .as_ref()
@@ -325,6 +357,11 @@ impl Monitor {
                         .iter()
                         .filter_map(|p| watch::Watch::new(p, shared, request)),
                 );
+                match head_is(&own, branch) {
+                    Some(same) => outdated = !same,
+                    // Compare again at the next prompt.
+                    None => self.read_all = false,
+                }
             }
             let config = common.join("config");
             let key = RemoteKey {
@@ -356,12 +393,27 @@ impl Monitor {
                 remotes: std::mem::take(&mut self.remotes),
                 ..Self::default()
             };
-            return Inspection::Read(None);
+            return (Inspection::Read(None), false);
         };
         // Git can fail if a file is written while it reads. Let the next prompt try again.
         self.read_all &= counted;
-        Inspection::Read(Some(value))
+        (Inspection::Read(Some(value)), outdated)
     }
+}
+
+const DETACHED: &str = "HEAD · ";
+
+/// Whether `HEAD` still points at what Git reported. The `reftable` format keeps the branch in another
+/// file, and the answer is `None`.
+fn head_is(dir: &Path, branch: &str) -> Option<bool> {
+    let text = std::fs::read_to_string(dir.join("HEAD")).ok()?;
+    let head = text.trim_end();
+    let Some(reference) = head.strip_prefix("ref: ") else {
+        let commit = branch.strip_prefix(DETACHED);
+        return Some(commit.is_some_and(|short| head.starts_with(short)));
+    };
+    (reference != "refs/heads/.invalid")
+        .then(|| reference.strip_prefix("refs/heads/") == Some(branch))
 }
 
 #[cfg(test)]
@@ -396,7 +448,7 @@ fn read_status(
         #[cfg(windows)]
         let root = root.strip_suffix('\r').unwrap_or(root);
         let branch = if reference == "HEAD" {
-            format!("HEAD · {}", git(path, &["rev-parse", "--short", "HEAD"])?)
+            DETACHED.to_owned() + &git(path, &["rev-parse", "--short", "HEAD"])?
         } else {
             reference.strip_prefix("refs/heads/")?.to_owned()
         };
@@ -412,7 +464,12 @@ fn read_status(
             reference.strip_prefix("refs/heads/")?.to_owned(),
         )
     };
-    let name = Path::new(root).file_name()?.to_string_lossy().into_owned();
+    let name = match Path::new(root).file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        // The repository is a whole drive, such as `D:/`.
+        None if root.len() > 1 => root.trim_end_matches('/').to_owned(),
+        None => root.to_owned(),
+    };
     let host = host_for(Path::new(root), &branch);
     let count = request.diff && committed;
     let changes = if count {
@@ -836,6 +893,157 @@ mod tests {
     // Count actual process starts only on the thread running the synthetic check.
     thread_local! {
         pub(super) static GIT_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Runs once after Git has read the branch, before the watches start.
+        pub(super) static BEFORE_WATCHES: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// A repository with one commit of `lines` in the file `a`.
+    fn repository(path: &Path, branch: &str, lines: &str) {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(path.join("a"), lines).unwrap();
+        git(path, &["init", "-b", branch]).unwrap();
+        git(path, &["add", "a"]).unwrap();
+        let config = [
+            "core.hooksPath=.disabled",
+            "user.name=Test",
+            "user.email=test@example.invalid",
+        ];
+        let mut args: Vec<_> = config.iter().flat_map(|value| ["-c", *value]).collect();
+        args.extend(["commit", "--no-gpg-sign", "-m", "initial"]);
+        git(path, &args).unwrap();
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("hayatty-{name}-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    fn branch_of(found: Inspection) -> String {
+        let Inspection::Read(Some(repository)) = found else {
+            panic!("{found:?}");
+        };
+        repository.branch
+    }
+
+    #[test]
+    fn a_repository_that_is_a_whole_drive_keeps_its_branch() {
+        let root = scratch("drive");
+        repository(&root, "main", "one\n");
+        let (drive, name) = if cfg!(windows) {
+            ("C:/", "C:")
+        } else {
+            ("/", "/")
+        };
+        git(&root, &["config", "core.worktree", drive]).unwrap();
+        let mut request = Request {
+            path: root.clone(),
+            diff: false,
+        };
+        let found = read(&request).unwrap();
+        assert_eq!((&*found.name, &*found.branch), (name, "main"));
+        request.diff = true;
+        assert!(read(&request).unwrap().changes.is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_branch_switched_before_the_watches_start_is_read_again() {
+        let root = scratch("early");
+        let (main, linked) = (root.join("main"), root.join("linked"));
+        repository(&main, "old", "one\n");
+        git(&main, &["branch", "new"]).unwrap();
+        git(
+            &main,
+            &["worktree", "add", "-b", "other", linked.to_str().unwrap()],
+        )
+        .unwrap();
+        git(&main, &["branch", "next"]).unwrap();
+        let tracker = Tracker::new(Arc::new(|| {}));
+        for (path, before, switched) in [(&main, "old", "new"), (&linked, "other", "next")] {
+            let request = Arc::new(Request {
+                path: path.clone(),
+                diff: false,
+            });
+            let mut monitor = Monitor::default();
+            let start = |monitor: &mut Monitor, trigger| {
+                branch_of(monitor.inspect(&request, &tracker.shared, trigger))
+            };
+            let folder = path.clone();
+            BEFORE_WATCHES.set(Some(Box::new(move || {
+                git(
+                    &folder,
+                    &["symbolic-ref", "HEAD", &format!("refs/heads/{switched}")],
+                )
+                .unwrap();
+            })));
+            assert_eq!(start(&mut monitor, Trigger::Refresh), switched, "{before}");
+            // The watches report the next one. A prompt without a change is skipped as before.
+            let starts = GIT_STARTS.get();
+            let again = monitor.inspect(&request, &tracker.shared, Trigger::Prompt);
+            if again == Inspection::Skipped {
+                assert_eq!(GIT_STARTS.get(), starts);
+            } else {
+                assert_eq!(branch_of(again), switched);
+            }
+            // Without a change in between, Git starts once for each value.
+            let starts = GIT_STARTS.get();
+            start(&mut Monitor::default(), Trigger::Refresh);
+            let once = GIT_STARTS.get() - starts;
+            BEFORE_WATCHES.set(Some(Box::new(|| {})));
+            start(&mut Monitor::default(), Trigger::Refresh);
+            assert_eq!(GIT_STARTS.get() - starts, once * 2, "{before}");
+        }
+        for (text, branch, same) in [
+            ("ref: refs/heads/a/b\n", "a/b", Some(true)),
+            ("ref: refs/heads/a/b\n", "a", Some(false)),
+            ("0123456789abcdef\n", "HEAD · 0123456", Some(true)),
+            ("0123456789abcdef\n", "main", Some(false)),
+            ("ref: refs/heads/main\n", "HEAD · 0123456", Some(false)),
+            ("ref: refs/heads/.invalid\n", "main", None),
+        ] {
+            std::fs::write(root.join("HEAD"), text).unwrap();
+            assert_eq!(head_is(&root, branch), same, "{text:?} {branch}");
+        }
+        assert_eq!(head_is(&main, "main"), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A watch follows its folder to a new name, and reports nothing when another takes the old one.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_takes_the_place_of_another_is_read_again() {
+        let root = scratch("swap");
+        let (current, next) = (root.join("current"), root.join("next"));
+        repository(&current, "old", "one\n");
+        repository(&next, "new", "one\n");
+        let request = Arc::new(Request {
+            path: current.clone(),
+            diff: true,
+        });
+        let tracker = Tracker::new(Arc::new(|| {}));
+        let mut monitor = Monitor::default();
+        let mut inspect = |trigger| monitor.inspect(&request, &tracker.shared, trigger);
+        assert_eq!(branch_of(inspect(Trigger::Refresh)), "old");
+        // The reads of Git itself can wake the watch once.
+        while inspect(Trigger::Prompt) != Inspection::Skipped {}
+        std::fs::rename(&current, root.join("previous")).unwrap();
+        std::fs::rename(&next, &current).unwrap();
+        assert_eq!(branch_of(inspect(Trigger::Prompt)), "new");
+        while inspect(Trigger::Prompt) != Inspection::Skipped {}
+        // The new folder is watched, too.
+        std::fs::write(current.join("a"), "one\ntwo\nthree\n").unwrap();
+        let Inspection::Read(Some(edited)) = inspect(Trigger::Prompt) else {
+            panic!("the edit was missed");
+        };
+        let counts = Changes {
+            added: 2,
+            removed: 0,
+        };
+        assert_eq!((&*edited.branch, edited.changes), ("new", Some(counts)));
+        drop(monitor);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
