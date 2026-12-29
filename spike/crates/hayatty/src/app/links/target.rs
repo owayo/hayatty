@@ -76,33 +76,25 @@ impl Destination {
 
     // Resolve against the tab's directory, never the terminal process's cwd.
     // Filesystem access waits until mouse-up, even on a network-backed volume.
-    pub(super) fn path(text: &str, cwd: &Path) -> Option<Self> {
-        if text.is_empty()
-            || text.len() > OSC_MAX_BYTES
-            || unsafe_text(text)
-            || text.starts_with("//")
-            || text.starts_with("\\\\")
+    pub(super) fn path(path: &str, cwd: &Path) -> Option<Self> {
+        if path.is_empty()
+            || path.len() > OSC_MAX_BYTES
+            || unsafe_text(path)
+            || path.starts_with("//")
+            || path.starts_with("\\\\")
         {
             return None;
-        }
-        let mut path = text;
-        for _ in 0..2 {
-            if let Some((base, suffix)) = path.rsplit_once(':')
-                && !suffix.is_empty()
-                && suffix.bytes().all(|b| b.is_ascii_digit())
-            {
-                path = base;
-            }
         }
         let absolute = if let Some(relative) = path.strip_prefix("~/") {
             std::env::home_dir()?.join(relative)
         } else if Path::new(path).is_absolute() {
             PathBuf::from(path)
         } else {
-            if !path.starts_with("./")
-                && !path.starts_with("../")
-                && !(path.contains(['/', '\\']) && Path::new(path).extension().is_some())
-            {
+            let relative = path.starts_with("./")
+                || path.starts_with("../")
+                || (cfg!(windows) && (path.starts_with(r".\") || path.starts_with(r"..\")))
+                || (path.contains(['/', '\\']) && Path::new(path).extension().is_some());
+            if !relative {
                 return None;
             }
             cwd.join(path)
@@ -190,6 +182,32 @@ impl Destination {
     }
 }
 
+// Return a column, not a byte offset, so selection and hover use the same path.
+pub(super) fn path_end(token: &[char]) -> usize {
+    let number = |s: &[char]| !s.is_empty() && s.iter().all(char::is_ascii_digit);
+    for (i, &ch) in token.iter().enumerate() {
+        if ch == ':' {
+            let suffix = &token[i + 1..];
+            let line = suffix.split(|&c| c == ':').next().unwrap_or_default();
+            if number(line) {
+                return i;
+            }
+        }
+    }
+    if let Some(body) = token.strip_suffix(&[')'])
+        && let Some(i) = body.iter().rposition(|&c| c == '(')
+    {
+        let mut fields = body[i + 1..].split(|&c| c == ',');
+        if fields.next().is_some_and(number)
+            && fields.next().is_none_or(number)
+            && fields.next().is_none()
+        {
+            return i;
+        }
+    }
+    token.len()
+}
+
 fn unsafe_text(text: &str) -> bool {
     text.chars()
         .any(|c| c.is_control() || matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
@@ -219,6 +237,21 @@ fn local_path(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_suffixes_do_not_consume_drive_letters_or_other_parentheses() {
+        for (s, path) in [
+            ("src/app.rs:3:use", "src/app.rs"),
+            ("src/app.rs:3:5:use", "src/app.rs"),
+            (r"C:\src\app.rs(12,5)", r"C:\src\app.rs"),
+            ("src/app.rs(12)", "src/app.rs"),
+            ("src/app.rs(copy)", "src/app.rs(copy)"),
+            ("src/app.rs(1,2,3)", "src/app.rs(1,2,3)"),
+        ] {
+            let token: Vec<_> = s.chars().collect();
+            assert_eq!(token[..path_end(&token)].iter().collect::<String>(), path);
+        }
+    }
 
     #[test]
     fn file_uri_accepts_only_the_exact_local_hostname_ignoring_case() {

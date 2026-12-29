@@ -417,8 +417,10 @@ fn bare_target(
         }
         Some(text)
     };
+    let punctuation = |c| matches!(c, '：' | '『' | '』' | '【' | '】' | '，' | '；');
     let boundary = |c: char| {
         c.is_whitespace()
+            || punctuation(c)
             || matches!(
                 c,
                 '\x01' | '"' | '\'' | '<' | '>' | '\x60' | '。' | '、' | '「' | '」' | '（' | '）'
@@ -427,7 +429,7 @@ fn bare_target(
     // Quoted file paths may include spaces. Keep the quotes outside the hit area.
     if let Some((left, right)) = quoted_range(line, at) {
         let token = &line[left..right];
-        if token.contains(&' ') && !token.contains(&'\x01') {
+        if token.iter().any(|&c| c == ' ' || punctuation(c)) && !token.contains(&'\x01') {
             let path = token_text(left, right)?;
             if !path.contains("://")
                 && let Some(file) = Destination::path(&path, cwd)
@@ -499,11 +501,16 @@ fn bare_target(
         }
         end -= 1;
     }
+    let uri =
+        scheme.is_some() || line[start..end].starts_with(&['m', 'a', 'i', 'l', 't', 'o', ':']);
+    if !uri {
+        end = start + target::path_end(&line[start..end]);
+    }
     if !(start..end).contains(&at) {
         return None;
     }
     let text = token_text(start, end)?;
-    let destination = if scheme.is_some() || text.starts_with("mailto:") {
+    let destination = if uri {
         Destination::parse(&text)?
     } else {
         Destination::path(&text, cwd)?
@@ -948,6 +955,51 @@ mod tests {
                 assert_eq!(url.end, (1, 20));
             }
         }
+    }
+
+    #[test]
+    fn diagnostics_and_japanese_punctuation_select_only_the_path() {
+        for (line, col, path) in [
+            ("src/app.rs:3:use std::fs;", 2, "src/app.rs"),
+            ("src/app.rs:120:5", 2, "src/app.rs"),
+            ("src/app.rs(12,5): error C2065", 2, "src/app.rs"),
+            ("対象：src/app.rs", 7, "src/app.rs"),
+            ("『src/app.rs』", 3, "src/app.rs"),
+            ("【src/app.rs】", 3, "src/app.rs"),
+            ("src/app.rs，src/main.rs", 2, "src/app.rs"),
+            ("src/app.rs，src/main.rs", 13, "src/main.rs"),
+            ("src/app.rs；src/main.rs", 13, "src/main.rs"),
+            ("\"./src/名：前.rs\"", 3, "./src/名：前.rs"),
+            #[cfg(windows)]
+            (r".\src", 2, r".\src"),
+            #[cfg(windows)]
+            (r"..\src", 3, r"..\src"),
+            #[cfg(windows)]
+            (r"C:\src\app.rs:4:code", 4, r"C:\src\app.rs"),
+        ] {
+            let mut a = app();
+            a.tab_mut().dir = std::env::temp_dir();
+            a.tab_mut().term.feed(line.as_bytes());
+            let (x, y) = point(&a, 0, col);
+            let link = a.link_at(x, y).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(
+                std::path::Path::new(link.destination.preview()),
+                a.tab().dir.join(path)
+            );
+            a.click_count(x, y, 2);
+            assert_eq!(a.copy(), path);
+        }
+        let mut a = app();
+        a.tab_mut()
+            .term
+            .feed(b"https://example.com:8080/a 12:34:56");
+        let (x, y) = point(&a, 0, 10);
+        assert_eq!(
+            a.link_at(x, y).unwrap().destination.preview(),
+            "https://example.com:8080/a"
+        );
+        let (x, y) = point(&a, 0, 29);
+        assert!(a.link_at(x, y).is_none());
     }
 
     #[test]
