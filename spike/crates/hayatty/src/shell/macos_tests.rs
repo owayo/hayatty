@@ -732,6 +732,25 @@ fn visibility_queries_round_trip_through_the_raw_pty() {
 }
 
 #[test]
+fn canonical_backspace_erases_one_utf8_character_unless_overridden() {
+    let cat = |options: &str| {
+        let (shell, _) = start(&format!(
+            "stty -echo -opost {options} || exit 1; echo $$; exec /bin/cat"
+        ));
+        // 「あい」+ DEL + LF, then the same edit on ASCII, then EOF.
+        let input = b"\xe3\x81\x82\xe3\x81\x84\x7f\nab\x7f\n\x04";
+        shell.send(Input::Write(PtyBytes::copy(input))).unwrap();
+        let mut received = Vec::new();
+        while let Output::Data(data) = shell.recv_output(START_LIMIT).unwrap() {
+            received.extend_from_slice(data.as_slice());
+        }
+        received
+    };
+    assert_eq!(cat(""), b"\xe3\x81\x82\na\n");
+    assert_eq!(cat("-iutf8"), b"\xe3\x81\x82\xe3\x81\na\n");
+}
+
+#[test]
 fn decbkm_backspace_reaches_the_raw_pty() {
     use crate::app::{KeyModifiers, TerminalKey};
     let (shell, _) = start("stty raw -echo; echo $$; head -c 6");

@@ -52,7 +52,34 @@ pub(super) fn open_pty(size: &libc::winsize) -> io::Result<(File, File)> {
     if unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, size) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    #[cfg(feature = "measure-ui")]
+    if crate::measure::pipeline::active() {
+        // Synthetic files already contain CRLF. Disable output translation.
+        update_attributes(&slave, |attr| attr.c_oflag &= !libc::OPOST)?;
+        return Ok((master, slave));
+    }
+    // Erase a whole UTF-8 character in canonical mode.
+    // The shell can still start if the kernel rejects this initial setting.
+    let _ = update_attributes(&slave, |attr| attr.c_iflag |= libc::IUTF8);
     Ok((master, slave))
+}
+
+fn update_attributes(slave: &File, edit: impl FnOnce(&mut libc::termios)) -> io::Result<()> {
+    let fd = slave.as_raw_fd();
+    let mut attr = std::mem::MaybeUninit::uninit();
+    // SAFETY: the slave is open, and tcgetattr initializes attr on success.
+    let mut attr = unsafe {
+        if libc::tcgetattr(fd, attr.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        attr.assume_init()
+    };
+    edit(&mut attr);
+    // SAFETY: attr is initialized and the descriptor is still open.
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &attr) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn open_master() -> io::Result<File> {
@@ -132,19 +159,6 @@ pub(super) fn launch(launch: Launch, cols: u16, rows: u16) -> io::Result<Started
     cmd.arg("-l");
     #[cfg(feature = "measure-ui")]
     if crate::measure::pipeline::active() {
-        // Synthetic files already contain CRLF. Disable output translation.
-        let mut attr = std::mem::MaybeUninit::uninit();
-        // SAFETY: the slave is open, and tcgetattr initializes attr on success.
-        unsafe {
-            if libc::tcgetattr(slave.as_raw_fd(), attr.as_mut_ptr()) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut attr = attr.assume_init();
-            attr.c_oflag &= !libc::OPOST;
-            if libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &attr) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
         cmd = Command::new("/bin/cat");
         cmd.arg("input.log");
     }
