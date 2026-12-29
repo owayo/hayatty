@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell},
     sync::mpsc::{self, Receiver},
 };
 
@@ -38,9 +38,49 @@ unsafe extern "system" fn framed(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
     }
 }
 
+/// テストで押したキーだけを引き継ぐ。修飾キーやロックの初期状態は打鍵に混ぜない。
+struct TestKeys {
+    saved: [u8; 256],
+    pressed: Cell<[u8; 256]>,
+}
+
+impl TestKeys {
+    fn snapshot() -> [u8; 256] {
+        let mut keys = [0; 256];
+        // SAFETY: このスレッドのキー状態を 256 バイトの配列に受け取る。
+        assert_ne!(unsafe { GetKeyboardState(keys.as_mut_ptr()) }, 0);
+        keys
+    }
+
+    fn new() -> Self {
+        Self {
+            saved: Self::snapshot(),
+            pressed: Cell::new([0; 256]),
+        }
+    }
+
+    fn set(&self, key: u16, down: bool) {
+        let mut keys = self.pressed.get();
+        keys[usize::from(key)] = if down { 0x80 } else { 0 };
+        // SAFETY: このテスト専用のスレッドから見える状態だけを変える。
+        assert_ne!(unsafe { SetKeyboardState(keys.as_ptr()) }, 0);
+        self.pressed.set(keys);
+    }
+}
+
+impl Drop for TestKeys {
+    fn drop(&mut self) {
+        // SAFETY: テストが途中で失敗しても、同じスレッドで保存した状態を戻す。
+        let restored = unsafe { SetKeyboardState(self.saved.as_ptr()) };
+        if !std::thread::panicking() {
+            assert_ne!(restored, 0);
+        }
+    }
+}
+
 /// 本体と同じ形のウィンドウ。`Pump` のウィンドウは OS のクラスで、システムメニューも持たないので、
 /// Alt と IME が本体と同じようには動かない。画面の外に、完全に透明にして置く。
-struct Framed(HWND);
+struct Framed(HWND, OnceCell<TestKeys>);
 
 impl Framed {
     fn new() -> Self {
@@ -79,7 +119,7 @@ impl Framed {
             SetFocus(hwnd);
             assert_eq!(GetFocus(), hwnd);
             assert_eq!(GetForegroundWindow(), front);
-            let window = Self(hwnd);
+            let window = Self(hwnd, OnceCell::new());
             window.drain();
             window
         }
@@ -108,18 +148,20 @@ impl Framed {
         assert_ne!(unsafe { PostMessageW(self.0, msg, w, l) }, 0);
     }
 
+    /// 準備用の文字を、配列や IME の変換に依存せず、同じウィンドウに 1 文字ずつ届ける。
+    fn character(&self, byte: u8) {
+        self.post(WM_CHAR, byte.into(), 1);
+        self.drain();
+    }
+
     /// キーを押すか離す。値は、本物のキーボードから届くものと同じ。
     fn key(&self, key: u16, down: bool) {
-        let mut keys = [0; 256];
-        // SAFETY: 変わるのは、このスレッドから見えるキーの状態だけ。
-        let scan = unsafe {
-            GetKeyboardState(keys.as_mut_ptr());
-            keys[usize::from(key)] = if down { 0x80 } else { 0 };
-            assert_ne!(SetKeyboardState(keys.as_ptr()), 0);
-            MapVirtualKeyW(key.into(), MAPVK_VK_TO_VSC)
-        };
+        let keys = self.1.get_or_init(TestKeys::new);
+        keys.set(key, down);
         // 最下位のビットは、押した回数の偶奇を示す。
-        let alt = keys[usize::from(VK_MENU)] & 0x80 != 0;
+        let alt = keys.pressed.get()[usize::from(VK_MENU)] & 0x80 != 0;
+        // SAFETY: キーの値だけを渡す。
+        let scan = unsafe { MapVirtualKeyW(key.into(), MAPVK_VK_TO_VSC) };
         let msg = match (down, alt || key == VK_MENU) {
             (true, false) => WM_KEYDOWN,
             (true, true) => WM_SYSKEYDOWN,
@@ -284,6 +326,30 @@ fn ctrl_t_opens_one_tab_or_reaches_the_shell_after_rebinding() {
 }
 
 #[test]
+fn backspace_test_keys_isolate_and_restore_modifiers() {
+    std::thread::spawn(|| {
+        let held = |key: u16| TestKeys::snapshot()[usize::from(key)] & 0x80 != 0;
+        let initial_ctrl = held(VK_CONTROL);
+        {
+            let outer = TestKeys::new();
+            outer.set(VK_CONTROL, true);
+            assert!(held(VK_CONTROL));
+            {
+                let inner = TestKeys::new();
+                inner.set(VK_BACK, true);
+                assert!(!held(VK_CONTROL));
+                assert!(held(VK_BACK));
+            }
+            assert!(held(VK_CONTROL));
+            assert!(!held(VK_BACK));
+        }
+        assert_eq!(held(VK_CONTROL), initial_ctrl);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn backspace_is_encoded_before_the_system_turns_it_into_text() {
     Pump::run(|_| {
         let window = Framed::new();
@@ -318,8 +384,10 @@ fn backspace_is_encoded_before_the_system_turns_it_into_text() {
                     a.tab_mut().term.feed(mode.as_bytes());
                     toggle(a);
                 });
-                window.tap(b'A'.into());
-                window.tap(b'B'.into());
+                window.character(b'a');
+                window.character(b'b');
+                assert_eq!(with_app(|a| text(a)).unwrap(), "ab", "{mode:?}");
+                assert_eq!(sent(&keys), "", "{mode:?}");
                 window.tap(VK_BACK);
                 assert_eq!(with_app(|a| text(a)).unwrap(), "a", "{mode:?}");
                 assert_eq!(sent(&keys), "", "{mode:?}");
@@ -353,7 +421,8 @@ fn backspace_reaches_the_console_as_it_was_pressed() {
             window.key(VK_CONTROL, true);
             window.tap(VK_BACK);
             window.key(VK_CONTROL, false);
-            window.tap(b'X'.into());
+            // echo_keys は小文字の x を受け取ったときだけ終了する。
+            window.character(b'x');
             let shell = with_app(|a| a.tab_mut().shell.take()).flatten().unwrap();
             let mut term = hayatty_vt::Terminal::new(120, 40, Default::default());
             loop {
