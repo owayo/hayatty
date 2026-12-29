@@ -414,7 +414,7 @@ fn ending_the_app_saves_its_layout_and_reaps_every_shell() {
             "--nocapture",
         ])
         .env(CHILD, "1")
-        .env("XDG_CONFIG_HOME", &root)
+        .env(crate::preferences::TEST_CONFIG_HOME, &root)
         .output()
         .unwrap();
     std::fs::remove_dir_all(root).unwrap();

@@ -209,6 +209,26 @@ fn legacy_dir() -> io::Result<PathBuf> {
         .join("Hayatty"))
 }
 
+// A developer may already have XDG_CONFIG_HOME set. Only tests that explicitly
+// start a child with a temporary directory may read or write saved settings.
+#[cfg(test)]
+pub(crate) const TEST_CONFIG_HOME: &str = "HAYATTY_TEST_CONFIG_HOME";
+
+#[cfg(test)]
+pub fn settings_dir() -> io::Result<PathBuf> {
+    std::env::var_os(TEST_CONFIG_HOME)
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("hayatty"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "no test settings directory",
+            )
+        })
+}
+
+#[cfg(not(test))]
 pub fn settings_dir() -> io::Result<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)

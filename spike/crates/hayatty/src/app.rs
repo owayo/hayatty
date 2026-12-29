@@ -5654,6 +5654,10 @@ pub(crate) mod tests {
     #[test]
     fn picker_keeps_search_in_the_dialog_and_applies_only_on_save() {
         let mut a = app();
+        let dir = std::env::temp_dir().join(format!("hayatty-picker-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        a.spaces[0].tabs[0].dir = dir.clone();
+        a.directory_emojis = directory_emojis::DirectoryEmojis::new(Some(dir.clone()));
         a.begin_rename(Target::Workspace(0));
         let (x, y) = a.rename.as_ref().unwrap().origin(a.width, a.height);
         a.click(x + 130, y + 145);
@@ -5666,6 +5670,7 @@ pub(crate) mod tests {
         assert!(a.rename.as_ref().unwrap().picker.is_none());
         assert!(a.spaces[0].emoji.is_empty());
         a.finish_rename(true);
+        std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(a.spaces[0].emoji, "🚀");
     }
     #[test]
