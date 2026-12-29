@@ -259,6 +259,20 @@ fn discovery_and_strict_target_validation() {
     let reply = bridge.handle(request.clone()).unwrap();
     assert_eq!(reply["result"]["resultType"], "complete");
     assert_eq!(reply["result"]["supportedVersions"][0], MODERN);
+    // The official SDKs reject both results without these fields.
+    request["method"] = json!("tools/list");
+    let list = bridge.handle(request.clone()).unwrap();
+    assert_eq!(list["result"]["tools"], tools()["tools"]);
+    for reply in [&reply, &list] {
+        assert_eq!(reply["result"]["ttlMs"], 0);
+        assert_eq!(reply["result"]["cacheScope"], "private");
+    }
+    let mut old = Bridge::default();
+    let start = json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"protocolVersion":LEGACY[0]}});
+    assert!(old.handle(start).unwrap()["result"]["protocolVersion"].is_string());
+    let list = old.handle(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+    assert_eq!(list.unwrap()["result"], tools());
     assert_eq!(
         reply["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
         "hayatty"
