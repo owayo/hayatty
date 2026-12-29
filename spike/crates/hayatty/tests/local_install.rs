@@ -2,6 +2,26 @@ use std::process::Command;
 
 const CLI: &str = env!("CARGO_BIN_EXE_hayatty");
 
+/// The integration tests launch the real executable, built without cfg(test).
+#[cfg(windows)]
+struct RelayData(std::path::PathBuf);
+
+#[cfg(windows)]
+impl RelayData {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("hayatty-mcp-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RelayData {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(windows)]
 fn packaging_script(name: &str) -> Command {
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packaging");
@@ -588,9 +608,11 @@ fn installs_updates_and_removes_only_the_managed_binary() {
             run("install", true);
         }
 
+        let data = RelayData::new();
         let start_bridge = |path: &Path| {
             Command::new(path)
                 .arg("--mcp")
+                .env("LOCALAPPDATA", &data.0)
                 .stdin(Stdio::piped())
                 .spawn()
                 .unwrap()
@@ -661,7 +683,12 @@ fn installs_updates_and_removes_only_the_managed_binary() {
 fn mcp_flag_responds_over_stdio_without_a_window() {
     use std::{io::Write, process::Stdio};
 
-    let mut child = Command::new(CLI)
+    let mut bridge = Command::new(CLI);
+    #[cfg(windows)]
+    let data = RelayData::new();
+    #[cfg(windows)]
+    bridge.env("LOCALAPPDATA", &data.0);
+    let mut child = bridge
         .arg("--mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -675,6 +702,8 @@ fn mcp_flag_responds_over_stdio_without_a_window() {
 "#).unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
+    #[cfg(windows)]
+    assert!(data.0.join("Hayatty/mcp").is_dir());
     let lines: Vec<serde_json::Value> = std::str::from_utf8(&output.stdout)
         .unwrap()
         .lines()
@@ -695,8 +724,10 @@ fn the_mcp_relay_does_not_load_dlls_for_the_window() {
         process::Stdio,
     };
 
+    let data = RelayData::new();
     let mut relay = Command::new(CLI)
         .arg("--mcp")
+        .env("LOCALAPPDATA", &data.0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

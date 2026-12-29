@@ -2,25 +2,83 @@
 //! A bridge may start before the GUI. Only a last-window close signals it.
 use super::discovery;
 use std::{
-    fs::File,
+    fs::{self, File},
     hash::{DefaultHasher, Hash, Hasher},
     io,
     path::{Path, PathBuf},
 };
 
-fn window_file() -> io::Result<PathBuf> {
+pub(super) fn window_file() -> io::Result<PathBuf> {
     let mut hash = DefaultHasher::new();
     std::env::current_exe()?.canonicalize()?.hash(&mut hash);
     Ok(discovery::directory()?.join(format!("windows-{:016x}", hash.finish())))
 }
 
 fn open(path: &Path) -> io::Result<File> {
-    File::options()
+    let mut options = File::options();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        // A window or waiting bridge must not lose its marker, even when
+        // it has been idle longer than the cleanup interval.
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    options
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(path)
+}
+
+#[cfg(target_os = "macos")]
+fn open_shared(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::MetadataExt;
+    loop {
+        let file = open(path)?;
+        file.lock_shared()?;
+        // A cleaner may have unlinked the old inode while we waited.
+        match fs::metadata(path) {
+            Ok(meta) if meta.ino() == file.metadata()?.ino() => return Ok(file),
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Preserve recent generations across restarts, including when only a bridge
+/// has run. Never wait on a closing window, another cleaner or a live watcher.
+pub(super) fn remove_stale_pair(path: &Path) -> io::Result<()> {
+    const EXPIRY: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+    let generation = path.with_added_extension("generation");
+    let window = discovery::stale_lock(path, EXPIRY, 1)?;
+    let guard = discovery::stale_lock(&generation, EXPIRY, 8)?;
+    #[cfg(target_os = "macos")]
+    let guard = match guard {
+        None if window.is_some() => {
+            // Older copies have no companion. Exclude a concurrent bridge
+            // registering its vnode watch until the old path is gone.
+            let file = File::create_new(&generation)?;
+            file.try_lock()?;
+            Some(file)
+        }
+        other => other,
+    };
+    // On Windows a live bridge denies deletion of its generation handle.
+    #[cfg(windows)]
+    if guard.is_some() {
+        fs::remove_file(&generation)?;
+    }
+    if window.is_some() {
+        fs::remove_file(path)?;
+    }
+    #[cfg(target_os = "macos")]
+    if guard.is_some() {
+        fs::remove_file(&generation)?;
+    }
+    Ok(())
 }
 
 pub struct WindowGuard {
@@ -34,10 +92,14 @@ impl WindowGuard {
     }
 
     fn acquire(path: PathBuf) -> io::Result<Self> {
+        #[cfg(windows)]
         let file = open(&path)?;
         #[cfg(windows)]
         let _generation = platform::lock_generation(&path)?;
+        #[cfg(windows)]
         file.lock_shared()?;
+        #[cfg(target_os = "macos")]
+        let file = open_shared(&path)?;
         Ok(Self { file, path })
     }
 }
@@ -101,15 +163,23 @@ mod platform {
         }
     }
 
-    pub(super) struct Watch(OwnedHandle);
+    pub(super) struct Watch {
+        event: OwnedHandle,
+        _generation: File,
+    }
 
     impl Watch {
         pub(super) fn new(path: &Path) -> io::Result<Self> {
             let mut file = lock_generation(path)?;
-            Self::for_generation(path, read_generation(&mut file)?)
+            let event = Self::for_generation(path, read_generation(&mut file)?)?;
+            file.unlock()?;
+            Ok(Self {
+                event,
+                _generation: file,
+            })
         }
 
-        fn for_generation(path: &Path, generation: u64) -> io::Result<Self> {
+        fn for_generation(path: &Path, generation: u64) -> io::Result<OwnedHandle> {
             let mut hash = DefaultHasher::new();
             path.hash(&mut hash);
             let id = hash.finish();
@@ -121,12 +191,12 @@ mod platform {
             let handle = unsafe {
                 OwnedHandle::from_raw(CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()))
             };
-            handle.map(Self).ok_or_else(io::Error::last_os_error)
+            handle.ok_or_else(io::Error::last_os_error)
         }
 
         pub(super) fn wait(self) -> io::Result<()> {
             // SAFETY: self keeps the event alive through the wait.
-            if unsafe { WaitForSingleObject(self.0.as_raw(), INFINITE) } == WAIT_OBJECT_0 {
+            if unsafe { WaitForSingleObject(self.event.as_raw(), INFINITE) } == WAIT_OBJECT_0 {
                 Ok(())
             } else {
                 Err(io::Error::last_os_error())
@@ -142,7 +212,7 @@ mod platform {
         file.rewind()?;
         file.write_all(&generation.wrapping_add(1).to_le_bytes())?;
         // SAFETY: event owns the handle until SetEvent returns.
-        if unsafe { SetEvent(event.0.as_raw()) } == 0 {
+        if unsafe { SetEvent(event.as_raw()) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -157,7 +227,7 @@ mod platform {
         let window = || WindowGuard::acquire(path.clone()).unwrap();
         let status = |watch: &Watch| {
             // SAFETY: the borrowed watch owns the event during this nonblocking check.
-            unsafe { WaitForSingleObject(watch.0.as_raw(), 0) }
+            unsafe { WaitForSingleObject(watch.event.as_raw(), 0) }
         };
 
         let first = window();
@@ -189,6 +259,7 @@ mod platform {
         assert_eq!(status(&normal), WAIT_TIMEOUT);
         drop(restarted);
         assert_eq!(status(&normal), WAIT_OBJECT_0);
+        drop(normal);
         std::fs::remove_file(path.with_added_extension("generation")).unwrap();
         std::fs::remove_file(path).unwrap();
     }
@@ -206,10 +277,13 @@ mod platform {
     pub(super) struct Watch {
         queue: OwnedFd,
         _file: File,
+        _registration: File,
     }
 
     impl Watch {
         pub(super) fn new(path: &Path) -> io::Result<Self> {
+            // A shared lock on the watched file itself would mask the last window.
+            let registration = open_shared(&path.with_added_extension("generation"))?;
             let file = open(path)?;
             // SAFETY: a successful kqueue call returns a new descriptor.
             let fd = unsafe { libc::kqueue() };
@@ -230,7 +304,11 @@ mod platform {
             if unsafe { libc::kevent(fd, &change, 1, ptr::null_mut(), 0, ptr::null()) } < 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self { queue, _file: file })
+            Ok(Self {
+                queue,
+                _file: file,
+                _registration: registration,
+            })
         }
 
         pub(super) fn wait(self) -> io::Result<()> {
@@ -269,6 +347,34 @@ mod tests {
     use std::{sync::mpsc, thread, time::Duration};
 
     #[test]
+    fn a_live_window_or_bridge_protects_both_old_markers() {
+        let path = discovery::directory().unwrap().join("test-old-pair");
+        let generation = path.with_added_extension("generation");
+        let old = std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60);
+        let age = || {
+            for marker in [&path, &generation] {
+                open(marker).unwrap().set_modified(old).unwrap();
+            }
+        };
+        age();
+        let check = || {
+            let _ = remove_stale_pair(&path);
+            assert!(path.exists() && generation.exists());
+        };
+        let guard = WindowGuard::acquire(path.clone()).unwrap();
+        check();
+        drop(guard);
+        // The newly written notification or generation protects the old pair.
+        check();
+        age();
+        let bridge = platform::Watch::new(&path).unwrap();
+        check();
+        drop(bridge);
+        remove_stale_pair(&path).unwrap();
+        assert!(!path.exists() && !generation.exists());
+    }
+
+    #[test]
     fn last_close_exits_a_bridge_blocked_on_stdin() {
         use std::{
             io::{BufRead, BufReader, Write},
@@ -285,7 +391,7 @@ mod tests {
         let window = WindowGuard::register().unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
-            .env(CHILD, "1")
+            .env(CHILD, std::process::id().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -315,6 +421,9 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
+        let path = window_file().unwrap();
+        fs::remove_file(path.with_added_extension("generation")).unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -351,7 +460,6 @@ mod tests {
             handle.join().unwrap();
         }
         for path in [file, other_file] {
-            #[cfg(windows)]
             std::fs::remove_file(path.with_added_extension("generation")).unwrap();
             std::fs::remove_file(path).unwrap();
         }

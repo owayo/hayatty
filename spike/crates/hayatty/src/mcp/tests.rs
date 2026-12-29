@@ -139,6 +139,17 @@ fn commands_require_approved_tab_and_explicit_enter_permission() {
         assert!(a.escape());
         a.select_tab(0);
         assert!(keys.try_recv().is_err());
+        for bad in ["echo 部分。", "echo a\necho b", &"日".repeat(61)] {
+            let rejected = with_ui(&mut a, || {
+                call(
+                    &mut client,
+                    "send_command",
+                    json!({"target_id":id,"command":bad,"enter":true}),
+                )
+            });
+            assert_eq!(rejected["result"]["isError"], true);
+            assert!(keys.try_recv().is_err());
+        }
         let result = with_ui(&mut a, || {
             call(
                 &mut client,
@@ -171,28 +182,161 @@ fn commands_require_approved_tab_and_explicit_enter_permission() {
 }
 
 #[test]
-fn command_arguments_reject_control_sequences_extra_fields_and_long_lines() {
+fn pause_after_input_preserves_the_queued_receipt() {
+    use crate::{
+        app::tests::app,
+        shell::{Input, Shell},
+    };
+    use std::sync::mpsc;
+
+    let mut a = app();
+    let (input, keys) = mpsc::channel();
+    let (_tx, output) = mpsc::channel();
+    a.spaces[0].tabs[1].shell = Some(Shell::mock(input, output));
+
+    // Hold the IPC worker inside wake() until the UI finishes each step.
+    let (wake, ui) = mpsc::channel();
+    let timeout = Duration::from_secs(3);
+    let share = Share::prepare(
+        1,
+        2,
+        None,
+        Permission::WriteAndSend,
+        Arc::new(move || {
+            let (resume, wait) = mpsc::channel::<()>();
+            if wake.send(resume).is_ok() {
+                let _ = wait.recv_timeout(timeout);
+            }
+        }),
+    )
+    .unwrap();
+    let mut client = Bridge::default();
+    client
+        .connections
+        .push(Connection::open(&share.target).unwrap());
+    drop(ui.recv_timeout(timeout).unwrap()); // Allow the verification response.
+    assert_eq!(
+        client.access(&share.target, false).unwrap()["status"],
+        "verify"
+    );
+    share.transition(Phase::Connected);
+    let command = Command {
+        target_id: share.target.clone(),
+        command: "echo sample".into(),
+        enter: true,
+    };
+    a.spaces[0].tabs[1].share = Some(share);
+
+    thread::scope(|scope| {
+        let result = scope.spawn(|| client.send_command(&command));
+        let resume = ui.recv_timeout(timeout).unwrap();
+        a.sync_output();
+        assert!(matches!(keys.try_recv(), Ok(Input::Write(b)) if b.as_slice() == b"echo sample\r"));
+        a.tab().share.as_ref().unwrap().transition(Phase::Paused);
+        drop(resume);
+        assert_eq!(
+            result.join().unwrap().unwrap(),
+            json!({"target_id":command.target_id,"status":"paused","workspace":1,"tab":2,"input":"queued"})
+        );
+    });
+    drop(ui);
+    assert_eq!(
+        client.access(&command.target_id, false).unwrap(),
+        json!({"target_id":command.target_id,"status":"paused","workspace":1,"tab":2})
+    );
+    assert!(
+        client
+            .send_command(&command)
+            .unwrap_err()
+            .starts_with("Input not accepted.")
+    );
+    a.sync_output();
+    assert!(keys.try_recv().is_err());
+
+    a.tab().share.as_ref().unwrap().transition(Phase::Closed);
+    assert!(
+        client
+            .send_command(&command)
+            .unwrap_err()
+            .contains("Do not resend automatically.")
+    );
+}
+
+#[test]
+fn command_text_errors_identify_the_problem_for_both_tools() {
     let mut client = Bridge::default();
     let id = "7".repeat(32);
-    for bad in [
-        "",
-        "x\r",
-        "x\ny",
-        "x\t",
-        "a\u{202e}b",
-        "a\x1b[31m",
-        &"日".repeat(61),
+    let request = "8".repeat(32);
+    for (bad, reason) in [
+        ("", "empty"),
+        ("  ", "spaces"),
+        (" pwd", "spaces"),
+        ("ls ", "spaces"),
+        ("x\r", "line break"),
+        ("x\ny", "line break"),
+        ("x\t", "U+0009"),
+        ("a\0b", "U+0000"),
+        ("a\x1b[31m", "U+001B"),
+        ("\x7f", "U+007F"),
+        ("a\u{00a0}b", "U+00A0"),
+        ("a\u{202e}b", "U+202E"),
+        ("a\u{2066}b", "U+2066"),
+        ("a\u{200b}b", "U+200B"),
+        ("a\u{200d}b", "U+200D"),
+        ("a\u{3164}b", "U+3164"),
+        ("a\u{feff}b", "U+FEFF"),
+        ("表示を直す。", "。"),
+        ("表示、修正", "、"),
+        ("Ａ", "U+FF21"),
+        ("ｶ", "U+FF76"),
+        (&"日".repeat(61), "120 terminal cells"),
+        (&"x".repeat(121), "120 terminal cells"),
     ] {
+        let send = call(
+            &mut client,
+            "send_command",
+            json!({"target_id":id,"command":bad}),
+        );
+        let proposal = proposal_call(&mut client, &proposal_args(&id, &request, bad));
+        assert_eq!(send, proposal);
+        assert!(send.get("error").is_none(), "{send}");
+        let result = &send["result"];
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["resultType"], "complete");
+        let message = result["content"][0]["text"].as_str().unwrap();
+        assert!(message.contains(reason), "{message}");
+        if matches!(bad, "表示を直す。" | "表示、修正") {
+            assert!(message.contains("printable ASCII"));
+            assert!(message.contains("U+3041–U+3096"));
+        }
+        assert!(!message.contains("表示"));
+        assert!(!message.contains(['\x1b', '\n', '\r', '\t', '\u{202e}', '\u{200b}']));
+    }
+    for valid in [
+        "表示を直す",
+        "ぁゖァヺー々一鿿",
+        &"日".repeat(60),
+        &"x".repeat(120),
+    ] {
+        let reply = call(
+            &mut client,
+            "send_command",
+            json!({"target_id":id,"command":valid}),
+        );
         assert_eq!(
-            call(
-                &mut client,
-                "send_command",
-                json!({"target_id":id,"command":bad})
-            )["error"]["code"],
-            -32602
+            reply["result"]["content"][0]["text"],
+            "No connection to this target."
         );
     }
+}
+
+#[test]
+fn invalid_command_arguments_are_protocol_errors() {
+    let mut client = Bridge::default();
+    let id = "7".repeat(32);
     for args in [
+        json!({"target_id":"x","command":"echo"}),
+        json!({"target_id":id,"command":1}),
         json!({"target_id":id,"command":"echo","enter":1}),
         json!({"target_id":id,"command":"echo","extra":true}),
     ] {
@@ -354,6 +498,34 @@ fn full_selection_roundtrips_and_client_exit_ends_sharing() {
         assert!(start.elapsed() < Duration::from_secs(3));
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn large_replies_survive_review_notifications() {
+    // Larger than the 16 KiB pipe, with a period that does not divide a 4 KiB write.
+    let text = "0123456789abcdefg".repeat(1900);
+    let tab = share(&text);
+    let mut bridge = Bridge::default();
+    bridge.access(&tab.target, false).unwrap();
+    tab.transition(Phase::Connected);
+    thread::scope(|scope| {
+        let reads = scope.spawn(|| {
+            for _ in 0..32 {
+                let reply = bridge.access(&tab.target, true).unwrap();
+                assert!(reply["untrusted_output"] == text);
+            }
+        });
+        while !reads.is_finished() {
+            drop(tab.invite().unwrap());
+            thread::sleep(Duration::from_micros(100));
+        }
+    });
+    // A duplicated tail would be mistaken for the next frame's length.
+    assert_eq!(
+        bridge.access(&tab.target, false).unwrap()["status"],
+        "connected"
+    );
 }
 
 #[test]
@@ -689,31 +861,6 @@ fn proposal_args(target: &str, request: &str, command: &str) -> Value {
 fn proposal_arguments_are_validated_before_connecting() {
     let mut bridge = Bridge::default();
     let valid = proposal_args(&"f".repeat(32), &"a".repeat(32), "pwd");
-    for bad in [
-        "",
-        "  ",
-        " pwd",
-        "ls ",
-        "a\nb",
-        "a\r",
-        "a\0b",
-        "a\tb",
-        "a\x1bb",
-        "\x7f",
-        "a\u{00a0}b",
-        "a\u{202e}b",
-        "a\u{2066}b",
-        "a\u{200b}b",
-        "a\u{200d}b",
-        "a\u{3164}b",
-        "a\u{feff}b",
-        &"あ".repeat(61),
-        &"x".repeat(121),
-    ] {
-        let mut args = valid.clone();
-        args["command"] = json!(bad);
-        assert_eq!(proposal_call(&mut bridge, &args)["error"]["code"], -32602);
-    }
     for (key, invalid) in [
         ("intended_host", json!("")),
         ("intended_host", json!("host\nother")),
@@ -757,6 +904,12 @@ fn proposal_requires_an_invitation_and_never_replaces_a_pending_command() {
     let other_review = other.invite().unwrap();
     assert!(tab.invite().is_none());
     assert!(!bridge.list().to_string().contains(&review.id));
+    let invalid = proposal_args(&tab.target, &review.id, "echo 例。");
+    assert_eq!(
+        proposal_call(&mut bridge, &invalid)["result"]["isError"],
+        true
+    );
+    assert!(matches!(review.status(), ReviewStatus::Waiting));
     let wrong = proposal_args(&other.target, &review.id, "pwd");
     assert_eq!(
         proposal_call(&mut bridge, &wrong)["result"]["isError"],

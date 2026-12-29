@@ -102,7 +102,7 @@ fn tools() -> Value {
     props["command"] = json!({
         "type":"string", "maxLength":ipc::COMMAND_LIMIT,
         "pattern":"^[!-~ぁ-ゖァ-ヺー々一-鿿]([ -~ぁ-ゖァ-ヺー々一-鿿]*[!-~ぁ-ゖァ-ヺー々一-鿿])?$",
-        "description":"One line of up to 120 terminal cells. Printable ASCII, kana and basic kanji only. No outer spaces or secrets."
+        "description": format!("One line of up to {} terminal cells. {} No outer spaces or secrets.", ipc::COMMAND_LIMIT, ipc::COMMAND_CHARS)
     });
     let mut send = tool(
         "send_command",
@@ -127,6 +127,16 @@ fn tools() -> Value {
         room::tools::wait(),
         room::tools::ack()
     ]})
+}
+
+fn checked_command(
+    text: &str,
+    submit: impl FnOnce() -> Result<Value, &'static str>,
+) -> Result<Value, &'static str> {
+    match ipc::validate_command(text) {
+        Ok(()) => submit(),
+        Err(reason) => Ok(json!({"error": reason})),
+    }
 }
 
 #[derive(Default)]
@@ -202,22 +212,26 @@ impl Bridge {
                         self.room_call(target, call)
                     }
                     "send_command" => match Command::deserialize(args) {
-                        Ok(command) if command.valid() => self.send_command(&command),
+                        Ok(command) if ipc::valid_id(&command.target_id) => {
+                            checked_command(&command.command, || self.send_command(&command))
+                        }
                         _ => {
                             return Some(error(
                                 id,
                                 -32602,
-                                "Check target_id, a single command up to 120 cells and optional boolean enter.",
+                                "Check target_id, the command string and optional boolean enter.",
                             ));
                         }
                     },
                     "propose_command" => match Proposal::deserialize(args) {
-                        Ok(proposal) if proposal.valid() => self.propose(&proposal),
+                        Ok(proposal) if proposal.valid_destination() => {
+                            checked_command(&proposal.command, || self.propose(&proposal))
+                        }
                         _ => {
                             return Some(error(
                                 id,
                                 -32602,
-                                "Check both IDs, the expected host and the single command of up to 120 cells.",
+                                "Check both IDs, the expected host and the command string.",
                             ));
                         }
                     },

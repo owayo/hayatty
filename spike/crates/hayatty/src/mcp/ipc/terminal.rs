@@ -1,5 +1,5 @@
 //! Terminal operations are performed on the UI thread of the approved tab.
-use super::{Phase, Share, State, Wake, proposal::valid_command, valid_id};
+use super::{Phase, Share, State, Wake, valid_id, validate_command};
 use std::{
     sync::{Mutex, mpsc},
     time::{Duration, Instant},
@@ -22,12 +22,6 @@ pub struct Command {
     pub command: String,
     #[serde(default)]
     pub enter: bool,
-}
-
-impl Command {
-    pub fn valid(&self) -> bool {
-        valid_id(&self.target_id) && valid_command(&self.command)
-    }
 }
 
 pub enum Operation {
@@ -62,7 +56,8 @@ pub(super) fn request(
     let operation = if let Some(command) = command {
         if state.permission == Permission::ReadOnly
             || (command.enter && state.permission != Permission::WriteAndSend)
-            || !command.valid()
+            || !valid_id(&command.target_id)
+            || validate_command(&command.command).is_err()
         {
             return None;
         }
