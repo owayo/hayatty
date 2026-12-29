@@ -121,7 +121,9 @@ pub(crate) fn launch(
         )
     };
     let (Some(process), Some(starting)) = handles else {
-        return Err(io::Error::other("OpenConsole のハンドルが無効"));
+        return Err(io::Error::other(crate::PtyError::InvalidHandle(
+            "OpenConsole",
+        )));
     };
     Ok(Host {
         signal,
@@ -169,7 +171,8 @@ fn inheritable(handle: &OwnedHandle) -> io::Result<OwnedHandle> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: 成功したので、いま作った自分のハンドルである。
-    unsafe { OwnedHandle::from_raw(copy) }.ok_or_else(|| io::Error::other("無効なハンドル"))
+    unsafe { OwnedHandle::from_raw(copy) }
+        .ok_or_else(|| io::Error::other(crate::PtyError::InvalidHandle("DuplicateHandle")))
 }
 
 fn open_server() -> io::Result<OwnedHandle> {
@@ -223,5 +226,5 @@ fn open_device(
         }
         OwnedHandle::from_raw(handle)
     }
-    .ok_or_else(|| io::Error::other("無効なハンドル"))
+    .ok_or_else(|| io::Error::other(crate::PtyError::InvalidHandle("NtOpenFile")))
 }

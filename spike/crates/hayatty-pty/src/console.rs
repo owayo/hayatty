@@ -109,7 +109,7 @@ impl StdHandle {
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
-                    "WriteFile が 0 バイトを返した",
+                    crate::PtyError::WriteZero,
                 ));
             }
             data = &data[n..];

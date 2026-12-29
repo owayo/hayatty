@@ -64,3 +64,73 @@ pub use process::{
 pub use session::{
     ClosePath, Finished, OutputSink, ReaderEvent, Session, SessionOptions, TAIL_MAX_BYTES,
 };
+
+/// A PTY failure with the details the application needs to localize its message.
+/// Environment errors retain only the variable name, never its value.
+#[cfg(windows)]
+#[derive(Debug)]
+pub enum PtyError {
+    Create(u32),
+    Resize(u32),
+    Release(u32),
+    BundleMismatch {
+        dll_sha256: String,
+        exe_sha256: String,
+    },
+    MissingExport(String),
+    HostTimeout,
+    StartupPanicked,
+    TerminalPanicked,
+    InvalidHandle(&'static str),
+    PipeClosed,
+    InputClosed,
+    WriteZero,
+    UnexpectedWait(u32),
+    CommandNul,
+    DirectoryNul,
+    EmptyEnvName,
+    EnvNameNul(String),
+    EnvValueNul(String),
+    EnvNameEquals(String),
+}
+
+// Diagnostics for stand-alone tools that have no application display language.
+#[cfg(windows)]
+impl std::fmt::Display for PtyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Create(hr) => write!(f, "CreatePseudoConsole failed (HRESULT {hr:#010x})"),
+            Self::Resize(hr) => write!(f, "ResizePseudoConsole failed (HRESULT {hr:#010x})"),
+            Self::Release(hr) => write!(f, "ReleasePseudoConsole failed (HRESULT {hr:#010x})"),
+            Self::BundleMismatch {
+                dll_sha256,
+                exe_sha256,
+            } => write!(
+                f,
+                "ConPTY version mismatch (conpty.dll {dll_sha256}, OpenConsole.exe {exe_sha256})"
+            ),
+            Self::MissingExport(name) => write!(f, "Missing conpty.dll export {name}"),
+            Self::HostTimeout => f.write_str("OpenConsole startup timed out"),
+            Self::StartupPanicked => f.write_str("Shell startup panicked"),
+            Self::TerminalPanicked => f.write_str("Terminal callback panicked"),
+            Self::InvalidHandle(source) => write!(f, "Invalid handle from {source}"),
+            Self::PipeClosed => f.write_str("Pipe peer closed"),
+            Self::InputClosed => f.write_str("Input pipe closed"),
+            Self::WriteZero => f.write_str("WriteFile returned 0 bytes"),
+            Self::UnexpectedWait(result) => write!(f, "WaitForSingleObject returned {result}"),
+            Self::CommandNul => f.write_str("NUL in command line"),
+            Self::DirectoryNul => f.write_str("NUL in working directory"),
+            Self::EmptyEnvName => f.write_str("Empty environment variable name"),
+            Self::EnvNameNul(name) => write!(f, "NUL in environment variable name {name:?}"),
+            Self::EnvValueNul(name) => {
+                write!(f, "NUL in the value of environment variable {name:?}")
+            }
+            Self::EnvNameEquals(name) => {
+                write!(f, "Invalid '=' in environment variable name {name:?}")
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for PtyError {}

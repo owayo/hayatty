@@ -244,21 +244,17 @@ fn compare_ordinal_ignore_case(a: &[u16], b: &[u16]) -> Ordering {
 ///
 /// `from_parent` は、親の環境から来た変数か。真なら、名前の先頭の `=` を通す。
 fn check_env_pair(name: &str, value: &str, from_parent: bool) -> io::Result<()> {
-    let bad = |what: &str| {
-        // 値は書かない。秘密の値が、誤りの文に出ないようにする。
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("環境変数 {name:?} を渡せない: {what}"),
-        )
-    };
+    use crate::PtyError;
+    // 値は書かない。秘密の値が、誤りの文に出ないようにする。
+    let bad = |reason: PtyError| io::Error::new(io::ErrorKind::InvalidInput, reason);
     if name.is_empty() {
-        return Err(bad("名前が空である"));
+        return Err(bad(PtyError::EmptyEnvName));
     }
     if name.contains('\0') {
-        return Err(bad("名前に NUL がある"));
+        return Err(bad(PtyError::EnvNameNul(name.to_owned())));
     }
     if value.contains('\0') {
-        return Err(bad("値に NUL がある"));
+        return Err(bad(PtyError::EnvValueNul(name.to_owned())));
     }
     let rest = if from_parent && name.starts_with('=') {
         &name[1..]
@@ -266,7 +262,7 @@ fn check_env_pair(name: &str, value: &str, from_parent: bool) -> io::Result<()> 
         name
     };
     if rest.contains('=') {
-        return Err(bad("名前に = がある"));
+        return Err(bad(PtyError::EnvNameEquals(name.to_owned())));
     }
     Ok(())
 }
@@ -450,9 +446,7 @@ pub fn wait_process(process: &OwnedHandle, timeout_ms: u32) -> io::Result<Option
         }
         WAIT_TIMEOUT => Ok(None),
         WAIT_FAILED => Err(io::Error::last_os_error()),
-        other => Err(io::Error::other(format!(
-            "WaitForSingleObject が {other} を返した"
-        ))),
+        other => Err(io::Error::other(crate::PtyError::UnexpectedWait(other))),
     }
 }
 
@@ -605,7 +599,7 @@ pub fn spawn(pc: &PseudoConsole, options: &SpawnOptions<'_>) -> io::Result<Child
     if options.command_line.contains('\0') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "コマンドラインに NUL がある",
+            crate::PtyError::CommandNul,
         ));
     }
     let (vars, removed_env) = options.env.resolve()?;
@@ -618,7 +612,7 @@ pub fn spawn(pc: &PseudoConsole, options: &SpawnOptions<'_>) -> io::Result<Child
             if wide.contains(&0) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "作業ディレクトリに NUL がある",
+                    crate::PtyError::DirectoryNul,
                 ));
             }
             Some(wide.into_iter().chain(Some(0)).collect())
@@ -675,14 +669,18 @@ pub fn spawn(pc: &PseudoConsole, options: &SpawnOptions<'_>) -> io::Result<Child
             OwnedHandle::from_raw(info.hThread),
         )
     };
-    let process = process.ok_or_else(|| io::Error::other("プロセスのハンドルが無効"))?;
+    let process = process.ok_or_else(|| {
+        io::Error::other(crate::PtyError::InvalidHandle("CreateProcessW (hProcess)"))
+    })?;
     let child = Child {
         process,
         pid: info.dwProcessId,
         removed_env,
     };
     if suspend != 0 {
-        let thread = thread.ok_or_else(|| io::Error::other("スレッドのハンドルが無効"));
+        let thread = thread.ok_or_else(|| {
+            io::Error::other(crate::PtyError::InvalidHandle("CreateProcessW (hThread)"))
+        });
         let started = pc.wait_ready().and(thread).and_then(|thread| {
             // SAFETY: いま止めた状態で作った、子の最初のスレッドである。
             match unsafe { ResumeThread(thread.as_raw()) } {
@@ -723,8 +721,9 @@ pub fn child_processes(parent: u32) -> io::Result<Vec<ProcessEntry>> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: 成功したので、いま作った自分のハンドルである。
-    let snapshot = unsafe { OwnedHandle::from_raw(raw) }
-        .ok_or_else(|| io::Error::other("スナップショットのハンドルが無効"))?;
+    let snapshot = unsafe { OwnedHandle::from_raw(raw) }.ok_or_else(|| {
+        io::Error::other(crate::PtyError::InvalidHandle("CreateToolhelp32Snapshot"))
+    })?;
     // SAFETY: この構造体は整数と配列だけからなる。全部のビットが 0 の値は正しい値である。
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;

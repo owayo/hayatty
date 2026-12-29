@@ -71,7 +71,9 @@ pub fn pipe(buffer_bytes: u32) -> io::Result<(OwnedHandle, OwnedHandle)> {
     let pair = unsafe { (OwnedHandle::from_raw(read), OwnedHandle::from_raw(write)) };
     match pair {
         (Some(r), Some(w)) => Ok((r, w)),
-        _ => Err(io::Error::other("CreatePipe が無効なハンドルを返した")),
+        _ => Err(io::Error::other(crate::PtyError::InvalidHandle(
+            "CreatePipe",
+        ))),
     }
 }
 
@@ -136,7 +138,7 @@ pub fn write_all(handle: &OwnedHandle, mut data: &[u8]) -> io::Result<()> {
             let code = unsafe { GetLastError() };
             return Err(match code {
                 ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED => {
-                    io::Error::new(io::ErrorKind::BrokenPipe, "パイプの相手が閉じている")
+                    io::Error::new(io::ErrorKind::BrokenPipe, crate::PtyError::PipeClosed)
                 }
                 _ => io::Error::from_raw_os_error(code as i32),
             });
@@ -144,7 +146,7 @@ pub fn write_all(handle: &OwnedHandle, mut data: &[u8]) -> io::Result<()> {
         if wrote == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
-                "WriteFile が 0 バイトを返した",
+                crate::PtyError::WriteZero,
             ));
         }
         data = &data[wrote as usize..];

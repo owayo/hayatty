@@ -56,7 +56,10 @@ fn lock(runtime: &Path) -> io::Result<Option<File>> {
     if meta.uid() != user() || meta.mode() & 0o077 != 0 {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
-            "invalid window socket directory",
+            tr!(
+                "ウィンドウ通信用フォルダの所有者またはアクセス権が正しくありません。",
+                "Invalid owner or permissions for the window socket directory."
+            ),
         ));
     }
     folder.lock()?;
@@ -315,6 +318,24 @@ mod tests {
             }
         });
         assert!(!runtime.exists());
+    }
+
+    #[test]
+    fn invalid_socket_directory_uses_the_display_language() {
+        use crate::language::Choice;
+        let runtime = new_path();
+        fs::create_dir(&runtime).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o770)).unwrap();
+        for (choice, expected) in [
+            (Choice::English, "socket directory"),
+            (Choice::Japanese, "フォルダ"),
+        ] {
+            choice.apply();
+            let err = lock(&runtime).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+        fs::remove_dir(runtime).unwrap();
     }
 
     #[test]

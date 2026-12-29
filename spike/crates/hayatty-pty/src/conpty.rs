@@ -26,6 +26,7 @@ use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use windows_sys::core::HRESULT;
 
+use crate::PtyError;
 use crate::fileinfo::file_version;
 use crate::handle::{OwnedHandle, pipe};
 use crate::launch::launch;
@@ -79,9 +80,10 @@ pub fn pinned_bundle(dir: &Path) -> io::Result<BundledFiles> {
     if dll_sha256 != PINNED_DLL_SHA256 || exe_sha256 != PINNED_EXE_SHA256 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "同梱版の ConPTY が、確かめた版と違う（conpty.dll {dll_sha256}、OpenConsole.exe {exe_sha256}）"
-            ),
+            PtyError::BundleMismatch {
+                dll_sha256,
+                exe_sha256,
+            },
         ));
     }
     Ok(BundledFiles {
@@ -230,9 +232,8 @@ impl Api {
                 let library = Library(module);
                 let need = |name: &[u8]| {
                     find(module, name).ok_or_else(|| {
-                        io::Error::other(format!(
-                            "conpty.dll に {} が無い",
-                            String::from_utf8_lossy(&name[..name.len() - 1])
+                        io::Error::other(PtyError::MissingExport(
+                            String::from_utf8_lossy(&name[..name.len() - 1]).into_owned(),
                         ))
                     })
                 };
@@ -271,12 +272,9 @@ impl Api {
     }
 }
 
-fn check(hr: HRESULT, what: &str) -> io::Result<()> {
+fn check(hr: HRESULT, failure: fn(u32) -> PtyError) -> io::Result<()> {
     if hr < 0 {
-        Err(io::Error::other(format!(
-            "{what} が失敗した（HRESULT {:#010x}）",
-            hr as u32
-        )))
+        Err(io::Error::other(failure(hr as u32)))
     } else {
         Ok(())
     }
@@ -354,6 +352,17 @@ impl std::fmt::Display for ConsoleError {
 
 impl std::error::Error for ConsoleError {}
 
+impl PtyError {
+    /// Look through the creation-stage marker without changing the retry decision.
+    pub fn from_io(err: &io::Error) -> Option<&Self> {
+        let inner = err.get_ref()?;
+        if let Some(created) = inner.downcast_ref::<ConsoleError>() {
+            return created.0.get_ref()?.downcast_ref();
+        }
+        inner.downcast_ref()
+    }
+}
+
 /// 疑似コンソールを作る段階で失敗したか。真なら子はまだ動いていないので、別の実体でやり直せる。
 pub fn console_failed(err: &io::Error) -> bool {
     err.get_ref().is_some_and(|e| e.is::<ConsoleError>())
@@ -376,7 +385,7 @@ fn create_inbox(
     // SAFETY: 2 つのハンドルは開いたパイプの端で、`hpc` は有効な出力先である。
     // 疑似コンソールは、渡したハンドルを自分用に複製する。
     let hr = unsafe { CreatePseudoConsole(size, input.as_raw(), output.as_raw(), flags, &mut hpc) };
-    check(hr, "疑似コンソールの作成")?;
+    check(hr, PtyError::Create)?;
     Ok((hpc, before.and_then(find_host), None))
 }
 
@@ -408,7 +417,7 @@ fn create_bundled(
             &mut hpc,
         )
     };
-    check(hr, "疑似コンソールの作成")?;
+    check(hr, PtyError::Create)?;
     // 成功したら、閉じる関数が 3 つとも閉じる。
     started.process.into_raw();
     started.reference.into_raw();
@@ -507,7 +516,7 @@ impl PseudoConsole {
             WAIT_OBJECT_0 => Ok(()),
             WAIT_TIMEOUT => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "OpenConsole の準備が終わらない",
+                PtyError::HostTimeout,
             )),
             _ => Err(io::Error::last_os_error()),
         }
@@ -541,7 +550,7 @@ impl PseudoConsole {
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
         // SAFETY: `hpc` は、まだ閉じていない自分の疑似コンソールである。
         let hr = unsafe { (self.api.resize)(self.hpc, coord(cols, rows)) };
-        check(hr, "疑似コンソールの大きさの変更")
+        check(hr, PtyError::Resize)
     }
 
     /// 待たずに大きさを変える。前の変更が読まれずにたまり、書けば待つことになるなら、何もせずに
@@ -618,7 +627,7 @@ impl PseudoConsole {
         }
         // SAFETY: `hpc` は、まだ閉じていない自分の疑似コンソールである。
         let hr = unsafe { release(self.hpc) };
-        check(hr, "疑似コンソールの参照を手放す処理")?;
+        check(hr, PtyError::Release)?;
         self.released = true;
         Ok(true)
     }
@@ -728,6 +737,20 @@ mod tests {
         assert!(!early, "準備の前に子が動いた");
         assert!(!console.starting());
         assert_eq!(child.wait(10_000).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn console_creation_preserves_the_operation_and_hresult() {
+        let cause = check(0x8007_0005u32 as i32, PtyError::Create).unwrap_err();
+        assert!(!console_failed(&cause));
+        let err = io::Error::new(cause.kind(), ConsoleError(cause));
+        assert!(console_failed(&err));
+        assert!(matches!(
+            PtyError::from_io(&err),
+            Some(PtyError::Create(0x8007_0005))
+        ));
+        assert!(err.to_string().contains("0x80070005"));
+        assert!(check(0, PtyError::Create).is_ok());
     }
 
     #[test]

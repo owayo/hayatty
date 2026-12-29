@@ -3651,7 +3651,10 @@ fn key_repeat_uses_the_volatile_registration_domain() {
 
 pub fn run(launch: Launch) -> ExitCode {
     if !launch.transient() {
-        let single = crate::preferences::read(crate::preferences::Setting::SingleWindow);
+        let config = crate::preferences::snapshot();
+        crate::language::Choice::read(&config).apply();
+        let single =
+            crate::preferences::read_from(&config, crate::preferences::Setting::SingleWindow);
         match crate::window_launch::register_or_forward(
             &launch.dir,
             single,
@@ -3660,7 +3663,6 @@ pub fn run(launch: Launch) -> ExitCode {
             Ok(Some(endpoint)) => LAUNCH_ENDPOINT.set(Some(endpoint)),
             Ok(None) => return ExitCode::SUCCESS,
             Err(err) => {
-                crate::preferences::init_language();
                 error(&tr_format!(
                     "ウィンドウを開けません: {err}",
                     "Cannot open window: {err}"

@@ -706,7 +706,7 @@ impl Slot {
     /// 端末の側の処理を呼ぶ。
     fn call<T: Default>(&mut self, job: impl FnOnce(&mut dyn Client) -> T) -> T {
         catch_unwind(AssertUnwindSafe(|| job(&mut *self.client))).unwrap_or_else(|_| {
-            self.fail(io::Error::other("端末の処理が異常終了した"));
+            self.fail(io::Error::other(crate::PtyError::TerminalPanicked));
             T::default()
         })
     }
@@ -1019,8 +1019,9 @@ impl Worker {
                 self.slots.insert(id, slot);
                 let shared = self.shared.clone();
                 let job = Box::new(move || {
-                    let result = catch_unwind(AssertUnwindSafe(open))
-                        .unwrap_or_else(|_| Err(io::Error::other("起動の処理が異常終了した")));
+                    let result = catch_unwind(AssertUnwindSafe(open)).unwrap_or_else(|_| {
+                        Err(io::Error::other(crate::PtyError::StartupPanicked))
+                    });
                     shared.post(id, Message::Opened(Box::new(result)));
                 });
                 if let Err(err) = self.shared.help(job, true) {
