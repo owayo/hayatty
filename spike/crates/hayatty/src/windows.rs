@@ -4183,6 +4183,14 @@ mod tests {
             received
         }
 
+        /// 端末を、ウィンドウに入る大きさにする。本体と同じく、最後の行の下は余白だけになる。
+        pub(super) fn fit(&self) {
+            with_app(|a| {
+                let (cols, rows) = a.size();
+                a.tab_mut().term.resize(cols, rows);
+            });
+        }
+
         /// 届いているメッセージをすべて処理する。無効になっている所も描く。
         pub(super) fn flush(&mut self) {
             // SAFETY: このスレッドのメッセージだけを取り出す。

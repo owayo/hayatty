@@ -2199,9 +2199,13 @@ impl Terminal {
     pub(crate) fn erase_display(&mut self, mode: u16) {
         match mode {
             0 => {
+                let restart = self.col == 0 && self.keep_command(self.row);
                 self.erase_range(self.cur_phys, self.col, self.cols);
                 for r in self.row + 1..self.rows {
                     self.erase_range(self.phys(r), 0, self.cols);
+                }
+                if restart {
+                    self.restart_output(self.row);
                 }
                 if self.col == 0 {
                     if self.row == 0 {
@@ -2225,10 +2229,14 @@ impl Terminal {
                 {
                     self.scroll_screen_up(last + 1);
                 }
+                let restart = self.keep_command(0);
                 for r in 0..self.rows {
                     self.erase_range(self.phys(r), 0, self.cols);
                 }
                 self.begin_line_at(0);
+                if restart {
+                    self.restart_output(0);
+                }
                 self.rows_erased(0, true);
             }
             3 => {

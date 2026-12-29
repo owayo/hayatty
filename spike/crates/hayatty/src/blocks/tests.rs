@@ -1168,3 +1168,113 @@ fn filter_restores_the_requested_position_after_width_and_height_changes() {
     assert_eq!(f.buffered().offset, 0);
     assert_eq!(f.visible_rows(2).next(), None);
 }
+
+/// 実行中に画面を消しても、記録は前のコマンドと入れ替わらず、消した後の出力だけを指す。
+#[test]
+fn a_running_command_that_clears_the_screen_keeps_its_own_record() {
+    const PROMPT: &str = "\x1b]133;A\x07$ \x1b]133;B\x07";
+    let new = |range: Range<usize>| -> String { range.map(|n| format!("new {n}\r\n")).collect() };
+    for erase in [
+        "\x1b[H\x1b[2J",
+        "\x1b[2J\x1b[H",
+        "\x1b[H\x1b[J",
+        "\x1b[H\x1b[2J\x1b[3J",
+        "\x1b[3J\x1b[H\x1b[2J",
+    ] {
+        for old in [1, 3, 40] {
+            let context = format!("{erase:?} after {old} lines");
+            let mut app = crate::app::tests::app();
+            app.tab_mut().term = Terminal::new(30, 12, Default::default());
+            let mut feed = |text: &str| app.tab_mut().term.feed(text.as_bytes());
+            feed(&format!(
+                "{PROMPT}seq old\r\n\x1b]133;C\x07{}",
+                numbers(old)
+            ));
+            feed(&format!("\x1b]133;D;0\x07{PROMPT}clear; make test\r\n"));
+            feed("\x1b]133;C\x07");
+            let term = &mut app.tab_mut().term;
+            let previous = term.commands()[0].clone();
+            // 画面の外にある行だけが、消した後も残る。
+            let top = term.text_pos_of(0, 0);
+            let kept = (top > previous.output && !erase.contains("3J"))
+                .then(|| term.extract_text(previous.output, top));
+            term.feed(erase.as_bytes());
+            term.feed(new(1..4).as_bytes());
+
+            let check = |app: &mut crate::app::App, lines: &str, status: bool| {
+                let term = &mut app.tab_mut().term;
+                let b = term.commands().back().unwrap().clone();
+                assert_eq!(
+                    (b.end.is_some(), b.status),
+                    (status, status.then_some(1)),
+                    "{context}"
+                );
+                let copied = with_prompt(term, &b, Part::Command, "zsh");
+                assert_eq!(copied, "$ clear; make test", "{context}");
+                let output = extract(term, &b, Part::Output);
+                assert_eq!(output, lines.replace("\r\n", "\n").trim_end(), "{context}");
+                assert_eq!(
+                    app.block_at(0).map(|b| b.output),
+                    Some(b.output),
+                    "{context}"
+                );
+            };
+            check(&mut app, &new(1..4), false);
+            let term = &mut app.tab_mut().term;
+            term.feed(new(4..10).as_bytes());
+            term.feed(format!("\x1b]133;D;1\x07{PROMPT}").as_bytes());
+            check(&mut app, &new(1..10), true);
+
+            let term = &mut app.tab_mut().term;
+            let left = term.commands().len() - 1;
+            assert_eq!(left, usize::from(kept.is_some()), "{context}");
+            if let Some(kept) = kept {
+                let b = term.commands()[0].clone();
+                assert_eq!(extract(term, &b, Part::Command), "seq old", "{context}");
+                assert_eq!(
+                    extract(term, &b, Part::Output),
+                    kept.trim_end(),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_filter_and_the_selection_follow_a_command_that_clears_the_screen() {
+    use crate::{app::tests::connect_output, shell::Output};
+    let mut a = crate::app::tests::app();
+    let output = connect_output(a.tab_mut());
+    let print = |a: &mut crate::app::App, text: &str| {
+        output.send(Output::from_bytes(text.as_bytes())).unwrap();
+        a.sync_output();
+    };
+    let prompt = "\x1b]133;A\x07$ \x1b]133;B\x07";
+    print(
+        &mut a,
+        &format!("{prompt}watch\r\n\x1b]133;C\x07new 0\r\nother\r\n"),
+    );
+    a.toggle_filter();
+    a.write("new");
+    let selected = a.tab().term.commands()[0].prompt;
+    a.tab_mut().selected = Some(selected);
+    let rows = |a: &crate::app::App| -> Vec<String> {
+        let filter = a.tab().filter.as_ref().unwrap();
+        filter.visible_rows(9).map(str::to_owned).collect()
+    };
+    assert_eq!(rows(&a), ["new 0"]);
+    // 監視するツールは、同じコマンドの中で何度も画面を消す。
+    for n in [1, 3] {
+        let text = format!("\x1b[H\x1b[2Jnew {n}\r\nother\r\nnew {}\r\n", n + 1);
+        print(&mut a, &text);
+        assert_eq!(rows(&a), [format!("new {n}"), format!("new {}", n + 1)]);
+        let b = a.tab().term.commands().back().unwrap();
+        assert_eq!(a.tab().selected, Some(b.prompt));
+        assert_eq!(a.block().map(|b| b.output), Some(b.output));
+    }
+    // 打った文字が画面に残っていなくても、上に固定する見出しにはコマンドの名前を出す。
+    a.toggle_filter();
+    print(&mut a, &"line\r\n".repeat(40));
+    assert_eq!(a.pinned_name(), Some("watch"));
+}

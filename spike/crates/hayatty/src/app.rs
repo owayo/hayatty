@@ -569,9 +569,17 @@ impl Tab {
                 self.share = Some(share);
             }
         }
+        // 画面を消したコマンドの記録は、位置が変わる。選択とフィルタは、同じコマンドを追う。
+        let moved = self.term.take_moved_command();
+        if let Some((_, to)) = moved.filter(|&(from, _)| self.selected == Some(from)) {
+            self.selected = Some(to);
+        }
         // 前面のフィルタは、見えている行を前後で比べるため、呼び出し側が追いつかせる。
         if let Some(f) = &mut self.filter {
             f.pending |= (received > 0 && streaming) || f.expired(&self.term);
+            if let Some((_, to)) = moved.filter(|&(from, _)| from == f.block) {
+                f.follow(to);
+            }
         }
         update
     }
@@ -2543,6 +2551,8 @@ impl App {
             return;
         }
         let (prompt, start) = (block.prompt, block.input);
+        // 画面を消したコマンドは、打った文字が画面に残っていない。
+        let cleared = block.command.clone().filter(|_| start == block.output);
         let finished = block.end;
         let end = block.output.min(TextPos {
             line: start.line,
@@ -2563,7 +2573,10 @@ impl App {
         let known = self.pinned.take();
         let known = known.filter(|p| (p.prompt, p.end) == (prompt, finished));
         let name = known.and_then(|p| p.name).unwrap_or_else(|| {
-            let text = self.tab_mut().term.extract_text(start, end);
+            let text = match &cleared {
+                Some(command) => command.to_string(),
+                None => self.tab_mut().term.extract_text(start, end),
+            };
             text.split_whitespace()
                 .next()
                 .filter(|s| !s.contains('='))

@@ -55,7 +55,9 @@ pub fn extract(term: &mut Terminal, block: &CommandBlock, part: Part) -> String 
 pub fn with_prompt(term: &mut Terminal, block: &CommandBlock, part: Part, shell: &str) -> String {
     let mut text = extract(term, block, part);
     // The command is not part of the text if its position is unknown or it left the history.
-    if text.is_empty() || block.input == block.output || block.input < term.history().first_pos() {
+    // A command that cleared the screen is kept in the record, with no text of its own left.
+    let unknown = block.input == block.output && block.command.is_none();
+    if text.is_empty() || unknown || block.input < term.history().first_pos() {
         return text;
     }
     let prompt = extract(term, block, Part::Prompt);
@@ -104,6 +106,13 @@ impl Filter {
         };
         f.refresh(term, b, cols);
         f
+    }
+
+    /// 画面を消したコマンドの記録を、動いた先で追い直す。検索語はそのまま使う。
+    pub fn follow(&mut self, block: TextPos) {
+        self.block = block;
+        self.index = Index::Buffered(Buffered::default());
+        self.pending = true;
     }
 
     /// 読み出した行が、履歴から消えたか。それより前の行だけが消えても、結果は変わらない。

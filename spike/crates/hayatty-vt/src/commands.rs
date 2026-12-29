@@ -42,6 +42,8 @@ pub(crate) struct Commands {
     cwd: String,
     blocks: VecDeque<CommandBlock>,
     generation: u64,
+    /// 画面と一緒に始まりが消えて動かした記録の、元と先のプロンプトの位置。
+    moved: Option<(TextPos, TextPos)>,
 }
 
 /// 打ったコマンドの始まりと、`CommandBlock::command` に持つ文字列。
@@ -65,14 +67,27 @@ impl Commands {
     }
 
     /// `at` から先に、コマンドの出力ではない文字を書く前に呼ぶ。画面を消しても記録は元の行を指すので、
-    /// `at` より先の範囲を切り詰め、出力が `at` より先で始まる記録は捨てる。
+    /// `at` より先の範囲を切り詰め、出力が `at` より先で始まる記録は捨てる。画面を消してから何も
+    /// 出さなかったコマンドも、`at` より前には何も残っていないので捨てる。
     pub(crate) fn end_before(&mut self, at: TextPos) {
-        while self.blocks.back().is_some_and(|b| b.output > at) {
+        let gone = |b: &CommandBlock| b.output > at || b.prompt >= at;
+        while self.blocks.back().is_some_and(gone) {
             self.blocks.pop_back();
         }
         // 記録を足す前にも呼ぶので、範囲は重ならない。それより前の記録は、`at` までに終わっている。
         if let Some(b) = self.blocks.back_mut() {
             b.end = b.end.map(|end| end.min(at));
+        }
+    }
+
+    /// 打ったコマンドの合計が上限を超えたら、古いものから捨てる。捨てたものは画面から取り出す。
+    fn limit_typed(&mut self) {
+        let mut bytes = 0;
+        for b in self.blocks.iter_mut().rev() {
+            bytes += b.command.as_ref().map_or(0, |s| s.len());
+            if bytes > TYPED_MAX_BYTES {
+                b.command = None;
+            }
         }
     }
 }
@@ -138,6 +153,54 @@ impl Terminal {
         if all || self.commands.redrawn().is_none() {
             self.commands.erased = Some(self.text_pos_of(row, 0));
         }
+    }
+
+    /// 画面の `row` 行目から下を消す前に呼ぶ。実行中のコマンドの文字がそこにあれば、消える前に控える。
+    /// 真を返したら、消した後で `restart_output` を呼ぶ。
+    pub(crate) fn keep_command(&mut self, row: usize) -> bool {
+        let running = self.commands.blocks.back().filter(|b| b.end.is_none());
+        let Some(b) = running.filter(|_| !self.alternate_screen()) else {
+            return false;
+        };
+        let (input, output, unknown) = (b.input, b.output, b.command.is_none());
+        if output <= self.text_pos_of(row, 0) {
+            return false;
+        }
+        if unknown
+            && let Some(text) =
+                self.extract_text_bounded(input, output, SCREEN_MAX_BYTES, usize::MAX)
+            && !text.is_empty()
+        {
+            let text = text.strip_suffix('\n').unwrap_or(&text);
+            self.commands.blocks.back_mut().unwrap().command = Some(text.into());
+            self.commands.limit_typed();
+        }
+        true
+    }
+
+    /// 実行中のコマンドの出力を、消した行の頭から始め直す。そのままだと、次のプロンプトよりも先を
+    /// 指した記録が捨てられて、前のコマンドが新しい出力まで含んでしまう。
+    pub(crate) fn restart_output(&mut self, row: usize) {
+        self.begin_line_at(row);
+        let at = self.text_pos_of(row, 0);
+        let c = &mut self.commands;
+        let Some(mut b) = c.blocks.pop_back() else {
+            return;
+        };
+        // 前のコマンドの出力も、ここから先には残っていない。
+        c.end_before(at);
+        let prompt = b.prompt;
+        (b.prompt, b.input, b.output) = (prompt.min(at), b.input.min(at), at);
+        if b.prompt != prompt {
+            let first = c.moved.filter(|&(_, to)| to == prompt);
+            c.moved = Some((first.map_or(prompt, |(from, _)| from), b.prompt));
+        }
+        c.blocks.push_back(b);
+    }
+
+    /// 前に呼んでから、画面を消したために動いた記録の、元と先の `CommandBlock::prompt`。
+    pub fn take_moved_command(&mut self) -> Option<(TextPos, TextPos)> {
+        self.commands.moved.take()
     }
 
     /// `at` に `133;B` が届いたプロンプトの始まり。
@@ -449,21 +512,11 @@ impl Terminal {
                 if let Some(block) = self.started_command(info, at) {
                     let c = &mut self.commands;
                     c.end_before(block.prompt);
-                    while c.blocks.back().is_some_and(|b| b.prompt >= block.prompt) {
-                        c.blocks.pop_back();
-                    }
                     if c.blocks.len() >= 1024 {
                         c.blocks.pop_front();
                     }
                     c.blocks.push_back(block);
-                    // 上限を超えたら、古いものから捨てる。捨てたものは画面から取り出す。
-                    let mut bytes = 0;
-                    for b in c.blocks.iter_mut().rev() {
-                        bytes += b.command.as_ref().map_or(0, |s| s.len());
-                        if bytes > TYPED_MAX_BYTES {
-                            b.command = None;
-                        }
-                    }
+                    c.limit_typed();
                 }
             }
             "D" => {}
@@ -512,6 +565,50 @@ mod tests {
                 assert_eq!(read(second.prompt, second.input), "$ ");
                 assert_eq!(read(second.input, second.output), "next\n");
             }
+        }
+    }
+
+    /// 実行中のコマンドの始まりが消えたときだけ、記録を動かす。
+    #[test]
+    fn erasing_moves_only_a_running_command_whose_start_is_gone() {
+        let run = |erase: &str| {
+            let mut t = Terminal::new(20, 6, Default::default());
+            t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07old\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
+            t.feed(b"\x1b]133;A\x07~/dir\r\n$ \x1b]133;B\x07run\r\n\x1b]133;C\x07");
+            let before = t.commands().back().unwrap().clone();
+            t.feed(erase.as_bytes());
+            let after = t.commands().back().unwrap().clone();
+            let moved = t.take_moved_command();
+            assert_eq!(moved.is_some(), before.prompt != after.prompt, "{erase:?}");
+            assert!(t.take_moved_command().is_none());
+            (t, before, after)
+        };
+        let positions = |b: &CommandBlock| (b.prompt, b.input, b.output);
+        // 出力の最初の行から下、代替画面、画面を履歴へ送る消し方では、打った文字が残る。
+        for erase in ["\x1b[J", "\x1b[?1049h\x1b[H\x1b[2J\x1b[?1049l", "\x1b[22J"] {
+            let (mut t, before, after) = run(erase);
+            assert_eq!(positions(&before), positions(&after), "{erase:?}");
+            assert!(after.command.is_none());
+            assert_eq!(t.extract_text(after.input, after.output), "run\n");
+        }
+        // 打った行だけが消えたら、上に残っているプロンプトは動かさない。
+        let (t, before, after) = run("\x1b[A\x1b[J");
+        assert_eq!(after.prompt, before.prompt);
+        assert_eq!(after.output, t.text_pos_of(3, 0));
+        assert_eq!(after.command.as_deref(), Some("run"));
+        // 全部が消えたら、消した行の頭から始め直す。前の記録は残らない。
+        for erase in ["\x1b[H\x1b[J", "\x1b[2J\x1b[H", "\x1b[H\x1b[2J\x1b[3J"] {
+            let (mut t, _, after) = run(erase);
+            let top = t.text_pos_of(0, 0);
+            assert_eq!(positions(&after), (top, top, top), "{erase:?}");
+            assert_eq!(after.command.as_deref(), Some("run"));
+            assert_eq!(t.commands().len(), 1);
+            // もう一度消しても、同じ所から始まる。
+            t.feed(b"one\r\ntwo\r\n\x1b[H\x1b[2J");
+            assert_eq!(positions(t.commands().back().unwrap()), (top, top, top));
+            // 何も出さずに終われば、次のプロンプトに記録を残さない。
+            t.feed(b"\x1b[H\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+            assert!(t.commands().is_empty(), "{erase:?}");
         }
     }
 

@@ -152,7 +152,11 @@ impl Slide {
     }
 
     fn move_window(&self, hwnd: HWND, app: &App, dpi: f32) -> bool {
-        let rect = Band::new(app, dpi, self.area.clone()).rect;
+        let mut rect = Band::new(app, dpi, self.area.clone()).rect;
+        // 端末のすべての行を表す帯は、最後の行の下の余白も含む。余白まで動かすと、画面の外へ
+        // 出た行の画素が余白に残り、描き直す行には入らない。
+        let grid = RowGrid::new(app.font.line_height(), dpi);
+        rect.bottom = grid.device(logical_rows(app, &self.area).end);
         (unsafe { GetUpdateRect(hwnd, null_mut(), 0) == 0 })
             && scroll_window(hwnd, rect, self.pixels(app, dpi))
     }
