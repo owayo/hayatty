@@ -14,6 +14,7 @@ impl Terminal {
         self.cancel_clipboard_transfer();
         self.cancel_image_transfer();
         self.cancel_sync_output();
+        self.clear_title();
         if self.alternate_screen() {
             self.discard_alternate_images();
             self.leave_alt_screen();
