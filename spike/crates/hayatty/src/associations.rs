@@ -138,24 +138,26 @@ pub fn set_folder_menu(on: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Windows 11 blocks script files by default. The policy in the arguments applies to this process only.
+fn register(script: &std::path::Path) -> io::Result<std::process::Command> {
+    use std::os::windows::process::CommandExt;
+    let windows = std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("Windows"))?;
+    let shell =
+        std::path::Path::new(&windows).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut command = std::process::Command::new(shell);
+    command
+        .args(["-NoProfile", "-NonInteractive"])
+        .args(["-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script)
+        .arg("-Interactive")
+        .creation_flags(0x08000000);
+    Ok(command)
+}
+
 // Settings can be used after a silent installation or a declined Windows consent prompt.
 pub fn enable_primary_menu() -> io::Result<()> {
-    use std::{os::windows::process::CommandExt, process::Command};
-    let exe = std::env::current_exe()?;
-    let script = exe.with_file_name("Hayatty.Explorer.ps1");
-    let windows = std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("Windows"))?;
-    if script.is_file()
-        && Command::new(
-            std::path::PathBuf::from(windows)
-                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-        )
-        .args(["-NoProfile", "-NonInteractive", "-File"])
-        .arg(script)
-        .args(["-Action", "Enable", "-Interactive"])
-        .creation_flags(0x08000000)
-        .status()?
-        .success()
-    {
+    let script = std::env::current_exe()?.with_file_name("Hayatty.Explorer.ps1");
+    if script.is_file() && register(&script)?.status()?.success() {
         Ok(())
     } else {
         Err(io::Error::other(tr!(
@@ -289,6 +291,24 @@ fn notify_explorer() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_explorer_script_runs_under_the_default_policy_of_windows_11() {
+        let name = format!("hayatty-explorer-{}.ps1", std::process::id());
+        let script = std::env::temp_dir().join(name);
+        std::fs::write(
+            &script,
+            "param([switch] $Interactive)\nif ($Interactive) { exit 41 }",
+        )
+        .unwrap();
+        let mut command = register(&script).unwrap();
+        let status = command
+            .env("PSExecutionPolicyPreference", "Restricted")
+            .status();
+        std::fs::remove_file(&script).unwrap();
+        assert_eq!(status.unwrap().code(), Some(41));
+    }
+
     #[test]
     fn folder_verbs_are_paired_and_never_take_over_another_install() -> io::Result<()> {
         let hive = RegKey::predef(HKEY_CURRENT_USER);

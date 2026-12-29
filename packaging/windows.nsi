@@ -3,7 +3,9 @@ Unicode true
 !include "FileFunc.nsh"
 !include "Sections.nsh"
 !include "x64.nsh"
+!include "WinVer.nsh"
 !define UNINSTALL "Software\Microsoft\Windows\CurrentVersion\Uninstall\Hayatty"
+!define POWERSHELL '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden'
 Name "Hayatty"
 OutFile "..\dist\hayatty-windows-x64-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Hayatty"
@@ -102,7 +104,8 @@ menuSaved:
       ${EndIf}
     ${EndIf}
     ClearErrors
-    ExecWait '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -File "$INSTDIR\Hayatty.Explorer.ps1" -Action Enable $3' $0
+    ; Windows 11 blocks script files by default. This applies to the new process only.
+    ExecWait '${POWERSHELL} -ExecutionPolicy Bypass -File "$INSTDIR\Hayatty.Explorer.ps1" $3' $0
     ${If} ${Errors}
     ${OrIf} $0 != 0
       MessageBox MB_OK|MB_ICONINFORMATION "$(LegacyMenu)" /SD IDOK
@@ -151,11 +154,13 @@ FunctionEnd
 
 Section "Uninstall"
   SetShellVarContext current
-  ClearErrors
-  ExecWait '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -File "$INSTDIR\Hayatty.Explorer.ps1" -Action Remove' $0
-  IfErrors failed
-  StrCmp $0 "0" +2
-  Goto failed
+  ${If} ${AtLeastBuild} 22000
+    ClearErrors
+    ; Group Policy can block script files whatever the arguments say. Removal must not depend on one.
+    ExecWait `${POWERSHELL} -Command "$$ErrorActionPreference = 'Stop'; Get-AppxPackage -Name owayo.Hayatty.Explorer | Remove-AppxPackage"` $0
+    IfErrors failed
+    StrCmp $0 "0" 0 failed
+  ${EndIf}
   ClearErrors
   ExecWait '"$INSTDIR\hayatty.exe" --folder-menu off' $0
   IfErrors failed

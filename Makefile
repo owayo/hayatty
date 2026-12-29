@@ -8,7 +8,9 @@ CLI_FLAGS = $(CARGO_FLAGS) --manifest-path $(MANIFEST) -p hayatty
 CLI_TARGET := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),spike/target)
 ifeq ($(OS),Windows_NT)
 INSTALL_DIR ?= $(LOCALAPPDATA)/Programs/Hayatty
-INSTALLER = $(RUN) powershell.exe -NoProfile -NonInteractive -File packaging/local-windows.ps1
+# Windows 11 blocks script files by default. This applies to each process only.
+POWERSHELL := powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File
+INSTALLER = $(RUN) $(POWERSHELL) packaging/local-windows.ps1
 EXE := .exe
 PYTHON ?= python
 else
@@ -69,12 +71,12 @@ ifeq ($(OS),Windows_NT)
 .PHONY: compare-cmd
 compare-cmd: comparison-inputs ## Compare throughput, CPU and memory with Windows Command Prompt
 	$(RUN) cargo build $(CLI_FLAGS) --release --target-dir "$(CLI_TARGET)"
-	powershell.exe -NoProfile -NonInteractive -File scripts/compare-cmd.ps1 -Target "$(CLI_TARGET)" $(ARGS)
+	$(POWERSHELL) scripts/compare-cmd.ps1 -Target "$(CLI_TARGET)" $(ARGS)
 
 .PHONY: store store-check
 store store-check: ## Build a Store MSIX or validate a test package with store-check
 	$(RUN) cargo build $(CLI_FLAGS) --release --features store --target-dir "$(CLI_TARGET)/store"
-	powershell.exe -NoProfile -NonInteractive -File packaging/store/package.ps1 -Binary "$(CLI_TARGET)/store/release/hayatty.exe" $(if $(filter store-check,$@),-TestOnly)
+	$(POWERSHELL) packaging/store/package.ps1 -Binary "$(CLI_TARGET)/store/release/hayatty.exe" $(if $(filter store-check,$@),-TestOnly)
 endif
 
 ifneq ($(OS),Windows_NT)
@@ -94,7 +96,7 @@ endif
 installer: ## Build the desktop installers and portable archive in dist
 	$(RUN) cargo build $(CLI_FLAGS) --release --target-dir "$(CLI_TARGET)"
 ifeq ($(OS),Windows_NT)
-	$(RUN) powershell.exe -NoProfile -NonInteractive -File packaging/package-windows.ps1 "$(CLI_TARGET)/release/hayatty.exe"
+	$(RUN) $(POWERSHELL) packaging/package-windows.ps1 "$(CLI_TARGET)/release/hayatty.exe"
 else
 	bash packaging/package-macos.sh "$(CLI_TARGET)/release/hayatty"
 endif
