@@ -438,7 +438,10 @@ impl Tab {
                         // 表示行と未読印は変えず、バッチの最後にタブ表示の差分だけを反映する。
                         self.feed_output(bytes);
                     } else if let Some(screen) = &mut display {
-                        update.repaint |= screen.feed(self, bytes);
+                        // A visible neighbour can also be showing scrollback. Refresh
+                        // it for terminal data, not for unchanged bells or tab status.
+                        update.repaint |=
+                            screen.feed(self, bytes) || (!active && !screen.holding(self.id));
                     } else {
                         update.repaint |= !self.unread;
                         self.unread = true;
@@ -482,7 +485,7 @@ impl Tab {
                     if crate::measure::pipeline::active() {
                         crate::measure::pipeline::ended(&status, &self.term);
                     }
-                    update.repaint |= active;
+                    update.repaint |= display.is_some();
                     update.share_changed |= self.share.is_some();
                     if let Some(screen) = &mut display {
                         screen.finish(self);
@@ -2238,8 +2241,7 @@ impl App {
                     if background.received {
                         t.restore_history();
                     }
-                    repaint |= background.repaint
-                        || (background.received && !self.presentation.holding(t.id));
+                    repaint |= background.repaint;
                     background.repaint = background.directory_changed;
                 }
                 if background.directory_changed

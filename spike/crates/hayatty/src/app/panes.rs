@@ -1024,7 +1024,7 @@ impl App {
         if self.chrome_dirty
             || !self.terminal_input_active()
             || self.insertion_line().is_some()
-            || self.dirty_headers().next().is_some()
+            || self.status_dirty
             || self.title_dirty
             // A link changes both its underline and the preview in the status bar.
             || self.pointer_damage().status

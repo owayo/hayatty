@@ -911,6 +911,25 @@ fn split_alternate_screen_and_wraps_update_actions_and_guide_rows() {
 }
 
 #[test]
+fn unchanged_notifications_do_not_repaint_the_neighbouring_pane() {
+    let mut a = split_app();
+    let tx = connect_output(&mut a.spaces[0].tabs[1]);
+    let mut damage = OutputDamage::default();
+    damage.presented(&mut a, 1.);
+    for bytes in [&b"\x07"[..], b"\x1b]9;4;1;42\x07"] {
+        for turn in 0..3 {
+            tx.send(Output::from_bytes(bytes)).unwrap();
+            assert_eq!(a.drain_output(None), turn == 0);
+            damage.presented(&mut a, 1.);
+        }
+    }
+    tx.send(Output::from_bytes(b"text\x07")).unwrap();
+    assert!(a.drain_output(None));
+    tx.send(Output::End("Exit 2".into())).unwrap();
+    assert!(a.drain_output(None));
+}
+
+#[test]
 fn active_shell_exit_updates_the_status_bar_once_in_split_view() {
     for (named, title, run) in [
         (false, false, false),
