@@ -519,6 +519,7 @@ fn closing_the_input_pipe_ends_the_session() {
     for backend in backends() {
         let name = backend.name();
         let path = report_path(&format!("close-input-{name}"));
+        let _ = std::fs::remove_file(&path);
         let line = command_line(&[
             CHILD.to_string(),
             path.to_string_lossy().into_owned(),
@@ -534,17 +535,42 @@ fn closing_the_input_pipe_ends_the_session() {
         if !session.released() {
             continue;
         }
-        // 子がコンソールにつながるのを待つ。
-        std::thread::sleep(Duration::from_millis(400));
+        // 子が標準入出力を調べ、コンソールへの接続を報告するまで待つ。
+        let startup = std::time::Instant::now();
+        loop {
+            let report = read_report(&path);
+            if report.contains_key("console.processes") {
+                assert_eq!(report["stdin.console"], "1", "{name}");
+                assert_eq!(report["stdout.console"], "1", "{name}");
+                break;
+            }
+            assert!(
+                startup.elapsed() < Duration::from_secs(15),
+                "{name}: 子の接続待ち"
+            );
+            assert_eq!(
+                session.child().wait(20).unwrap(),
+                None,
+                "{name}: 子が先に終了"
+            );
+        }
         assert!(session.child().wait(0).unwrap().is_none(), "{name}");
         let start = std::time::Instant::now();
         assert!(session.close_input());
         let finished = session.finish(Duration::from_secs(10)).expect("終えられる");
         let _ = std::fs::remove_file(&path);
-        // 20 秒待つはずの子が、すぐに終わっている。こちらから強制的に終わらせてはいない。
-        assert!(start.elapsed() < Duration::from_secs(5), "{name}");
+        // 子が自分で 20 秒待ち終えるより前に、強制終了せずに出力まで閉じた。
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "{name}: {:?}",
+            start.elapsed()
+        );
         assert!(!finished.killed, "{name}");
         assert!(finished.eof_qpc.is_some(), "{name}");
-        assert_ne!(finished.exit_code, Some(0), "{name}");
+        assert_eq!(finished.read_error, None, "{name}");
+        assert!(
+            matches!(finished.exit_code, Some(code) if code != 0),
+            "{name}"
+        );
     }
 }
