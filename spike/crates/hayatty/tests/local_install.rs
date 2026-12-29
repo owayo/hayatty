@@ -111,6 +111,13 @@ fn failure(command: &mut Command) -> Option<String> {
     (!output.status.success()).then_some(error)
 }
 
+#[cfg(windows)]
+#[test]
+fn installer_distinguishes_the_hosting_terminal_from_a_reused_pid() {
+    let error = failure(&mut packaging_script("tests/installer-host.ps1"));
+    assert_eq!(error, None);
+}
+
 /// Holds only what the import check reads, so it cannot run.
 #[cfg(windows)]
 fn executable(is_64_bit: bool, imports: &[&str], delayed: &[&str]) -> Vec<u8> {
@@ -241,6 +248,7 @@ fn updates_only_an_intact_conpty_bundle() {
     let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packaging");
     for name in [
         "local-windows.ps1",
+        "installer-host.ps1",
         "imports.ps1",
         "conpty.ps1",
         "conpty-LICENSE.txt",

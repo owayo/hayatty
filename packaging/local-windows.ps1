@@ -10,6 +10,7 @@ $binary = Join-Path $root 'hayatty.exe'
 $receipt = Join-Path $root '.hayatty.exe.sha256'
 . "$PSScriptRoot\conpty.ps1"
 . "$PSScriptRoot\imports.ps1"
+. "$PSScriptRoot\installer-host.ps1"
 $bundle = Join-Path $root 'ConPTY'
 
 function Invoke-CoreCheck([string] $Path) {
@@ -57,15 +58,9 @@ function Stop-HayattyForUpdate([string] $Path) {
     if (-not $running.Count) { return }
 
     # Killing our own terminal also tears down the shell running this update.
-    $ancestor = $PID
-    $seen = @{}
-    while ($ancestor -and -not $seen.ContainsKey($ancestor)) {
-        if ($ancestor -in $running) {
-            throw 'Run install.bat from another terminal. This Hayatty window is hosting the installer.'
-        }
-        $seen[$ancestor] = $true
-        $parent = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$ancestor" -Property ParentProcessId
-        $ancestor = $parent.ParentProcessId
+    $processes = Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,CreationDate
+    if (Test-HayattyInstallerHost $PID $running $processes) {
+        throw 'Run install.bat from another terminal. This Hayatty window is hosting the installer.'
     }
 
     foreach ($processId in $running) {
