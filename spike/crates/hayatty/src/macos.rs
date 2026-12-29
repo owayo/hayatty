@@ -3647,7 +3647,7 @@ pub(crate) fn finish(app: &RefCell<App>, size: NSSize) {
     crate::shell::wait_for_shutdown();
     MCP_WINDOW.take();
     if let Err(err) = saved {
-        let message = err.to_string();
+        let message = crate::session::save_error(&err);
         error(&message);
         // ログアウトやシステム終了の途中で、もう一度ユーザーの応答を待たない。
         if let Some(mtm) = MainThreadMarker::new()
@@ -3656,10 +3656,6 @@ pub(crate) fn finish(app: &RefCell<App>, size: NSSize) {
         {
             let alert = NSAlert::new(mtm);
             alert.setMessageText(&NSString::from_str(&message));
-            alert.setInformativeText(&NSString::from_str(tr!(
-                "以前のワークスペースの配置は上書きしていません。",
-                "Any previously saved workspace layout is unchanged."
-            )));
             alert.addButtonWithTitle(ns_string!("OK"));
             alert.runModal();
         }

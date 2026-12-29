@@ -59,15 +59,15 @@ impl LayoutError {
 
 impl From<LayoutError> for io::Error {
     fn from(error: LayoutError) -> Self {
-        let reason = error.reason();
-        Self::new(
-            io::ErrorKind::InvalidData,
-            tr_format!(
-                "{reason}。ワークスペースの配置を保存できませんでした。",
-                "{reason}. Could not save workspace layout."
-            ),
-        )
+        Self::new(io::ErrorKind::InvalidData, error.reason())
     }
+}
+
+pub(crate) fn save_error(err: &io::Error) -> String {
+    tr_format!(
+        "ワークスペースの配置を保存できませんでした。以前の配置を残しています。\n{err}",
+        "Could not save the workspace layout. Any previously saved layout is unchanged.\n{err}"
+    )
 }
 
 fn check_tabs(total: usize) -> Result<(), LayoutError> {
@@ -179,9 +179,11 @@ impl Layout {
 fn write(name: &str, data: &[u8]) -> io::Result<()> {
     let dir = preferences::settings_dir()?;
     fs::create_dir_all(&dir)?;
-    let temp = dir.join(format!("{name}.{}.tmp", std::process::id()));
-    fs::write(&temp, data)?;
-    fs::rename(temp, dir.join(name))
+    let id = getrandom::u64().map_err(io::Error::other)?;
+    let temp = preferences::write_temp(dir.join(format!("{name}.{id}.tmp")), data)?;
+    fs::rename(&temp, dir.join(name)).inspect_err(|_| {
+        let _ = fs::remove_file(temp);
+    })
 }
 fn load(name: &str) -> Result<Option<Vec<u8>>, LayoutError> {
     let path = preferences::settings_dir()
@@ -287,8 +289,26 @@ pub fn forget() -> io::Result<()> {
 }
 
 fn forget_locked(lock: &File) -> io::Result<()> {
-    lock.set_len(0)?;
-    remove_layout()
+    let mut result = remove_layout();
+    // Both the old PID suffix and the new random suffix are decimal integers.
+    for entry in fs::read_dir(preferences::settings_dir()?)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .and_then(|s| s.strip_prefix("workspaces.json."))
+            .and_then(|s| s.strip_suffix(".tmp"))
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            result = result.and(fs::remove_file(entry.path()));
+        }
+    }
+    result?;
+    lock.set_len(0)
+}
+
+pub(crate) fn layout_exists() -> bool {
+    preferences::settings_dir().is_ok_and(|dir| dir.join(FILE).exists())
 }
 
 pub(crate) fn enable(app: &mut App) -> io::Result<()> {
@@ -803,6 +823,36 @@ mod tests {
         assert!(child.remove_space(0));
         close(&child, 62_000);
         assert!(!dir.join(FILE).exists());
+    }
+
+    #[test]
+    fn failed_replacement_and_disabling_restore_clean_up_layout_temps() {
+        let Some(dir) = session_dir("layout-temp") else {
+            return;
+        };
+        let file = dir.join(FILE);
+        fs::create_dir(&file).unwrap();
+        let err = write(FILE, b"private").unwrap_err();
+        assert!(save_error(&err).contains(&err.to_string()));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let stale = dir.join("workspaces.json.123.tmp");
+        let other = dir.join("workspaces.json.notes.tmp");
+        fs::write(&stale, b"private").unwrap();
+        fs::write(&other, b"notes").unwrap();
+        fs::write(dir.join("config.toml"), "restore-workspaces = false\n").unwrap();
+        assert!(forget().is_err());
+        assert!(!stale.exists());
+        assert!(other.exists());
+        let mut app = deferred_app(&[1]);
+        app.open_settings();
+        assert!(app.message.unwrap().contains(FILE));
+        fs::remove_dir(&file).unwrap();
+        write(FILE, b"saved").unwrap();
+        fs::write(&stale, b"private").unwrap();
+        forget().unwrap();
+        assert!(!file.exists());
+        assert!(!stale.exists());
+        assert!(other.exists());
     }
 
     #[test]

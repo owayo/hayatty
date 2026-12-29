@@ -3700,7 +3700,7 @@ pub fn run(launch: Launch) -> ExitCode {
             DispatchMessageW(&msg);
         }
         if let Some(Err(err)) = with_app(|app| crate::session::save(app)) {
-            error(&err.to_string());
+            error(&crate::session::save_error(&err));
         }
         #[cfg(feature = "measure-ui")]
         with_app(crate::measure::offscreen);

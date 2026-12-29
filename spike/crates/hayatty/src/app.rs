@@ -3306,9 +3306,27 @@ impl App {
         }
     }
     fn restore_warning(&self) -> Option<String> {
-        self.restore_error
-            .filter(|_| self.page == Page::General)
-            .map(|error| error.warning())
+        if self.page != Page::General {
+            return None;
+        }
+        if let Some(error) = self.restore_error {
+            return Some(error.warning());
+        }
+        if SETTINGS
+            .iter()
+            .zip(&self.options)
+            .any(|((key, _), enabled)| *key == Setting::Restore && !enabled)
+            && crate::session::layout_exists()
+        {
+            return Some(
+                tr!(
+                    "復元はオフですが、workspaces.json が残っています。",
+                    "Restore is off, but workspaces.json still exists."
+                )
+                .into(),
+            );
+        }
+        None
     }
     pub fn open_settings(&mut self) {
         self.cancel_reorder();
@@ -3327,15 +3345,17 @@ impl App {
         self.selection = None;
         self.options.clear();
         if self.settings {
-            self.message = self.restore_warning();
             let config = preferences::config().unwrap_or_else(|e| {
-                if self.message.is_none() && e.kind() == std::io::ErrorKind::InvalidData {
+                if self.restore_error.is_none() && e.kind() == std::io::ErrorKind::InvalidData {
                     self.message = Some(e.to_string());
                 }
                 Default::default()
             });
             self.options
                 .extend(SETTINGS.iter().map(|(key, _)| read_from(&config, *key)));
+            if self.message.is_none() {
+                self.message = self.restore_warning();
+            }
             #[cfg(all(windows, feature = "store"))]
             self.store_integration(None);
         }

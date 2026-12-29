@@ -388,9 +388,13 @@ fn load_config(
 }
 
 fn write_config_temp(file: &Path, doc: &DocumentMut) -> io::Result<PathBuf> {
-    use std::io::Write;
     let id = getrandom::u64().map_err(io::Error::other)?;
     let temp = file.with_file_name(format!(".config.{id:016x}.tmp"));
+    write_temp(temp, doc.to_string().as_bytes())
+}
+
+pub(crate) fn write_temp(temp: PathBuf, data: &[u8]) -> io::Result<PathBuf> {
+    use std::io::Write;
     let mut options = fs::OpenOptions::new();
     #[cfg(unix)]
     {
@@ -398,7 +402,7 @@ fn write_config_temp(file: &Path, doc: &DocumentMut) -> io::Result<PathBuf> {
         options.mode(0o600);
     }
     let mut output = options.create_new(true).write(true).open(&temp)?;
-    if let Err(error) = output.write_all(doc.to_string().as_bytes()) {
+    if let Err(error) = output.write_all(data) {
         drop(output);
         let _ = fs::remove_file(&temp);
         return Err(error);
