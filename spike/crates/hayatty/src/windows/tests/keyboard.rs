@@ -388,6 +388,49 @@ fn pack((x, y): (i32, i32)) -> isize {
 }
 
 #[test]
+fn pressing_a_second_mouse_button_does_not_release_the_drag() {
+    Pump::run(|pump| {
+        let window = Framed::new();
+        let keys = input(0, 1);
+        let (left, cw, lh) = with_app(|a| {
+            a.tab_mut().term.feed(b"\x1b[?1002;1006h");
+            (a.left() + PAD, a.font.cell_width(), a.font.line_height())
+        })
+        .unwrap();
+        let d = scale(window.0);
+        let point = |col: i32| {
+            pack((
+                ((left + col * cw + cw / 2) as f32 * d).round() as i32,
+                ((TOP + lh / 2) as f32 * d).round() as i32,
+            ))
+        };
+        // SAFETY: このスレッドのウィンドウに、座標とボタンの状態だけを渡す。
+        unsafe {
+            for (down, up, both) in [
+                (WM_RBUTTONDOWN, WM_RBUTTONUP, 3),
+                (WM_MBUTTONDOWN, WM_MBUTTONUP, 17),
+            ] {
+                SendMessageW(window.0, WM_LBUTTONDOWN, 1, point(1));
+                assert_eq!(sent(&keys), "\x1b[<0;2;1M");
+                SendMessageW(window.0, down, both, point(1));
+                SendMessageW(window.0, up, 1, point(1));
+                assert_eq!(sent(&keys), "");
+                assert_eq!(GetCapture(), window.0);
+                SendMessageW(window.0, WM_MOUSEMOVE, 1, point(4));
+                assert_eq!(with_app(|a| a.reporting_drag()), Some(true));
+                SendMessageW(window.0, WM_LBUTTONUP, 0, point(4));
+                assert_eq!(sent(&keys), "\x1b[<0;5;1m");
+            }
+            SendMessageW(window.0, WM_LBUTTONDOWN, 1, point(1));
+            SetCapture(pump.hwnd);
+            assert_eq!(with_app(|a| a.reporting_drag()), Some(false));
+            assert_eq!(sent(&keys), "\x1b[<0;2;1M\x1b[<0;2;1m");
+            ReleaseCapture();
+        }
+    });
+}
+
+#[test]
 fn client_cursor_survives_mouse_motion_and_capture() {
     Pump::run(|_| {
         let window = Framed::new();

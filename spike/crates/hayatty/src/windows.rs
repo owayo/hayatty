@@ -3074,7 +3074,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
                 let mods = mouse_modifiers(w);
                 if with_app(|a| a.mouse_down_at(pointer, button, mods)) == Some(true) {
-                    SetCapture(hwnd);
+                    // 2 つ目のボタンで取り直すと自分にも WM_CAPTURECHANGED が届く。
+                    if GetCapture() != hwnd {
+                        SetCapture(hwnd);
+                    }
                     return 0;
                 }
                 if button == MouseButton::Right {
