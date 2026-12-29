@@ -10,6 +10,7 @@ Name "Hayatty"
 OutFile "..\dist\hayatty-windows-x64-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Hayatty"
 RequestExecutionLevel user
+AllowSkipFiles off
 SetCompressor /SOLID lzma
 !define MUI_ICON "..\assets\icons\app.ico"
 !define MUI_UNICON "..\assets\icons\app.ico"
@@ -24,16 +25,33 @@ SetCompressor /SOLID lzma
 
 LangString DesktopLabel ${LANG_ENGLISH} "Create a desktop shortcut"
 LangString DesktopLabel ${LANG_JAPANESE} "デスクトップにショートカットを作成"
-LangString FolderLabel ${LANG_ENGLISH} 'Add "Open in Hayatty" to Explorer'
+LangString FolderLabel ${LANG_ENGLISH} 'Add "Open with Hayatty" to Explorer'
 LangString FolderLabel ${LANG_JAPANESE} "右クリックに「Hayatty で開く」を追加"
-LangString LegacyMenu ${LANG_ENGLISH} "Open in Hayatty is available under Show more options. To retry the Windows 11 setup, toggle the option in Hayatty settings."
+LangString LegacyMenu ${LANG_ENGLISH} "Open with Hayatty is available under Show more options. To retry the Windows 11 setup, toggle the option in Hayatty settings."
 LangString LegacyMenu ${LANG_JAPANESE} "「Hayatty で開く」は「その他のオプションを確認」から使えます。最初のメニューへの登録は Hayatty の設定で再度オンにすると試せます。"
+
+LangString HayattyInUse ${LANG_ENGLISH} "Cannot replace or remove hayatty.exe. Close Hayatty and any apps connected to its MCP relay, then retry."
+LangString HayattyInUse ${LANG_JAPANESE} "hayatty.exe を更新または削除できません。Hayatty と MCP で接続しているアプリを終了してから、再試行してください。"
+
+!macro RequireIdleHayatty
+checkExecutable:
+  ; GENERIC_WRITE, no sharing, OPEN_EXISTING. Do not create or truncate the executable.
+  System::Call 'kernel32::CreateFileW(w "$INSTDIR\hayatty.exe", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.r0'
+  IntPtrCmp $0 -1 executableBusy
+  System::Call 'kernel32::CloseHandle(p r0)'
+  Goto executableReady
+executableBusy:
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(HayattyInUse)" /SD IDCANCEL IDRETRY checkExecutable
+  Abort "$(HayattyInUse)"
+executableReady:
+!macroend
 
 Section "Hayatty" App
   SectionIn RO
   SetShellVarContext current
   ReadRegStr $0 HKCU "${UNINSTALL}" "InstallLocation"
   StrCmp $0 "$INSTDIR" ready
+  StrCmp $0 "" 0 conflict
   IfFileExists "$INSTDIR\hayatty.exe" conflict
   IfFileExists "$INSTDIR\uninstall.exe" conflict
   IfFileExists "$INSTDIR\ConPTY\*.*" conflict
@@ -41,7 +59,17 @@ Section "Hayatty" App
 conflict:
   Abort "Another installation or Start menu entry already exists."
 ready:
+  ${If} ${FileExists} "$INSTDIR\hayatty.exe"
+    !insertmacro RequireIdleHayatty
+  ${EndIf}
+  ClearErrors
   SetOutPath "$INSTDIR"
+  IfErrors 0 +2
+  Abort "Could not create the Hayatty installation directory."
+  ; A retry must recognize files left behind even before the uninstall entry is visible.
+  WriteRegStr HKCU "${UNINSTALL}" "InstallLocation" "$INSTDIR"
+  IfErrors 0 +2
+  Abort "Could not record the Hayatty installation directory."
   File "/oname=hayatty.exe" "${BINARY}"
   File "${EXPLORER_DIR}\Hayatty.Explorer.dll"
   File "${EXPLORER_DIR}\Hayatty.Explorer.msix"
@@ -49,9 +77,13 @@ ready:
   File "..\LICENSE"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   SetOutPath "$INSTDIR\ConPTY"
+  IfErrors 0 +2
+  Abort "Could not prepare the Hayatty installation files."
   File "${CONPTY_DIR}\conpty.dll"
   File "${CONPTY_DIR}\OpenConsole.exe"
   File "${CONPTY_DIR}\LICENSE.txt"
+  IfErrors 0 +2
+  Abort "Could not install the Hayatty ConPTY files."
   SetOutPath "$PROFILE"
   ClearErrors
   CreateShortcut "$SMPROGRAMS\Hayatty.lnk" "$INSTDIR\hayatty.exe"
@@ -60,7 +92,6 @@ ready:
   WriteRegStr HKCU "${UNINSTALL}" "DisplayName" "Hayatty"
   WriteRegStr HKCU "${UNINSTALL}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINSTALL}" "DisplayIcon" "$INSTDIR\hayatty.exe"
-  WriteRegStr HKCU "${UNINSTALL}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegDWORD HKCU "${UNINSTALL}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL}" "NoRepair" 1
@@ -154,6 +185,7 @@ FunctionEnd
 
 Section "Uninstall"
   SetShellVarContext current
+  !insertmacro RequireIdleHayatty
   ${If} ${AtLeastBuild} 22000
     ClearErrors
     ; Group Policy can block script files whatever the arguments say. Removal must not depend on one.

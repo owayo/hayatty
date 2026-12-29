@@ -99,6 +99,7 @@ if ($root -eq (Join-Path $env:LOCALAPPDATA 'Programs\Hayatty')) {
     $uninstaller = Join-Path $root 'uninstall.exe'
     $registration = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hayatty'
     $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Hayatty.lnk'
+    # Setup records ownership before extraction so a failed first install can be retried.
     $location = Get-ItemPropertyValue -LiteralPath $registration -Name InstallLocation -ErrorAction SilentlyContinue
     if ($location -ne $root) {
         if ($location -or (Test-Path -LiteralPath $binary) -or (Test-Path -LiteralPath $uninstaller) -or (Test-Path -LiteralPath $shortcut)) {
@@ -138,6 +139,7 @@ if ($root -eq (Join-Path $env:LOCALAPPDATA 'Programs\Hayatty')) {
         Write-Output "Installed $binary"
     }
     if ((Get-ItemPropertyValue -LiteralPath $registration -Name InstallLocation) -ne $root -or
+        -not (Get-ItemPropertyValue -LiteralPath $registration -Name UninstallString -ErrorAction SilentlyContinue) -or
         -not (Test-Path -LiteralPath $uninstaller -PathType Leaf) -or -not (Test-Path -LiteralPath $shortcut -PathType Leaf)) {
         throw "Incomplete GUI installation in $root"
     }
