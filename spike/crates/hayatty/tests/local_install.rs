@@ -333,6 +333,71 @@ function New-HayattyConPty([string] $Folder) {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn interrupted_install_restores_the_bundle_and_receipt_together() {
+    use std::{env, fs, os::unix::fs::MetadataExt, path::Path};
+
+    let root = env::temp_dir().join(format!("hayatty interrupt {}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packaging");
+    let target = root.join("install");
+    let run = |dir: &Path, action: &str, mode: &str| {
+        Command::new("/bin/bash")
+            .arg(dir.join("local-macos.sh"))
+            .args([action, CLI])
+            .env("INSTALL_DIR", &target)
+            .env("CHECK_MODE", mode)
+            .output()
+            .unwrap()
+    };
+    // Only replace the bundle builder. Send SIGINT from inside the installed --check.
+    fs::copy(scripts.join("local-macos.sh"), root.join("local-macos.sh")).unwrap();
+    fs::write(
+        root.join("bundle-macos.sh"),
+        r#"set -eu
+mkdir -p "$2/Contents/MacOS"
+cat > "$2/Contents/MacOS/hayatty" <<'CHECK'
+#!/bin/bash
+[[ "$1" == --check ]] || exit 2
+if [[ "$CHECK_MODE" == interrupt ]]; then
+    kill -INT "$PPID"
+    exit 0
+fi
+exit 1
+CHECK
+chmod +x "$2/Contents/MacOS/hayatty"
+"#,
+    )
+    .unwrap();
+    let normal = |action| {
+        let out = run(&scripts, action, "");
+        assert!(out.status.success(), "{action}: {out:?}");
+    };
+    let interrupted = || {
+        let out = run(&root, "install", "interrupt");
+        assert_eq!(out.status.code(), Some(130), "{out:?}");
+    };
+    interrupted();
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    normal("install");
+    let identity = || {
+        ["Hayatty.app", ".hayatty.sha256"]
+            .map(|name| fs::metadata(target.join(name)).unwrap().ino())
+    };
+    let original = identity();
+    interrupted();
+    assert_eq!(identity(), original);
+    normal("verify");
+    assert!(!run(&root, "install", "fail").status.success());
+    assert_eq!(identity(), original);
+    normal("verify");
+    normal("install");
+    normal("uninstall");
+    fs::remove_dir(target).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(any(all(windows, not(feature = "store")), target_os = "macos"))]
 #[test]
 fn installs_updates_and_removes_only_the_managed_binary() {
@@ -388,6 +453,13 @@ fn installs_updates_and_removes_only_the_managed_binary() {
         {
             let resources = app.join("Contents/Resources");
             assert!(resources.join("app.icns").is_file());
+            for lang in ["en", "ja"] {
+                let file = resources.join(format!("{lang}.lproj/InfoPlist.strings"));
+                let text = fs::read_to_string(file).unwrap();
+                assert!(text.contains("NSLocalNetworkUsageDescription"));
+                assert!(text.contains("ssh") && text.contains("curl"));
+                assert!(text.contains("NSAppleEventsUsageDescription"));
+            }
             let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../assets/fonts");
             for file in [
                 "FiraCode-Regular.ttf",

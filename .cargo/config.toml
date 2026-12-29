@@ -2,3 +2,7 @@
 # 環境変数 RUSTFLAGS があると、Cargo はこの指定を使わない。
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Info.plist と Homebrew の最低対応版に合わせる（ADR-18）。
+[env]
+MACOSX_DEPLOYMENT_TARGET = { value = "14.0", force = true }

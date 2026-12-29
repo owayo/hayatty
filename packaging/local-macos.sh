@@ -63,11 +63,26 @@ case "$action" in
     *) fail "Unknown action: $action" ;;
 esac
 stage=$(mktemp -d "$root/.hayatty.XXXXXXXX")
+replacing=false
 cleanup() {
-    if [[ -d "$stage/previous.app" && ! -e "$app" ]]; then mv "$stage/previous.app" "$app" || return 1; fi
+    trap '' HUP INT TERM
+    # Moving the receipt commits the update. Test the source of each rename
+    # so a signal arriving just after mv cannot leave a stale shell flag.
+    if "$replacing" && [[ -f "$stage/sha256" ]]; then
+        if [[ ! -e "$stage/Hayatty.app" ]]; then
+            mv "$app" "$stage/Hayatty.app" || return 1
+        fi
+        if [[ -d "$stage/previous.app" ]]; then
+            [[ ! -e "$app" && ! -L "$app" ]] || return 1
+            mv "$stage/previous.app" "$app" || return 1
+        fi
+    fi
     rm -rf "$stage"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 echo "Installing to $app"
 # Only the default local install uses the signing identity chosen for this checkout.
 scripts=$(dirname "$0")
@@ -88,13 +103,13 @@ if [[ "$root" -ef /Applications && -d "$HOME/Applications/Hayatty.app" && ! "$HO
     if managed_copy "$HOME/Applications"; then legacy="$HOME/Applications"; fi
 fi
 if [[ -n "$legacy" ]]; then require_stopped "$legacy/Hayatty.app"; fi
+replacing=true
 if "$managed"; then
     require_stopped "$app"
     mv "$app" "$stage/previous.app"
 fi
 mv "$stage/Hayatty.app" "$app"
 if ! "$binary" --check > "$stage/check.log" 2>&1 || ! mv -f "$stage/sha256" "$receipt"; then
-    mv "$app" "$stage/Hayatty.app"
     cat "$stage/check.log" >&2
     exit 1
 fi
