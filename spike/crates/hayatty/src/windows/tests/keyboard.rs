@@ -165,6 +165,96 @@ fn sent(keys: &Receiver<Input>) -> String {
 }
 
 #[test]
+fn the_menu_shortcut_preserves_f10_and_releases_an_unbound_chord() {
+    Pump::run(|_| {
+        let window = Framed::new();
+        let keys = input(0, 1);
+        with_app(|a| a.shortcuts = shortcuts::Shortcuts::default());
+        window.tap(VK_F10);
+        assert_eq!(sent(&keys), "\x1b[21~");
+        assert_eq!(MENUS.get(), 0);
+        with_app(|a| {
+            let chord = shortcut_key(
+                VK_P,
+                KeyModifiers {
+                    ctrl: true,
+                    shift: true,
+                    alt: false,
+                },
+            );
+            let command = a.shortcuts.lookup(chord).unwrap();
+            assert_eq!(
+                a.run_shortcut(command, false),
+                Action::Window(Target::MainMenu(None))
+            );
+            assert_eq!(a.run_shortcut(command, true), Action::None);
+            let doc = "[shortcuts-windows]\nmain-menu=''".parse().unwrap();
+            a.shortcuts = shortcuts::Shortcuts::load(&doc);
+        });
+        window.key(VK_CONTROL, true);
+        window.key(VK_SHIFT, true);
+        window.tap(VK_P);
+        window.key(VK_SHIFT, false);
+        window.key(VK_CONTROL, false);
+        assert_eq!(MENUS.get(), 0);
+        assert_eq!(sent(&keys), "\x10");
+    });
+}
+
+#[test]
+fn settings_navigation_and_capture_do_not_send_keys_to_the_terminal() {
+    Pump::run(|_| {
+        let window = Framed::new();
+        let keys = input(0, 1);
+        with_app(|a| {
+            a.open_settings();
+            a.page = crate::preferences::Page::Keys;
+        });
+        window.tap(VK_DOWN);
+        window.tap(VK_RETURN);
+        assert_eq!(with_app(|a| a.shortcuts.recording), Some(true));
+        window.tap(VK_TAB);
+        assert_eq!(
+            with_app(|a| a.shortcuts.recording && a.message.is_some()),
+            Some(true)
+        );
+        window.tap(VK_ESCAPE);
+        window.key(VK_CONTROL, true);
+        window.tap(VK_TAB);
+        window.key(VK_CONTROL, false);
+        assert_eq!(with_app(|a| a.page), Some(crate::preferences::Page::Mcp));
+        window.tap(VK_ESCAPE);
+        assert!(sent(&keys).is_empty());
+        window.tap(VK_TAB);
+        assert_eq!(sent(&keys), "\t");
+    });
+}
+
+#[test]
+fn rename_commands_target_the_active_tab_and_workspace_including_emoji() {
+    Pump::run(|_| {
+        let window = Framed::new();
+        with_app(|a| {
+            a.menu_action(menubar::Command::RenameTab);
+            a.write("work");
+        });
+        window.tap(VK_RETURN);
+        with_app(|a| {
+            assert_eq!(a.tab().custom_name.as_deref(), Some("work"));
+            assert!(a.workspace().tabs[0].custom_name.is_none());
+            a.menu_action(menubar::Command::RenameWorkspace);
+            a.write("project");
+        });
+        window.tap(VK_TAB);
+        window.tap(VK_SPACE);
+        with_app(|a| assert!(a.rename.as_ref().unwrap().picker.is_some()));
+        window.tap(VK_ESCAPE);
+        window.tap(VK_RETURN);
+        with_app(|a| assert_eq!(a.workspace().custom_name.as_deref(), Some("project")));
+    });
+}
+
+#[test]
 fn ctrl_t_opens_one_tab_or_reaches_the_shell_after_rebinding() {
     Pump::run(|_| {
         let window = Framed::new();

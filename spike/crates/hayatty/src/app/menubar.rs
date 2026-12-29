@@ -57,6 +57,8 @@ impl Menu {
             Self::Window => &[
                 &[PreviousTab, NextTab],
                 #[cfg(windows)]
+                &[RenameTab, RenameWorkspace],
+                #[cfg(windows)]
                 &[Minimize, Maximize, CloseWindow],
             ],
         }
@@ -90,6 +92,10 @@ pub(crate) enum Command {
     Equalize,
     PreviousTab,
     NextTab,
+    #[cfg(windows)]
+    RenameTab,
+    #[cfg(windows)]
+    RenameWorkspace,
     #[cfg(windows)]
     Minimize,
     #[cfg(windows)]
@@ -142,6 +148,10 @@ impl Command {
             PreviousTab => tr!("前のタブを表示", "Show Previous Tab"),
             NextTab => tr!("次のタブを表示", "Show Next Tab"),
             #[cfg(windows)]
+            RenameTab => tr!("タブ名を変更…", "Rename Tab…"),
+            #[cfg(windows)]
+            RenameWorkspace => tr!("ワークスペース名を変更…", "Rename Workspace…"),
+            #[cfg(windows)]
             Minimize => tr!("最小化", "Minimize"),
             #[cfg(windows)]
             Maximize => tr!("最大化", "Maximize"),
@@ -179,6 +189,8 @@ impl App {
             Paste if self.searching() || self.filtering() => true,
             Find if self.searching() => true,
             NewWorkspace | NewTab | CloseTab | CloseWorkspace | Sidebar => true,
+            #[cfg(windows)]
+            RenameTab | RenameWorkspace => true,
             CopyOutput => self.block().is_some(),
             PreviousTab | NextTab => {
                 self.workspace().cycle_in_pane(false) != self.workspace().active
@@ -240,6 +252,14 @@ impl App {
                 self.pane_key(if command == ZoomPane { 'z' } else { 'e' }, false);
             }
             PreviousTab | NextTab => self.cycle(command == PreviousTab),
+            #[cfg(windows)]
+            RenameTab => {
+                self.begin_rename(Target::Tab(self.workspace().active));
+            }
+            #[cfg(windows)]
+            RenameWorkspace => {
+                self.begin_rename(Target::Workspace(self.current));
+            }
             #[cfg(windows)]
             Minimize => return Action::Window(Target::Minimize),
             #[cfg(windows)]

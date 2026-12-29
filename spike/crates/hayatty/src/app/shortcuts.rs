@@ -148,6 +148,8 @@ pub enum Op {
     Menu(Command),
     #[cfg(windows)]
     Settings,
+    #[cfg(windows)]
+    MainMenu,
     Mcp,
     Output,
     Notification,
@@ -170,6 +172,8 @@ impl Op {
             Menu(c) => c.label(),
             #[cfg(windows)]
             Settings => tr!("設定", "Settings"),
+            #[cfg(windows)]
+            MainMenu => tr!("タイトルバーのメニュー", "Title bar menu"),
             Mcp => tr!("AI と共有", "Share with AI"),
             Output => tr!("コマンドの操作メニュー", "Command menu"),
             Notification => tr!("最新の通知元へ移動", "Go to latest notification"),
@@ -258,6 +262,8 @@ const BINDINGS: &[Binding] = &[
     #[cfg(target_os = "macos")]
     bind("new-window", Menu(NewWindow), NONE, (MS, b'N')),
     bind("settings", SETTINGS, (CS, b','), (CMD, b',')),
+    #[cfg(windows)]
+    bind("main-menu", MainMenu, (CS, b'P'), NONE),
     bind("sidebar", Menu(Sidebar), (CS, b'B'), (CMD, b'B')),
     bind("find", Menu(Find), (CS, b'F'), (CMD, b'F')),
     bind("filter", Filter, (ALT | SHIFT, b'F'), (ALT | SHIFT, b'F')),
@@ -334,6 +340,15 @@ impl Shortcuts {
                 keys[i] = key;
             }
         }
+        // Older versions let users assign Ctrl+Shift+P before main-menu existed.
+        // Keep their binding and leave the new command unassigned in that case.
+        #[cfg(windows)]
+        if !table.contains_key("main-menu") {
+            let menu = BINDINGS.iter().position(|b| b.op == MainMenu).unwrap();
+            if keys.iter().filter(|&&key| key == keys[menu]).count() > 1 {
+                keys[menu] = Chord::default();
+            }
+        }
         // A hand-edited file may contain a swap. Validate the final set, never
         // let row order silently decide which command will run.
         if keys
@@ -386,6 +401,14 @@ impl Shortcuts {
         let Some(table) = item.as_table_mut() else {
             return Err(tr!("キー設定の形式が不正です", "Invalid shortcut table").into());
         };
+        // Releasing an older binding must not enable another action as a side effect.
+        #[cfg(windows)]
+        if b.op != MainMenu && !table.contains_key("main-menu") {
+            let menu = BINDINGS.iter().position(|b| b.op == MainMenu).unwrap();
+            if current.key(i) == BINDINGS[menu].key && current.key(menu).code == 0 {
+                table["main-menu"] = value("");
+            }
+        }
         if key == b.key {
             table.remove(b.id);
             if table.is_empty() {
@@ -406,7 +429,7 @@ impl Shortcuts {
         }
         Ok(updated)
     }
-    fn select(&mut self, i: usize) {
+    pub(crate) fn select(&mut self, i: usize) {
         self.selected = i.min(BINDINGS.len() - 1);
         self.first = self
             .first
@@ -605,6 +628,10 @@ impl App {
         }
         match op {
             SETTINGS => return Action::Settings,
+            #[cfg(windows)]
+            MainMenu if !repeat => return Action::Window(Target::MainMenu(None)),
+            #[cfg(windows)]
+            MainMenu => {}
             Menu(command @ (ClosePane | Larger | Smaller | ResetSize)) => {
                 return self.menu_action(command);
             }
@@ -653,6 +680,35 @@ mod tests {
         assert_eq!(
             keys.menu_key(NewTab).unwrap().label(),
             if cfg!(windows) { "Ctrl+T" } else { "⌘T" }
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn main_menu_binding_can_be_changed_and_cleared_without_overriding_old_bindings() {
+        let key = Chord::parse("Ctrl+Shift+P").unwrap();
+        let custom = Chord::parse("Ctrl+Shift+J").unwrap();
+        let keys = Shortcuts::default();
+        let i = keys.index(key).unwrap();
+        assert_eq!(keys.lookup(key), Some(MainMenu));
+        let mut doc = DocumentMut::new();
+        assert!(Shortcuts::change(&mut doc, i, keys.menu_key(NewTab).unwrap()).is_err());
+        let changed = Shortcuts::change(&mut doc, i, custom).unwrap();
+        assert_eq!(changed.lookup(key), None);
+        assert_eq!(changed.lookup(custom), Some(MainMenu));
+        let cleared = Shortcuts::change(&mut doc, i, Chord::default()).unwrap();
+        assert_eq!(cleared.lookup(custom), None);
+        assert_eq!(cleared.lookup(key), None);
+
+        let mut old = "[shortcuts-windows]\nnew-tab='Ctrl+Shift+P'"
+            .parse()
+            .unwrap();
+        assert_eq!(Shortcuts::load(&old).lookup(key), Some(Menu(NewTab)));
+        let restored = Shortcuts::change(&mut old, 0, BINDINGS[0].key).unwrap();
+        assert_eq!(restored.lookup(key), None);
+        assert_eq!(
+            Shortcuts::change(&mut old, i, key).unwrap().lookup(key),
+            Some(MainMenu)
         );
     }
 

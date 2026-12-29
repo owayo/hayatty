@@ -197,6 +197,45 @@ impl Editor {
         self.select_code();
     }
 
+    // The entire grid is a single Tab stop. Arrows move within its 24 columns.
+    #[cfg(windows)]
+    pub(crate) fn keyboard_areas(&self, swatch: usize) -> Vec<[i32; 4]> {
+        let mut areas = vec![[350, 12, 130, 35]];
+        let theme = self.cursor_color().is_none();
+        if theme {
+            areas.extend((0..3).map(|i| [SWATCH_X + 154 * i, 53, 148, 34]));
+        }
+        areas.push(Self::swatch_area(swatch));
+        areas.extend((0..3).map(|i| [SLIDER_X - 6, SLIDER_Y + i * 27, STEPS + 12, 27]));
+        if theme {
+            areas.push([22, 304, 88, 35]);
+        }
+        areas.extend([[269, 304, 111, 35], [390, 304, 90, 35]]);
+        areas
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn swatch_area(index: usize) -> [i32; 4] {
+        [
+            SWATCH_X + index as i32 % 24 * TILE,
+            SWATCH_Y + index as i32 / 24 * TILE,
+            TILE,
+            TILE,
+        ]
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn step_channel(&mut self, channel: usize, delta: i32) {
+        let rgb = self.color();
+        let value = ((rgb >> ((2 - channel) * 8)) & 255) as i32;
+        self.update(with_channel(
+            rgb,
+            channel,
+            (value + delta).clamp(0, 255) as u32,
+        ));
+        self.select_code();
+    }
+
     pub fn drag_to(&mut self, x: i32, y: i32) {
         match self.drag {
             Some(slider @ Control::Slider(_)) => self.press(slider, x),

@@ -262,6 +262,7 @@ Press `Ctrl` + `T` on Windows or `⌘` + `T` on macOS to open a tab. If you use 
 | Equalize widths of side-by-side panes and heights of stacked panes | `Ctrl` + `Alt` + `E` | `⌥` + `⌘` + `E` |
 | Next or previous tab | `Ctrl` + `Tab` / `Ctrl` + `Shift` + `Tab` | `⌃` + `Tab` / `⌃` + `⇧` + `Tab` |
 | Toggle sidebar | `Ctrl` + `Shift` + `B` | `⌘` + `B` |
+| Title bar menu | `Ctrl` + `Shift` + `P` | — |
 | Settings | `Ctrl` + `Shift` + `,` | `⌘` + `,` |
 | Copy or paste | `Ctrl` + `Shift` + `C` / `Ctrl` + `V` or `Ctrl` + `Shift` + `V` | `⌘` + `C` / `⌘` + `V` |
 | Paste text from clipboard history | Press `Win` + `V` and choose an item | — |
