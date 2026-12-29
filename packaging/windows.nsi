@@ -54,6 +54,7 @@ Section "Hayatty" App
   StrCmp $0 "" 0 conflict
   IfFileExists "$INSTDIR\hayatty.exe" conflict
   IfFileExists "$INSTDIR\uninstall.exe" conflict
+  IfFileExists "$INSTDIR\THIRD-PARTY-NOTICES.txt" conflict
   IfFileExists "$INSTDIR\ConPTY\*.*" conflict
   IfFileExists "$SMPROGRAMS\Hayatty.lnk" conflict ready
 conflict:
@@ -75,6 +76,7 @@ ready:
   File "${EXPLORER_DIR}\Hayatty.Explorer.msix"
   File "/oname=Hayatty.Explorer.ps1" "explorer\register.ps1"
   File "..\LICENSE"
+  File "..\THIRD-PARTY-NOTICES.txt"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   SetOutPath "$INSTDIR\ConPTY"
   IfErrors 0 +2
@@ -213,6 +215,7 @@ removed:
   StrCmp $0 1 0 +2
   Delete "$DESKTOP\Hayatty.lnk"
   Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\THIRD-PARTY-NOTICES.txt"
   Delete "$INSTDIR\ConPTY\conpty.dll"
   Delete "$INSTDIR\ConPTY\OpenConsole.exe"
   Delete "$INSTDIR\ConPTY\LICENSE.txt"

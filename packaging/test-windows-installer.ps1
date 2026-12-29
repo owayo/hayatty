@@ -5,6 +5,8 @@ if ($env:GITHUB_ACTIONS -ne 'true') {
 }
 $setup = (Get-Item -LiteralPath "$PSScriptRoot\..\dist\hayatty-windows-x64-setup.exe").FullName
 $root = Join-Path $env:LOCALAPPDATA 'Programs\Hayatty'
+$notices = Join-Path $root 'THIRD-PARTY-NOTICES.txt'
+$expectedNotices = (Get-FileHash -LiteralPath "$PSScriptRoot\..\THIRD-PARTY-NOTICES.txt").Hash
 $start = Join-Path ([Environment]::GetFolderPath('Programs')) 'Hayatty.lnk'
 $desktop = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Hayatty.lnk'
 $shell = New-Object -ComObject WScript.Shell
@@ -42,6 +44,7 @@ function Get-HayattyInstallState {
 
 function Test-HayattySetup([string] $options, [bool] $expectedDesktop, [bool] $expectedMenu) {
     if (Invoke-HayattySetup $options) { throw 'Installation failed' }
+    if ((Get-FileHash -LiteralPath $notices).Hash -ne $expectedNotices) { throw 'Installed third-party notices differ' }
     if ((Get-ItemPropertyValue -LiteralPath $registration -Name DisplayName) -ne 'Hayatty') { throw 'Missing uninstall entry' }
     if ($shell.CreateShortcut($start).TargetPath -ne "$root\hayatty.exe") { throw 'Start menu shortcut missing' }
     if ((Test-Path -LiteralPath $desktop) -ne $expectedDesktop) { throw 'Unexpected desktop shortcut state' }
@@ -109,7 +112,9 @@ Test-HayattySetup '/S' $true $false
 Test-HayattySetup '/S /EXPLORER=1' $true $true
 & "$root\hayatty.exe" --check | Out-Host
 if ($LASTEXITCODE) { throw 'Installed checks failed' }
-if ((Invoke-HayattyRemoval) -or (Test-Path -LiteralPath "$root\hayatty.exe") -or
+$license = & "$root\hayatty.exe" --license | Out-String
+if ($LASTEXITCODE -or $license.IndexOf($notices, [StringComparison]::OrdinalIgnoreCase) -lt 0) { throw 'Missing notices path in --license' }
+if ((Invoke-HayattyRemoval) -or (Test-Path -LiteralPath $notices) -or (Test-Path -LiteralPath "$root\hayatty.exe") -or
     (Test-Path -LiteralPath $registration) -or (Test-Path -LiteralPath $start) -or (Test-Path -LiteralPath $desktop)) {
     throw 'Removal failed'
 }

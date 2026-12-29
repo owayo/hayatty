@@ -109,6 +109,7 @@ try {
     & "$PSScriptRoot\..\explorer\build.ps1" -OutputDir "$work\explorer" -Store
     Copy-Item -LiteralPath "$work\explorer\Hayatty.Store.Explorer.dll" -Destination $stage
     Copy-Item -LiteralPath "$root\LICENSE" -Destination "$stage\LICENSE.txt"
+    Copy-Item -LiteralPath "$root\THIRD-PARTY-NOTICES.txt" -Destination $stage
     New-HayattyConPty "$stage\ConPTY"
 
     # Keep MakeAppx semantic validation enabled. Check the actual package before exporting it.
@@ -117,6 +118,10 @@ try {
     if ($LASTEXITCODE) { throw 'MakeAppx pack failed.' }
     & $makeappx.FullName unpack /p $msix /d "$work\unpacked" /o
     if ($LASTEXITCODE) { throw 'MakeAppx unpack failed.' }
+    if ((Get-FileHash -LiteralPath "$work\unpacked\THIRD-PARTY-NOTICES.txt").Hash -ne
+        (Get-FileHash -LiteralPath "$root\THIRD-PARTY-NOTICES.txt").Hash) {
+        throw 'Unexpected third-party notices in the MSIX.'
+    }
     $manifest = New-Object System.Xml.XmlDocument
     $manifest.XmlResolver = $null
     $manifest.Load("$work\unpacked\AppxManifest.xml")

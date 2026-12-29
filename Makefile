@@ -144,8 +144,14 @@ test-homebrew: ## Check the Homebrew cask update without publishing
 	$(RUN) $(PYTHON) -B packaging/test_publish.py
 	$(RUN) $(PYTHON) -B packaging/homebrew/test_update.py
 
+.PHONY: check-notices
+check-notices: ## Check the distributed Rust licenses against the locked dependencies
+	$(RUN) cargo fetch --locked --manifest-path $(MANIFEST)
+	$(RUN) $(PYTHON) -B packaging/test_notices.py
+	$(RUN) $(PYTHON) -B packaging/notices.py --check
+
 .PHONY: ci-linux
-ci-linux: fmt-check test-store-submit test-homebrew ## Check all formatting and lint and test portable crates on Linux
+ci-linux: fmt-check test-store-submit test-homebrew check-notices ## Check all formatting and lint and test portable crates on Linux
 	$(RUN) cargo clippy $(CARGO_FLAGS) --workspace --exclude hayatty --all-targets --features hayatty-icons/export --manifest-path $(MANIFEST) -- -D warnings
 	$(RUN) cargo test $(CARGO_FLAGS) --workspace --exclude hayatty --manifest-path $(MANIFEST)
 
