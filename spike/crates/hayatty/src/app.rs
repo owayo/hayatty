@@ -20,6 +20,7 @@ mod row_grid;
 mod scrollback;
 mod search;
 mod selection;
+pub(crate) mod shortcuts;
 mod sidebar;
 mod sync_output;
 mod title;
@@ -198,7 +199,7 @@ pub const CURSOR_BUTTONS: [(Target, i32, i32); 2] = [
 ];
 // Reserve the extra width for the longer Windows integration label at the end.
 pub const PAGE_WIDTH: i32 = if cfg!(windows) {
-    70
+    60
 } else {
     460 / PAGES.len() as i32
 };
@@ -391,6 +392,7 @@ impl Tab {
         budget: &mut OutputBudget,
         pending: Option<&resize::Layout>,
         muted: u32,
+        keys: &shortcuts::Shortcuts,
     ) -> TabUpdate {
         // 入力先でなくても可視ペインは同期出力を保留する。入力の優先度は変えない。
         let active = display
@@ -488,7 +490,7 @@ impl Tab {
                         self.term.cancel_clipboard_transfer();
                         self.term.cancel_image_transfer();
                     } else {
-                        self.show_exit(&status, muted);
+                        self.show_exit(&status, muted, keys);
                     }
                     self.term.clear_title();
                     self.share = None;
@@ -853,6 +855,7 @@ pub enum Target {
     Caption,
     About,
     Page(Page),
+    Shortcut(shortcuts::Button),
     Language(crate::language::Choice),
     Preference(usize),
     Theme(usize),
@@ -1103,6 +1106,7 @@ pub struct App {
     #[cfg(windows)]
     pub maximized: bool,
     pub settings: bool,
+    pub shortcuts: shortcuts::Shortcuts,
     pub page: Page,
     pub language: crate::language::Choice,
     pub rename: Option<crate::rename::Editor>,
@@ -1225,6 +1229,7 @@ impl App {
             #[cfg(windows)]
             maximized: false,
             settings: false,
+            shortcuts: shortcuts::Shortcuts::load(&config),
             page: Page::General,
             language,
             rename: None,
@@ -2027,7 +2032,13 @@ impl App {
         let foreground = if !self.presentation.hidden
             && (filter_rows.is_some() || !tab.history.rows.is_empty())
         {
-            tab.update_reading(&mut self.presentation, &mut budget, filter_rows, muted)
+            tab.update_reading(
+                &mut self.presentation,
+                &mut budget,
+                filter_rows,
+                muted,
+                &self.shortcuts,
+            )
         } else {
             let layout = pending(tab, ws.splits.as_deref());
             tab.update(
@@ -2036,6 +2047,7 @@ impl App {
                 &mut budget,
                 layout.as_ref(),
                 muted,
+                &self.shortcuts,
             )
         };
         // Mixed history/live output can lose individual dirty flags
@@ -2157,6 +2169,7 @@ impl App {
                     &mut budget,
                     layout.as_ref(),
                     muted,
+                    &self.shortcuts,
                 );
                 if shown {
                     t.unread = false;
@@ -2476,6 +2489,10 @@ impl App {
         let mut changed = self.hovered_link().is_some();
         self.links = Default::default();
         let up = -(lines as isize);
+        if self.settings && self.page == Page::Keys {
+            self.hover = Target::None;
+            return self.shortcuts.scroll(up);
+        }
         if let Some(panel) = &mut self.mcp_panel {
             return panel.scroll(lines);
         }
@@ -2765,6 +2782,11 @@ impl App {
                     return Target::None;
                 }
                 return Target::CloseFonts;
+            }
+            if self.page == Page::Keys
+                && let Some(button) = self.shortcuts.hit(dx, y - sy)
+            {
+                return Target::Shortcut(button);
             }
             if self.page == Page::Mcp && (340..480).contains(&dx) {
                 for (button, top, _) in MCP_CONFIG {
@@ -3082,7 +3104,9 @@ impl App {
             Target::Copy(part) => return Action::Copy(part),
             Target::Case | Target::Exclude => self.filter_change(target),
             Target::More(_) => self.context(x, y),
+            Target::Shortcut(button) => self.shortcut_button(button),
             Target::Page(page) => {
+                self.shortcuts.recording = false;
                 self.font.menu = None;
                 self.marked.clear();
                 self.page = page;
@@ -3097,7 +3121,7 @@ impl App {
                     self.message = self.restore_warning();
                     self.chrome_dirty = true;
                     #[cfg(target_os = "macos")]
-                    crate::platform::update_main_menu();
+                    crate::platform::update_main_menu(&self.shortcuts);
                     #[cfg(windows)]
                     if let Err(err) = crate::platform::sync_language(choice) {
                         self.message = Some(err);
@@ -3345,6 +3369,7 @@ impl App {
         self.stop_mouse();
         self.end_selection_drag();
         self.mcp_panel = None;
+        self.shortcuts.recording = false;
         self.settings = !self.settings;
         self.editor = None;
         if self.font.menu.take().is_some() {
@@ -3721,6 +3746,11 @@ impl App {
         }
     }
     pub fn escape(&mut self) -> bool {
+        if self.shortcuts.recording {
+            self.shortcuts.recording = false;
+            self.message = None;
+            return true;
+        }
         if self.dragging_divider() {
             self.stop_divider();
             return true;

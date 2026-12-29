@@ -195,6 +195,12 @@ Hayatty keeps the latest notification per tab, up to 32 per window. Closing a ta
 
 ## Keyboard shortcuts
 
+Press `Ctrl` + `T` on Windows or `⌘` + `T` on macOS to open a tab. If you use `Ctrl` + `T` for the Claude Code checklist or the fzf file picker on Windows, open **Settings → Keys**, click **New Tab** and press the previous shortcut, `Ctrl` + `Shift` + `T`.
+
+Click an action or use the arrow keys and press Enter. Hold Ctrl, Alt (Option on Mac) or Command and press a letter, digit, arrow or Tab. You can also hold Shift. Changes take effect immediately and persist across restarts. Press Esc to cancel. If a shortcut is already in use, change its existing assignment first.
+
+**Clear** removes a binding. **Reset** restores the default for that action. Configure `Ctrl` + `V` separately under **Input** on Windows. This list does not change OS shortcuts or the key bindings of programs running in the terminal. The table shows the defaults.
+
 | Action | Windows | macOS |
 |---|---|---|
 | Accept the whole suggestion | `Tab` | `Tab` |
@@ -205,7 +211,7 @@ Hayatty keeps the latest notification per tab, up to 32 per window. Closing a ta
 | Previous or next workspace | `Ctrl` + `Alt` + `[` / `Ctrl` + `Alt` + `]` | `⌃` + `⌘` + `[` / `⌃` + `⌘` + `]` |
 | Move workspace up or down | `Ctrl` + `Alt` + `Shift` + `[` / `]` | `⌃` + `⌥` + `⌘` + `[` / `]` |
 | Close workspace | `Ctrl` + `Shift` + `Alt` + `W` | `⇧` + `⌘` + `W` |
-| New or close tab | `Ctrl` + `Shift` + `T` / `Ctrl` + `Shift` + `W` | `⌘` + `T` / `⌘` + `W` |
+| New or close tab | `Ctrl` + `T` / `Ctrl` + `Shift` + `W` | `⌘` + `T` / `⌘` + `W` |
 | Move tab left or right | `Ctrl` + `Shift` + `PageUp` / `PageDown` | `⌥` + `⇧` + `⌘` + `[` / `]` |
 | Select tab | `Ctrl` + `1`…`9` | `⌃` + `1`…`9` |
 | Open the latest notification | `Ctrl` + `Shift` + `U` | `⇧` + `⌘` + `U` |

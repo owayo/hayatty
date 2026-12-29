@@ -164,6 +164,35 @@ fn sent(keys: &Receiver<Input>) -> String {
 }
 
 #[test]
+fn ctrl_t_opens_one_tab_or_reaches_the_shell_after_rebinding() {
+    Pump::run(|_| {
+        let window = Framed::new();
+        let keys = input(0, 1);
+        let tabs = with_app(|a| {
+            let doc = "[shortcuts-windows]\nnew-tab='Ctrl+Shift+T'"
+                .parse()
+                .unwrap();
+            a.shortcuts = shortcuts::Shortcuts::load(&doc);
+            a.workspace().tabs.len()
+        })
+        .unwrap();
+        window.key(VK_CONTROL, true);
+        window.tap(VK_T);
+        assert_eq!(sent(&keys), "\x14");
+        assert_eq!(with_app(|a| a.workspace().tabs.len()), Some(tabs));
+
+        with_app(|a| a.shortcuts = shortcuts::Shortcuts::default());
+        window.key(VK_T, true);
+        window.post(WM_KEYDOWN, VK_T.into(), (1 << 30) | 1);
+        window.drain();
+        window.key(VK_T, false);
+        window.key(VK_CONTROL, false);
+        assert_eq!(with_app(|a| a.workspace().tabs.len()), Some(tabs + 1));
+        assert!(sent(&keys).is_empty());
+    });
+}
+
+#[test]
 fn backspace_is_encoded_before_the_system_turns_it_into_text() {
     Pump::run(|_| {
         let window = Framed::new();

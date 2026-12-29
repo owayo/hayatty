@@ -2,27 +2,11 @@
 use super::*;
 use menubar::{Command, Menu};
 
-fn shortcut(command: Command) -> Option<&'static str> {
-    use Command::*;
-    Some(match command {
-        NewWorkspace => "Ctrl+Shift+N",
-        NewTab => "Ctrl+Shift+T",
-        SplitRight => "Ctrl+Alt+D",
-        SplitDown => "Ctrl+Alt+Shift+D",
-        CloseTab => "Ctrl+Shift+W",
-        CloseWorkspace => "Ctrl+Alt+Shift+W",
-        Copy => "Ctrl+Shift+C",
-        CopyOutput => "Ctrl+Alt+Shift+C",
-        Paste => "Ctrl+Shift+V",
-        Find => "Ctrl+Shift+F",
-        Sidebar => "Ctrl+Shift+B",
-        ZoomPane => "Ctrl+Alt+Z",
-        Equalize => "Ctrl+Alt+E",
-        PreviousTab => "Ctrl+Shift+Tab",
-        NextTab => "Ctrl+Tab",
-        CloseWindow => "Alt+F4",
-        _ => return None,
-    })
+pub(super) fn shortcut(keys: &shortcuts::Shortcuts, command: Command) -> Option<String> {
+    if command == Command::CloseWindow {
+        return Some("Alt+F4".into());
+    }
+    keys.menu_key(command).map(|k| k.label())
 }
 
 struct Popup(HMENU);
@@ -63,9 +47,9 @@ impl Popup {
                         command.label()
                     };
                     let mut title = label.to_owned();
-                    if let Some(key) = shortcut(command) {
+                    if let Some(key) = shortcut(&app.shortcuts, command) {
                         title.push('\t');
-                        title.push_str(key);
+                        title.push_str(&key);
                     }
                     let flags = if app.menu_enabled(command) {
                         MF_STRING

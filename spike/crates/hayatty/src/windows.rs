@@ -2325,24 +2325,32 @@ fn special_key(k: u16, extended: bool) -> Option<TerminalKey> {
     })
 }
 
-fn order_shortcut(a: &mut App, k: u16, mods: KeyModifiers) -> bool {
-    if !mods.ctrl {
-        return false;
-    }
-    let previous = matches!(k, VK_OEM_4 | VK_PRIOR);
-    let direction = if previous { -1 } else { 1 };
-    match k {
-        VK_PRIOR | VK_NEXT if mods.shift && !mods.alt => {
-            a.move_by(Target::Tab(a.workspace().active), direction)
-        }
-        VK_OEM_4 | VK_OEM_6 if mods.shift && mods.alt => {
-            a.move_by(Target::Workspace(a.current), direction)
-        }
-        VK_OEM_4 | VK_OEM_6 if mods.alt => a.cycle_space(previous),
-        VK_OEM_4 | VK_OEM_6 if mods.shift => a.cycle(previous),
-        _ => return false,
-    }
-    true
+fn shortcut_key(k: u16, mods: KeyModifiers) -> shortcuts::Chord {
+    use shortcuts::*;
+    let code = match k {
+        VK_0..=VK_9 | VK_A..=VK_Z => k as u8,
+        VK_OEM_COMMA => b',',
+        VK_OEM_PERIOD => b'.',
+        VK_OEM_4 => b'[',
+        VK_OEM_6 => b']',
+        VK_OEM_MINUS => b'-',
+        VK_OEM_PLUS => b'=',
+        VK_OEM_2 => b'/',
+        VK_OEM_1 => b';',
+        VK_PRIOR => PGUP,
+        VK_NEXT => PGDN,
+        VK_LEFT => LEFT,
+        VK_RIGHT => RIGHT,
+        VK_UP => UP,
+        VK_DOWN => DOWN,
+        VK_TAB => TAB,
+        VK_BACK => BACKSPACE,
+        VK_DELETE => DELETE,
+        VK_RETURN => ENTER,
+        VK_ESCAPE => ESC,
+        _ => 0,
+    };
+    Chord::from_event(code, mods.ctrl, mods.alt, mods.shift, false)
 }
 
 /// 端末で押した Ctrl + V を貼り付けとして扱うなら、押し始めかどうかを返す。`None` なら
@@ -2380,6 +2388,20 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
         || (alt && !ctrl && matches!(k, VK_F4 | VK_SPACE | VK_TAB | VK_NUMPAD0..=VK_NUMPAD9))
     {
         return false;
+    }
+    let mods = KeyModifiers { shift, alt, ctrl };
+    let chord = shortcut_key(k, mods);
+    let repeat = msg.lParam & (1 << 30) != 0;
+    if (ctrl || shift || alt) && (down(VK_LWIN) || down(VK_RWIN)) {
+        return false;
+    }
+    if with_app(|a| {
+        a.settings
+            && !matches!(k, VK_CONTROL | VK_SHIFT | VK_MENU)
+            && a.shortcut_editor(chord, repeat)
+    }) == Some(true)
+    {
+        return true;
     }
     if k == VK_ESCAPE
         && with_app(|a| {
@@ -2428,7 +2450,7 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
         .unwrap_or(false);
     }
     if with_app(|a| a.settings) == Some(true) {
-        if ctrl && shift && k == VK_OEM_COMMA {
+        if with_app(|a| a.shortcuts.lookup(chord)) == Some(Some(shortcuts::SETTINGS)) && !repeat {
             with_app(App::open_settings);
         } else if with_app(|a| a.font.menu.is_some()) == Some(true) {
             if ctrl && k == VK_V {
@@ -2471,23 +2493,31 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
         }
         return true;
     }
-    if k == VK_F && shift && ctrl && !alt {
-        with_app(App::toggle_history_search);
-        return true;
-    }
-    if k == VK_F && shift && alt {
-        with_app(App::toggle_filter);
+    if (ctrl || alt)
+        && let Some(action) = with_app(|a| {
+            let op = a.shortcuts.lookup(chord)?;
+            if matches!(op, shortcuts::Op::Block(_)) && a.tab().term.alternate_screen() {
+                return None;
+            }
+            let result = a.run_shortcut(op, repeat);
+            update_drag_timer(hwnd, a);
+            Some(result)
+        })
+        .flatten()
+    {
+        act(hwnd, action);
         return true;
     }
     if ctrl
+        && !alt
+        && !shift
         && matches!(k, VK_C | VK_V)
-        && (shift || with_app(|a| a.filtering() || a.searching()) == Some(true))
+        && with_app(|a| a.filtering() || a.searching()) == Some(true)
     {
-        clipboard(hwnd, k == VK_C, alt.then_some(Part::Output));
+        clipboard(hwnd, k == VK_C, None);
         *repaint = state(|s| s.refresh(hwnd)).is_none();
         return true;
     }
-    let mods = KeyModifiers { shift, alt, ctrl };
     let enabled = with_app(|a| a.paste_ctrl_v) == Some(true);
     if let Some(first) = ctrl_v_paste(msg, mods, down, enabled)
         // 押し続けた分は重ねて貼り付けず、アプリにも渡さない。貼り付けるものが
@@ -2500,47 +2530,10 @@ fn dispatch_app_key(msg: &MSG, repaint: &mut bool) -> bool {
     // 変わった所だけを描けば済む操作。
     let mut partial = false;
     let action = with_app(|a| {
-        if ctrl
-            && alt
-            && a.pane_key(
-                match k {
-                    VK_D => 'd',
-                    VK_E => 'e',
-                    VK_Z => 'z',
-                    VK_LEFT => '←',
-                    VK_RIGHT => '→',
-                    VK_UP => '↑',
-                    VK_DOWN => '↓',
-                    _ => ' ',
-                },
-                shift,
-            )
-        {
-            return Some(Action::None);
-        }
-        if order_shortcut(a, k, mods) {
-            update_drag_timer(hwnd, a);
-            return Some(Action::None);
-        }
         match k {
-            VK_UP | VK_DOWN if ctrl && shift && !a.tab().term.alternate_screen() => {
-                a.block_step(k == VK_UP)
-            }
             VK_PRIOR | VK_NEXT if a.filtering() => {
                 a.navigate(if k == VK_PRIOR { 'P' } else { 'N' });
             }
-            VK_T if ctrl && shift => a.add(),
-            VK_M if ctrl && shift && !alt => a.open_mcp(),
-            VK_O if ctrl && shift && !alt => a.open_output_menu(),
-            VK_U if ctrl && shift && !alt => a.open_latest_notification(),
-            VK_N if ctrl && shift => a.new_space(Launch::shell()),
-            VK_OEM_COMMA if ctrl && shift => return Some(Action::Settings),
-            VK_1..=VK_9 if ctrl && !alt && !shift => a.select_tab((k - VK_1) as usize),
-            VK_W if ctrl && shift && alt => return Some(a.close_workspace(a.current)),
-            VK_B if ctrl && shift => a.toggle(),
-            VK_W if ctrl && shift => return Some(a.close(a.workspace().active)),
-            VK_TAB if ctrl => a.cycle(shift),
-            VK_1..=VK_9 if ctrl && alt => a.select((k - VK_1) as usize),
             VK_PRIOR | VK_NEXT if shift && !ctrl && !alt && !a.tab().term.alternate_screen() => {
                 a.scroll(
                     false,
@@ -3960,7 +3953,62 @@ mod tests {
         }
     }
     #[test]
+    fn ctrl_t_is_the_default_for_new_tab() {
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let tab = shortcuts::Op::Menu(menubar::Command::NewTab);
+        let keys = shortcuts::Shortcuts::default();
+        assert_eq!(keys.lookup(shortcut_key(VK_T, ctrl)), Some(tab));
+        assert_eq!(
+            keys.lookup(shortcut_key(
+                VK_T,
+                KeyModifiers {
+                    shift: true,
+                    ..ctrl
+                }
+            )),
+            None
+        );
+        assert_eq!(
+            keys.lookup(shortcut_key(VK_T, KeyModifiers { alt: true, ..ctrl })),
+            None
+        );
+        let doc = "[shortcuts-windows]\nnew-tab='Ctrl+Shift+T'"
+            .parse()
+            .unwrap();
+        let changed = shortcuts::Shortcuts::load(&doc);
+        assert_eq!(changed.lookup(shortcut_key(VK_T, ctrl)), None);
+        assert_eq!(
+            changed.lookup(shortcut_key(
+                VK_T,
+                KeyModifiers {
+                    shift: true,
+                    ..ctrl
+                }
+            )),
+            Some(tab)
+        );
+        assert_eq!(
+            main_menu::shortcut(&changed, menubar::Command::NewTab).as_deref(),
+            Some("Ctrl+Shift+T")
+        );
+        assert_eq!(
+            main_menu::shortcut(&shortcuts::Shortcuts::default(), menubar::Command::NewTab)
+                .as_deref(),
+            Some("Ctrl+T")
+        );
+    }
+    #[test]
     fn moving_does_not_steal_the_existing_switch_shortcuts() {
+        fn order_shortcut(a: &mut App, key: u16, mods: KeyModifiers) -> bool {
+            let Some(op) = a.shortcuts.lookup(shortcut_key(key, mods)) else {
+                return false;
+            };
+            a.run_shortcut(op, false);
+            true
+        }
         let mut a = crate::app::tests::app();
         let tab = KeyModifiers {
             ctrl: true,

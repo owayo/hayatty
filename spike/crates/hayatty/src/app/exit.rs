@@ -3,27 +3,32 @@ use super::{App, Tab};
 use hayatty_vt::Color;
 use std::borrow::Cow;
 
-const CLOSE_TAB: &str = if cfg!(target_os = "macos") {
-    "⌘W"
-} else {
-    "Ctrl+Shift+W"
-};
-
 /// The line below the last output. A code means a failure. The status bar shows a plain 0.
-fn notice(status: &str) -> String {
+fn notice(status: &str, shortcuts: &super::shortcuts::Shortcuts) -> String {
+    let close_tab = shortcuts
+        .menu_key(super::menubar::Command::CloseTab)
+        .map(|key| key.label());
+    let hint = match close_tab {
+        Some(key) => tr_format!("{key} でタブを閉じます。", "Press {key} to close this tab."),
+        None => tr!(
+            "メニューからタブを閉じられます。",
+            "Use the menu to close this tab."
+        )
+        .into(),
+    };
     match status.strip_prefix("Exit ") {
         Some(code) if code != "0" => tr_format!(
-            "シェルは終了しました（終了コード {code}）。{CLOSE_TAB} でタブを閉じます。",
-            "The shell has exited (exit code {code}). Press {CLOSE_TAB} to close this tab."
+            "シェルは終了しました（終了コード {code}）。{hint}",
+            "The shell has exited (exit code {code}). {hint}"
         ),
         // The shell did not start, or its terminal failed.
         None if status != "Exited" => tr_format!(
-            "シェルを利用できません。{CLOSE_TAB} でタブを閉じます。理由: {status}",
-            "The shell is unavailable. Press {CLOSE_TAB} to close this tab. Reason: {status}"
+            "シェルを利用できません。{hint}理由: {status}",
+            "The shell is unavailable. {hint} Reason: {status}"
         ),
         _ => tr_format!(
-            "シェルは終了しました。{CLOSE_TAB} でタブを閉じます。",
-            "The shell has exited. Press {CLOSE_TAB} to close this tab."
+            "シェルは終了しました。{hint}",
+            "The shell has exited. {hint}"
         ),
     }
 }
@@ -36,13 +41,18 @@ pub(crate) fn exit_width(label: i32) -> i32 {
 
 impl Tab {
     /// Say below the output that the shell has ended, in a color that stands back from it.
-    pub(super) fn show_exit(&mut self, status: &str, muted: u32) {
+    pub(super) fn show_exit(
+        &mut self,
+        status: &str,
+        muted: u32,
+        shortcuts: &super::shortcuts::Shortcuts,
+    ) {
         // Windows reports 32 bits without a sign. Shells read them as a signed number.
         let code = status.strip_prefix("Exit ").and_then(|n| n.parse().ok());
         let [_, r, g, b] = muted.to_be_bytes();
         self.term.finish_shell(
             code.map(u32::cast_signed),
-            &notice(status),
+            &notice(status, shortcuts),
             Color::rgb(r, g, b),
         );
     }

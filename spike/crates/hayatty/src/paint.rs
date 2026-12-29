@@ -567,8 +567,15 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
             tr!("新規作成", "New")
         };
         c.text(44, h - 38, Font::Body, ui.fg, label);
-        if cfg!(target_os = "macos") && end <= left - 48 {
-            c.text(left - 42, h - 36, Font::Small, ui.muted, "⌘N");
+        #[cfg(target_os = "macos")]
+        if end <= left - 48
+            && let Some(chord) = app.shortcuts.menu_key(menubar::Command::NewWorkspace)
+        {
+            let text = chord.label();
+            let x = left - 16 - c.text_width(Font::Small, &text);
+            if end + 6 <= x {
+                c.text(x, h - 36, Font::Small, ui.muted, &text);
+            }
         }
     }
     titlebar(app, c);
@@ -2570,6 +2577,92 @@ fn cursor_samples(app: &App, c: &mut impl Canvas, color: u32) {
     }
 }
 
+fn shortcut_settings(app: &App, c: &mut impl Canvas, x: i32, y: i32) {
+    use shortcuts::{Button, CLEAR, HEIGHT, NAV, RESET, TOP};
+    let ui = app.colors();
+    let keys = &app.shortcuts;
+    let hovered = |b| app.hover == Target::Shortcut(b);
+    for (row, (i, name, key)) in keys.rows().enumerate() {
+        let y = y + TOP + row as i32 * HEIGHT;
+        let selected = keys.selected() == i;
+        let edit = hovered(Button::Edit(i));
+        if selected || edit {
+            c.rect(
+                x + 21,
+                y,
+                460,
+                HEIGHT - 2,
+                5,
+                if selected { ui.active } else { ui.hover },
+            );
+        }
+        let key_x = x + CLEAR - 10 - c.text_width(Font::Small, &key);
+        let name = fit_label(c, &name, key_x - x - 38);
+        c.text(x + 28, y + 5, Font::Status, ui.fg, &name);
+        c.text(key_x, y + 5, Font::Small, ui.accent, &key);
+        for (left, button, label) in [
+            (CLEAR, Button::Clear(i), tr!("解除", "Clear")),
+            (RESET, Button::Reset(i), tr!("戻す", "Reset")),
+        ] {
+            if hovered(button) {
+                c.rect(x + left, y, 54, HEIGHT - 2, 4, ui.hover);
+            }
+            c.text(
+                x + left + 4,
+                y + 5,
+                Font::Small,
+                if hovered(button) { ui.accent } else { ui.fg },
+                label,
+            );
+        }
+    }
+    let range = keys.range();
+    c.text(
+        x + 251 - c.text_width(Font::Small, &range) / 2,
+        y + NAV + 4,
+        Font::Small,
+        ui.muted,
+        &range,
+    );
+    for (left, button, label) in [
+        (22, Button::Previous, tr!("‹ 前へ", "‹ Prev")),
+        (402, Button::Next, tr!("次へ ›", "Next ›")),
+    ] {
+        if keys.hit(left, NAV).is_some() {
+            c.rect(
+                x + left,
+                y + NAV,
+                78,
+                29,
+                5,
+                if hovered(button) { ui.hover } else { ui.side },
+            );
+            c.text(
+                x + left + (78 - c.text_width(Font::Small, label)) / 2,
+                y + NAV + 4,
+                Font::Small,
+                ui.fg,
+                label,
+            );
+        }
+    }
+    let hint = app.message.as_deref().unwrap_or_else(|| {
+        if keys.recording {
+            tr!(
+                "修飾キーと一緒に押して登録　Esc で取消",
+                "Press a key with a modifier to save. Esc cancels."
+            )
+        } else {
+            tr!(
+                "クリックまたは Enter で変更　戻すで既定値に復元",
+                "Click a shortcut or press Enter to edit. Reset restores the default."
+            )
+        }
+    });
+    let hint = fit_label(c, hint, 456);
+    c.text(x + 22, y + 340, Font::Status, ui.muted, &hint);
+}
+
 fn overlays(app: &App, c: &mut impl Canvas) {
     let mut names = NameBuffer::default();
     let ui = app.colors();
@@ -2643,6 +2736,9 @@ fn overlays(app: &App, c: &mut impl Canvas) {
             );
         }
         let text_y = (36 - app.font.size - 4) / 2;
+        if app.page == Page::Keys {
+            return shortcut_settings(app, c, x, y);
+        }
         if app.page == Page::Mcp {
             c.text(
                 x + 22,
@@ -4020,6 +4116,43 @@ mod tests {
             }
         }
         Choice::Japanese.apply();
+    }
+
+    #[test]
+    fn shortcut_labels_and_buttons_hit_the_visible_rows_in_both_languages() {
+        let mut app = crate::app::tests::app();
+        app.open_settings();
+        app.page = Page::Keys;
+        let (x, y) = app.settings_origin();
+        for choice in [
+            crate::language::Choice::Japanese,
+            crate::language::Choice::English,
+        ] {
+            choice.apply();
+            let mut grid = Grid::default();
+            overlays(&app, &mut grid);
+            let key = app
+                .shortcuts
+                .menu_key(menubar::Command::NewTab)
+                .unwrap()
+                .label();
+            for (text, button) in [
+                (key.as_str(), shortcuts::Button::Edit(0)),
+                (tr!("解除", "Clear"), shortcuts::Button::Clear(0)),
+                (tr!("戻す", "Reset"), shortcuts::Button::Reset(0)),
+                (tr!("次へ ›", "Next ›"), shortcuts::Button::Next),
+            ] {
+                let glyph = grid.glyphs.iter().find(|g| g.4 == text).unwrap();
+                assert_eq!(app.hit(glyph.0, glyph.1), Target::Shortcut(button));
+            }
+            assert!(app.scroll(false, -6));
+            assert_eq!(
+                app.hit(x + 45, y + shortcuts::TOP + 6),
+                Target::Shortcut(shortcuts::Button::Edit(6))
+            );
+            assert!(app.scroll(false, 6));
+        }
+        crate::language::Choice::Japanese.apply();
     }
 
     #[test]

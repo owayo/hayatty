@@ -45,17 +45,28 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn bracket_shortcut(a: &mut App, previous: bool, mods: KeyModifiers) {
-    let direction = if previous { -1 } else { 1 };
-    if mods.alt && mods.ctrl && !mods.shift {
-        a.move_by(Target::Workspace(a.current), direction);
-    } else if mods.alt && mods.shift && !mods.ctrl {
-        a.move_by(Target::Tab(a.workspace().active), direction);
-    } else if mods.ctrl {
-        a.cycle_space(previous);
-    } else if mods.shift {
-        a.cycle(previous);
-    }
+fn shortcut_key(code: u16, key: &str, mods: KeyModifiers, cmd: bool) -> shortcuts::Chord {
+    use shortcuts::*;
+    let code = match code {
+        48 => TAB,
+        36 | 76 => ENTER,
+        51 => BACKSPACE,
+        53 => ESC,
+        117 => DELETE,
+        116 => PGUP,
+        121 => PGDN,
+        123 => LEFT,
+        124 => RIGHT,
+        125 => DOWN,
+        126 => UP,
+        _ => match key.as_bytes() {
+            [b'{'] => b'[',
+            [b'}'] => b']',
+            [c] if c.is_ascii_graphic() => c.to_ascii_uppercase(),
+            _ => 0,
+        },
+    };
+    Chord::from_event(code, mods.ctrl, mods.alt, mods.shift, cmd)
 }
 
 // キーコードが配列に依存しない特殊キーだけをここで変換する。
@@ -3264,6 +3275,21 @@ impl View {
         if !cmd && !a.marked.is_empty() {
             return false;
         }
+        let chord = shortcut_key(
+            event.keyCode(),
+            &key,
+            KeyModifiers {
+                ctrl,
+                alt: option,
+                shift,
+            },
+            cmd,
+        );
+        let op = a.shortcuts.lookup(chord);
+        if a.shortcut_editor(chord, event.isARepeat()) {
+            self.setNeedsDisplay(true);
+            return true;
+        }
         if event.keyCode() == 53 && a.marked.is_empty() && a.escape() {
             self.update_drag_timer(&mut a);
         } else if a.overlay_active(matches!(event.keyCode(), 36 | 49 | 76), event.isARepeat()) {
@@ -3351,7 +3377,7 @@ impl View {
                     _ => return false,
                 }
             }
-        } else if a.font.menu.is_some() && !(cmd && key == ",") {
+        } else if a.font.menu.is_some() && op != Some(shortcuts::SETTINGS) {
             if !a.marked.is_empty() {
                 return false;
             }
@@ -3373,7 +3399,7 @@ impl View {
                 }
             }
             self.setNeedsDisplay(true);
-        } else if a.settings && !(cmd && key == ",") {
+        } else if a.settings && op != Some(shortcuts::SETTINGS) {
             if a.editor.is_none() {
                 return !cmd;
             }
@@ -3403,66 +3429,13 @@ impl View {
                 }
             }
             self.setNeedsDisplay(true);
-        } else if cmd
-            && (option || event.keyCode() == 2)
-            && a.pane_key(
-                match event.keyCode() {
-                    2 => 'd',
-                    14 => 'e',
-                    6 => 'z',
-                    123 => '←',
-                    124 => '→',
-                    125 => '↓',
-                    126 => '↑',
-                    _ => ' ',
-                },
-                shift,
-            )
+        } else if let Some(op) = op
+            .filter(|op| !matches!(op, shortcuts::Op::Block(_)) || !a.tab().term.alternate_screen())
         {
-            self.setNeedsDisplay(true);
-        } else if option && shift && event.keyCode() == 3 {
-            a.toggle_filter();
-        } else if cmd && matches!(event.keyCode(), 125 | 126) && !a.tab().term.alternate_screen() {
-            a.block_step(event.keyCode() == 126);
+            action = a.run_shortcut(op, event.isARepeat());
+            self.update_drag_timer(&mut a);
         } else if cmd {
-            match key.as_str() {
-                "m" if shift && !option && !ctrl => a.open_mcp(),
-                "o" if shift && !option && !ctrl => a.open_output_menu(),
-                "u" if shift && !option && !ctrl => a.open_latest_notification(),
-                "n" if shift => a.new_window(),
-                "n" => a.new_space(Launch::shell()),
-                "t" => a.add(),
-                "w" if shift => action = a.close_workspace(a.current),
-                "w" => {
-                    let i = a.workspace().active;
-                    action = a.close(i);
-                }
-                "b" => a.toggle(),
-                "," => action = Action::Settings,
-                "f" => a.toggle_history_search(),
-                "c" if option && shift => action = Action::Copy(Part::Output),
-                "c" => self.copy(a.copy()),
-                "v" => action = Action::Paste,
-                "[" | "]" | "{" | "}" if ctrl || shift => {
-                    bracket_shortcut(
-                        &mut a,
-                        matches!(key.as_str(), "[" | "{"),
-                        KeyModifiers {
-                            ctrl,
-                            alt: option,
-                            shift,
-                        },
-                    );
-                    self.update_drag_timer(&mut a);
-                }
-                _ => {
-                    if let Some(i) = key.parse::<usize>().ok().filter(|i| (1..=9).contains(i)) {
-                        a.select(i - 1);
-                    } else {
-                        return false;
-                    }
-                }
-            }
+            return false;
         } else if a.filtering() && matches!(event.keyCode(), 115 | 116 | 119 | 121 | 123..=126) {
             a.navigate(match event.keyCode() {
                 115 => 'H',
@@ -3473,8 +3446,6 @@ impl View {
                 126 => 'A',
                 _ => ' ',
             });
-        } else if ctrl && event.keyCode() == 48 {
-            a.cycle(shift);
         } else if shift
             && !ctrl
             && !option
@@ -3483,12 +3454,6 @@ impl View {
         {
             let page = a.size().1 as i32;
             a.scroll(false, if event.keyCode() == 116 { page } else { -page });
-        } else if ctrl
-            && !shift
-            && !option
-            && let Some(i) = key.parse::<usize>().ok().filter(|i| (1..=9).contains(i))
-        {
-            a.select_tab(i - 1);
         } else {
             let mods = KeyModifiers {
                 shift,
@@ -3603,9 +3568,9 @@ thread_local! {
 #[path = "macos/main_menu.rs"]
 mod main_menu;
 
-pub fn update_main_menu() {
+pub fn update_main_menu(keys: &shortcuts::Shortcuts) {
     if let Some(mtm) = MainThreadMarker::new() {
-        main_menu::install(&NSApplication::sharedApplication(mtm), mtm);
+        main_menu::install(&NSApplication::sharedApplication(mtm), mtm, keys);
     }
 }
 
@@ -3718,7 +3683,7 @@ pub fn run(launch: Launch) -> ExitCode {
         MCP_WINDOW.set(crate::mcp::WindowGuard::register().ok());
         let mut app = App::new(width, height, Arc::new(wake), launch);
         app.set_caret(cursor::system_caret());
-        main_menu::install(&ns, mtm);
+        main_menu::install(&ns, mtm, &app.shortcuts);
         // SAFETY: the view and window are main-thread objects retained throughout the run loop.
         let view = View::alloc(mtm).set_ivars(RefCell::new(app));
         let view: Retained<View> = unsafe { msg_send![super(view), initWithFrame:frame] };
@@ -3964,6 +3929,10 @@ mod tests {
 
     #[test]
     fn option_moves_and_plain_command_brackets_still_switch() {
+        fn bracket_shortcut(a: &mut App, previous: bool, mods: KeyModifiers) {
+            let key = shortcut_key(0, if previous { "[" } else { "]" }, mods, true);
+            a.run_shortcut(a.shortcuts.lookup(key).unwrap(), false);
+        }
         let mut a = crate::app::tests::app();
         let tab = KeyModifiers {
             ctrl: false,

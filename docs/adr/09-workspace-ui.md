@@ -200,7 +200,7 @@ tmux の中では事情が変わる。Claude Code は tmux に対応を問い合
 
 ## 5. キー割り当て
 
-macOS の既定の割り当ては、cmux classic に合わせる（ADR-19）。cmux の初期の README に載っている割り当てを基準にした。Windows には cmux が無いので、Cmd を `Ctrl` + `Shift` に読み替えることを基本にする。端末の中のプログラムが使う Ctrl のキーと重ならないようにするためである。計画中の操作も含む。デスクトップ版で使えるキーは [操作ガイド](../usage.ja.md#ワークスペースとタブ) にまとめる。
+macOS の既定の割り当ては、cmux classic に合わせる（ADR-19）。cmux の初期の README に載っている割り当てを基準にした。Windows には cmux が無いので、Cmd を `Ctrl` + `Shift` に読み替えることを基本にする。新規タブには例外として `Ctrl` + `T` を割り当てる。端末内のプログラムと重なる場合は「設定」→「キー」で変更または解除できる。計画中の操作も含む。デスクトップ版で使えるキーは [操作ガイド](../usage.ja.md#ワークスペースとタブ) にまとめる。
 
 | 操作 | macOS | Windows（仮） |
 |---|---|---|
@@ -209,7 +209,7 @@ macOS の既定の割り当ては、cmux classic に合わせる（ADR-19）。c
 | 次 / 前のワークスペース | `Ctrl` + `Cmd` + `]` / `Ctrl` + `Cmd` + `[` | `Ctrl` + `Alt` + `]` / `Ctrl` + `Alt` + `[` |
 | ワークスペースを閉じる | `Cmd` + `Shift` + `W` | `Ctrl` + `Shift` + `Alt` + `W` |
 | サイドバーの表示の切り替え | `Cmd` + `B` | `Ctrl` + `Shift` + `B` |
-| 新しいタブ（ペインの中） | `Cmd` + `T` | `Ctrl` + `Shift` + `T` |
+| 新しいタブ（ペインの中） | `Cmd` + `T` | `Ctrl` + `T` |
 | 次 / 前のタブ | `Cmd` + `Shift` + `]` / `Cmd` + `Shift` + `[`、`Ctrl` + `Tab` | `Ctrl` + `Tab` / `Ctrl` + `Shift` + `Tab` |
 | タブを閉じる | `Cmd` + `W` | `Ctrl` + `Shift` + `W` |
 | 右に分割 / 下に分割 | `Cmd` + `D` / `Cmd` + `Shift` + `D` | `Ctrl` + `Shift` + `D` / `Ctrl` + `Shift` + `E` |

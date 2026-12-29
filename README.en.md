@@ -242,6 +242,8 @@ Press `Ctrl+C` or close the tab to cancel. The tab keeps the final output and sh
 
 ### Keyboard shortcuts
 
+Press `Ctrl` + `T` on Windows or `⌘` + `T` on macOS to open a tab. If you use `Ctrl` + `T` for the Claude Code checklist or the fzf file picker on Windows, open **Settings → Keys**, click **New Tab** and press the previous shortcut, `Ctrl` + `Shift` + `T`.
+
 | Action | Windows | macOS |
 |---|---|---|
 | Accept the whole suggestion | `Tab` | `Tab` |
@@ -251,7 +253,7 @@ Press `Ctrl+C` or close the tab to cancel. The tab keeps the final output and sh
 | Select workspace | `Ctrl` + `Alt` + `1`…`9` | `⌘` + `1`…`9` |
 | Previous or next workspace | `Ctrl` + `Alt` + `[` / `Ctrl` + `Alt` + `]` | `⌃` + `⌘` + `[` / `⌃` + `⌘` + `]` |
 | Close workspace | `Ctrl` + `Shift` + `Alt` + `W` | `⇧` + `⌘` + `W` |
-| New or close tab | `Ctrl` + `Shift` + `T` / `Ctrl` + `Shift` + `W` | `⌘` + `T` / `⌘` + `W` |
+| New or close tab | `Ctrl` + `T` / `Ctrl` + `Shift` + `W` | `⌘` + `T` / `⌘` + `W` |
 | Select tab | `Ctrl` + `1`…`9` | `⌃` + `1`…`9` |
 | Open the latest notification | `Ctrl` + `Shift` + `U` | `⇧` + `⌘` + `U` |
 | Split right or down | `Ctrl` + `Alt` + `D` / `Ctrl` + `Alt` + `Shift` + `D` | `⌘` + `D` / `⇧` + `⌘` + `D` |
