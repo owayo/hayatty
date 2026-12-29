@@ -1,6 +1,6 @@
 # Hayatty プライバシーポリシー
 
-2026 年 12 月 23 日更新 · [English](#hayatty-privacy-policy)
+2026 年 12 月 29 日更新 · [English](#hayatty-privacy-policy)
 
 Hayatty の開発者は、アプリから端末の入出力、利用統計、個人情報を収集しません。アプリの利用にアカウントは不要です。
 
@@ -9,6 +9,9 @@ Hayatty の開発者は、アプリから端末の入出力、利用統計、個
 - Hayatty は入力をシェルや実行中のプログラムに渡し、出力とスクロール履歴をメモリに保持します。端末の出力をワークスペースの復元用ファイルには保存しません。シェルやコマンドが独自に履歴を保存する場合があります。
 - Git の状態を表示するために、作業フォルダのリポジトリ、ブランチ、リモートのホスト名、変更行数を調べます。コピーや貼り付けには OS のクリップボードを使います。選択時の自動コピーは設定でオフにできます。
 - 設定とウィンドウサイズは `~/.config/hayatty` に保存します。`XDG_CONFIG_HOME` が絶対パスの場合はその下の `hayatty` を使います。復元を有効にすると、ワークスペースやタブの名前、作業フォルダなども保存します。設定画面で復元をオフにすると保存した配置を削除します。設定ファイルを直接編集してオフにした場合は、設定画面で再びオンにするときに、使用中のウィンドウがなければ古い配置を削除します。設定も消すにはアプリを終了してこのフォルダを削除してください。
+
+- ワークスペースに絵文字を付けると、先頭タブの作業フォルダの絶対パスと絵文字を、同じ設定フォルダの `workspace-emojis.json` に保存します。復元をオフにしても残ります。そのフォルダの記録を消すには、絵文字の「なし」を選んで「保存」を押してください。
+- 複数のウィンドウを復元するため、`workspaces.lock` にプロセスとウィンドウの ID、閉じた時刻を記録します。次に復元を有効にして起動したときに、この記録をリセットします。
 
 ## 他のプログラムと共有する情報
 
@@ -22,7 +25,7 @@ MCP 連携は任意です。接続を受け付けると、同じ端末上の MCP
 
 # Hayatty privacy policy
 
-Updated December 23, 2026
+Updated December 29, 2026
 
 The developer does not collect terminal input, output, usage analytics or personal information through Hayatty. You can use the app without an account.
 
@@ -31,6 +34,10 @@ The developer does not collect terminal input, output, usage analytics or person
 Hayatty passes input to the shell or running program and keeps terminal output and scrollback in memory. Restoring a workspace does not restore its output. Shells and commands may keep their own history. Hayatty reads local Git information to show the repository, branch, remote host and line counts. Copy and paste use the system clipboard. You can turn off automatic copying on selection.
 
 Settings and window size are stored in `~/.config/hayatty`, or in `hayatty` under an absolute `XDG_CONFIG_HOME`. Optional session restore saves workspace and tab names, working directories and layout. Turning off restore in Settings deletes the saved layout. If you disable it by editing the file, the layout stays until you turn restore back on in Settings with no window using it. To remove settings, quit Hayatty and delete this folder.
+
+When you set a workspace emoji, Hayatty saves the emoji and the absolute path of the first tab’s working directory in `workspace-emojis.json` in the same settings folder. This entry remains even if you turn off restore. To remove it, select **None** for the emoji and click **Save**.
+
+To restore multiple windows, Hayatty records process and window IDs and window closing times in `workspaces.lock`. Hayatty resets these records the next time it starts with restore enabled.
 
 ## Sharing with other programs
 
