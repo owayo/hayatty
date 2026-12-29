@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io;
 use std::os::windows::fs::OpenOptionsExt as _;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -23,7 +24,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
 use windows_sys::core::HRESULT;
 
 use crate::PtyError;
@@ -307,8 +308,8 @@ pub struct PseudoConsole {
     /// 疑似コンソールの側の端。子プロセスを起動した後で閉じる。
     pty_ends: Option<(OwnedHandle, OwnedHandle)>,
     host: Option<HostProcess>,
-    /// 同梱版の、最初のスレッド。準備を終えると終わる。
-    starting: Option<OwnedHandle>,
+    /// 子の起動中だけ、同梱版の準備と実体の終了を別々に監視する。
+    starting: Option<Box<Startup>>,
     released: bool,
     closed: bool,
 }
@@ -340,7 +341,7 @@ fn find_host(before: Vec<ProcessEntry>) -> Option<HostProcess> {
     })
 }
 
-/// 疑似コンソールを作れなかったときの誤り。[`console_failed`] で見分ける。
+/// 疑似コンソールの準備に失敗したときの誤り。[`console_failed`] で見分ける。
 #[derive(Debug)]
 pub struct ConsoleError(io::Error);
 
@@ -363,13 +364,49 @@ impl PtyError {
     }
 }
 
-/// 疑似コンソールを作る段階で失敗したか。真なら子はまだ動いていないので、別の実体でやり直せる。
+fn console_error(err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), ConsoleError(err))
+}
+
+/// 疑似コンソールの準備に失敗したか。真なら子はまだ動いていないので、別の実体でやり直せる。
 pub fn console_failed(err: &io::Error) -> bool {
     err.get_ref().is_some_and(|e| e.is::<ConsoleError>())
 }
 
-/// 作った疑似コンソールの値、実体のプロセス、準備を終えると終わるスレッド。
-type Created = (HPCON, Option<HostProcess>, Option<OwnedHandle>);
+/// 最初のスレッドが終了しても、プロセスごと終了していたら子を接続できない。
+pub(crate) struct Startup {
+    thread: OwnedHandle,
+    process: std::os::windows::io::OwnedHandle,
+    timeout_ms: u32,
+}
+
+impl Startup {
+    fn check_host(&self) -> io::Result<()> {
+        // SAFETY: 自分で起動した OpenConsole のプロセスハンドルの複製である。
+        match unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } {
+            WAIT_TIMEOUT => Ok(()),
+            WAIT_OBJECT_0 => Err(io::Error::other(PtyError::HostExited)),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    /// 止めておいた子を動かす直前に、準備と実体の両方を確かめる。
+    pub(crate) fn wait_ready(&self) -> io::Result<()> {
+        // SAFETY: 開いている自分のハンドルである。
+        match unsafe { WaitForSingleObject(self.thread.as_raw(), self.timeout_ms) } {
+            WAIT_OBJECT_0 => self.check_host(),
+            WAIT_TIMEOUT => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                PtyError::HostTimeout,
+            )),
+            _ => Err(io::Error::last_os_error()),
+        }
+        .map_err(console_error)
+    }
+}
+
+/// 作った疑似コンソールの値、計測用の実体のプロセス、子を動かすまでの監視用ハンドル。
+type Created = (HPCON, Option<HostProcess>, Option<Box<Startup>>);
 
 fn create_inbox(
     size: COORD,
@@ -398,6 +435,9 @@ fn create_bundled(
     track_host: bool,
 ) -> io::Result<Created> {
     let started = launch(exe, (size.X, size.Y), flags, input, output)?;
+    // SAFETY: pack に引き渡す前の開いたハンドルを、この場で複製する。
+    let process =
+        unsafe { BorrowedHandle::borrow_raw(started.process.as_raw()) }.try_clone_to_owned()?;
     let host = if track_host {
         Some(HostProcess {
             pid: started.pid,
@@ -422,7 +462,12 @@ fn create_bundled(
     started.process.into_raw();
     started.reference.into_raw();
     started.signal.into_raw();
-    Ok((hpc, host, Some(started.starting)))
+    let startup = Startup {
+        thread: started.starting,
+        process,
+        timeout_ms: READY_TIMEOUT_MS,
+    };
+    Ok((hpc, host, Some(Box::new(startup))))
 }
 
 impl PseudoConsole {
@@ -483,8 +528,7 @@ impl PseudoConsole {
             };
             Ok((api, created))
         };
-        let (api, (hpc, host, starting)) =
-            open().map_err(|err| io::Error::new(err.kind(), ConsoleError(err)))?;
+        let (api, (hpc, host, starting)) = open().map_err(console_error)?;
         let api = Arc::new(api);
         Ok(PseudoConsole {
             api,
@@ -499,27 +543,19 @@ impl PseudoConsole {
     }
 
     /// 実体がまだ準備をしているか。
-    pub(crate) fn starting(&self) -> bool {
+    fn starting(&self) -> bool {
         // SAFETY: 開いている自分のハンドルである。待たずに、終わったかだけを見る。
         self.starting
             .as_ref()
-            .is_some_and(|t| unsafe { WaitForSingleObject(t.as_raw(), 0) } != WAIT_OBJECT_0)
+            .is_some_and(|s| unsafe { WaitForSingleObject(s.thread.as_raw(), 0) } != WAIT_OBJECT_0)
     }
 
-    /// 実体の準備が終わるのを待つ。子プロセスを動かす前に呼ぶ。
-    pub(crate) fn wait_ready(&self) -> io::Result<()> {
-        let Some(thread) = &self.starting else {
-            return Ok(());
-        };
-        // SAFETY: 開いている自分のハンドルである。
-        match unsafe { WaitForSingleObject(thread.as_raw(), READY_TIMEOUT_MS) } {
-            WAIT_OBJECT_0 => Ok(()),
-            WAIT_TIMEOUT => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                PtyError::HostTimeout,
-            )),
-            _ => Err(io::Error::last_os_error()),
+    /// 子を作る前にも実体の終了を検出する。OS 標準の準備は Windows に任せる。
+    pub(crate) fn startup(&self) -> io::Result<Option<&Startup>> {
+        if let Some(startup) = &self.starting {
+            startup.check_host().map_err(console_error)?;
         }
+        Ok(self.starting.as_deref())
     }
 
     /// 読み込んだ `conpty.dll`。返り値がある間は、解放されない。OS 標準では `None`。
@@ -607,6 +643,7 @@ impl PseudoConsole {
     /// おかないと、疑似コンソールが終わっても、読み手に「終わり」が届かない。
     pub fn close_pty_ends(&mut self) {
         self.pty_ends = None;
+        self.starting = None;
     }
 
     /// 参照を手放す関数を持つか。
@@ -647,6 +684,13 @@ impl PseudoConsole {
         }
         self.closed = true;
         self.pty_ends = None;
+        if let Some(startup) = &self.starting
+            && self.starting()
+        {
+            // 準備の途中で停止した実体は、合図のパイプを閉じても終了できない。
+            // SAFETY: まだ子を動かしていない、自分が起動した OpenConsole だけを終了する。
+            unsafe { TerminateProcess(startup.process.as_raw_handle(), 1) };
+        }
         // SAFETY: `hpc` は自分の疑似コンソールで、ここで 1 回だけ閉じる。
         unsafe { (self.api.close)(self.hpc) };
     }
@@ -681,7 +725,7 @@ mod tests {
             let (console, ends) = PseudoConsole::create(backend, 80, 24, 0, 0).unwrap();
             let starting = console.starting.as_ref().unwrap();
             // SAFETY: 開いている自分のハンドルである。
-            unsafe { SuspendThread(starting.as_raw()) };
+            unsafe { SuspendThread(starting.thread.as_raw()) };
             thread::sleep(Duration::from_millis(100));
             if console.starting() {
                 return Some((console, ends));
@@ -692,7 +736,7 @@ mod tests {
 
     fn go_on(console: &PseudoConsole) {
         // SAFETY: `stopped_host` で止めた、自分のハンドルである。
-        unsafe { ResumeThread(console.starting.as_ref().unwrap().as_raw()) };
+        unsafe { ResumeThread(console.starting.as_ref().unwrap().thread.as_raw()) };
     }
 
     #[test]
@@ -739,6 +783,67 @@ mod tests {
         assert_eq!(child.wait(10_000).unwrap(), Some(0));
     }
 
+    /// 同梱版の無い環境でも、起動と再開の間に失敗する経路を通す。
+    fn pending_console() -> (PseudoConsole, PtyEnds) {
+        use std::os::windows::io::{AsHandle, IntoRawHandle};
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+
+        if let Some(pair) = stopped_host() {
+            return pair;
+        }
+        let (mut console, ends) = PseudoConsole::create(&Backend::Inbox, 80, 24, 0, 0).unwrap();
+        // OS 標準の疑似コンソールに、起動中の実体の代わりとして停止中のプロセスを持たせる。
+        let host = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "exit", "0"])
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+            .spawn()
+            .unwrap();
+        let process = host.as_handle().try_clone_to_owned().unwrap();
+        // SAFETY: 待ち合わせ専用。プロセスの終了を最初のスレッドの終了とみなす。
+        let thread = unsafe { OwnedHandle::from_raw(host.into_raw_handle()) }.unwrap();
+        console.starting = Some(Box::new(Startup {
+            thread,
+            process,
+            timeout_ms: READY_TIMEOUT_MS,
+        }));
+        (console, ends)
+    }
+
+    #[test]
+    fn a_terminated_or_stuck_host_fails_before_the_child_runs() {
+        let env = EnvPlan::product();
+        let options = SpawnOptions {
+            command_line: "cmd.exe /d /c exit 0",
+            cwd: None,
+            env: &env,
+            priority_class: 0,
+        };
+        for terminated in [true, false] {
+            let (mut console, ends) = pending_console();
+            let startup = console.starting.as_mut().unwrap();
+            let process = startup.process.try_clone().unwrap();
+            // SAFETY: この試験で起動した実体のハンドルである。
+            let exited =
+                || unsafe { WaitForSingleObject(process.as_raw_handle(), 10_000) } == WAIT_OBJECT_0;
+            if terminated {
+                // SAFETY: この試験で起動した実体に限る。
+                unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+                assert!(exited());
+                assert!(console_failed(&startup.wait_ready().unwrap_err()));
+            } else {
+                startup.timeout_ms = 0;
+            }
+            let result = spawn(&console, &options);
+            drop(ends);
+            console.close();
+            assert!(exited(), "実体が残った");
+            let err = result.err().expect("実体が準備を終えていない");
+            assert!(console_failed(&err), "{err}");
+            assert_eq!(err.kind() == io::ErrorKind::TimedOut, !terminated);
+        }
+    }
+
     #[test]
     fn console_creation_preserves_the_operation_and_hresult() {
         let cause = check(0x8007_0005u32 as i32, PtyError::Create).unwrap_err();
@@ -780,6 +885,11 @@ mod tests {
                 assert_eq!(err.kind(), io::ErrorKind::NotFound);
             }
             let err = fail(&backend, r"C:\no-such-directory\no-such-program.exe");
+            assert!(!console_failed(&err), "{}: {err}", backend.name());
+            let mut options = SessionOptions::new(&backend, "cmd.exe /d /c exit 0", &env);
+            let missing = dir.join("missing");
+            options.cwd = Some(&missing);
+            let err = Session::start(&options).err().expect("作業フォルダが無い");
             assert!(!console_failed(&err), "{}: {err}", backend.name());
         }
         std::fs::remove_dir_all(dir).unwrap();

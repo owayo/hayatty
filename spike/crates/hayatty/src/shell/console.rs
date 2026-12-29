@@ -421,6 +421,11 @@ fn error_message(err: &io::Error) -> String {
             "conpty.dll に {name} がありません。",
             "The function {name} is missing from conpty.dll."
         ),
+        PtyError::HostExited => tr!(
+            "OpenConsole が起動中に終了しました。",
+            "OpenConsole exited during startup."
+        )
+        .into(),
         PtyError::HostTimeout => tr!(
             "OpenConsole の起動が時間内に完了しませんでした。",
             "OpenConsole did not start in time."
