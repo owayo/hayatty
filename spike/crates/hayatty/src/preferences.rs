@@ -765,6 +765,10 @@ impl Fonts {
         #[cfg(target_os = "macos")]
         crate::platform::bundled_fonts::prefer(fonts.prefer_bundled);
         // 他の OS で保存した名前も設定ファイルに残し、この起動時だけ既定に戻す。
+        #[cfg(windows)]
+        if fonts.family != DEFAULT_FONT && !crate::platform::installed(&fonts.family) {
+            fonts.family = DEFAULT_FONT.into();
+        }
         for name in [&mut fonts.japanese, &mut fonts.latin] {
             if name
                 .as_deref()
@@ -1134,6 +1138,21 @@ mod tests {
         doc[CURSOR_COLOR] = value("orange");
         write_theme(&mut doc, Appearance::decode("blue"));
         assert_eq!(doc[CURSOR_COLOR].as_str(), Some("orange"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_fonts_use_defaults_without_changing_shared_settings() {
+        let mut doc = DocumentMut::new();
+        doc["ui-font"] = value("システム標準");
+        doc["terminal-font-japanese"] = value("Hayatty Missing JP");
+        doc["terminal-font-latin"] = value("Hayatty Missing Latin");
+        let before = doc.to_string();
+        let fonts = Fonts::load(&doc);
+        for target in [FontTarget::Ui, FontTarget::Japanese, FontTarget::Latin] {
+            assert_eq!(fonts.name(target), target.default_name());
+        }
+        assert_eq!(doc.to_string(), before);
     }
 
     #[test]
