@@ -19,7 +19,7 @@ pub struct Proposal {
 }
 
 impl Proposal {
-    pub fn valid(&self) -> bool {
+    pub fn valid_destination(&self) -> bool {
         valid_id(&self.target_id)
             && valid_id(&self.request_id)
             && (1..=HOST_LIMIT).contains(&self.intended_host.len())
@@ -31,18 +31,49 @@ impl Proposal {
                 .intended_host
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b".:_-".contains(&b))
-            && valid_command(&self.command)
     }
 }
 
-pub(super) fn valid_command(command: &str) -> bool {
-    !command.is_empty()
-        && command.trim() == command
-        && command
-            .chars()
-            .all(|c| matches!(c, ' '..='~' | 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー' | '々' | '一'..='鿿'))
-        && hayatty_vt::width::str_width(command) <= COMMAND_LIMIT
+pub(in crate::mcp) fn validate_command(command: &str) -> Result<(), String> {
+    if command.is_empty() {
+        return Err("Command cannot be empty.".into());
+    }
+    if command.contains(['\r', '\n']) {
+        return Err("Remove line breaks. A command must fit on one line.".into());
+    }
+    for c in command.chars() {
+        match c {
+            ' '..='~' | 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー' | '々' | '一'..='鿿' => {}
+            // Show common punctuation literally. Never echo controls, bidi marks or the command.
+            '、' | '。' | '「' | '」' | '・' | '！' | '？' | '〜' => {
+                return Err(format!(
+                    "Unsupported character '{c}' (U+{:04X}). {COMMAND_CHARS}",
+                    c as u32
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "Unsupported character U+{:04X}. {COMMAND_CHARS}",
+                    c as u32
+                ));
+            }
+        }
+    }
+    if command.starts_with(' ') || command.ends_with(' ') {
+        return Err("Remove leading and trailing spaces from the command.".into());
+    }
+    if hayatty_vt::width::str_width(command) > COMMAND_LIMIT {
+        return Err(format!(
+            "Shorten the command to at most {COMMAND_LIMIT} terminal cells."
+        ));
+    }
+    Ok(())
 }
+
+pub(in crate::mcp) const COMMAND_CHARS: &str = concat!(
+    "Use printable ASCII, hiragana (U+3041–U+3096), katakana (U+30A1–U+30FA), ",
+    "U+30FC, U+3005 or basic kanji (U+4E00–U+9FFF)."
+);
 
 pub(super) struct Inbox {
     target: String,
@@ -108,7 +139,8 @@ impl State {
     pub(super) fn offer(&mut self, proposal: Proposal) -> Result<bool, ()> {
         if self.phase() != Phase::Connected
             || self.permission == super::Permission::Room
-            || !proposal.valid()
+            || !proposal.valid_destination()
+            || validate_command(&proposal.command).is_err()
         {
             return Err(());
         }

@@ -384,7 +384,11 @@ To share specific lines, select them in the regular terminal before opening the 
 | Allow typing | Read shared output and type a single line using `send_command`. You press Enter yourself. |
 | Allow execution | Read shared output and type a command. The AI can use `enter: true` to execute it. |
 
-Input goes to the program currently running in that tab and appends to any existing input. If SSH disconnects, text may reach the local shell. Each command is limited to one line of up to 120 cells without newlines or control characters. A `queued` response confirms that Hayatty accepted the input. It does not report execution status.
+Input goes to the program currently running in that tab and appends to any existing input. If SSH disconnects, text may reach the local shell.
+
+Both `send_command` and `propose_command` accept a single nonempty line of up to 120 terminal cells. Use printable ASCII, hiragana (ぁ–ゖ), katakana (ァ–ヺ), ー, 々 or basic kanji (一–鿿). Omit leading and trailing spaces. Japanese punctuation such as 。 and 、 is outside these ranges. If the command contains an unsupported character, the error identifies the first one by its Unicode code point.
+
+A `queued` response confirms that Hayatty accepted the input. It does not report execution status. If you pause sharing after Hayatty accepts the input, the response still includes `queued`.
 
 ### Managing shares and keyboard shortcuts
 

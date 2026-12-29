@@ -21,6 +21,7 @@ pub use terminal::{Command, Operation, Outcome, Permission};
 #[cfg(windows)]
 type Stream = DuplexPipeStream<Bytes>;
 use proposal::Inbox;
+pub(super) use proposal::{COMMAND_CHARS, validate_command};
 pub use proposal::{COMMAND_LIMIT, HOST_LIMIT, Proposal, Review, ReviewStatus};
 use serde_json::{Value, json};
 #[cfg(unix)]
@@ -121,6 +122,8 @@ enum ShareReply<'a> {
     Paused {
         workspace: usize,
         tab: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        input: Option<&'static str>,
     },
     Connected {
         workspace: usize,
@@ -261,18 +264,24 @@ fn encode_reply(
         Some(Outcome::Screen(text)) if current => Some(text.as_str()),
         _ => snapshot.as_ref().map(|s| s.as_str()),
     };
+    // A pause cancels pending operations but cannot undo input already queued by the UI.
+    let input = matches!(outcome, Some(Outcome::Queued)).then_some("queued");
     let reply = match phase {
         Phase::Verify => ShareReply::Verify {
             match_code: code,
             instruction: "Show this code to the user. Wait for approval in Hayatty.",
         },
-        Phase::Paused => ShareReply::Paused { workspace, tab },
+        Phase::Paused => ShareReply::Paused {
+            workspace,
+            tab,
+            input,
+        },
         Phase::Connected => ShareReply::Connected {
             workspace,
             tab,
             permission,
             source,
-            input: matches!(outcome, Some(Outcome::Queued)).then_some("queued"),
+            input,
             revision,
             untrusted_output: output,
             proposal: offered.map(|_| "pending_review"),
@@ -355,6 +364,7 @@ impl Share {
         thread::Builder::new()
             .name("mcp-tab".into())
             .spawn(move || {
+                discovery::remove_stale();
                 let serve = || -> io::Result<()> {
                     #[cfg(windows)]
                     let mut stream = listener.accept(&shared)?;
@@ -475,6 +485,9 @@ impl Share {
                                 match result {
                                     Ok(0) => return Ok(()),
                                     Ok(n) => rest = &rest[n..],
+                                    // Windows waits for completion in write_chunk. Never
+                                    // replay an aborted write or retry a closed pipe.
+                                    #[cfg(unix)]
                                     Err(e) if pending(&e) => retry(deadline)?,
                                     Err(e) => return Err(e),
                                 }
@@ -954,6 +967,43 @@ mod tests {
             rx.recv_timeout(IO_TIME / 2).unwrap();
             assert_eq!(share.phase(), Phase::Closed);
             assert!(client.request(false).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_full_pipe_does_not_delay_stop_or_disconnect() {
+        for stop in [true, false] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let share = Share::start(
+                1,
+                1,
+                "x".repeat(32 * 1024),
+                Arc::new(move || {
+                    let _ = tx.send(());
+                }),
+            )
+            .unwrap();
+            let mut client = Connection::open(&share.target).unwrap();
+            assert_eq!(client.request(false).unwrap()["status"], "verify");
+            rx.recv_timeout(IO_TIME).unwrap();
+            share.transition(Phase::Connected);
+            // Do not drain the reply. After the header and three chunks, a fourth
+            // 4 KiB write cannot fit in the pipe until the client reads.
+            client.stream.write_all(b"R").unwrap();
+            let end = Instant::now() + IO_TIME;
+            while pipe_available(&client.stream).unwrap() < 12 * 1024 {
+                assert!(Instant::now() < end);
+                thread::sleep(Duration::from_millis(1));
+            }
+            if stop {
+                share.transition(Phase::Closed);
+            } else {
+                drop(client);
+            }
+            // The worker wakes the UI on exit, well before the frame deadline.
+            rx.recv_timeout(IO_TIME / 2).unwrap();
+            assert_eq!(share.phase(), Phase::Closed);
         }
     }
 

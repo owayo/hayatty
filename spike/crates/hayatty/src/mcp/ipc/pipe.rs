@@ -155,10 +155,8 @@ impl Pipe {
             Some(end) => end.min(state.deadline),
             None => state.inbox.as_ref().map_or(state.deadline, |i| i.deadline),
         };
-        let timeout = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .max(1) as u32;
+        let writing = matches!(op, Operation::Write(..));
+        let epoch = state.epoch;
         // SAFETY: the worker uses one manual-reset completion event exclusively. The
         // stack OVERLAPPED and borrowed frame stay in place through the final wait,
         // including when cancellation loses a race with successful completion.
@@ -197,18 +195,40 @@ impl Pipe {
             drop(state);
             let mut failure = None;
             if pending {
-                let result = WaitForMultipleObjects(2, events.as_ptr(), 0, timeout);
-                if result != WAIT_OBJECT_0 {
+                loop {
+                    let timeout = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_nanos()
+                        .div_ceil(1_000_000) as u32;
+                    let result = WaitForMultipleObjects(2, events.as_ptr(), 0, timeout);
+                    if result == WAIT_OBJECT_0 {
+                        break;
+                    }
+                    // A review invitation wakes the worker but does not revoke the
+                    // reply. Cancelling a pending write can lose the byte count for
+                    // a prefix the client has already read. Keep the same operation
+                    // and deadline. Do not panic on a poisoned lock while I/O is live.
+                    if result == WAIT_OBJECT_0 + 1
+                        && writing
+                        && shared.lock().is_ok_and(|state| {
+                            state.phase == phase
+                                && state.epoch == epoch
+                                && Instant::now() < deadline.min(state.deadline)
+                        })
+                    {
+                        continue;
+                    }
                     if result == WAIT_FAILED {
                         failure = Some(io::Error::last_os_error());
                     }
                     CancelIoEx(file, &raw const ov);
+                    break;
                 }
             }
             let mut count = 0;
             if GetOverlappedResult(file, &raw const ov, &mut count, 1) == 0 {
                 let e = failure.unwrap_or_else(io::Error::last_os_error);
-                if e.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) {
+                if !writing && e.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) {
                     // Recheck phase, review and deadlines before posting another operation.
                     return Err(ErrorKind::Interrupted.into());
                 }

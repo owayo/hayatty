@@ -77,6 +77,7 @@ fn open_folder_activates_new_and_minimized_windows() {
 
     let mut open = Command::new(env!("CARGO_BIN_EXE_hayatty"));
     open.env("XDG_CONFIG_HOME", &session.root)
+        .env("LOCALAPPDATA", &session.root)
         .arg("--directory")
         .arg(&session.root);
     // A start hint can override the first ShowWindow call.
