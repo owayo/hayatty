@@ -306,42 +306,108 @@ fn migrate(old: &Path) -> DocumentMut {
 }
 
 fn config() -> io::Result<DocumentMut> {
-    let dir = settings_dir()?;
-    let file = dir.join("config.toml");
-    match fs::read_to_string(&file) {
-        Ok(text) => text.parse().map_err(|_| {
-            io::Error::other(tr!(
-                "config.toml の書式を確認してください。",
-                "Check the syntax of config.toml."
-            ))
-        }),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let doc = migrate(&legacy_dir()?);
-            if !cfg!(test) {
-                fs::create_dir_all(dir)?;
-                use std::io::Write;
-                match fs::File::create_new(file) {
-                    Ok(mut file) => file.write_all(doc.to_string().as_bytes())?,
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return config(),
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(doc)
-        }
-        Err(e) => Err(e),
-    }
+    load_config(
+        &settings_dir()?,
+        || Ok(migrate(&legacy_dir()?)),
+        !cfg!(test),
+    )
 }
+
+fn load_config(
+    dir: &Path,
+    initial: impl FnOnce() -> io::Result<DocumentMut>,
+    create: bool,
+) -> io::Result<DocumentMut> {
+    let file = dir.join("config.toml");
+    let text = match fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let doc = initial()?;
+            if !create {
+                return Ok(doc);
+            }
+            fs::create_dir_all(dir)?;
+            // Publish only a complete file, without replacing a concurrent launch's config.
+            let temp = write_config_temp(&file, &doc)?;
+            let result = fs::hard_link(&temp, &file).or_else(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    return Err(error);
+                }
+                // Some removable and network volumes do not support hard links.
+                use std::io::Write;
+                fs::File::create_new(&file)?.write_all(doc.to_string().as_bytes())
+            });
+            let _ = fs::remove_file(temp);
+            match result {
+                Ok(()) => return Ok(doc),
+                // A dangling symlink also occupies the name. Retry the read only once.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => fs::read_to_string(file)?,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    text.parse().map_err(|_| {
+        io::Error::other(tr!(
+            "config.toml の書式を確認してください。",
+            "Check the syntax of config.toml."
+        ))
+    })
+}
+
+fn write_config_temp(file: &Path, doc: &DocumentMut) -> io::Result<PathBuf> {
+    use std::io::Write;
+    let id = getrandom::u64().map_err(io::Error::other)?;
+    let temp = file.with_file_name(format!(".config.{id:016x}.tmp"));
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = options.create_new(true).write(true).open(&temp)?;
+    if let Err(error) = output.write_all(doc.to_string().as_bytes()) {
+        drop(output);
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(temp)
+}
+
 fn edit(change: impl FnOnce(&mut DocumentMut)) -> io::Result<()> {
     let mut doc = config()?;
     change(&mut doc);
     save_config(&doc)
 }
 fn save_config(doc: &DocumentMut) -> io::Result<()> {
-    let dir = settings_dir()?;
-    let temp = dir.join(format!("config.{}.tmp", std::process::id()));
-    fs::write(&temp, doc.to_string())?;
-    fs::rename(temp, dir.join("config.toml"))
+    save_config_at(&settings_dir()?.join("config.toml"), doc)
 }
+
+fn save_config_at(path: &Path, doc: &DocumentMut) -> io::Result<()> {
+    // Resolve the whole chain before choosing the directory for the atomic replacement.
+    let file = path.canonicalize()?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let temp = write_config_temp(&file, doc)?;
+    let result = replace_config(&temp, &file, metadata);
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+fn replace_config(temp: &Path, file: &Path, _metadata: fs::Metadata) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = _metadata.permissions().mode() & 0o777;
+        fs::set_permissions(temp, fs::Permissions::from_mode(mode))?;
+    }
+    fs::rename(temp, file)
+}
+
 /// 起動や設定画面の表示ごとに一度だけ読み、その操作が終わったら破棄する。
 pub fn snapshot() -> DocumentMut {
     config().unwrap_or_default()
@@ -829,6 +895,75 @@ impl Fonts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_config_link_does_not_restart_migration() {
+        let dir = std::env::temp_dir().join(format!("hayatty-link-{}", getrandom::u64().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("config.toml");
+        std::os::unix::fs::symlink("missing.toml", &file).unwrap();
+        let result = load_config(&dir, || Ok(DocumentMut::new()), true);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(fs::read_link(&file).unwrap(), Path::new("missing.toml"));
+        assert!(!dir.join("missing.toml").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_first_launches_read_the_same_complete_config() {
+        let dir = std::env::temp_dir().join(format!("hayatty-first-{}", getrandom::u64().unwrap()));
+        let ready = std::sync::Barrier::new(2);
+        let launch = |id: i64| {
+            load_config(
+                &dir,
+                || {
+                    let mut doc = DocumentMut::new();
+                    doc["id"] = value(id);
+                    ready.wait();
+                    Ok(doc)
+                },
+                true,
+            )
+            .unwrap()["id"]
+                .as_integer()
+                .unwrap()
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| launch(1));
+            let second = launch(2);
+            assert_eq!(first.join().unwrap(), second);
+        });
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_follows_relative_links_and_leaves_broken_links_alone() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("hayatty-save-{}", getrandom::u64().unwrap()));
+        let target = dir.join("dotfiles/settings.toml");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let file = dir.join("config.toml");
+        symlink("current", &file).unwrap();
+        symlink("dotfiles/settings.toml", dir.join("current")).unwrap();
+        let doc: DocumentMut = "single-window = true".parse().unwrap();
+        assert!(save_config_at(&file, &doc).is_err());
+        assert!(!target.exists());
+        fs::write(&target, "single-window = false").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        save_config_at(&file, &doc).unwrap();
+        assert_eq!(fs::read_link(&file).unwrap(), Path::new("current"));
+        assert!(dir.join("current").is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), doc.to_string());
+        assert_eq!(
+            target.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_dir(dir.join("dotfiles")).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn sidebar_width_is_independent_of_visibility_and_rejects_invalid_values() {
