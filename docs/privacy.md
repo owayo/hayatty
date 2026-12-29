@@ -21,7 +21,9 @@ MCP 連携は任意です。接続を受け付けると、同じ端末上の MCP
 
 シェルで実行したコマンドや、連携先の AI クライアントが外部サービスに情報を送る場合があります。保存期間や削除方法は各サービスの規約をご確認ください。パスワードや秘密鍵を含む画面は共有しないでください。
 
-お問い合わせは [GitHub Issues](https://github.com/owayo/hayatty/issues) で受け付けます。投稿は公開されます。個人情報や端末のログは添付しないでください。
+脆弱性については、[報告方法](../SECURITY.md)をご確認のうえ、[非公開のフォーム](https://github.com/owayo/hayatty/security/advisories/new)からお知らせください。
+
+一般のお問い合わせは [GitHub Issues](https://github.com/owayo/hayatty/issues) で受け付けます。投稿は公開されます。個人情報や端末のログは添付しないでください。
 
 # Hayatty privacy policy
 
@@ -47,4 +49,6 @@ LAN agent chat shares display names, peer IDs, connection addresses, delivery st
 
 Commands you run and AI clients you connect may send data to external services. Review those services' policies for retention and deletion. Avoid sharing passwords or private keys.
 
-Contact the developer through [GitHub Issues](https://github.com/owayo/hayatty/issues). Reports are public. Please leave out personal data and terminal logs.
+For suspected vulnerabilities, read the [reporting guidelines](../SECURITY.md#report-a-vulnerability) and use the [private reporting form](https://github.com/owayo/hayatty/security/advisories/new).
+
+For general questions, contact the developer through [GitHub Issues](https://github.com/owayo/hayatty/issues). Posts are public. Please leave out personal data and terminal logs.
