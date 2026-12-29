@@ -298,6 +298,19 @@ fn overlapping_matches_retain_their_positions_and_ime_only_searches_on_commit() 
 }
 
 #[test]
+fn pasting_skips_leading_controls_and_stops_after_the_first_line() {
+    let mut a = fixture(16, 2, "needle");
+    a.toggle_history_search();
+    a.paste("\r\n\tneedle\r\nother");
+    settle(&mut a);
+    assert_eq!(a.search.as_ref().unwrap().query, "needle");
+    assert!(a.search_hit().is_some());
+    a.paste("\t\n");
+    a.write("\x1b[5~");
+    assert_eq!(a.search.as_ref().unwrap().query, "needle");
+}
+
+#[test]
 fn query_limit_preserves_utf8_and_closing_cancels_the_wake() {
     let mut a = fixture(12, 2, "");
     a.toggle_history_search();

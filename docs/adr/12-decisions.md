@@ -1019,6 +1019,8 @@ OSC 0・2 で届いたタイトルは、タブごとに最新の 1 件だけを�
 
 書き込んだ長さが予定と一致してからクリップボードを開く。[SetClipboardData](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setclipboarddata) が成功すると Windows が領域を引き取る。それまでは失敗したら Hayatty が解放する。
 
+Windows では、利用者がコピーや貼り付けをしたときにクリップボードを開けなければ、5 ms ずつ最大 3 回待って再試行する。失敗は画面で知らせ、読み出せないときは Ctrl + V を端末内のアプリに送らない。出力が続いても入力を待たせないように、OSC 52 の書き込みは 1 回だけ試し、ダイアログを出さない。
+
 ## ADR-50 フィルタに文字を足したときは前の一致行から絞り込む
 
 「失」で絞った後に「敗」を入力したら、「失」が見つかった行だけで「失敗」を探せばよい。前の結果から外れた行がある場合は、一致行の配列をそのまま使い、残った行の折り返しを計算し直す。出力が続いているときは、履歴に確定した部分の一致件数も更新する。
@@ -1132,6 +1134,8 @@ Shift、Alt（macOS では Option）、Ctrl のいずれかを押していると
 シェルには従来どおり Enter を CR、`Ctrl` + `C` を割り込み文字として送る。ファンクションキー、編集キーとテンキーは `xterm-256color` の定義と端末のモードに合わせる。F13〜F24 は `Shift` + `F1` から `Shift` + `F12` までと同じ符号になる。
 
 端末内のアプリから要求があれば、[Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/#progressive-enhancement) のフラグ 1 または [xterm の modifyOtherKeys](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html) のレベル 1、2 を使う。両方が有効なら Kitty を優先する。これにより `Shift` + `Enter` と Enter、`Ctrl` + `I` と Tab などを区別できる。キーを離した通知や全キーの報告には対応を表明しない。IME の確定文字列はどのモードでも UTF-8 で一度だけ送る。
+
+Kitty のフラグ 1 では、テンキーの数字や演算記号は現在の入力ソースで文字に変換する。アプリケーションキーパッドと併用しても同じ扱いにする。テンキーの Enter と、Ctrl または Alt を押しながら使うテンキーは専用の番号で送る。
 
 従来のキー入力では、Backspace に DEL（`0x7f`）、Ctrl+Backspace に BS（`0x08`）を送り、アプリが DECBKM（モード 67）を有効にしている間は入れ替える。Windows では、`WM_CHAR` に変換させずに、いつも `VK_BACK` の段階で符号化する。Windows は Backspace を BS に変換するが、ConPTY は BS を Ctrl+Backspace と解釈するので、変換に任せると PowerShell や cmd で 1 文字ではなく単語が消える。IME の確定文字や Ctrl+H の BS は変更しない。
 

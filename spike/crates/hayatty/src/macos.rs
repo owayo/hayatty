@@ -3497,13 +3497,7 @@ impl View {
             };
             let code = event.keyCode();
             let repaint = if let Some(special) = special_key(code) {
-                if matches!(special, TerminalKey::Keypad(k) if k != b'\r')
-                    && !a.tab().term.modes().app_keypad
-                    && !a.tab().term.disambiguate_keys()
-                    && !ctrl
-                    && !option
-                {
-                    // 小数点などは現在の入力ソースの文字を使う。
+                if a.keypad_via_text(special, mods) {
                     return false;
                 }
                 a.send_key(special, mods)

@@ -51,6 +51,7 @@ impl Framed {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 style: CS_DBLCLKS,
                 lpfnWndProc: Some(framed),
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
                 hInstance: GetModuleHandleW(null()),
                 lpszClassName: name,
                 ..Default::default()
@@ -301,6 +302,47 @@ unsafe extern "system" fn commands(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 }
 
 #[test]
+fn link_errors_belong_to_the_window_and_startup_errors_need_no_owner() {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    thread_local! {
+        static OWNER: Cell<Option<HWND>> = const { Cell::new(None) };
+    }
+    unsafe extern "system" fn cancel_dialog(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+        // SAFETY: HCBT_CREATEWND の間だけ有効な作成情報を読む。
+        if code == HCBT_CREATEWND as i32 {
+            let owner = unsafe { (*(*(l as *const CBT_CREATEWNDW)).lpcs).hwndParent };
+            OWNER.set(Some(owner));
+            return 1; // ダイアログは表示しない。
+        }
+        unsafe { CallNextHookEx(null_mut(), code, w, l) }
+    }
+    Pump::run(|_| {
+        let window = Framed::new();
+        let keys = input(0, 1);
+        // SAFETY: このテストのスレッドでダイアログを作る間だけ監視する。
+        unsafe {
+            let hook = SetWindowsHookExW(
+                WH_CBT,
+                Some(cancel_dialog),
+                null_mut(),
+                GetCurrentThreadId(),
+            );
+            assert!(!hook.is_null());
+            open_link(window.0, Destination::File("invalid\0path".into()));
+            let link = OWNER.take();
+            error("startup");
+            let startup = OWNER.take();
+            UnhookWindowsHookEx(hook);
+            assert_eq!(link, Some(window.0));
+            assert_eq!(startup, Some(null_mut()));
+        }
+        window.tap(VK_UP);
+        window.tap(VK_F5);
+        assert_eq!(sent(&keys), "\x1b[A\x1b[15~");
+    });
+}
+
+#[test]
 fn alt_space_and_alt_f4_still_reach_the_system() {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     Pump::run(|_| {
@@ -343,6 +385,78 @@ fn other_pane() -> isize {
 
 fn pack((x, y): (i32, i32)) -> isize {
     (x as u16 as u32 | (y as u16 as u32) << 16) as isize
+}
+
+#[test]
+fn pressing_a_second_mouse_button_does_not_release_the_drag() {
+    Pump::run(|pump| {
+        let window = Framed::new();
+        let keys = input(0, 1);
+        let (left, cw, lh) = with_app(|a| {
+            a.tab_mut().term.feed(b"\x1b[?1002;1006h");
+            (a.left() + PAD, a.font.cell_width(), a.font.line_height())
+        })
+        .unwrap();
+        let d = scale(window.0);
+        let point = |col: i32| {
+            pack((
+                ((left + col * cw + cw / 2) as f32 * d).round() as i32,
+                ((TOP + lh / 2) as f32 * d).round() as i32,
+            ))
+        };
+        // SAFETY: このスレッドのウィンドウに、座標とボタンの状態だけを渡す。
+        unsafe {
+            for (down, up, both) in [
+                (WM_RBUTTONDOWN, WM_RBUTTONUP, 3),
+                (WM_MBUTTONDOWN, WM_MBUTTONUP, 17),
+            ] {
+                SendMessageW(window.0, WM_LBUTTONDOWN, 1, point(1));
+                assert_eq!(sent(&keys), "\x1b[<0;2;1M");
+                SendMessageW(window.0, down, both, point(1));
+                SendMessageW(window.0, up, 1, point(1));
+                assert_eq!(sent(&keys), "");
+                assert_eq!(GetCapture(), window.0);
+                SendMessageW(window.0, WM_MOUSEMOVE, 1, point(4));
+                assert_eq!(with_app(|a| a.reporting_drag()), Some(true));
+                SendMessageW(window.0, WM_LBUTTONUP, 0, point(4));
+                assert_eq!(sent(&keys), "\x1b[<0;5;1m");
+            }
+            SendMessageW(window.0, WM_LBUTTONDOWN, 1, point(1));
+            SetCapture(pump.hwnd);
+            assert_eq!(with_app(|a| a.reporting_drag()), Some(false));
+            assert_eq!(sent(&keys), "\x1b[<0;2;1M\x1b[<0;2;1m");
+            ReleaseCapture();
+        }
+    });
+}
+
+#[test]
+fn client_cursor_survives_mouse_motion_and_capture() {
+    Pump::run(|_| {
+        let window = Framed::new();
+        let (left, y) = with_app(|a| (a.left(), a.height / 2)).unwrap();
+        let d = scale(window.0);
+        let point = |x| pack(((x as f32 * d).round() as i32, (y as f32 * d).round() as i32));
+        // SAFETY: このスレッドのウィンドウに、ポインタを含まないメッセージだけを送る。
+        unsafe {
+            let cursor = |hit: u32| {
+                SendMessageW(window.0, WM_SETCURSOR, window.0 as usize, hit as isize);
+                GetCursor()
+            };
+            for (x, id) in [(left + 80, IDC_IBEAM), (left - 3, IDC_SIZEWE)] {
+                let expected = LoadCursorW(null_mut(), id);
+                SendMessageW(window.0, WM_MOUSEMOVE, 0, point(x));
+                assert_eq!(GetCursor(), expected);
+                assert_eq!(cursor(HTCLIENT), expected);
+                SendMessageW(window.0, WM_LBUTTONDOWN, 1, point(x));
+                assert_eq!(GetCapture(), window.0);
+                SendMessageW(window.0, WM_MOUSEMOVE, 1, point(x + 30));
+                assert_eq!(cursor(HTCLIENT), expected);
+                ReleaseCapture();
+            }
+            assert_eq!(cursor(HTTOP), LoadCursorW(null_mut(), IDC_SIZENS));
+        }
+    });
 }
 
 /// 確定した文字は、変換を始めた端末に届く。クリックした操作は、その後に 1 回で済む。

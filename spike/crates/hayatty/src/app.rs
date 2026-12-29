@@ -2387,7 +2387,7 @@ impl App {
             return PasteResult::Done;
         }
         if self.searching() {
-            self.search_input(text);
+            self.search_input(text.trim_start_matches(char::is_control));
             return PasteResult::Done;
         }
         let tab = self.tab_mut();
