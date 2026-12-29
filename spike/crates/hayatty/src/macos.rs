@@ -2607,6 +2607,18 @@ define_class!(
         }
     }
     unsafe impl NSWindowDelegate for View {
+        #[unsafe(method(windowWillEnterFullScreen:))]
+        fn will_enter_full_screen(&self, _note: &NSNotification) {
+            WINDOWED_SIZE.set(Some(self.bounds().size));
+        }
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn did_exit_full_screen(&self, _note: &NSNotification) {
+            WINDOWED_SIZE.set(None);
+        }
+        #[unsafe(method(windowDidFailToEnterFullScreen:))]
+        fn failed_to_enter_full_screen(&self, _window: &NSWindow) {
+            WINDOWED_SIZE.set(None);
+        }
         #[unsafe(method(windowWillStartLiveResize:))]
         fn will_resize(&self, _note: &NSNotification) {
             self.ivars().borrow_mut().begin_live_resize();
@@ -3550,6 +3562,8 @@ pub(crate) fn spawn_window(dir: Option<std::path::PathBuf>) -> std::io::Result<u
 }
 
 thread_local! {
+    // One window per process. Keep the content size throughout the full-screen transition.
+    static WINDOWED_SIZE: std::cell::Cell<Option<NSSize>> = const { std::cell::Cell::new(None) };
     // runModal 中にもう一度終了を求められても、保存エラーの画面を重ねない。
     static SAVE_WARNING_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // applicationWillTerminate: の後は run から戻らないので、run の変数には持たせない。
@@ -3568,6 +3582,22 @@ pub fn update_main_menu() {
     }
 }
 
+fn size_to_save(current: NSSize) -> NSSize {
+    WINDOWED_SIZE.get().unwrap_or(current)
+}
+
+#[test]
+fn full_screen_does_not_replace_the_windowed_size() {
+    let windowed = NSSize::new(1000., 600.);
+    let full = NSSize::new(1920., 1080.);
+    assert_eq!(size_to_save(windowed), windowed);
+    WINDOWED_SIZE.set(Some(windowed));
+    assert_eq!(size_to_save(full), windowed);
+    WINDOWED_SIZE.set(None);
+    let resized = NSSize::new(900., 550.);
+    assert_eq!(size_to_save(resized), resized);
+}
+
 /// ウィンドウの大きさと配置を保存し、全タブのシェルを終わらせる。
 pub(crate) fn finish(app: &RefCell<App>, size: NSSize) {
     let Ok(mut app) = app.try_borrow_mut() else {
@@ -3575,6 +3605,7 @@ pub(crate) fn finish(app: &RefCell<App>, size: NSSize) {
     };
     // シェルを待つ間に起動した Hayatty は、このウィンドウに頼らず自分で開く。
     LAUNCH_ENDPOINT.take();
+    let size = size_to_save(size);
     let saved = crate::session::finish_window(
         &mut app,
         size.width.round() as i32,
