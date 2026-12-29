@@ -1,5 +1,7 @@
 //! Only the selected tab requests Git status. Never wait for Git on the UI thread.
-use crate::shell::Wake;
+use crate::shell::{ProcessControl, Wake};
+#[cfg(any(target_os = "macos", test))]
+mod mac_git;
 #[cfg(windows)]
 #[path = "changes/windows.rs"]
 mod watch;
@@ -124,6 +126,7 @@ fn local_path(path: &Path) -> bool {
 
 // 読み取りを打ち切った場合も、パイプを閉じてから子プロセスを回収する。
 fn run_git<T>(
+    shared: &Shared,
     path: &Path,
     args: &[&str],
     parse: impl FnOnce(ChildStdout) -> Option<T>,
@@ -131,16 +134,13 @@ fn run_git<T>(
     if !local_path(path) {
         return None;
     }
-    let mut git = Command::new("git");
+    #[cfg(target_os = "macos")]
+    let mut git = mac_git::command()?;
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        git.creation_flags(0x08000000);
-    }
+    let mut git = Command::new("git");
     // `git diff` は --no-optional-locks を付けても、更新時刻だけが変わったファイルを見つけると
     // 索引を書き直す。その間は index.lock を取り、利用者の `git add` などを失敗させる。
-    let mut child = git
-        .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
+    git.args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
         .args(["-c", "diff.autoRefreshIndex=false", "-C"])
         .arg(path)
         .args(args)
@@ -150,22 +150,19 @@ fn run_git<T>(
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()?;
-    #[cfg(feature = "measure-ui")]
-    crate::measure::git_started();
-    #[cfg(test)]
-    tests::GIT_STARTS.set(tests::GIT_STARTS.get() + 1);
-    let result = child.stdout.take().and_then(parse);
-    let status = child.wait().ok()?;
-    Some((status.success(), result?))
+        .stderr(Stdio::null());
+    shared.capture(git, |out| {
+        #[cfg(feature = "measure-ui")]
+        crate::measure::git_started();
+        #[cfg(test)]
+        tests::GIT_STARTS.set(tests::GIT_STARTS.get() + 1);
+        parse(out)
+    })
 }
 
-fn git_line(path: &Path, args: &[&str]) -> Option<(bool, String)> {
+fn git_line(shared: &Shared, path: &Path, args: &[&str]) -> Option<(bool, String)> {
     const LIMIT: u64 = 128 * 1024;
-    run_git(path, args, |out| {
+    run_git(shared, path, args, |out| {
         let mut data = Vec::new();
         if out.take(LIMIT + 1).read_to_end(&mut data).ok()? as u64 > LIMIT {
             return None;
@@ -184,8 +181,8 @@ fn git_line(path: &Path, args: &[&str]) -> Option<(bool, String)> {
     })
 }
 
-fn git(path: &Path, args: &[&str]) -> Option<String> {
-    let (ok, value) = git_line(path, args)?;
+fn git(shared: &Shared, path: &Path, args: &[&str]) -> Option<String> {
+    let (ok, value) = git_line(shared, path, args)?;
     ok.then_some(value)
 }
 
@@ -271,11 +268,18 @@ impl Monitor {
     }
 
     /// The common repository of a linked worktree. Ask Git only when the link changed.
-    fn common_dir(&mut self, root: &Path, text: &str, path: &Path) -> Option<PathBuf> {
+    fn common_dir(
+        &mut self,
+        shared: &Shared,
+        root: &Path,
+        text: &str,
+        path: &Path,
+    ) -> Option<PathBuf> {
         if let Some(link) = self.links.iter().find(|l| l.root == root && l.text == text) {
             return Some(link.common.clone());
         }
         let common = git(
+            shared,
             path,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         )
@@ -314,7 +318,7 @@ impl Monitor {
     fn check(&mut self, request: &Arc<Request>, shared: &Arc<Shared>) -> (Inspection, bool) {
         watch::rearm(&mut self.watches);
         let mut outdated = false;
-        let status = read_status(request, |root, branch| {
+        let status = read_status(shared, request, |root, branch| {
             #[cfg(test)]
             if let Some(change) = tests::BEFORE_WATCHES.take() {
                 change();
@@ -324,14 +328,21 @@ impl Monitor {
             // worktrees directory. Ask Git for the location only in that case.
             let (own, common) = if dot.is_file() {
                 let text = Link::read(root).unwrap_or_default();
-                let common = self.common_dir(root, &text, &request.path);
-                self.read_all = common.is_some();
-                let own = Link::directory(root, &text).unwrap_or_else(|| dot.clone());
-                (own, common.unwrap_or(dot))
+                let common = self.common_dir(shared, root, &text, &request.path);
+                (Link::directory(root, &text), common)
             } else {
-                self.read_all = dot.is_dir();
-                (dot.clone(), dot)
+                // 作業ツリーの監視だけでは、リンクやジャンクションの先にある
+                // HEAD や index の変更が届かない。解決できなければ次のプロンプトで再確認する。
+                let common = match dot.symlink_metadata() {
+                    Ok(meta) if meta.is_dir() => Some(dot.clone()),
+                    Ok(meta) if meta.is_symlink() => dot.canonicalize().ok().filter(|p| p.is_dir()),
+                    _ => None,
+                };
+                (None, common)
             };
+            self.read_all = common.is_some();
+            let own = own.as_deref().unwrap_or(&dot);
+            let common = common.as_deref().unwrap_or(&dot);
             // Every program writes somewhere on a drive. If all of it is the repository, watch only
             // the data of Git, and count the changes at each prompt.
             let drive = root.parent().is_none();
@@ -341,7 +352,7 @@ impl Monitor {
                 roots.push(root.to_owned());
             }
             if drive || !common.starts_with(root) {
-                roots.push(common.clone());
+                roots.push(common.to_owned());
             }
             if !self.watching(&roots)
                 || !self
@@ -357,7 +368,7 @@ impl Monitor {
                         .iter()
                         .filter_map(|p| watch::Watch::new(p, shared, request)),
                 );
-                match head_is(&own, branch) {
+                match head_is(own, branch) {
                     Some(same) => outdated = !same,
                     // Compare again at the next prompt.
                     None => self.read_all = false,
@@ -376,9 +387,9 @@ impl Monitor {
                 return host.clone();
             }
             // --get-url resolves insteadOf locally and never contacts the server.
-            let host = git(&request.path, &["ls-remote", "--get-url"])
-                .as_deref()
-                .and_then(remote_host);
+            // A cancelled command tells us nothing about the configured remote.
+            let (ok, url) = git_line(shared, &request.path, &["ls-remote", "--get-url"])?;
+            let host = if ok { remote_host(&url) } else { None };
             // An older entry for this branch can never match again.
             self.remotes
                 .retain(|(known, _)| known.config != key.config || known.branch != key.branch);
@@ -418,8 +429,9 @@ fn head_is(dir: &Path, branch: &str) -> Option<bool> {
 
 #[cfg(test)]
 fn read(request: &Request) -> Option<Repository> {
-    read_status(request, |_, _| {
-        git(&request.path, &["ls-remote", "--get-url"])
+    let tracker = Tracker::new(Arc::new(|| {}));
+    read_status(&tracker.shared, request, |_, _| {
+        git(&tracker.shared, &request.path, &["ls-remote", "--get-url"])
             .as_deref()
             .and_then(remote_host)
     })
@@ -428,11 +440,13 @@ fn read(request: &Request) -> Option<Repository> {
 
 /// The repository, and `false` if Git failed to count its changes.
 fn read_status(
+    shared: &Shared,
     request: &Request,
     host_for: impl FnOnce(&Path, &str) -> Option<String>,
 ) -> Option<(Repository, bool)> {
     let path = &request.path;
     let (committed, info) = git_line(
+        shared,
         path,
         &[
             "rev-parse",
@@ -448,7 +462,7 @@ fn read_status(
         #[cfg(windows)]
         let root = root.strip_suffix('\r').unwrap_or(root);
         let branch = if reference == "HEAD" {
-            DETACHED.to_owned() + &git(path, &["rev-parse", "--short", "HEAD"])?
+            DETACHED.to_owned() + &git(shared, path, &["rev-parse", "--short", "HEAD"])?
         } else {
             reference.strip_prefix("refs/heads/")?.to_owned()
         };
@@ -458,7 +472,7 @@ fn read_status(
         if info.is_empty() {
             return None;
         }
-        let reference = git(path, &["symbolic-ref", "--quiet", "HEAD"])?;
+        let reference = git(shared, path, &["symbolic-ref", "--quiet", "HEAD"])?;
         (
             info.as_str(),
             reference.strip_prefix("refs/heads/")?.to_owned(),
@@ -474,6 +488,7 @@ fn read_status(
     let count = request.diff && committed;
     let changes = if count {
         run_git(
+            shared,
             path,
             &[
                 "diff",
@@ -536,6 +551,10 @@ struct Check {
 // 通知が重なっても、今のタブについて次に調べる時刻と最後の結果だけを持つ。
 struct Schedule {
     target: Option<Arc<Request>>,
+    // The one status worker can be between commands when the user leaves.
+    // Keep cancellation in effect until it starts the next check.
+    cancelled: bool,
+    git: Option<ProcessControl>,
     due: Option<Check>,
     file_interval: Duration,
     earliest: Option<Instant>,
@@ -544,6 +563,8 @@ struct Schedule {
     result: Option<Repository>,
     visible: bool,
     focused: bool,
+    #[cfg(target_os = "macos")]
+    retry_git: bool,
     closed: bool,
 }
 
@@ -551,6 +572,8 @@ impl Schedule {
     fn new() -> Self {
         Self {
             target: None,
+            cancelled: false,
+            git: None,
             due: None,
             file_interval: FILE_INTERVAL,
             earliest: None,
@@ -559,6 +582,8 @@ impl Schedule {
             result: None,
             visible: true,
             focused: true,
+            #[cfg(target_os = "macos")]
+            retry_git: false,
             closed: false,
         }
     }
@@ -593,6 +618,7 @@ impl Schedule {
     }
 
     fn start(&mut self, check: Check, now: Instant) {
+        self.cancelled = false;
         self.due = None;
         // If this prompt is skipped, a notification about its command can still arrive.
         // The command has ended, so that needs no grouping delay.
@@ -601,6 +627,7 @@ impl Schedule {
 
     /// `shown` is what the window displays for this target until the check completes.
     fn retarget(&mut self, target: Option<Arc<Request>>, shown: Option<Repository>, now: Instant) {
+        self.cancelled = true;
         self.target = target;
         self.result = shown;
         self.earliest = None;
@@ -613,6 +640,10 @@ impl Schedule {
     fn focus(&mut self, focused: bool, now: Instant) {
         self.focused = focused;
         if focused {
+            #[cfg(target_os = "macos")]
+            {
+                self.retry_git = true;
+            }
             // The watches report every change, as they do between two prompts.
             self.prompt(now);
         }
@@ -712,6 +743,25 @@ struct Shared {
 }
 
 impl Shared {
+    fn capture<T>(
+        &self,
+        command: Command,
+        parse: impl FnOnce(ChildStdout) -> Option<T>,
+    ) -> Option<(bool, T)> {
+        let control = ProcessControl::new();
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.cancelled {
+                return None;
+            }
+            // Register before spawn, so a switch during spawn also stops the child.
+            state.git = Some(control.clone());
+        }
+        let result = control.capture(command, parse);
+        self.state.lock().unwrap().git = None;
+        result
+    }
+
     fn notify(&self) {
         self.changed.notify_one();
         #[cfg(windows)]
@@ -754,10 +804,17 @@ impl Shared {
             let Some(request) = state.target.clone() else {
                 continue;
             };
+            #[cfg(target_os = "macos")]
+            let retry_git = std::mem::take(&mut state.retry_git);
             drop(state);
+            #[cfg(target_os = "macos")]
+            if retry_git {
+                mac_git::retry_if_missing();
+            }
             let inspection = monitor.inspect(&request, &self, due.trigger);
             state = self.state.lock().unwrap();
-            if let Inspection::Read(value) = inspection
+            if !state.cancelled
+                && let Inspection::Read(value) = inspection
                 && state.complete(&request, value, due.trigger, Instant::now())
             {
                 self.ready.store(true, Ordering::Release);
@@ -800,7 +857,15 @@ impl Tracker {
         let previous = state.due;
         update(&mut state);
         let due = state.due;
+        let stop = if state.cancelled {
+            state.git.take()
+        } else {
+            None
+        };
         drop(state);
+        if let Some(control) = stop {
+            control.cancel();
+        }
         // 初めて表示中のタブに有効なパスが来るまでスレッドを作らない。
         if due.is_some()
             && let Some(wake) = self.wake.as_ref()
@@ -831,6 +896,9 @@ impl Tracker {
         self.schedule(|state| {
             if state.visible != visible {
                 state.visible = visible;
+                if !visible {
+                    state.cancelled = true;
+                }
                 state.refresh(Instant::now());
             }
         });
@@ -881,14 +949,22 @@ impl Tracker {
 
 impl Drop for Tracker {
     fn drop(&mut self) {
-        self.shared.state.lock().unwrap().closed = true;
-        self.shared.notify();
+        self.schedule(|state| {
+            state.closed = true;
+            state.cancelled = true;
+            state.due = None;
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn git(path: &Path, args: &[&str]) -> Option<String> {
+        let tracker = Tracker::new(Arc::new(|| {}));
+        super::git(&tracker.shared, path, args)
+    }
 
     // Count actual process starts only on the thread running the synthetic check.
     thread_local! {
@@ -1152,6 +1228,8 @@ mod tests {
         };
         assert_eq!(read(&request).unwrap().changes, Some(counts));
         assert!(state() == before, "the index was rewritten");
+        assert!(!root.join(".git/index.lock").exists());
+        git(&root, &["-c", "core.hooksPath=.disabled", "add", "edited"]).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1471,6 +1549,104 @@ mod tests {
         }
     }
 
+    fn slow_git() -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--ignored",
+            "--exact",
+            "--nocapture",
+            "changes::tests::git_wrapper",
+        ]);
+        command
+    }
+
+    // Git for Windows starts the real executable with the same output pipe.
+    #[test]
+    #[ignore = "subprocess fixture for obsolete_checks_release_the_git_worker"]
+    fn git_wrapper() {
+        const CHILD: &str = "HAYATTY_TEST_GIT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            println!("READY");
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        assert!(slow_git().env(CHILD, "1").status().unwrap().success());
+    }
+
+    #[test]
+    fn obsolete_checks_release_the_git_worker() {
+        const TIMEOUT: Duration = Duration::from_secs(8);
+        let root = std::env::temp_dir().join(format!("hayatty-cancel-{}", std::process::id()));
+        let one = root.join("one");
+        let two = root.join("two");
+        std::fs::create_dir_all(&two).unwrap();
+        std::fs::write(commit_one_line(&two), "one\ntwo\n").unwrap();
+        for action in ["switch", "hide", "close"] {
+            let mut tracker = Tracker::new(Arc::new(|| {}));
+            tracker.wake = None;
+            tracker.switch(&one, true, true);
+            let shared = tracker.shared.clone();
+            {
+                let mut state = shared.state.lock().unwrap();
+                let due = state.due.unwrap();
+                state.start(due, Instant::now());
+            }
+            let (ready, started) = std::sync::mpsc::channel();
+            let (done, finished) = std::sync::mpsc::channel();
+            let (wake, woke) = std::sync::mpsc::channel();
+            let worker = shared.clone();
+            let thread = std::thread::spawn(move || {
+                let result = worker.capture(slow_git(), |out| {
+                    let mut lines = BufReader::new(out).lines();
+                    assert!(lines.any(|line| line.unwrap().contains("READY")));
+                    ready.send(()).unwrap();
+                    // EOF requires both generations to release the pipe.
+                    Some(lines.count())
+                });
+                // Even a quick restore must not let the old check start another command.
+                assert!(worker.capture(slow_git(), |_| Some(())).is_none());
+                done.send(result).unwrap();
+                if action == "switch" {
+                    worker.monitor(Arc::new(move || {
+                        let _ = wake.send(());
+                    }));
+                }
+            });
+            started.recv_timeout(TIMEOUT).unwrap();
+            tracker.switch(&one, true, true);
+            tracker.set_window_focus(false);
+            tracker.set_window_focus(true);
+            assert!(!shared.state.lock().unwrap().cancelled);
+            let next = match action {
+                "switch" => {
+                    tracker.switch(&two, true, true);
+                    Some(tracker)
+                }
+                "hide" => {
+                    tracker.set_window_visible(false);
+                    tracker.set_window_visible(true);
+                    Some(tracker)
+                }
+                _ => {
+                    drop(tracker);
+                    None
+                }
+            };
+            assert_eq!(finished.recv_timeout(TIMEOUT).unwrap(), None);
+            if let Some(mut tracker) = next
+                && action == "switch"
+            {
+                woke.recv_timeout(Duration::from_secs(60)).unwrap();
+                tracker.switch(&two, true, false);
+                let value = tracker.value.as_ref().unwrap();
+                assert_eq!(value.branch, "main");
+                assert_eq!(value.changes.unwrap().added, 1);
+            }
+            thread.join().unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn changing_targets_rejects_old_work_even_after_returning_to_the_same_path() {
         let mut s = Schedule::new();
@@ -1573,13 +1749,19 @@ mod tests {
         s.retarget(Some(dir.clone()), None, now);
         // The first check has not run yet.
         s.focus(true, now);
+        #[cfg(target_os = "macos")]
+        assert!(std::mem::take(&mut s.retry_git));
         assert_eq!(s.due.take().unwrap().trigger, Trigger::Refresh);
         assert!(s.complete(&dir, Some(sample()), Trigger::Refresh, now));
         let later = now + Duration::from_secs(5);
         s.focus(false, later);
         assert_eq!(s.due, None);
+        #[cfg(target_os = "macos")]
+        assert!(!s.retry_git);
         // `Monitor::inspect` skips this trigger while its watches are quiet.
         s.focus(true, later);
+        #[cfg(target_os = "macos")]
+        assert!(s.retry_git);
         let check = s.due.take().unwrap();
         assert_eq!(check.at, later + watch::SETTLE);
         assert_eq!(check.trigger, Trigger::Prompt);
@@ -1958,6 +2140,65 @@ mod tests {
             }
         }
         drop(monitor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_linked_git_directory_reports_commits_and_branch_changes() {
+        let root = std::env::temp_dir().join(format!("hayatty-git-link-{}", std::process::id()));
+        let repo = root.join("work");
+        std::fs::create_dir_all(&repo).unwrap();
+        let file = commit_one_line(&repo);
+        std::fs::write(file, "one\ntwo\n").unwrap();
+        let dot = repo.join(".git");
+        let metadata = root.join("metadata");
+        std::fs::rename(&dot, &metadata).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("powershell.exe")
+                .current_dir(&repo)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    r"New-Item -ItemType Junction -Path .git -Target (Resolve-Path -LiteralPath ..\metadata).Path -ErrorAction Stop | Out-Null",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        #[cfg(target_os = "macos")]
+        std::os::unix::fs::symlink("../metadata", &dot).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut tracker = Tracker::new(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        let next = |tracker: &mut Tracker| {
+            rx.recv_timeout(Duration::from_secs(60))
+                .expect("change notification from linked .git");
+            tracker.switch(&repo, true, false);
+            tracker.value.clone().unwrap()
+        };
+        tracker.switch(&repo, true, true);
+        assert_eq!(next(&mut tracker).changes.unwrap().added, 1);
+
+        let hooks = ["-c", "core.hooksPath=.disabled"];
+        let user = [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ];
+        let commit = ["commit", "--no-gpg-sign", "-am", "second"];
+        git(&repo, &[&hooks[..], &user, &commit].concat()).unwrap();
+        tracker.switch(&repo, true, true);
+        assert_eq!(next(&mut tracker).changes, Some(Changes::default()));
+
+        // No prompt this time. Only the external Git directory changes.
+        git(&repo, &[&hooks[..], &["checkout", "-b", "topic"]].concat()).unwrap();
+        assert_eq!(next(&mut tracker).branch, "topic");
+        drop(tracker);
         std::fs::remove_dir_all(root).unwrap();
     }
 

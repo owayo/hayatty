@@ -164,6 +164,96 @@ fn remove_log_dir(dir: &std::path::Path) -> io::Result<()> {
     fs::remove_dir(dir)
 }
 
+#[cfg(windows)]
+const BACKGROUND_ARGS: [&str; 3] = [
+    "--ignored",
+    "--exact",
+    "shell::log::tests::background_writer",
+];
+
+#[cfg(windows)]
+#[test]
+#[ignore = "subprocess fixture for completed_log_keeps_background_processes"]
+fn background_writer() {
+    use std::{
+        os::windows::{io::AsRawHandle, process::CommandExt},
+        path::Path,
+    };
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
+        System::Threading::CREATE_NO_WINDOW,
+    };
+
+    const CHILD: &str = "HAYATTY_TEST_LOG_BACKGROUND";
+    if std::env::var_os(CHILD).is_some() {
+        let start = Instant::now();
+        while !Path::new("release").exists() {
+            assert!(start.elapsed() < TIMEOUT);
+            thread::sleep(Duration::from_millis(10));
+        }
+        fs::write("done", []).unwrap();
+        return;
+    }
+    // Redirecting both streams alone still passes inheritable pipe handles to the child.
+    for handle in [io::stdout().as_raw_handle(), io::stderr().as_raw_handle()] {
+        // SAFETY: The log reader gave this subprocess both writable pipe handles.
+        assert_ne!(
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) },
+            0
+        );
+    }
+    drop(
+        Command::new(std::env::current_exe().unwrap())
+            .args(BACKGROUND_ARGS)
+            .env(CHILD, "1")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    if Path::new("nonzero").exists() {
+        std::process::exit(7);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn completed_log_keeps_background_processes() {
+    for code in [0, 7] {
+        let dir = std::env::temp_dir().join(format!("hayatty-log-{}-{code}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        if code != 0 {
+            fs::write(dir.join("nonzero"), []).unwrap();
+        }
+        let mut launch = Launch::log(
+            std::env::current_exe().unwrap(),
+            BACKGROUND_ARGS.into_iter().map(Into::into).collect(),
+        )
+        .unwrap();
+        launch.dir = dir.clone();
+        let shell = Shell::open(launch, 80, 24, Arc::new(|| {}));
+        assert_eq!(collect(&shell).1, format!("Exit {code}"));
+        drop(shell);
+
+        // The grandchild must still run after the job handle and tab have closed.
+        fs::write(dir.join("release"), []).unwrap();
+        let start = Instant::now();
+        while !dir.join("done").exists() && start.elapsed() < TIMEOUT {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let completed = dir.join("done").exists();
+        for file in ["nonzero", "release", "done"] {
+            if dir.join(file).exists() {
+                fs::remove_file(dir.join(file)).unwrap();
+            }
+        }
+        remove_log_dir(&dir).unwrap();
+        assert!(completed, "background process stopped after Exit {code}");
+    }
+}
+
 // Use the test binary twice so READY comes from the grandchild after it
 // inherits the pipe. Starting PowerShell can itself exceed TIMEOUT on CI.
 #[cfg(windows)]
