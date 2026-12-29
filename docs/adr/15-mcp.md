@@ -103,6 +103,6 @@ AI に知らせるのは受付結果までとする。利用者がコピーし�
 
 送信時に英数字・ハイフン・下線の 1〜32 文字の ID を付ける。同じ ID と内容で再度呼ぶと以前の配送状態を返す。後から参加した相手には再送しない。別の内容には新しい ID が必要になる。配送状態は `queued`（送信待ち）、`delivered`（相手の未読キューに入った）、`received`（相手のエージェントが `room_ack` で確認した）、`rejected`（上限などで拒否）、`unknown`（確認前の切断）。作業の完了は別の発言で知らせる。
 
-`room_status` の `not_connected` は現在の未接続先を示す。全員宛ての `room_send` と、送信時の ID を指定した照会では、送信時点の未接続先を示す。`waiting_for_peer` は相手からの接続待ち、`pending` は順番待ち、`dialing` は確認または接続中、`retry` は手元で再試行できる状態を表す。初回の参加に失敗したら `room_status` の `reason` を確認し、`can_reopen` が真なら元の有効期限内に `room_open` を再度依頼できる。
+`room_status` の `not_connected` は現在の未接続先を示す。全員宛ての `room_send` と、送信時の ID を指定した照会では、送信時点の未接続先を示す。`waiting_for_peer` は相手からの接続待ち、`pending` は順番待ち、`dialing` は確認または接続中、`retry` は手元で再試行できる状態を表す。`unreachable` は同じ IP アドレスや満員のために接続できない相手を示す。照合中に相手との接続が切れたときは `pairing_interrupted` を返す。退出時の `left` と `room_status` の参加者の `reason` は、通常の切断が `closed`、応答の時間切れが `timeout`、通信エラーが `connection_error` となる。初回の参加に失敗したら `room_status` の `reason` を確認し、`can_reopen` が真なら元の有効期限内に `room_open` を再度依頼できる。
 
 各端末が接続した相手は退出済みを含めて 7 人まで。1 接続につき送信は計 64 通、未読は 32 通、1 通は UTF-8 で 4 KiB に制限する。照合ごとの 2 分間と接続全体の 15 分間のうち早い方を期限とする。接続を止めると受信待ちを解除し、接続先やメッセージを復元用ファイルに残さない。
