@@ -795,6 +795,25 @@ fn reverse_wrap_depends_on_both_modes_and_reset_clears_it() {
 }
 
 #[test]
+fn soft_reset_restores_wrap_modes_without_changing_mouse_or_paste() {
+    // DECSTR 単独と、これを含む xterm-256color の初期化列（is2）。
+    for reset in ["\x1b[!p", "\x1b[!p\x1b[?3;4l\x1b[4l\x1b>"] {
+        let mut t = term(10, 3);
+        t.feed(b"\x1b[?7l\x1b[?45;1000;2004h");
+        t.feed(reset.as_bytes());
+        t.feed(b"0123456789ABC\r\x08");
+        assert_eq!(t.row_text(0), "0123456789");
+        assert_eq!(t.row_text(1), "ABC");
+        assert_eq!(t.cursor(), (1, 0));
+        t.feed(b"\x1b[?7$p\x1b[?45$p\x1b[?1000$p\x1b[?2004$p");
+        assert_eq!(
+            t.take_replies(),
+            b"\x1b[?7;1$y\x1b[?45;2$y\x1b[?1000;1$y\x1b[?2004;1$y"
+        );
+    }
+}
+
+#[test]
 fn reverse_wrap_stops_at_hard_breaks_and_the_top_margin() {
     let mut t = term(8, 5);
     t.feed(b"\x1b[?45hhard\r\n12345678abcdefghX\x1b[10D");

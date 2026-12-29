@@ -7,7 +7,7 @@
 mod common;
 
 use common::{Rng, random_text};
-use hayatty_vt::{AuditRecord, HistoryConfig, OSC_MAX_BYTES, Outcome, SeqKey, Terminal};
+use hayatty_vt::{AuditRecord, Color, HistoryConfig, OSC_MAX_BYTES, Outcome, SeqKey, Terminal};
 
 fn new_term() -> Terminal {
     new_term_with(false)
@@ -413,6 +413,28 @@ fn empty_input_is_accepted() {
     t.feed(b"a");
     t.feed(b"");
     assert_eq!(t.row_text(0), "a");
+}
+
+#[test]
+fn widening_a_grapheme_at_the_bottom_preserves_the_next_style() {
+    for (base, suffix) in [('❤', '\u{fe0f}'), ('🇯', '🇵'), ('✌', '🏽')] {
+        // 画面全体の下端と、画面の一部だけをスクロールする領域の下端。
+        for (rows, region) in [(3, ""), (4, "\x1b[2;3r")] {
+            let input = format!("{region}\x1b[3;10H\x1b[32m{base}\x1b[31m{suffix}RED");
+            let feed = |chunk| {
+                let mut t = Terminal::new(10, rows, HistoryConfig::default());
+                for bytes in input.as_bytes().chunks(chunk) {
+                    t.feed(bytes);
+                }
+                assert_eq!(t.row_text(2), format!("{base}{suffix}RED"));
+                for (col, color) in [2, 2, 1, 1, 1].into_iter().enumerate() {
+                    assert_eq!(t.style_of(t.row_cells(2)[col]).fg, Color::indexed(color));
+                }
+                state_of(&mut t)
+            };
+            assert_eq!(feed(input.len()), feed(1), "{input:?}");
+        }
+    }
 }
 
 #[test]

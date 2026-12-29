@@ -1999,7 +1999,7 @@ impl Terminal {
             // 表示属性（`m`）は、ここへ来る前に `sgr_dispatch` が処理している。
             b'H' | b'f' => self.cursor_address(arg(0, 1) - 1, arg(1, 1) - 1),
             b'A' => self.cursor_up(arg(0, 1)),
-            b'B' | b'e' => self.cursor_down(arg(0, 1)),
+            b'B' => self.cursor_down(arg(0, 1)),
             b'C' | b'a' => self.cursor_right(arg(0, 1)),
             b'D' => self.cursor_left(arg(0, 1)),
             b'E' => {
@@ -2017,6 +2017,14 @@ impl Terminal {
             b'd' => {
                 let col = self.cursor().1;
                 self.cursor_address(arg(0, 1) - 1, col);
+            }
+            b'e' => {
+                // VPR は原点モードのときだけスクロール領域の下端で止まる。
+                let mut row = self.row.saturating_add(arg(0, 1));
+                if self.modes.origin {
+                    row = row.min(self.region_bot);
+                }
+                self.cursor_to(row, self.col);
             }
             b'J' if n == 1 && mode == 22 => self.scroll_clear(),
             b'J' => {

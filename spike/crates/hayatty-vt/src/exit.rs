@@ -22,7 +22,6 @@ impl Terminal {
         let mark = status.map_or_else(|| "D".to_owned(), |code| format!("D;{code}"));
         self.shell_mark(mark.as_bytes());
         self.soft_reset();
-        self.autowrap = true;
         self.move_below_output();
         // どのコマンドの記録にも `notice` を含めない。
         let at = self.cursor_position();
