@@ -102,7 +102,9 @@ The [Release](../.github/workflows/release.yml) workflow leaves `dry_run` unchec
 
 After publication, [Update Homebrew](../.github/workflows/homebrew.yml) updates the [Homebrew cask](https://github.com/owayo/homebrew-hayatty/blob/main/Casks/hayatty.rb) in parallel with Microsoft Store submission. It updates the version and hash together after checking the published DMG against SHA256SUMS for that release. Dry runs leave the tap unchanged.
 
-To repair the tap independently, run `gh workflow run homebrew.yml --ref main`. If the cask already matches the latest stable release, the job checks write access with `git push --dry-run` without making a commit. It stops if the checksum changes for the same version or the cask is newer. Run `make test-homebrew` to check the workflow call from Release and test the cask update logic.
+If verification fails just after publication, **rerun only the failed jobs** in the same run. For an existing stable release with that tag, the job skips creation and compares the names and SHA-256 digests of the five packages and SHA256SUMS with the build artifacts. Missing or mismatched files stop the job. Published files stay unchanged.
+
+To repair the tap independently, run `gh workflow run homebrew.yml --ref main`. If the cask already matches the latest stable release, the job checks write access with `git push --dry-run` without making a commit. It stops if the checksum changes for the same version or the cask is newer. Run `make test-homebrew` to test publication retries and the cask update logic.
 
 Use a write-enabled deploy key dedicated to `owayo/homebrew-hayatty`. Store its private key as `HOMEBREW_DEPLOY_KEY` in the `homebrew` GitHub Actions environment restricted to the `main` branch. The job stops before checkout if the key is missing. If only manual runs succeed, check that the `homebrew` job in Release lists this name under `secrets`.
 
@@ -369,6 +371,8 @@ The job fails without submitting anything in these cases. GitHub Releases is not
 - **There is a draft in Partner Center.** Submit or delete it, then rerun the job.
 - **The app is not free, or it has anything other than a single x64 package.** Submit in Partner Center.
 - **The same or a newer version is already published.** There is nothing to submit.
+
+If the reply to a draft creation request never arrives, the job checks for a pending submission and links to Partner Center in the run summary. It leaves the draft alone because someone else may have created it. Check the submission ID and contents, delete only a draft you can identify as an unwanted result of this run, then rerun the failed job.
 
 A submission at `CommitFailed` stays there so that you can find the cause. Look it up in Partner Center, delete the submission and rerun the job. If you edit a submission from the job in Partner Center, [the API can no longer commit it](https://learn.microsoft.com/en-us/windows/uwp/monetize/create-and-manage-submissions-using-windows-store-services).
 

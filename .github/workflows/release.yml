@@ -333,6 +333,17 @@ jobs:
       VERSION: ${{ needs.prepare-release.outputs.version }}
       TAG: ${{ needs.prepare-release.outputs.tag }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ !inputs.dry_run }}
+        with:
+          ref: ${{ needs.prepare-release.outputs.commit }}
+          persist-credentials: false
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        if: ${{ !inputs.dry_run }}
+        with:
+          minimum_release_age: 14d
+          cache: false
+          install_args: python
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: hayatty-*
@@ -356,17 +367,14 @@ jobs:
           path: dist/SHA256SUMS-${{ env.VERSION }}.txt
           if-no-files-found: error
           archive: false
-      - name: Publish verified installers and archives
+          # Rebuild the run's checksum artifact on retry, never replace public assets.
+          overwrite: ${{ github.run_attempt > 1 }}
+      - name: Publish once and verify the release assets
         if: ${{ !inputs.dry_run }}
-        working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes ./hayatty-* "./SHA256SUMS-$VERSION.txt"
-          gh release view "$TAG" --json assets --jq '.assets[].name' | sort > actual
-          (echo "SHA256SUMS-$VERSION.txt"; awk '{print $2}' "SHA256SUMS-$VERSION.txt") | sort | diff -u - actual
+        run: python3 packaging/publish.py dist "$TAG"
 
   homebrew:
     needs: [prepare-release, release]

@@ -93,6 +93,7 @@ class Store(http.server.ThreadingHTTPServer):
                 "status": "PendingCommit",
                 "fileUploadUrl": f"{self.url}/upload?sig=upload-signature+1",
             }
+            self.app["pendingApplicationSubmission"] = {"id": "2"}
             return 201, self.draft
         if path == f"{APP}/submissions/2/status":
             status = self.draft["status"]
@@ -108,6 +109,7 @@ class Store(http.server.ThreadingHTTPServer):
             return 200, self.draft
         if (method, path) == ("DELETE", f"{APP}/submissions/2"):
             self.draft = None
+            del self.app["pendingApplicationSubmission"]
             return 204, None
         if (method, path) == ("POST", f"{APP}/submissions/2/commit"):
             self.draft["status"] = self.after_commit[0]
@@ -335,6 +337,44 @@ class SubmitTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("Could not upload the package: no usable answer", log)
         self.assertIsNone(self.store.draft)
+
+    def test_a_lost_draft_answer_reports_the_submission_without_changing_it(self):
+        self.store.drop.add(f"{APP}/submissions")
+        code, log = self.run_submit()
+        self.assertEqual(code, 1)
+        link = "https://partner.microsoft.com/dashboard/products/9TEST/submissions/2"
+        for message in (log, self.summary.read_text("utf-8")):
+            self.assertIn("POST /submissions failed", message)
+            self.assertIn("submission 2", message)
+            self.assertIn(link, message)
+        self.assertEqual(self.store.count("GET", ""), 2)
+        self.assertEqual(self.store.count("POST", "/submissions"), 1)
+        self.assertFalse(
+            any(method in {"PUT", "DELETE"} for method, _ in self.store.calls)
+        )
+        self.assertEqual(self.store.draft["status"], "PendingCommit")
+        self.assertIsNone(self.store.upload)
+
+        self.store.calls.clear()
+        self.assert_refused("Submission 2 is still at PendingCommit")
+
+    def test_when_the_draft_lookup_fails_the_original_error_is_preserved(self):
+        self.store.drop.add(f"{APP}/submissions")
+        answer = self.store.answer
+
+        def fail_lookup(method, path, body):
+            if path == APP and self.store.draft:
+                return 503, {}
+            return answer(method, path, body)
+
+        self.store.answer = fail_lookup
+        code, log = self.run_submit()
+        self.assertEqual(code, 1)
+        self.assertIn("POST /submissions failed", log)
+        self.assertIn("https://partner.microsoft.com/dashboard/products/9TEST", log)
+        self.assertEqual(self.store.count("GET", ""), 2)
+        self.assertEqual(self.store.count("POST", "/submissions"), 1)
+        self.assertEqual(self.store.count("DELETE", "/submissions/2"), 0)
 
     def test_a_draft_that_cannot_be_removed_is_reported(self):
         self.store.refuse = {
