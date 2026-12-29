@@ -2,6 +2,46 @@
 use super::*;
 use menubar::{Command, Menu};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Destination {
+    Current,
+    Restore,
+    Disabled,
+}
+
+pub(super) fn destination(command: Command, minimized: bool) -> Destination {
+    use Command::*;
+    if !minimized {
+        return Destination::Current;
+    }
+    match command {
+        About | NewWindow => Destination::Current,
+        Settings | NewWorkspace | NewTab => Destination::Restore,
+        _ => Destination::Disabled,
+    }
+}
+
+#[test]
+fn minimized_window_rejects_commands_that_act_on_hidden_content() {
+    use Command::*;
+    for command in Menu::ALL
+        .iter()
+        .flat_map(|m| m.groups())
+        .flat_map(|g| g.iter())
+        .copied()
+    {
+        assert_eq!(destination(command, false), Destination::Current);
+        let expected = match command {
+            Settings | NewWorkspace | NewTab => Destination::Restore,
+            About | NewWindow => Destination::Current,
+            SplitRight | SplitDown | CloseTab | ClosePane | CloseWorkspace | Copy | CopyOutput
+            | Paste | Find | Larger | Smaller | ResetSize | Sidebar | ZoomPane | Equalize
+            | PreviousTab | NextTab => Destination::Disabled,
+        };
+        assert_eq!(destination(command, true), expected, "{command:?}");
+    }
+}
+
 fn shortcut(command: Command) -> (&'static str, Mods) {
     use Command::*;
     let cmd = Mods::Command;
@@ -80,7 +120,7 @@ pub(super) fn install(ns: &NSApplication, mtm: MainThreadMarker) {
                 sub.addItem(&item(
                     mtm,
                     tr!("Hayatty を終了", "Quit Hayatty"),
-                    sel!(performClose:),
+                    sel!(hayattyQuit:),
                     ("q", Mods::Command),
                 ));
             }

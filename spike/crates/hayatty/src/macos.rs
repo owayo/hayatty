@@ -2911,21 +2911,34 @@ define_class!(
         }
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
-            menubar::Command::from_id(item.tag() as usize).is_some_and(|command| {
-                self.ivars().try_borrow().is_ok_and(|app| app.menu_enabled(command))
-            })
+            if item.action() == Some(sel!(hayattyQuit:)) {
+                self.can_quit()
+            } else {
+                self.menu_target(item).is_some()
+            }
+        }
+        #[unsafe(method(hayattyQuit:))]
+        fn quit_from_menu(&self, _sender: &NSMenuItem) {
+            if self.can_quit() && let Some(window) = self.window() {
+                if window.isMiniaturized() {
+                    self.show_window(&NSApplication::sharedApplication(self.mtm()));
+                }
+                window.performClose(None);
+            }
         }
         #[unsafe(method(hayattyMenu:))]
         fn menu_item(&self, item: &NSMenuItem) {
-            if let Some(command) = menubar::Command::from_id(item.tag() as usize) {
-                let action = {
-                    let mut app = self.ivars().borrow_mut();
-                    let action = app.menu_action(command);
-                    self.update_drag_timer(&mut app);
-                    action
-                };
-                self.act(action);
+            let Some((command, destination)) = self.menu_target(item) else { return };
+            if destination == main_menu::Destination::Restore {
+                self.show_window(&NSApplication::sharedApplication(self.mtm()));
             }
+            let action = {
+                let Ok(mut app) = self.ivars().try_borrow_mut() else { return };
+                let action = app.menu_action(command);
+                self.update_drag_timer(&mut app);
+                action
+            };
+            self.act(action);
         }
         #[unsafe(method(performKeyEquivalent:))]
         fn equivalent(&self,event:&NSEvent)->bool{
@@ -3011,6 +3024,21 @@ impl View {
             NSDragOperation::None
         }
     }
+    fn can_quit(&self) -> bool {
+        self.window().is_some()
+            && NSApplication::sharedApplication(self.mtm())
+                .modalWindow()
+                .is_none()
+    }
+
+    fn menu_target(&self, item: &NSMenuItem) -> Option<(menubar::Command, main_menu::Destination)> {
+        let command = menubar::Command::from_id(item.tag() as usize)?;
+        let destination = main_menu::destination(command, self.window()?.isMiniaturized());
+        (destination != main_menu::Destination::Disabled
+            && self.ivars().try_borrow().ok()?.menu_enabled(command))
+        .then_some((command, destination))
+    }
+
     fn show_window(&self, sender: &NSApplication) {
         if let Some(window) = self.window() {
             if sender.isHidden() {
@@ -3217,6 +3245,10 @@ impl View {
     }
     fn shortcut(&self, event: &NSEvent) -> bool {
         let m = event.modifierFlags();
+        // Leave minimized-window key equivalents to the validated menu actions.
+        if m.contains(Mods::Command) && self.window().is_some_and(|w| w.isMiniaturized()) {
+            return false;
+        }
         let (cmd, ctrl, shift) = (
             m.contains(Mods::Command),
             m.contains(Mods::Control),
