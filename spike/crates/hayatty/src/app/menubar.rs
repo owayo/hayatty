@@ -165,6 +165,8 @@ impl App {
             #[cfg(windows)]
             Minimize | Maximize | CloseWindow => true,
             _ if self.settings
+                || self.editor.is_some()
+                || self.font.menu.is_some()
                 || self.rename.is_some()
                 || self.menu.is_some()
                 || self.grid_picker.is_some()
@@ -176,21 +178,23 @@ impl App {
             Copy if self.filtering() => self.block().is_some(),
             Paste if self.searching() || self.filtering() => true,
             Find if self.searching() => true,
+            NewWorkspace | NewTab | CloseTab | CloseWorkspace | Sidebar => true,
+            CopyOutput => self.block().is_some(),
+            PreviousTab | NextTab => {
+                self.workspace().cycle_in_pane(false) != self.workspace().active
+            }
             _ if !self.terminal_input_active() => false,
             Copy => self.text_range().is_some() || self.block().is_some(),
-            CopyOutput => self.block().is_some(),
             Paste => !self.tab().shell.as_ref().is_some_and(super::Shell::is_log),
             Find => !self.tab().term.alternate_screen(),
             SplitRight => self.can_split(Axis::Right),
             SplitDown => self.can_split(Axis::Down),
             ClosePane | ZoomPane | Equalize => self.split_view(),
-            PreviousTab | NextTab => {
-                self.workspace().cycle_in_pane(false) != self.workspace().active
-            }
             Larger => i64::from(self.font.terminal_size) < *preferences::TERMINAL_RANGE.end(),
             Smaller => i64::from(self.font.terminal_size) > *preferences::TERMINAL_RANGE.start(),
             ResetSize => i64::from(self.font.terminal_size) != preferences::DEFAULT_TERMINAL_SIZE,
-            _ => true,
+            #[cfg(target_os = "macos")]
+            NewWindow => true,
         }
     }
 
@@ -358,6 +362,49 @@ mod tests {
         assert!(!a.menu_enabled(CloseWorkspace));
         assert!(!a.menu_enabled(Paste));
         assert!(!a.menu_enabled(SplitDown));
+    }
+
+    #[test]
+    fn search_and_filter_keep_workspace_actions_available_until_a_dialog_opens() {
+        let commands = [
+            NewWorkspace,
+            NewTab,
+            CloseTab,
+            CloseWorkspace,
+            Sidebar,
+            CopyOutput,
+            PreviousTab,
+            NextTab,
+        ];
+        for filter in [false, true] {
+            let mut a = app();
+            assert!(!a.menu_enabled(CopyOutput));
+            a.tab_mut().term.feed(
+                b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07result\r\n\x1b]133;D;0\x07",
+            );
+            if filter {
+                a.toggle_filter();
+                assert!(a.filtering());
+            } else {
+                a.menu_action(Find);
+                assert!(a.searching());
+            }
+            for command in commands {
+                assert!(a.menu_enabled(command), "{command:?}");
+            }
+            for command in [SplitRight, SplitDown, ClosePane, ZoomPane, Equalize] {
+                assert!(!a.menu_enabled(command));
+            }
+            assert_eq!(a.menu_action(CopyOutput), Action::Copy(Part::Output));
+            a.marked.push('あ');
+            assert!(commands.iter().all(|&cmd| !a.menu_enabled(cmd)));
+            a.marked.clear();
+            a.open_settings();
+            assert!(commands.iter().all(|&cmd| !a.menu_enabled(cmd)));
+        }
+        let mut a = app();
+        assert!(a.begin_rename(crate::app::Target::Workspace(a.current)));
+        assert!(commands.iter().all(|&cmd| !a.menu_enabled(cmd)));
     }
 
     #[test]
