@@ -378,17 +378,15 @@ If the reply to a draft creation request never arrives, the job checks for a pen
 
 A submission at `CommitFailed` stays there so that you can find the cause. Look it up in Partner Center, delete the submission and rerun the job. If you edit a submission from the job in Partner Center, [the API can no longer commit it](https://learn.microsoft.com/en-us/windows/uwp/monetize/create-and-manage-submissions-using-windows-store-services).
 
-The credentials are in the `microsoft-store` GitHub environment, and only a Release run on main can use them. Run `make test-store-submit` to check the script against a local stand-in. It does not connect to the Store.
+The credentials are in the `Microsoft Store` GitHub environment, and only a Release run on main can use them. Run `make test-store-submit` to check the script against a local stand-in. It does not connect to the Store.
 
 #### Building locally
 
-To submit by hand in Partner Center, set three environment variables from the reserved Hayatty product identity and run `make store` at the release commit.
+For manual submission, open Hayatty’s product identity in Partner Center. Set the corresponding environment variables used by the [packaging script](../packaging/store/package.ps1) and run `make store` at the release commit. Use these three fields.
 
-| Environment variable | Partner Center |
-|---|---|
-| `STORE_IDENTITY_NAME` | Package/Identity/Name |
-| `STORE_PUBLISHER` | Package/Identity/Publisher (including `CN=`) |
-| `STORE_PUBLISHER_DISPLAY_NAME` | Package/Properties/PublisherDisplayName |
+- Package name (`Package/Identity/Name`)
+- Publisher (`Package/Identity/Publisher`, including the `CN=` prefix)
+- Publisher display name (`Package/Properties/PublisherDisplayName`)
 
 The unsigned MSIX under `dist/store/` is for Partner Center. A production Release run builds the same file from the GitHub Actions variables of the same names and saves it in the `store-msix` artifact. Dry runs and runs with all three variables absent only validate packaging. GitHub Releases continues to host the standalone installers and portable archives.
 

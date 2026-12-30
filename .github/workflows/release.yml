@@ -301,7 +301,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment:
-      name: microsoft-store
+      name: Microsoft Store
       url: https://apps.microsoft.com/detail/9n071wjwh4v2
     env:
       VERSION: ${{ needs.prepare-release.outputs.version }}

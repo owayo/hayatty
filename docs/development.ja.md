@@ -387,17 +387,15 @@ Release を本番で実行すると、GitHub Releases に公開した後、`stor
 
 `CommitFailed` になった申請は、理由を調べられるよう残します。Partner Center で原因を確かめ、申請を削除してから再実行してください。ジョブが作った申請を画面で編集すると、[API から確定できなくなります](https://learn.microsoft.com/en-us/windows/uwp/monetize/create-and-manage-submissions-using-windows-store-services)。
 
-認証情報は GitHub の Environment `microsoft-store` に置き、main で実行した Release だけが使います。提出スクリプトは `make test-store-submit` で検査できます。模擬のサーバーを使うので、Store には接続しません。
+認証情報は GitHub の Environment `Microsoft Store` に置き、main で実行した Release だけが使います。提出スクリプトは `make test-store-submit` で検査できます。模擬のサーバーを使うので、Store には接続しません。
 
 #### 手元での作成
 
-Partner Center に手動で提出するときは、予約した Hayatty の「製品 ID」にある 3 項目を環境変数に設定し、リリース対象のコミットで `make store` を実行します。
+手動で提出する場合は、Partner Center で Hayatty の「製品 ID」を開きます。次の 3 項目を[パッケージ作成スクリプト](../packaging/store/package.ps1)の対応する環境変数に設定し、リリース対象のコミットで `make store` を実行します。
 
-| 環境変数 | Partner Center |
-|---|---|
-| `STORE_IDENTITY_NAME` | Package/Identity/Name |
-| `STORE_PUBLISHER` | Package/Identity/Publisher（`CN=` を含む） |
-| `STORE_PUBLISHER_DISPLAY_NAME` | Package/Properties/PublisherDisplayName |
+- パッケージ名（`Package/Identity/Name`）
+- 発行元（`Package/Identity/Publisher`、先頭の `CN=` を含む）
+- 発行元の表示名（`Package/Properties/PublisherDisplayName`）
 
 `dist/store/` に出力した署名前の MSIX は Partner Center への提出用です。Release の本番実行でも、同名の GitHub Actions 変数を使って同じファイルを作り、`store-msix` 成果物に保存します。変数がすべて未設定の場合と `dry_run` では検査だけを行います。GitHub Releases には従来のインストーラーとポータブル版を掲載します。
 
