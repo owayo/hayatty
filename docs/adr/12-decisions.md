@@ -1791,7 +1791,7 @@ WinGet は GitHub Releases のユーザー別 NSIS インストーラーを、Ho
 
 Homebrew の更新と Microsoft Store への提出は、GitHub Releases への公開後に別々のジョブで行う。片方が失敗しても、もう片方の配布や版の採番をやり直さずに済む。Cask の更新権限は専用のデプロイキーで配布先のリポジトリに限定し、更新時には公開された DMG とチェックサムを照合する。
 
-デプロイキーは `main` 限定の `homebrew` 環境に置く。[再利用可能なワークフロー](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows)では、呼び出し元が指定しなかった環境シークレットは空文字になる。Release からは `HOMEBREW_DEPLOY_KEY` だけを名前で渡し、受け側でも値の有無を確認する。鍵が空のままチェックアウトすると、公開 tap の読み取りは HTTPS で成功し、書き込みの段階で初めて失敗するためだ。
+デプロイキーは `main` 限定の `Homebrew` 環境に置く。[再利用可能なワークフロー](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows)では、呼び出し元が指定しなかった環境シークレットは空文字になる。Release からは tap 専用の鍵だけを名前で渡し、受け側でも値の有無を確認する。鍵が空のままチェックアウトすると、公開 tap の読み取りは HTTPS で成功し、書き込みの段階で初めて失敗するためだ。
 
 Microsoft Store の MSIX は審査後に Microsoft が署名する。インストール先は更新時に変わる。通常版のインストール先を参照する右クリック拡張や、アンインストール時に元に戻すバッチファイルの関連付けは Store 版から外す。MCP の設定をコピーするときに限り、パッケージ固有の実行エイリアスを探す。通常版と Store 版はビルド先を分ける。
 

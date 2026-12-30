@@ -108,7 +108,7 @@ If verification fails just after publication, **rerun only the failed jobs** in 
 
 To repair the tap independently, run `gh workflow run homebrew.yml --ref main`. If the cask already matches the latest stable release, the job checks write access with `git push --dry-run` without making a commit. It stops if the checksum changes for the same version or the cask is newer. Run `make test-homebrew` to test publication retries and the cask update logic.
 
-Use a write-enabled deploy key dedicated to `owayo/homebrew-hayatty`. Store its private key as `HOMEBREW_DEPLOY_KEY` in the `homebrew` GitHub Actions environment restricted to the `main` branch. The job stops before checkout if the key is missing. If only manual runs succeed, check that the `homebrew` job in Release lists this name under `secrets`.
+The `Homebrew` environment limits the deploy key for `owayo/homebrew-hayatty` to the `main` branch. The job stops before checkout if the key is missing. If only manual runs succeed, check that the `homebrew` job in [Release](../.github/workflows/release.yml) passes the key to the [distribution workflow](../.github/workflows/homebrew.yml).
 
 **To test without publishing, check `dry_run` before starting the workflow.** The workflow verifies both installers without creating a commit, tag or release. You can download the artifacts from the workflow run.
 

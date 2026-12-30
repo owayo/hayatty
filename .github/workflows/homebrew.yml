@@ -20,7 +20,9 @@ jobs:
     name: Update Homebrew cask
     if: github.repository == 'owayo/hayatty' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment: homebrew
+    environment:
+      name: Homebrew
+      url: https://github.com/owayo/homebrew-hayatty
     concurrency: homebrew-hayatty
     env:
       MISE_LOCKED: "1"
@@ -31,7 +33,7 @@ jobs:
           HAS_DEPLOY_KEY: ${{ secrets.HOMEBREW_DEPLOY_KEY != '' }}
         run: |
           if [[ "$HAS_DEPLOY_KEY" != true ]]; then
-            echo "::error::HOMEBREW_DEPLOY_KEY is missing. Check the homebrew environment and the calling workflow."
+            echo "::error::HOMEBREW_DEPLOY_KEY is missing. Check the Homebrew environment and the calling workflow."
             exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

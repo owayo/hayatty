@@ -108,7 +108,7 @@ GitHub Actions の [Release](../.github/workflows/release.yml) では、`dry_run
 
 Homebrew だけを復旧するときは、`main` で `gh workflow run homebrew.yml --ref main` を実行します。最新の正式版と一致すれば、コミットを作らずに `git push --dry-run` で書き込み権限を確認します。同じ版のハッシュが変わった場合や Cask の方が新しい場合は停止します。`make test-homebrew` で、公開の再試行と Cask の更新処理を検査できます。
 
-書き込み用のデプロイキーは `owayo/homebrew-hayatty` 専用です。秘密鍵は `main` ブランチに限定した GitHub Actions の環境 `homebrew` に、`HOMEBREW_DEPLOY_KEY` として登録します。鍵を取得できないと、チェックアウト前に停止します。手動実行だけ成功する場合は、Release の `homebrew` ジョブが `secrets` でこの名前を指定しているか確認してください。
+`owayo/homebrew-hayatty` 専用のデプロイキーは、`main` だけに許可した `Homebrew` 環境で使います。鍵を取得できないと、チェックアウト前に停止します。手動実行だけ成功する場合は、[Release](../.github/workflows/release.yml) の `homebrew` ジョブが[配布先のワークフロー](../.github/workflows/homebrew.yml)に鍵を渡しているか確認してください。
 
 **公開せずに検証する場合は、実行前に `dry_run` にチェックを入れてください。** コミット、タグ、Release を作成せずに両 OS のインストーラーを検証します。成果物は実行結果からダウンロードできます。
 
