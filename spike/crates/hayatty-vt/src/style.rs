@@ -150,7 +150,9 @@ impl StyleHasher {
 impl Hasher for StyleHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        // 文字色と下線色は各入力の上位 32 ビットにある。青が一定でも探索開始位置が
+        // 偏らないよう、乗算後の上位 24 ビットを HashMap が使う下位に混ぜる。
+        self.0 ^ (self.0 >> 40)
     }
 
     #[inline]
@@ -275,6 +277,29 @@ mod tests {
     #[test]
     fn style_is_sixteen_bytes() {
         assert_eq!(std::mem::size_of::<Style>(), 16);
+    }
+
+    #[test]
+    fn style_hash_spreads_foreground_and_underline_colors_across_low_bits() {
+        use std::hash::BuildHasher;
+
+        let map = StyleMap::<()>::default();
+        let bucket = |style: Style| map.hasher().hash_one(style) as usize & 0xfff;
+        let base = Style::default();
+        // RGB 全体から色を選ぶ場合と、青を固定して赤と緑だけを変える場合。
+        for step in [0x9e37_79b1, 0x100] {
+            let mut fg = [false; 4096];
+            let mut ul = [false; 4096];
+            for i in 0..4096u32 {
+                let [_, r, g, b] = i.wrapping_mul(step).to_be_bytes();
+                let color = Color::rgb(r, g, b);
+                fg[bucket(Style { fg: color, ..base })] = true;
+                ul[bucket(Style { ul: color, ..base })] = true;
+            }
+            let fg = fg.into_iter().filter(|&used| used).count();
+            let ul = ul.into_iter().filter(|&used| used).count();
+            assert!(fg >= 512 && ul >= 512, "step={step:#x}, fg={fg}, ul={ul}");
+        }
     }
 
     #[test]
