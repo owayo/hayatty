@@ -569,8 +569,12 @@ fn panel_freezes_selection_and_binds_to_original_tab_without_copying() {
     a.selection = Some(crate::app::Selection::Drag((0, 8), (0, 13)));
     let open = (a.width - 20, BAR + 18);
     let (x, y) = ((a.width - 480) / 2, (a.height - 328) / 2);
-    assert_eq!(a.hit(open.0, open.1), Target::None);
+    assert_eq!(
+        a.hit(open.0, open.1),
+        Target::Split(crate::app::panes::Axis::Down)
+    );
     a.open_mcp();
+    assert_eq!(a.hit(open.0, open.1), Target::McpButton(Close));
     a.spaces[0].tabs[1].term.feed(b"\rDIFFERENT OUTPUT");
     assert_eq!(a.click(x + 300, y + 210), Action::None);
     assert!(a.tab().share.is_none());

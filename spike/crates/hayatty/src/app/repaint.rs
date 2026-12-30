@@ -136,6 +136,12 @@ pub(super) fn pane_marks(app: &App, index: usize) -> impl Iterator<Item = u8> {
 }
 
 impl App {
+    pub(super) fn split_hover_changed(&self) -> bool {
+        self.pointed.target != self.hover
+            && (matches!(self.pointed.target, Target::Split(_))
+                || matches!(self.hover, Target::Split(_)))
+    }
+
     pub(crate) fn pointer_damage(&self) -> PointerDamage {
         let now = Pointed::new(self);
         let mut damage = PointerDamage {

@@ -242,6 +242,8 @@ pub trait Canvas {
     }
     fn text_width(&self, font: Font, text: &str) -> i32;
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32);
+    /// Blend a solid color over the existing pixels, without replacing the text.
+    fn tint(&mut self, _area: [i32; 4], _color: u32, _alpha: u8) {}
     /// Place the following shapes in terminal rows of this logical height, which take
     /// a whole number of device pixels. `None` returns to the rest of the window.
     fn rows(&mut self, _height: Option<i32>) {}
@@ -602,6 +604,36 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
         }
         c.rect(x + 14, BAR + 20, 13, 1, 0, ui.fg);
         c.rect(x + 20, BAR + 14, 1, 13, 0, ui.fg);
+        for (axis, button) in app.split_buttons() {
+            let enabled = app.menu_enabled(axis.command());
+            let hover = enabled && app.hover == Target::Split(axis);
+            let (bg, ink) = ui.button(hover, if hover { ui.line } else { ui.side }, ui.fg);
+            if hover || ui.highlight_text().is_some() {
+                c.rect(button.left + 1, button.top + 1, button.width - 2, 31, 6, bg);
+            }
+            let ink = if enabled { ink } else { ui.muted };
+            let fill = if !enabled {
+                ui.line
+            } else if ui.highlight_text().is_some() {
+                ink
+            } else {
+                ui.accent
+            };
+            let x = button.left + (button.width - 20) / 2;
+            let y = button.top + (button.height - 16) / 2;
+            c.rect(x, y, 20, 16, 3, ink);
+            c.rect(x + 1, y + 1, 18, 14, 2, bg);
+            match axis {
+                panes::Axis::Right => {
+                    c.rect(x + 9, y + 1, 1, 14, 0, ink);
+                    c.rect(x + 11, y + 2, 7, 12, 1, fill);
+                }
+                panes::Axis::Down => {
+                    c.rect(x + 1, y + 7, 18, 1, 0, ink);
+                    c.rect(x + 2, y + 9, 16, 5, 1, fill);
+                }
+            }
+        }
     }
     if let Some((x, y, width, height)) = app.insertion_line() {
         c.rect(x, y, width, height, 1, ui.accent);
@@ -1428,6 +1460,31 @@ fn terminal<C: Canvas>(app: &App, c: &mut C) {
         );
     }
     terminal_rows(app, c, 0..app.tab().term.rows());
+    split_preview(app, c, TOP..app.height);
+}
+
+// Reapply the tint only where the terminal has just repainted the background.
+pub(crate) fn split_preview(app: &App, c: &mut impl Canvas, band: std::ops::Range<i32>) {
+    let Target::Split(axis) = app.hover else {
+        return;
+    };
+    let Ok(area) = app.split_destination(axis) else {
+        return;
+    };
+    let y = area.top.max(band.start);
+    let h = (area.top + area.height).min(band.end) - y;
+    if h <= 0 {
+        return;
+    }
+    let ink = app.colors().accent;
+    c.rows(Some(app.font.line_height()));
+    c.tint([area.left, y, area.width, h], ink, 36);
+    match axis {
+        panes::Axis::Right => c.rect(area.left, y, 2, h, 0, ink),
+        panes::Axis::Down if y == area.top => c.rect(area.left, y, area.width, 2.min(h), 0, ink),
+        _ => {}
+    }
+    c.rows(None);
 }
 
 pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Range<usize>) {
@@ -1480,6 +1537,9 @@ pub(crate) fn pane_rows(
         });
     }
     c.rows(None);
+    if active {
+        split_preview(app, c, y..y + height);
+    }
 }
 
 fn draw_rows<C: Canvas>(
@@ -2560,6 +2620,22 @@ pub(crate) fn titlebar(app: &App, c: &mut impl Canvas) {
         let x = ((w - width) / 2).clamp(content, last);
         c.title_text(x, Font::Small, app.font.size, ui.muted, title);
     }
+    if let Target::Split(axis) = app.hover
+        && !app.searching()
+        && app.split_buttons().any(|(a, _)| a == axis)
+    {
+        let command = axis.command();
+        let label = command.label();
+        let text = match (app.split_destination(axis), app.shortcuts.menu_key(command)) {
+            (Err(reason), _) => format!("{label}  {reason}"),
+            (Ok(_), Some(key)) => format!("{label}  {}", key.label()),
+            (Ok(_), None) => label.to_owned(),
+        };
+        let width = c.text_width(Font::Small, &text) + 22;
+        let x = right - width - 6;
+        c.rect(x, 4, width, 32, 6, ui.hover);
+        c.title_text(x + 11, Font::Small, app.font.size, ui.fg, &text);
+    }
     #[cfg(windows)]
     for (i, target) in [Target::Minimize, Target::Maximize, Target::Quit]
         .iter()
@@ -3622,6 +3698,7 @@ mod tests {
     type Measure = Box<dyn Fn(Font, &str) -> i32>;
     #[derive(Default)]
     struct Grid {
+        tints: Vec<([i32; 4], u32, u8)>,
         measure: Option<Measure>,
         narrow: Vec<String>,
         braille: Vec<usize>,
@@ -3632,6 +3709,9 @@ mod tests {
         rects: Vec<(i32, i32, i32, i32, u32)>,
     }
     impl Canvas for Grid {
+        fn tint(&mut self, area: [i32; 4], color: u32, alpha: u8) {
+            self.tints.push((area, color, alpha));
+        }
         fn narrow_run(&mut self, _: i32, _: i32, _: Font, _: u32, text: &str) -> bool {
             self.narrow.push(text.to_owned());
             false
@@ -4145,6 +4225,43 @@ mod tests {
                 assert_eq!(detail(&a), label);
             }
         }
+    }
+
+    #[test]
+    fn split_preview_shows_the_bound_shortcut_or_the_reason_it_cannot_split() {
+        use panes::Axis;
+        let mut a = crate::app::tests::app();
+        let keys = "[shortcuts-macos]\nsplit-right = 'Ctrl+Shift+J'\nsplit-down = ''\n[shortcuts-windows]\nsplit-right = 'Ctrl+Shift+J'\nsplit-down = ''";
+        a.shortcuts = shortcuts::Shortcuts::load(&keys.parse().unwrap());
+        for axis in [Axis::Right, Axis::Down] {
+            let mut screen = Grid::default();
+            a.hover = Target::Split(axis);
+            draw(&a, &mut screen);
+            let area = a.split_destination(axis).unwrap();
+            assert_eq!(
+                screen.tints,
+                [(
+                    [area.left, area.top, area.width, area.height],
+                    a.colors().accent,
+                    36
+                )]
+            );
+            let command = axis.command();
+            let mut title = command.label().to_owned();
+            if axis == Axis::Right {
+                let key = a.shortcuts.menu_key(command).unwrap().label();
+                assert!(key.ends_with('J'));
+                title.push_str("  ");
+                title.push_str(&key);
+            }
+            assert!(screen.glyphs.iter().any(|g| g.4 == title), "{title}");
+        }
+        a.marked.push('あ');
+        let reason = a.split_destination(Axis::Down).unwrap_err();
+        let mut screen = Grid::default();
+        draw(&a, &mut screen);
+        assert!(screen.tints.is_empty());
+        assert!(screen.glyphs.iter().any(|g| g.4.contains(reason)));
     }
 
     #[test]

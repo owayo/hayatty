@@ -1515,6 +1515,14 @@ impl Canvas for Surface<'_> {
             SelectObject(self.dc, old_brush);
         }
     }
+    fn tint(&mut self, [x, y, w, h]: [i32; 4], color: u32, alpha: u8) {
+        let (left, top) = (self.x(x), self.y(y));
+        self.tint_rect(
+            [left, top, self.x(x + w) - left, self.y(y + h) - top],
+            color,
+            alpha,
+        );
+    }
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
         let (l, t, right, bottom) = (self.x(x), self.y(y), self.x(x + w), self.y(y + h));
         if r != 0 && self.rounded_rect([l, t, right - l, bottom - t], self.px(r), color) {
@@ -3192,6 +3200,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                             | Target::PaneResize(crate::app::panes::Axis::Right) => IDC_SIZEWE,
                             Target::PaneResize(crate::app::panes::Axis::Down) => IDC_SIZENS,
                             Target::Screen if link => IDC_HAND,
+                            Target::Split(axis) if !a.menu_enabled(axis.command()) => IDC_ARROW,
                             Target::Screen => IDC_IBEAM,
                             Target::None => IDC_ARROW,
                             _ => IDC_HAND,

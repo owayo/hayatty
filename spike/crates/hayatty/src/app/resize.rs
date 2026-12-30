@@ -115,6 +115,9 @@ impl App {
             return;
         }
         self.cancel_reorder();
+        if matches!(self.hover, super::Target::Split(_)) {
+            self.hover = super::Target::None;
+        }
         self.width = w;
         self.height = h;
         self.links = Default::default();

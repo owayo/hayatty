@@ -76,7 +76,12 @@ impl History {
     fn slide(&self, app: &App) -> Option<Slide> {
         let rows = app.tab().term.rows();
         let old = &self.positions;
-        if old.len() != rows || app.hovered_link().is_some() || matches!(app.hover, Target::More(_))
+        if old.len() != rows
+            || app.hovered_link().is_some()
+            || matches!(
+                app.hover,
+                Target::More(_) | Target::Split(panes::Axis::Down)
+            )
         {
             return None;
         }
@@ -118,7 +123,12 @@ impl Slide {
     fn find(previous: &[u16], app: &App) -> Option<Self> {
         let term = &app.tab().term;
         let rows = term.rows();
-        if rows != previous.len() || matches!(app.hover, Target::More(_)) {
+        if rows != previous.len()
+            || matches!(
+                app.hover,
+                Target::More(_) | Target::Split(panes::Axis::Down)
+            )
+        {
             return None;
         }
         let changed = |&r: &usize| app.display_row_id(r) != previous[r];
@@ -1186,6 +1196,7 @@ fn draw_surface(
                 app.terminal_background(),
             );
             paint::terminal_rows(app, &mut canvas, band.rows.clone());
+            paint::split_preview(app, &mut canvas, logical_rows(app, &band.rows));
         } else {
             paint::draw(app, &mut canvas);
             #[cfg(feature = "measure-ui")]
