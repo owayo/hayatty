@@ -3,6 +3,7 @@
 if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { return }
 # The wrappers exist only in the child PowerShell process. Keep the user's prompt and editor.
 $global:HayattyImageVariables = @()
+$global:HayattyKeys = $null
 $global:HayattyInPrompt = $global:HayattyInReadLine = $global:HayattyMarked = $false
 $global:HayattyPromptText = $global:HayattyReadLineText = $global:HayattyErrorText = ''
 $global:HayattyBuiltinPrompt = '*fwlink/?LinkID=225750*'
@@ -88,8 +89,7 @@ function global:Add-HayattyPrompt {
 # PSReadLine shows the end of the prompt in red for a syntax error. It finds the text by itself only for
 # a prompt without commands and method calls, which a wrapper is not. The options are read directly,
 # because the first use of a cmdlet of PSReadLine takes tens of milliseconds.
-function global:Set-HayattyErrorText([scriptblock]$prompt) {
-    $options = [Microsoft.PowerShell.PSConsoleReadLine]::GetOptions()
+function global:Set-HayattyErrorText([scriptblock]$prompt, $options) {
     # Older versions have no such option, and the profile can have chosen the text.
     if (!$options.PSObject.Properties['PromptText'] -or "$($options.PromptText)" -cne $global:HayattyErrorText) { return }
     $text = ''
@@ -119,9 +119,18 @@ function global:Add-HayattyReadLine {
                     [Console]::Write("$([char]27)]133;B$([char]7)")
                 }
             }
-            # The prompt is on the screen by now. This can take a moment for a new one.
-            if ($global:HayattyNewPrompt -and (Get-Module PSReadLine)) { Set-HayattyErrorText $global:HayattyNewPrompt }
-            $global:HayattyNewPrompt = $null
+            # The prompt is on screen, but PSReadLine has not read even the first key yet.
+            if ($global:HayattyNewPrompt -or $global:HayattyNewReader) {
+                $modules = @(Get-Module PSReadLine)
+                if ($modules.Count) {
+                    $options = [Microsoft.PowerShell.PSConsoleReadLine]::GetOptions()
+                    if ($global:HayattyNewPrompt) { Set-HayattyErrorText $global:HayattyNewPrompt $options }
+                    # Reimporting the module replaces the reader but keeps its key bindings.
+                    if ($null -eq $global:HayattyKeys) { Initialize-HayattyKeys $modules[0].Version $options }
+                }
+                $global:HayattyNewReader = $false
+                $global:HayattyNewPrompt = $null
+            }
         }
         $global:HayattyInReadLine = $true
         $global:HayattyMarked = $false
@@ -149,14 +158,19 @@ function global:Add-HayattyReadLine {
         $line
     }.GetNewClosure()
     $global:HayattyReadLineText = "$function:PSConsoleHostReadLine"
+    $global:HayattyNewReader = $null -eq $global:HayattyKeys
 }
 Add-HayattyPrompt
 if ("$function:PSConsoleHostReadLine") { Add-HayattyReadLine }
 
 # PSReadLine owns the prediction and the edit buffer. Older versions (including
 # Windows PowerShell's inbox module) keep their original key bindings.
-if ($global:HayattyReadLineText -and (Get-Module PSReadLine) -and
-    [Microsoft.PowerShell.PSConsoleReadLine].GetMethod('AcceptSuggestion')) {
+function global:Initialize-HayattyKeys($version, $options) {
+    $editor = [Microsoft.PowerShell.PSConsoleReadLine]
+    if (!$editor.GetMethod('AcceptSuggestion')) {
+        $global:HayattyKeys = @{}
+        return
+    }
     function global:Get-HayattyStepEnd([string]$text, [int]$start) {
         $quote = $null
         $seen = $false
@@ -179,25 +193,29 @@ if ($global:HayattyReadLineText -and (Get-Module PSReadLine) -and
     }
 
     # Predictions are on by default since 2.2.6. From then on, "None" is a choice of the user.
-    $options = [Microsoft.PowerShell.PSConsoleReadLine]::GetOptions()
-    if (@(Get-Module PSReadLine)[0].Version -lt '2.2.6' -and $options.PredictionSource -eq 'None') {
-        Set-PSReadLineOption -PredictionSource History -ErrorAction SilentlyContinue
+    $history = $version -lt '2.2.6' -and $options.PredictionSource -eq 'None'
+    $inline = $options.PSObject.Properties['PredictionViewStyle'] -and $options.PredictionViewStyle -ne 'InlineView'
+    if ($history -or $inline) {
+        $changes = [Microsoft.PowerShell.SetPSReadLineOption]::new()
+        if ($history) { $changes.PredictionSource = 'History' }
+        if ($inline) { $changes.PredictionViewStyle = 'InlineView' }
+        # The console may not support predictions.
+        try { $editor::SetOptions($changes) } catch {}
     }
-    if ($options.PSObject.Properties['PredictionViewStyle'] -and $options.PredictionViewStyle -ne 'InlineView') {
-        Set-PSReadLineOption -PredictionViewStyle InlineView -ErrorAction SilentlyContinue
-    }
-    # Without a prediction, a key does what it did before. The script block of a user cannot be called
-    # from here, so its key stays as it is.
-    $global:HayattyKeys = @{}
-    foreach ($chord in 'Tab', 'RightArrow') {
-        $handlers = @(Get-PSReadLineKeyHandler -Chord $chord)
-        $name = if ($handlers.Count) { "$($handlers[0].Function)" } else { '' }
-        if (!$name -or ("$($handlers[0].Group)" -ne 'Custom' -and [Microsoft.PowerShell.PSConsoleReadLine].GetMethod($name))) {
-            $global:HayattyKeys[$chord] = $name
+    # The overload taking chord names is missing on older versions. Look only at insert-mode keys
+    # (Vi command-mode keys have angle brackets). A user script cannot be called as a fallback.
+    $global:HayattyKeys = @{ Tab = ''; RightArrow = '' }
+    foreach ($handler in $editor::GetKeyHandlers($true, $false)) {
+        $chord = $handler.Key
+        if (!$global:HayattyKeys.ContainsKey($chord)) { continue }
+        if ($handler.Group -eq 'Custom' -or !$editor.GetMethod($handler.Function)) {
+            $global:HayattyKeys.Remove($chord)
+        } else {
+            $global:HayattyKeys[$chord] = $handler.Function
         }
     }
     if ($global:HayattyKeys.Count) {
-        Set-PSReadLineKeyHandler -Chord ([string[]]$global:HayattyKeys.Keys) -ScriptBlock {
+        $editor::SetKeyHandler([string[]]$global:HayattyKeys.Keys, {
             param($key, $arg)
             $editor = [Microsoft.PowerShell.PSConsoleReadLine]
             $line = $null
@@ -221,6 +239,6 @@ if ($global:HayattyReadLineText -and (Get-Module PSReadLine) -and
             }
             $name = $global:HayattyKeys["$($key.Key)"]
             if ($name) { $editor::$name($key, $arg) }
-        }
+        }, 'HayattyAcceptSuggestion', $null)
     }
 }

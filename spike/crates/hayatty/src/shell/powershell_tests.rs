@@ -233,6 +233,61 @@ fn strict_mode_keeps_the_prompt_and_the_record_of_a_failed_cmdlet() {
 }
 
 #[test]
+fn loading_the_integration_needs_no_psreadline_cmdlets() {
+    assert!(!INTEGRATION.contains("-PSReadLine"));
+    assert!(!INTEGRATION.contains("Get-Command"));
+}
+
+#[test]
+fn the_first_prompt_precedes_key_setup_and_reloads_keep_the_fallback() {
+    let profile = r#"
+        if (![Microsoft.PowerShell.PSConsoleReadLine].GetMethod('AcceptSuggestion')) {
+            [Console]::Write('NO_PREDICTIONS')
+            exit
+        }
+        Set-PSReadLineKeyHandler -Key Tab -Function BackwardKillWord
+        if ((Get-PSReadLineOption).PSObject.Properties['PredictionViewStyle']) {
+            Set-PSReadLineOption -PredictionViewStyle ListView
+        }
+        function global:prompt {
+            $binding = [Microsoft.PowerShell.PSConsoleReadLine]::GetKeyHandlers($true, $false) |
+                Where-Object Key -eq 'Tab'
+            if ($binding.Function -eq 'BackwardKillWord') { 'before> ' }
+            elseif ((Get-PSReadLineOption).PredictionViewStyle -eq 'ListView') { 'list> ' }
+            else { 'after> ' }
+        }
+    "#;
+    for exe in shells() {
+        let mut s = Session::start(&exe, profile, INTEGRATION);
+        s.wait("prompt", |raw, _| {
+            raw.contains("133;B") || raw.contains("NO_PREDICTIONS")
+        });
+        if String::from_utf8_lossy(&s.raw).contains("NO_PREDICTIONS") {
+            continue;
+        }
+        s.run("echo first word\t");
+        assert_eq!(s.last(), record("before>", "echo first", "first", 0));
+        s.run("echo second word\t");
+        assert_eq!(s.last(), record("after>", "echo second", "second", 0));
+        for change in [
+            "function global:prompt { 'again> ' }",
+            "Import-Module PSReadLine -Force",
+        ] {
+            s.run(change);
+            // A profile can have drawn the replacement prompt before the reader could wrap it.
+            s.run("echo third word\t");
+            assert_eq!(s.last().1, "echo third", "{change}");
+            s.run("echo next word\t");
+            assert_eq!(
+                s.last(),
+                record("again>", "echo next", "next", 0),
+                "{change}"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_profile_decides_the_keys_and_the_predictions() {
     let editor = "[Microsoft.PowerShell.PSConsoleReadLine]";
     let picker =

@@ -812,7 +812,7 @@ Hayatty が起動した PowerShell の PSReadLine と zsh の ZLE で、行末�
 
 PowerShell は PSReadLine の予測を使う。zsh では zsh-turbo のキー割り当てを利用し、zsh-autosuggestions があるときはその候補を利用する。どちらもない場合はシェルの履歴を直近200件まで調べる。アプリ側に履歴の複製を持たず、ユーザーの起動ファイルにも書き込まない。
 
-PowerShell では、`Tab` と `→` に割り当てられていた PSReadLine の関数を控え、候補がないときはそれを呼ぶ。スクリプトの割り当ては外から呼べないので、そのキーには手を付けない。PSReadLine 2.2.6 からは予測が既定でオンなので、`PredictionSource` が `None` なら利用者の選択として残す。
+PowerShell では最初のプロンプトを表示してから最初の入力を読むまでに、PSReadLine の API でキーの割り当てを一度だけ調べる。`Tab` と `→` に割り当てられていた関数を控え、候補がないときはそれを呼ぶ。スクリプトの割り当ては外から呼べないので、そのキーには手を付けない。PSReadLine 2.2.6 からは予測が既定でオンなので、`PredictionSource` が `None` なら利用者の選択として残す。
 
 zsh には、連携を書いた `.zshenv` だけを一時フォルダに置き、`ZDOTDIR` で読ませる。このファイルは最初に `ZDOTDIR` を元へ戻す。後に続く `/etc/zshrc` と利用者の起動ファイルは、ほかの端末と同じ順に、同じフォルダから読まれる。`~/.zshenv` で `ZDOTDIR` を決めている場合も同じで、履歴もほかの端末と同じファイルに残る。
 
