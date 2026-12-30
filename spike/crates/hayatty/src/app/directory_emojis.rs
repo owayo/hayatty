@@ -156,6 +156,7 @@ mod tests {
             assert_eq!(a.workspace().active, 1);
             edit(&mut a, "🧑‍💻", true);
             assert_eq!(a.workspace().emoji, "🧑‍💻");
+            assert!(a.workspace().custom_name.is_none());
             assert!(!a.remove_space(0));
             a.new_space(launch());
             assert_eq!(a.workspace().emoji, "🧑‍💻");
@@ -336,7 +337,7 @@ mod tests {
         a.begin_rename(Target::Workspace(0));
         a.write("Project");
         a.finish_rename(true);
-        assert_eq!(a.workspace().display_name(), "Project");
+        assert_eq!(a.workspace().display_name(&a), "Project");
         assert_eq!(fs::read_to_string(file).unwrap(), "{");
         fs::remove_dir_all(root).unwrap();
     }

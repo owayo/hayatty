@@ -149,7 +149,7 @@ mod tests {
             diff: false,
         });
         let shared = tracker.shared.clone();
-        tracker.wake = None;
+        *tracker.wake.get_mut() = None;
         shared.state.lock().unwrap().target = Some(request.clone());
         let target = Target {
             shared: shared.clone(),

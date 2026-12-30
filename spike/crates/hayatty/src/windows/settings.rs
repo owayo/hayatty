@@ -56,6 +56,9 @@ fn areas(a: &App) -> Vec<Area> {
             );
             fields.push([396, THEME_Y, 84, 36]);
             fields.extend(CURSOR_BUTTONS.map(|(_, x, w)| [x, CURSOR_Y, w, 36]));
+            fields.extend(
+                WORKSPACE_NAME_BUTTONS.map(|(x, w, ..)| [x, WORKSPACE_NAME_Y, w, language::HEIGHT]),
+            );
         }
         Page::Fonts => {
             let font = |(_, top, w)| [100, top, w, 36];
@@ -259,7 +262,9 @@ mod tests {
             }
             let controls = match page {
                 Page::General => crate::language::BUTTONS.len(),
-                Page::Appearance => THEMES.len() + 1 + CURSOR_BUTTONS.len(),
+                Page::Appearance => {
+                    THEMES.len() + 1 + CURSOR_BUTTONS.len() + WORKSPACE_NAME_BUTTONS.len()
+                }
                 Page::Fonts => FONT_FIELDS.len() + 5,
                 Page::Keys => shortcuts::ROWS * 3 + 1,
                 Page::Mcp => MCP_CONFIG.len(),

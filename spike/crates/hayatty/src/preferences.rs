@@ -545,6 +545,35 @@ pub fn save_sidebar_width(width: i32) -> io::Result<()> {
     edit(|doc| set_value(doc, SIDEBAR_WIDTH, i64::from(width)))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceName {
+    #[default]
+    Repository,
+    Directory,
+    Number,
+}
+
+impl WorkspaceName {
+    const KEY: &str = "workspace-name";
+
+    pub fn read(doc: &DocumentMut) -> Self {
+        match doc.get(Self::KEY).and_then(Item::as_str) {
+            Some("directory") => Self::Directory,
+            Some("number") => Self::Number,
+            _ => Self::Repository,
+        }
+    }
+
+    pub fn save(self) -> io::Result<()> {
+        let value = match self {
+            Self::Repository => "repository",
+            Self::Directory => "directory",
+            Self::Number => "number",
+        };
+        edit(|doc| set_value(doc, Self::KEY, value))
+    }
+}
+
 const SIZE_KEY: &str = "window-sizes";
 pub const SIZE_LIMIT: usize = 100;
 

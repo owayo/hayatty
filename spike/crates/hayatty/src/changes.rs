@@ -9,11 +9,12 @@ mod watch;
 #[path = "changes/macos.rs"]
 mod watch;
 use std::{
+    cell::{OnceCell, RefCell},
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{ChildStdout, Command, Stdio},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -122,6 +123,72 @@ fn local_path(path: &Path) -> bool {
         return false;
     }
     path.is_absolute()
+}
+
+// A restored tab may never start a shell. Resolve only the first tabs whose
+// names are shown, without running Git or starting watches for those tabs.
+type NameResult = OnceLock<Box<str>>;
+
+#[derive(Default)]
+pub(crate) struct RepositoryName(OnceCell<Arc<NameResult>>);
+
+impl RepositoryName {
+    // Git can discover a new (or removed) repository without a directory change.
+    // A branch or diff update alone should not repaint the sidebar.
+    pub fn invalidate_if_changed(&mut self, repo: Option<&Repository>) -> bool {
+        if let Some(slot) = self.0.get()
+            && slot.get().map(AsRef::as_ref) != repo.map(|r| r.name.as_str())
+        {
+            self.0.take();
+            return true;
+        }
+        false
+    }
+
+    pub fn get(&self, path: &Path, tracker: &Tracker) -> Option<&str> {
+        if !local_path(path) {
+            return None;
+        }
+        let result = self.0.get_or_init(|| {
+            if tracker.current.as_ref().is_some_and(|r| r.path == path)
+                && let Some(repo) = &tracker.value
+            {
+                return Arc::new(OnceLock::from(Box::<str>::from(repo.name.as_str())));
+            }
+            let result = Arc::new(OnceLock::new());
+            tracker.schedule(|state| {
+                // Dropping or changing a tab also cancels its queued lookup.
+                state.names.retain(|(_, slot)| slot.strong_count() != 0);
+                state.names.push((path.to_owned(), Arc::downgrade(&result)));
+            });
+            result
+        });
+        result
+            .get()
+            .map(AsRef::as_ref)
+            .filter(|name| !name.trim().is_empty())
+    }
+}
+
+fn repository_name(path: &Path) -> Option<Box<str>> {
+    // Resolve directory symlinks before walking up, as Git does.
+    let path = path.canonicalize().ok()?;
+    for root in path.ancestors() {
+        let dot = root.join(".git");
+        let Ok(meta) = dot.metadata() else { continue };
+        // Linked worktrees and submodules use a gitfile. Do not follow its target.
+        let mut header = [0; 8];
+        if (meta.is_dir() && dot.join("HEAD").is_file())
+            || (meta.is_file()
+                && std::fs::File::open(dot)
+                    .and_then(|mut f| f.read_exact(&mut header))
+                    .is_ok()
+                && &header == b"gitdir: ")
+        {
+            return Some(root.file_name()?.to_string_lossy().into());
+        }
+    }
+    None
 }
 
 // 読み取りを打ち切った場合も、パイプを閉じてから子プロセスを回収する。
@@ -550,6 +617,7 @@ struct Check {
 
 // 通知が重なっても、今のタブについて次に調べる時刻と最後の結果だけを持つ。
 struct Schedule {
+    names: Vec<(PathBuf, Weak<NameResult>)>,
     target: Option<Arc<Request>>,
     // The one status worker can be between commands when the user leaves.
     // Keep cancellation in effect until it starts the next check.
@@ -571,6 +639,7 @@ struct Schedule {
 impl Schedule {
     fn new() -> Self {
         Self {
+            names: Vec::new(),
             target: None,
             cancelled: false,
             git: None,
@@ -740,6 +809,7 @@ struct Shared {
     state: Mutex<Schedule>,
     changed: Condvar,
     ready: AtomicBool,
+    name_ready: AtomicBool,
 }
 
 impl Shared {
@@ -775,6 +845,34 @@ impl Shared {
             if monitor.target.is_some() && (!state.visible || state.target.is_none()) {
                 drop(state);
                 monitor = Monitor::default();
+                state = self.state.lock().unwrap();
+                continue;
+            }
+            // A due status check has priority. Do no file I/O under the lock.
+            if state.visible
+                && !state.names.is_empty()
+                && state.due.is_none_or(|due| due.at > Instant::now())
+                && let Some((path, slot)) = state.names.pop()
+            {
+                // The selected tab's check may have finished while this was queued.
+                let known = state
+                    .target
+                    .as_ref()
+                    .filter(|target| target.path == path)
+                    .and(state.result.as_ref())
+                    .map(|repo| Box::<str>::from(repo.name.as_str()));
+                drop(state);
+                if slot.strong_count() != 0
+                    && let Some(name) = known.or_else(|| repository_name(&path))
+                    && let Some(slot) = slot.upgrade()
+                {
+                    let changed = path.file_name().and_then(|s| s.to_str()) != Some(&*name);
+                    let _ = slot.set(name);
+                    if changed {
+                        self.name_ready.store(true, Ordering::Release);
+                        wake();
+                    }
+                }
                 state = self.state.lock().unwrap();
                 continue;
             }
@@ -828,7 +926,7 @@ impl Shared {
 
 pub struct Tracker {
     shared: Arc<Shared>,
-    wake: Option<Wake>,
+    wake: RefCell<Option<Wake>>,
     current: Option<Arc<Request>>,
     // The last results of the folders shown before.
     recent: Vec<(Arc<Request>, Repository)>,
@@ -844,19 +942,26 @@ impl Tracker {
                 state: Mutex::new(Schedule::new()),
                 changed: Condvar::new(),
                 ready: AtomicBool::new(false),
+                name_ready: AtomicBool::new(false),
             }),
-            wake: Some(wake),
+            wake: RefCell::new(Some(wake)),
             current: None,
             recent: Vec::new(),
             value: None,
         }
     }
 
-    fn schedule(&mut self, update: impl FnOnce(&mut Schedule)) {
+    pub fn take_name_change(&self) -> bool {
+        self.shared.name_ready.load(Ordering::Acquire)
+            && self.shared.name_ready.swap(false, Ordering::AcqRel)
+    }
+
+    fn schedule(&self, update: impl FnOnce(&mut Schedule)) {
         let mut state = self.shared.state.lock().unwrap();
         let previous = state.due;
         update(&mut state);
         let due = state.due;
+        let names = state.visible && !state.closed && !state.names.is_empty();
         let stop = if state.cancelled {
             state.git.take()
         } else {
@@ -867,8 +972,9 @@ impl Tracker {
             control.cancel();
         }
         // 初めて表示中のタブに有効なパスが来るまでスレッドを作らない。
-        if due.is_some()
-            && let Some(wake) = self.wake.as_ref()
+        let mut pending = self.wake.borrow_mut();
+        if (due.is_some() || names)
+            && let Some(wake) = pending.as_ref()
         {
             let shared = self.shared.clone();
             let notify = wake.clone();
@@ -877,9 +983,9 @@ impl Tracker {
                 .spawn(move || shared.monitor(notify))
                 .is_ok()
             {
-                self.wake = None;
+                *pending = None;
             }
-        } else if previous != due || due.is_none() {
+        } else if names || previous != due || due.is_none() {
             self.shared.notify();
         }
     }
@@ -1001,6 +1107,39 @@ mod tests {
             panic!("{found:?}");
         };
         repository.branch
+    }
+
+    #[test]
+    fn workspace_names_resolve_on_demand_for_unselected_tabs() {
+        let root = scratch("workspace-names");
+        let project = root.join("project");
+        let child = project.join("src");
+        let other = root.join("other");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join(".git"), "ordinary file").unwrap();
+        assert_eq!(repository_name(&other), None);
+        git(&project, &["init", "-b", "main"]).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut tracker = Tracker::new(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        tracker.set_window_visible(false);
+        let name = RepositoryName::default();
+        for _ in 0..10 {
+            assert_eq!(name.get(&child, &tracker), None);
+        }
+        assert_eq!(tracker.shared.state.lock().unwrap().names.len(), 1);
+        tracker.set_window_visible(true);
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(tracker.take_name_change());
+        assert!(!tracker.take_name_change());
+        assert_eq!(name.get(&child, &tracker), Some("project"));
+        assert!(tracker.current.is_none());
+        assert!(tracker.value.is_none());
+        std::fs::write(child.join(".git"), "gitdir: ../.git/modules/src\n").unwrap();
+        assert_eq!(repository_name(&child).as_deref(), Some("src"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1583,7 +1722,7 @@ mod tests {
         std::fs::write(commit_one_line(&two), "one\ntwo\n").unwrap();
         for action in ["switch", "hide", "close"] {
             let mut tracker = Tracker::new(Arc::new(|| {}));
-            tracker.wake = None;
+            *tracker.wake.get_mut() = None;
             tracker.switch(&one, true, true);
             let shared = tracker.shared.clone();
             {
@@ -1683,7 +1822,7 @@ mod tests {
     #[test]
     fn folders_shown_before_start_from_their_last_result() {
         let mut tracker = Tracker::new(Arc::new(|| {}));
-        tracker.wake = None;
+        *tracker.wake.get_mut() = None;
         let dir = |name: &str| std::env::temp_dir().join(name);
         let on = |branch: &str| {
             Some(Repository {
@@ -2256,17 +2395,17 @@ mod tests {
             let _ = tx.send(());
         }));
         tracker.switch(Path::new("relative"), false, true);
-        assert!(tracker.wake.is_some());
+        assert!(tracker.wake.borrow().is_some());
         tracker.set_window_visible(false);
         tracker.switch(&root.join("other"), true, true);
         tracker.switch(&root, false, true);
         tracker.set_window_focus(false);
         tracker.set_window_focus(true);
         assert!(tracker.shared.state.lock().unwrap().due.is_none());
-        assert!(tracker.wake.is_some());
+        assert!(tracker.wake.borrow().is_some());
         assert!(rx.try_recv().is_err());
         tracker.set_window_visible(true);
-        assert!(tracker.wake.is_none());
+        assert!(tracker.wake.borrow().is_none());
         rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(tracker.switch(&root, false, false));
         assert_eq!(tracker.value.as_ref().unwrap().branch, "feature/visible");

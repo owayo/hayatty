@@ -9,6 +9,7 @@ enum Item {
     Filter,
     Preview,
     Rename,
+    ResetName,
     Mcp,
     Move(isize),
     Close,
@@ -22,6 +23,10 @@ const WORKSPACE_ITEMS: &[(crate::language::Label, Item)] = &[
     (
         label!("ワークスペース名を変更…", "Rename workspace…"),
         Item::Rename,
+    ),
+    (
+        label!("名前をリセット", "Reset workspace name"),
+        Item::ResetName,
     ),
     (label!("上へ移動", "Move up"), Item::Move(-1)),
     (label!("下へ移動", "Move down"), Item::Move(1)),
@@ -195,6 +200,10 @@ impl ContextMenu {
 
     fn enabled(&self, app: &App, item: Item) -> bool {
         match (&self.subject, item) {
+            (Subject::Workspace { index, .. }, Item::ResetName) => app
+                .spaces
+                .get(*index)
+                .is_some_and(|space| space.custom_name.is_some()),
             (Subject::Tab { index, .. } | Subject::Workspace { index, .. }, Item::Move(-1)) => {
                 *index > 0
             }
@@ -432,6 +441,10 @@ impl App {
                 (Subject::Workspace { index, .. }, Item::Rename) => {
                     self.begin_rename(Target::Workspace(index));
                 }
+                (Subject::Workspace { index, .. }, Item::ResetName) => {
+                    self.spaces[index].custom_name = None;
+                    self.chrome_dirty = true;
+                }
                 (Subject::Workspace { index, .. }, Item::Move(step)) => {
                     self.move_by(Target::Workspace(index), step)
                 }
@@ -597,7 +610,7 @@ mod tests {
         assert!(a.menu.is_none());
         a.write("new");
         a.finish_rename(true);
-        assert_eq!(a.spaces[1].display_name(), "new");
+        assert_eq!(a.spaces[1].display_name(&a), "new");
         assert_eq!(a.current, 0);
         a.open_settings();
         a.context(50, LIST + 20);
@@ -618,17 +631,17 @@ mod tests {
                 let menu = a.menu.as_ref().unwrap();
                 let (x, y, w) = menu.bounds(&a);
                 assert!(x > 0 && x + w < a.width && y > 0 && y + menu.height() < a.height);
-                assert_eq!(menu.items().len(), 6);
+                assert_eq!(menu.items().len(), 7);
                 for (label, _) in menu.items() {
                     assert!(crate::app::action_width(label.get(), size) + 30 <= w);
                 }
-                for i in [2, 4] {
+                for i in [1, 3, 5] {
                     assert_eq!(a.hit(x + 20, y + HEADER + i * ROW), Target::None);
                 }
                 a.overlay_key(Scroll(1), false);
-                assert_eq!(a.hover, Target::Menu(5));
+                assert_eq!(a.hover, Target::Menu(6));
                 a.overlay_key(Scroll(1), false);
-                assert_eq!(a.hover, Target::Menu(3));
+                assert_eq!(a.hover, Target::Menu(4));
                 assert!(a.escape());
             }
         }
@@ -644,8 +657,29 @@ mod tests {
         assert!(!a.remove_space(1));
         workspace_menu(&mut a, 0, false);
         a.overlay_key(End, false);
-        assert_eq!(a.hover, Target::Menu(3)); // Two tabs, but only one workspace.
+        assert_eq!(a.hover, Target::Menu(4)); // Two tabs, but only one workspace.
         assert!(a.escape());
+    }
+
+    #[test]
+    fn reset_name_only_clears_the_clicked_workspaces_override() {
+        let mut a = app();
+        a.spaces[0].custom_name = Some("Keep".into());
+        a.spaces[1].emoji = "🌱".into();
+        a.spaces[1].tabs[0].folder = "src".into();
+        a.spaces[1].tabs[0].custom_name = Some("Build".into());
+        a.begin_rename(Target::Workspace(1));
+        a.write("Project");
+        a.finish_rename(true);
+        a.workspace_name = crate::preferences::WorkspaceName::Directory;
+        assert_eq!(a.spaces[1].display_name(&a), "Project");
+        workspace_menu(&mut a, 1, false);
+        assert_eq!(choose(&mut a, "名前をリセット"), Action::None);
+        assert_eq!(a.current, 0);
+        assert_eq!(a.workspace().display_name(&a), "Keep");
+        assert_eq!(a.spaces[1].display_name(&a), "src");
+        assert_eq!(a.spaces[1].emoji, "🌱");
+        assert_eq!(a.spaces[1].tabs[0].display_name(), "Build");
     }
 
     #[test]

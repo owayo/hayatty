@@ -27,9 +27,11 @@ mod title;
 pub use crate::{blocks::Part, preferences::confirm_close};
 use crate::{
     blocks::{self, Filter},
-    changes::Tracker,
+    changes::{RepositoryName, Tracker},
     palette::{self, Control, Editor, Subject},
-    preferences::{self, FONT_ROWS, FontTarget, PAGES, Page, SETTINGS, Setting, read_from, save},
+    preferences::{
+        self, FONT_ROWS, FontTarget, PAGES, Page, SETTINGS, Setting, WorkspaceName, read_from, save,
+    },
     theme::{Appearance, THEMES, Theme},
 };
 pub(crate) use blink::Caret;
@@ -197,6 +199,22 @@ pub const CURSOR_BUTTONS: [(Target, i32, i32); 2] = [
     (Target::AccentCursor, 160, 228),
     (Target::CustomCursor, 396, 84),
 ];
+pub const WORKSPACE_NAME_Y: i32 = CURSOR_Y + 42;
+pub const WORKSPACE_NAME_BUTTONS: [(i32, i32, WorkspaceName, crate::language::Label); 3] = [
+    (
+        176,
+        116,
+        WorkspaceName::Repository,
+        label!("リポジトリ", "Repository"),
+    ),
+    (
+        296,
+        96,
+        WorkspaceName::Directory,
+        label!("フォルダ", "Folder"),
+    ),
+    (396, 84, WorkspaceName::Number, label!("連番", "Number")),
+];
 // Reserve the extra width for the longer Windows integration label at the end.
 pub const PAGE_WIDTH: i32 = if cfg!(windows) {
     60
@@ -218,6 +236,7 @@ pub struct Tab {
     title_refresh: Option<Box<title::Refresh>>,
     pub folder: String,
     pub dir: PathBuf,
+    repository: RepositoryName,
     generation: u64,
     pub selected: Option<TextPos>,
     pub filter: Option<Box<Filter>>,
@@ -461,6 +480,7 @@ impl Tab {
                             update.directory_changed = true;
                             self.dir = path.into();
                             self.folder = folder_name(path);
+                            self.repository = RepositoryName::default();
                         }
                     }
                     bytes.len()
@@ -476,6 +496,7 @@ impl Tab {
                 Output::Directory(path) => {
                     self.folder = folder_name(&path);
                     self.dir = path;
+                    self.repository = RepositoryName::default();
                     update.directory_changed = true;
                     update.repaint = true;
                     0
@@ -863,6 +884,7 @@ pub enum Target {
     Page(Page),
     Shortcut(shortcuts::Button),
     Language(crate::language::Choice),
+    WorkspaceName(WorkspaceName),
     Preference(usize),
     Theme(usize),
     CustomTheme,
@@ -1022,11 +1044,27 @@ pub struct Workspace {
     pub first: usize,
 }
 impl Workspace {
-    pub fn display_name(&self) -> Cow<'_, str> {
-        match self.custom_name.as_deref() {
-            Some(name) => name.into(),
-            None => tr_format!("ワークスペース {}", "Workspace {}", self.id).into(),
+    pub fn display_name(&self, app: &App) -> Cow<'_, str> {
+        if let Some(name) = &self.custom_name {
+            return name.as_str().into();
         }
+        // Use the same tab as folder matching and emoji lookup. OSC 7 and
+        // OSC 9;9 are display hints only and must not initiate file access.
+        if app.workspace_name != WorkspaceName::Number
+            && let Some(tab) = self.tabs.first()
+        {
+            if app.workspace_name == WorkspaceName::Repository
+                && tab.reported_directory().is_none()
+                && let Some(name) = tab.repository.get(&tab.dir, &app.changes)
+            {
+                return name.into();
+            }
+            let folder = tab.display_folder();
+            if !folder.trim().is_empty() {
+                return folder.into();
+            }
+        }
+        tr_format!("ワークスペース {}", "Workspace {}", self.id).into()
     }
     pub fn tab(&self) -> &Tab {
         &self.tabs[self.active]
@@ -1092,6 +1130,7 @@ pub struct App {
     pub(crate) session: crate::session::Session,
     pub(crate) restore_error: Option<crate::session::LayoutError>,
     pub changes: Tracker,
+    pub workspace_name: WorkspaceName,
     pub show_git: bool,
     pub case_sensitive: bool,
     copy_prompt: bool,
@@ -1236,6 +1275,7 @@ impl App {
             notices: Default::default(),
             mcp_panel: None,
             changes: Tracker::new(wake.clone()),
+            workspace_name: WorkspaceName::read(config),
             show_git: read_from(config, Setting::Git),
             case_sensitive: read_from(config, Setting::Case),
             copy_prompt: read_from(config, Setting::CopyPrompt),
@@ -1557,6 +1597,7 @@ impl App {
             title,
             folder,
             dir,
+            repository: RepositoryName::default(),
             generation: 0,
             selected: None,
             filter: None,
@@ -1585,6 +1626,7 @@ impl App {
         if tab.dir != launch.dir {
             tab.dir.clone_from(&launch.dir);
             tab.folder = folder_name(&tab.dir);
+            tab.repository = RepositoryName::default();
         }
         tab.term = term;
         crate::compression::enable(&mut tab.term, &self.wake);
@@ -1883,7 +1925,7 @@ impl App {
                 return tr_format!(
                     "「{}」を閉じますか？\nこのワークスペースのタブ {} 個と実行中のプロセスを終了します。",
                     "Close “{}”?\nThis closes all {} tabs in the workspace and ends their running processes.",
-                    ws.display_name(),
+                    ws.display_name(self),
                     request.count
                 );
             }
@@ -2296,7 +2338,10 @@ impl App {
             repaint |= self.clear_expired_drag();
         }
         let git_changed = self.refresh_git(foreground.prompt);
-        // リポジトリの名前と差分の行数は、上下のバーだけに出る。
+        if self.changes.take_name_change() {
+            self.chrome_dirty = true;
+            repaint = true;
+        }
         self.title_dirty |= git_changed;
         self.status_dirty |= git_changed;
         self.chrome_dirty |= !cfg!(windows) && foreground.prompt;
@@ -2920,6 +2965,15 @@ impl App {
                     .find(|(_, left, width)| (*left..left + width).contains(&dx))
                     .map_or(Target::None, |button| button.0);
             }
+            if self.page == Page::Appearance
+                && (WORKSPACE_NAME_Y..WORKSPACE_NAME_Y + crate::language::HEIGHT)
+                    .contains(&(y - sy))
+            {
+                return WORKSPACE_NAME_BUTTONS
+                    .iter()
+                    .find(|(left, width, ..)| (*left..left + width).contains(&dx))
+                    .map_or(Target::None, |button| Target::WorkspaceName(button.2));
+            }
             if self.page == Page::General {
                 use crate::language::{BUTTONS, HEIGHT, TOP};
                 if (TOP..TOP + HEIGHT).contains(&(y - sy)) {
@@ -3201,6 +3255,14 @@ impl App {
                 }
                 Err(err) => self.message = Some(err.to_string()),
             },
+            Target::WorkspaceName(mode) => match mode.save() {
+                Ok(()) => {
+                    self.workspace_name = mode;
+                    self.message = None;
+                    self.chrome_dirty = true;
+                }
+                Err(err) => self.message = Some(err.to_string()),
+            },
             Target::Preference(i) => return self.setting(i),
             Target::Theme(i) => self.apply_theme(THEMES[i]),
             Target::CustomTheme => {
@@ -3376,7 +3438,14 @@ impl App {
         if tab.reported_directory().is_some() {
             return self.changes.switch(std::path::Path::new(""), false, false);
         }
-        self.changes.switch(&tab.dir, self.show_git, force)
+        let changed = self.changes.switch(&tab.dir, self.show_git, force);
+        if changed && self.workspace().active == 0 {
+            let first = &mut self.spaces[self.current].tabs[0];
+            self.chrome_dirty |= first
+                .repository
+                .invalidate_if_changed(self.changes.value.as_ref());
+        }
+        changed
     }
     fn set_terminal_size(&mut self, delta: Option<i32>) {
         let previous = self.font.cell_width();
@@ -3598,7 +3667,7 @@ impl App {
     }
     pub fn options_y(&self) -> i32 {
         if self.page == Page::Appearance {
-            CURSOR_Y + 42
+            WORKSPACE_NAME_Y + crate::language::HEIGHT + 4
         } else if self.page == Page::General {
             130
         } else {
@@ -3608,6 +3677,8 @@ impl App {
     pub fn preference_height(&self) -> i32 {
         if self.page == Page::General {
             41
+        } else if self.page == Page::Appearance {
+            38
         } else if self.page == Page::Controls {
             // Windows では Ctrl + V の行が加わる。
             if cfg!(windows) { 40 } else { 43 }
@@ -4036,6 +4107,7 @@ pub(crate) mod tests {
             title: "test".into(),
             dir: PathBuf::new(),
             folder: String::new(),
+            repository: RepositoryName::default(),
             generation: 0,
             selected: None,
             filter: None,
@@ -6046,6 +6118,33 @@ pub(crate) mod tests {
         assert!(!a.remove_space(1));
         assert!(a.remove_space(0));
     }
+    #[test]
+    fn workspace_names_follow_first_tab_changes_and_ignore_tab_titles() {
+        let mut a = app();
+        assert_eq!(a.workspace_name, WorkspaceName::Repository);
+        assert_eq!(a.workspace().display_name(&a), "ワークスペース 1");
+        let first = connect_output(&mut a.spaces[0].tabs[0]);
+        let second = connect_output(&mut a.spaces[0].tabs[1]);
+        a.workspace_name = WorkspaceName::Directory;
+        let path = std::env::temp_dir();
+        second.send(Output::Directory(path.join("second"))).unwrap();
+        first.send(Output::Directory(path.join("first"))).unwrap();
+        first.send(Output::from_bytes(b"\x1b]2;Agent\x07")).unwrap();
+        a.sync_output();
+        assert_eq!(a.workspace().active, 1);
+        assert_eq!(a.workspace().display_name(&a), "first");
+        first.send(Output::Directory(path.join("next"))).unwrap();
+        a.sync_output();
+        assert_eq!(a.workspace().display_name(&a), "next");
+        a.move_by(Target::Tab(1), -1);
+        assert_eq!(a.workspace().display_name(&a), "second");
+        a.workspace_name = WorkspaceName::Number;
+        assert_eq!(a.workspace().display_name(&a), "ワークスペース 1");
+        crate::language::Choice::English.apply();
+        assert_eq!(a.workspace().display_name(&a), "Workspace 1");
+        crate::language::Choice::Japanese.apply();
+    }
+
     #[test]
     fn folder_matching_only_uses_the_first_tab_and_prefers_the_current_space() {
         let mut a = app();

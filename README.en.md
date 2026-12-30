@@ -202,6 +202,8 @@ Run `HAYATTY_MEASURE_ECHO_FRAMES=braille make measure-ui` to measure how long ty
 
 Choose **New workspace** in the sidebar, then use **＋** to add a shell. New tabs open in the selected tab’s working directory. Drag workspaces up or down and tabs left or right to reorder them. Use the right-click menu to move an item without switching to it. Double-click a workspace or tab name to rename it. You can also give a workspace an emoji. Try searching for `うれしなき`, `いいね` or `deploy`.
 
+By default, a workspace shows the name of the first tab’s Git repository, or its working folder outside Git. Choose **Settings → Theme → Workspace name** to switch to **Folder** or **Number**. A name you set takes priority, even after restoring a session. To return to automatic naming, right-click the workspace and choose **Reset workspace name**.
+
 Drag the right edge of the sidebar to resize it. Hayatty remembers the width the next time you open it.
 
 Hayatty remembers the emoji you save for the first tab’s working directory. Open a new workspace in that directory to see the emoji again, even after restarting Hayatty. If the workspace has no emoji, changing to that directory in the first tab also applies it. Choose **None** and save to forget the emoji for that directory.

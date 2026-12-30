@@ -10,6 +10,7 @@ pub struct Editor {
     workspace: usize,
     tab: Option<usize>,
     name: String,
+    name_edited: bool,
     emoji: String,
     emoji_edited: bool,
     save_failed: bool,
@@ -99,6 +100,7 @@ impl Editor {
             }
         }
         self.emoji_edited |= self.icon_field;
+        self.name_edited |= !self.icon_field;
         self.selected = false;
     }
     fn height(&self) -> i32 {
@@ -259,7 +261,7 @@ impl Editor {
 impl App {
     pub fn begin_rename(&mut self, target: Target) -> bool {
         let (ws, tab, name) = match target {
-            Target::Workspace(i) => (i, None, self.spaces[i].display_name()),
+            Target::Workspace(i) => (i, None, self.spaces[i].display_name(self)),
             Target::Tab(i) => (
                 self.current,
                 Some(self.workspace().tabs[i].id),
@@ -272,6 +274,7 @@ impl App {
             workspace: space.id,
             tab,
             name: name.into_owned(),
+            name_edited: false,
             emoji: space.emoji.clone(),
             emoji_edited: false,
             save_failed: false,
@@ -314,7 +317,10 @@ impl App {
                 }
                 ws.emoji = emoji.to_owned();
             }
-            ws.custom_name = custom;
+            // Saving just an emoji must not freeze the suggested workspace name.
+            if edit.name_edited {
+                ws.custom_name = custom;
+            }
         }
     }
     pub fn rename_click(&mut self, x: i32, y: i32) {
@@ -361,6 +367,7 @@ mod tests {
             workspace: 1,
             tab: None,
             name: "old".into(),
+            name_edited: false,
             emoji: String::new(),
             emoji_edited: false,
             save_failed: false,

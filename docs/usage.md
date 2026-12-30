@@ -38,6 +38,16 @@ On Windows, `Ctrl` + `Shift` + `[` / `]` switch tabs and `Ctrl` + `Shift` + `Pag
 
 Right-click a workspace or its × in the sidebar to edit its name and emoji or close it. Opening the menu keeps the current workspace in view. **Close workspaces below** closes every row below the one you clicked. **Close other workspaces** keeps only the row you clicked. Both actions include rows outside the visible area.
 
+Choose **Settings → Theme → Workspace name** to set how Hayatty names workspaces automatically. For example, if the first tab is in the `src` folder of a Git repository named `sample`, the options give these results.
+
+| Option | Example | `workspace-name` in `config.toml` |
+|---|---|---|
+| Repository (default) | `sample`, or the working folder name outside Git | `"repository"` |
+| Folder | `src` | `"directory"` |
+| Number | Workspace 1 | `"number"` |
+
+Switching tabs keeps the same name. Changing the first tab’s folder or moving a different tab to the first position updates the automatic name. A name you set takes priority, even after you change the setting or restore a session. To return to automatic naming, right-click the workspace and choose **Reset workspace name**, or clear the name and save. The workspace emoji and tab names stay intact.
+
 Right-click a tab to rename or close it. Choose MCP connection… to switch to that tab and open the [MCP panel](#share-a-tab-over-mcp). Sharing requires approval in the panel.
 
 Until you name a tab, it shows the title the app sends with OSC 0 or 2. An empty title or a shell exit restores the original label. An app can use `CSI 22 t` and `CSI 23 t` to save and restore up to 10 temporary titles in reverse order. Only names you set yourself are saved for the next launch.
