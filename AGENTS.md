@@ -17,7 +17,8 @@ If a proposed feature conflicts with these goals, explain the expected impact an
 - Keep Hayatty's memory footprint low. Avoid increasing idle memory when adding features. Load optional resources on demand, render only visible items, bound caches and release temporary data when the feature closes. Reuse system fonts and shared resources across tabs. Review allocation and lifetime changes even when measurements are out of scope.
 - Keep performance measurements separate from setup, tests and CI. Run `make measure-ui` on an idle desktop before and after UI changes. Compare the same scene, size and scaling across several runs.
 - When the machine is under heavy load, do not hold a change back for detailed measurements. Check briefly that it works and is not clearly slower, state in the pull request what was not measured, then merge it and close its issue. Add the remaining measurements to the single open `measurement` issue, as described under [GitHub Issues](#github-issues). Run them later on an idle desktop and post the results there.
-- Keep the default Japanese `README.md` and English `README.en.md` in sync. Record design decisions in `docs/adr/12-decisions.md`.
+- Keep the default Japanese `README.md` and English `README.en.md` in sync.
+- Record each new decision in `docs/adr/NNNN-topic.md`. Add its number, title, status and link to `docs/adr/README.md`, then add a summary and link to `docs/adr/12-decisions.md` and update its index. Check both the headings and the index with `mise exec -- cargo test --locked --manifest-path spike/Cargo.toml -p hayatty --test adr_index`.
 
 ## GitHub Issues
 

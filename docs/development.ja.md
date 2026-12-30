@@ -58,7 +58,7 @@ Windows でソースから導入するときや、導入テスト、配布物の
 
 `main` への push と `main` 向けの PR では、ルートの README と `docs/` だけの変更なら CI を省きます。ただし、[技術選定の記録](adr/12-decisions.md)を変えた場合は、見出しと一覧を照合するテストがあるため CI を実行します。
 
-PR と main への push では、Ubuntu の `make ci-linux` が Apple silicon の空き状況に関係なく走ります。デスクトップ本体を含むワークスペース全体の書式を確認し、`hayatty` を除く端末コアや検証ツールで Clippy とテストを実行します。本体のビルド、OS 固有のテスト、インストールの確認は Windows x64 と Apple silicon で行います。
+Ubuntu では `make ci-linux` でワークスペース全体の書式を確認し、`hayatty` を除く端末コアや検証ツールで Clippy とテストを実行します。Windows x64 と Apple silicon では、本体のビルド、OS 固有のテスト、インストールの確認を行います。macOS では [1 台のランナー](adr/0148-macos-ci.md)で検査からアンインストールまで順に実行します。
 
 初回ビルドでは[絵文字の検索辞書](../spike/crates/hayatty/build/emoji.rs)をダウンロードし、SHA-256 を照合してから `$CARGO_HOME/hayatty/emoji` に保存します。保存先は `HAYATTY_EMOJI_CACHE` で変更できます。検索時の通信はありません。
 

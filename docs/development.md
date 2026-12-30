@@ -58,7 +58,7 @@ Run `make setup` once, then `make ci` to check formatting, run Clippy and execut
 
 CI skips pushes and pull requests to `main` that change only the root README files or `docs/`. Changes to the [decision log](adr/12-decisions.md) still run CI because an integration test compares its index with its headings.
 
-On pull requests and pushes to main, Ubuntu runs `make ci-linux` independently of Apple silicon runner availability. It checks formatting across the workspace, including the desktop app, then runs Clippy and tests on the terminal core and tools, excluding the `hayatty` app crate. Windows x64 and Apple silicon runners build the app, run platform-specific tests and verify installation.
+Ubuntu runs `make ci-linux` to check formatting across the workspace and run Clippy and tests on the portable crates. Windows x64 and Apple silicon runners build the app, run platform-specific tests and verify installation. On macOS, [one runner](adr/0148-macos-ci.md) handles everything from the initial checks through uninstallation.
 
 The first build fetches the [emoji dictionaries](../spike/crates/hayatty/build/emoji.rs), verifies their SHA-256 checksums and caches them in `$CARGO_HOME/hayatty/emoji`. Set `HAYATTY_EMOJI_CACHE` to use a different directory. Searches work offline.
 
