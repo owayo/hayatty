@@ -78,7 +78,7 @@ pub(crate) struct PointerDamage {
     changed: bool,
     headers: Headers,
     // The sidebar and controls without an area of their own.
-    window: bool,
+    pub(super) window: bool,
 }
 
 impl PointerDamage {
@@ -136,10 +136,9 @@ pub(super) fn pane_marks(app: &App, index: usize) -> impl Iterator<Item = u8> {
 }
 
 impl App {
-    pub(super) fn split_hover_changed(&self) -> bool {
-        self.pointed.target != self.hover
-            && (matches!(self.pointed.target, Target::Split(_))
-                || matches!(self.hover, Target::Split(_)))
+    /// Whether the status bar shows command actions, and if so, for a selected command.
+    pub(crate) fn command_actions(&self) -> Option<bool> {
+        self.block().map(|_| self.tab().selected.is_some())
     }
 
     pub(crate) fn pointer_damage(&self) -> PointerDamage {
@@ -164,6 +163,8 @@ impl App {
                 | Target::PaneResize(_)
                 | Target::Screen
                 | Target::More(_) => {}
+                // Each pane tracks its own close button in the first row.
+                Target::ClosePane(_) if self.split_view() => {}
                 Target::Tab(i) | Target::Close(i) | Target::Mcp(i) => {
                     // Tabs outside the strip have nothing to repaint.
                     let slot = i.checked_sub(ws.first).filter(|&s| s < self.capacity());

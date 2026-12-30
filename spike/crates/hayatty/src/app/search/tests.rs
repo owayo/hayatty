@@ -172,6 +172,38 @@ fn starts_over_when_the_start_of_the_first_line_is_erased() {
 }
 
 #[test]
+fn a_partial_prefilter_restarts_after_edits_eviction_and_screen_writes() {
+    // The scan stops with "hi" at the end of its first chunk.
+    let line = "HIT".to_owned() + &"x".repeat(4091) + "hi" + &"x".repeat(1024);
+    let mut a = fixture(80, 64, &line);
+    a.toggle_history_search();
+    a.write("hits");
+    step(&mut a, false);
+    assert!(a.search.as_ref().unwrap().matcher.partial());
+    a.write("\x08");
+    settle(&mut a);
+    assert_eq!(a.copy(), "HIT");
+
+    a.write("s");
+    step(&mut a, false);
+    assert!(a.search.as_ref().unwrap().matcher.partial());
+    output(&mut a, b"\x1b[Hhits");
+    settle(&mut a);
+    assert_eq!(a.copy(), "hits");
+
+    // Search forwards so the old line is still being checked when it disappears.
+    let mut a = fixture(80, 2, &(line + "\r\nHits\r\nlast"));
+    a.toggle_history_search();
+    a.write("hits");
+    a.search_action(SearchAction::Next);
+    step(&mut a, false);
+    assert!(a.search.as_ref().unwrap().matcher.partial());
+    a.tab_mut().term.history_mut().clear();
+    settle(&mut a);
+    assert_eq!(a.copy(), "Hits");
+}
+
+#[test]
 fn editing_or_switching_tabs_cancels_a_partial_scan() {
     let mut a = fixture(20, 2, &format!("old\r\n{}new", "row\r\n".repeat(5000)));
     a.toggle_history_search();

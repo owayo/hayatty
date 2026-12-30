@@ -14,7 +14,8 @@ pub(super) const LATE_LIMIT: Duration = Duration::from_secs(1);
 
 struct Target {
     shared: Arc<Shared>,
-    request: Arc<Request>,
+    request: std::sync::Mutex<Arc<Request>>,
+    dirty: AtomicBool,
     invalid: AtomicBool,
     // The newest event at the time Git last began to read.
     read_from: AtomicU64,
@@ -44,9 +45,12 @@ unsafe extern "C" fn hayatty_git_changed(context: *mut c_void, latest: u64, inva
         // FSEvents numbers events in order, so Git began to read after these writes.
         return;
     }
-    if let Ok(mut state) = target.shared.state.lock() {
+    target.dirty.store(true, Ordering::Release);
+    if let Ok(mut state) = target.shared.state.lock()
+        && let Ok(request) = target.request.lock()
+    {
         let previous = state.due;
-        state.files_changed(&target.request, Instant::now());
+        state.files_changed(&request, Instant::now());
         if previous != state.due {
             target.shared.changed.notify_one();
         }
@@ -74,7 +78,8 @@ impl Watch {
         let dir = CString::new(path.as_os_str().as_bytes()).ok()?;
         let target = Arc::new(Target {
             shared: shared.clone(),
-            request: request.clone(),
+            request: std::sync::Mutex::new(request.clone()),
+            dirty: AtomicBool::new(false),
             invalid: AtomicBool::new(false),
             read_from: AtomicU64::new(0),
         });
@@ -85,6 +90,12 @@ impl Watch {
             return None;
         }
         Some(Self { stream, target })
+    }
+
+    pub(super) fn retarget(&self, request: &Arc<Request>) -> bool {
+        *self.target.request.lock().unwrap() = request.clone();
+        // A callback for the old request may already have been discarded by the scheduler.
+        !self.target.dirty.load(Ordering::Acquire)
     }
 
     /// FSEvents reports a watched folder that is moved or replaced.
@@ -108,6 +119,7 @@ pub(super) fn rearm(watches: &mut Vec<Watch>) {
     if !watches.is_empty() {
         let latest = FSEventsGetCurrentEventId();
         for watch in watches {
+            watch.target.dirty.store(false, Ordering::Release);
             watch.target.read_from.store(latest, Ordering::Release);
         }
     }
@@ -153,7 +165,8 @@ mod tests {
         shared.state.lock().unwrap().target = Some(request.clone());
         let target = Target {
             shared: shared.clone(),
-            request,
+            request: std::sync::Mutex::new(request.clone()),
+            dirty: AtomicBool::new(false),
             invalid: AtomicBool::new(false),
             read_from: AtomicU64::new(10),
         };
@@ -183,8 +196,18 @@ mod tests {
 
         let before = FSEventsGetCurrentEventId();
         assert!(before > 0);
-        let watch = Watch::new(&std::env::temp_dir(), &shared, &target.request).unwrap();
+        let watch = Watch::new(&std::env::temp_dir(), &shared, &request).unwrap();
         let mut watches = vec![watch];
+        let next = Arc::new(Request {
+            path: "/Work/src".into(),
+            diff: false,
+        });
+        watches[0].target.dirty.store(true, Ordering::Release);
+        assert!(!watches[0].retarget(&next));
+        assert!(Arc::ptr_eq(
+            &watches[0].target.request.lock().unwrap(),
+            &next
+        ));
         assert!(watches[0].quiet());
         rearm(&mut watches);
         assert!(watches[0].target.read_from.load(Ordering::Acquire) >= before);

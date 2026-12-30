@@ -27,12 +27,16 @@ pub(crate) fn run_width(c: char, graphemes: bool) -> u8 {
     if (0x20..0x7F).contains(&cp) {
         return 1;
     }
-    if (0x4E00..=0x9FFF).contains(&cp)
-        || (0x3041..=0x3096).contains(&cp)
-        || (0x30A0..=0x30FF).contains(&cp)
-        || (0x3000..=0x3029).contains(&cp)
-        || (0xFF01..=0xFF60).contains(&cp)
+    // かなと漢字が交互に来ても同じ向きに分岐するように、句読点から漢字までを
+    // まとめて判定する。間にある結合文字などの幅は表に任せる。
+    if (0x3000..=0x9FFF).contains(&cp)
+        && !(0x302A..=0x3040).contains(&cp)
+        && !(0x3097..=0x309F).contains(&cp)
+        && !(0x3100..=0x4DFF).contains(&cp)
     {
+        return 2;
+    }
+    if (0xFF01..=0xFF60).contains(&cp) {
         return 2;
     }
     if (0x2500..=0x259f).contains(&cp) {
@@ -92,6 +96,28 @@ mod tests {
                 if c < '\u{900}' {
                     assert!(!may_join(c), "U+{cp:04X}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn japanese_widths_at_range_edges() {
+        for (first, widths) in [
+            (0x2FFF, [2, 2]),
+            (0x3029, [2, 0]),
+            (0x3040, [1, 2]),
+            (0x3096, [2, 1]),
+            (0x3099, [0, 0]), // 結合する濁点と半濁点
+            (0x309F, [2, 2]),
+            (0x30FF, [2, 1]),
+            (0x4DFF, [2, 2]),
+            (0x9FFF, [2, 2]),
+            (0xFF00, [1, 2]),
+            (0xFF60, [2, 1]),
+        ] {
+            for (cp, width) in (first..).zip(widths) {
+                let c = char::from_u32(cp).unwrap();
+                assert_eq!(run_width(c, true), width, "U+{cp:04X}");
             }
         }
     }

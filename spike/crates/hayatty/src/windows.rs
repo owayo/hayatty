@@ -271,6 +271,9 @@ impl Drop for ItalicFace {
     }
 }
 
+// メニューと版の表示は日英合わせて十数組。固定したコマンド名もあるため、保持数を限る。
+type TitleCenters = [Option<((Font, char), i32)>; 16];
+
 struct GdiFonts {
     dpi: f32,
     sizes: [i32; 2],
@@ -280,6 +283,7 @@ struct GdiFonts {
     symbol: Option<HFONT>,
     mark: std::cell::OnceCell<Option<mark::MarkFace>>,
     terminal_metrics: [Option<FontMetrics>; 4],
+    title_centers: TitleCenters,
     ascii: [std::cell::OnceCell<[u16; 95]>; 2],
 }
 
@@ -310,6 +314,7 @@ struct Surface<'a> {
     mark: &'a std::cell::OnceCell<Option<mark::MarkFace>>,
     cell: (i32, i32),
     terminal_metrics: &'a mut [Option<FontMetrics>; 4],
+    title_centers: &'a mut TitleCenters,
     ascii: &'a [std::cell::OnceCell<[u16; 95]>; 2],
 }
 
@@ -327,6 +332,8 @@ struct FontMetrics {
 
 // GDI の原点は行の上端で、字面までの余白はフォントによって異なる。
 fn font_metrics(dc: HDC, reference: char, height: i32) -> FontMetrics {
+    #[cfg(test)]
+    tests::METRIC_QUERIES.set(tests::METRIC_QUERIES.get() + 1);
     let mut metrics = TEXTMETRICW::default();
     let mut glyph = GLYPHMETRICS::default();
     let mut identity = MAT2::default();
@@ -483,6 +490,22 @@ impl<'a> Surface<'a> {
             .as_ref()
             .map_or_else(|| self.px(n), |rows| rows.device(n))
     }
+    fn title_center(&mut self, font: Font, reference: char, size: i32) -> i32 {
+        let font = font.upright();
+        let key = (font, reference);
+        let measure = || font_metrics(self.dc, reference, self.px(size + 4)).center_y_twice;
+        // SAFETY: 書体は描画中有効。選択に失敗したら、別の書体の寸法を残さない。
+        if unsafe { SelectObject(self.dc, self.fonts[font as usize]) }.is_null() {
+            return measure();
+        }
+        if let Some((_, center)) = self.title_centers.iter().flatten().find(|(k, _)| *k == key) {
+            return *center;
+        }
+        let center = measure();
+        self.title_centers.rotate_right(1);
+        self.title_centers[0] = Some((key, center));
+        center
+    }
     // 呼び出し元で対象の書体を選択しておく。
     fn text_origin(&mut self, index: usize, y: i32) -> (i32, i32) {
         let top = self.y(y);
@@ -582,6 +605,7 @@ impl<'a> Surface<'a> {
             mark: &set.mark,
             cell: (ui.cell_width(), ui.line_height()),
             terminal_metrics: &mut set.terminal_metrics,
+            title_centers: &mut set.title_centers,
             ascii: &set.ascii,
             fonts: &mut set.fonts,
             italics: &set.italics,
@@ -638,6 +662,7 @@ impl GdiFonts {
             symbol: None,
             mark: Default::default(),
             terminal_metrics: [None; 4],
+            title_centers: Default::default(),
             italics: Default::default(),
             ascii: Default::default(),
             fonts: [
@@ -1201,7 +1226,6 @@ impl Canvas for Surface<'_> {
             *slot = ch as u16;
         }
         // SAFETY: 全角 1 文字につき UTF-16、字形、送りを 1 個ずつ用意する。
-        // 字形がなければ TextOutW によるフォントリンクに任せる。
         unsafe {
             if !self.select_face(font, index, y)
                 || GetGlyphIndicesW(
@@ -1211,10 +1235,19 @@ impl Canvas for Surface<'_> {
                     glyphs.as_mut_ptr(),
                     GGI_MARK_NONEXISTING_GLYPHS,
                 ) != count as u32
-                || glyphs[..count].iter().any(|&g| matches!(g, 0 | 0xffff))
             {
                 return false;
             }
+            let (options, data) = if glyphs[..count].iter().any(|&g| matches!(g, 0 | 0xffff)) {
+                // 斜体は欠けた字だけを立体で描くため、1 字ずつ text に任せる。
+                if font.italic() {
+                    return false;
+                }
+                // 文字列のまま渡すと、同じ送りで GDI のフォントリンクを使える。
+                (0, units.as_ptr())
+            } else {
+                (ETO_GLYPH_INDEX, glyphs.as_ptr())
+            };
             let (top, advance) = self.text_origin(index, y);
             let origin = |i: usize| self.wide_left(x + i as i32 * 2 * self.cell.0, advance);
             let left = origin(0);
@@ -1229,9 +1262,9 @@ impl Canvas for Surface<'_> {
                 self.dc,
                 left,
                 top,
-                ETO_GLYPH_INDEX,
+                options,
                 null(),
-                glyphs.as_ptr(),
+                data,
                 count as u32,
                 dx.as_ptr(),
             ) != 0
@@ -1581,11 +1614,10 @@ impl Canvas for Surface<'_> {
         let Some(reference) = text.chars().next() else {
             return;
         };
+        let center = self.title_center(font, reference, size);
+        let top = (self.px(BAR) + 1 - center).div_euclid(2);
         // SAFETY: タイトルバーの描画先と書体は Surface が保持する。座標は物理ピクセルで丸める。
         unsafe {
-            SelectObject(self.dc, self.fonts[font.upright() as usize]);
-            let metrics = font_metrics(self.dc, reference, self.px(size + 4));
-            let top = (self.px(BAR) + 1 - metrics.center_y_twice).div_euclid(2);
             let units = wide(text);
             SetTextColor(self.dc, rgb(color));
             TextOutW(
@@ -4029,6 +4061,10 @@ pub fn fonts(target: FontTarget) -> Vec<String> {
 mod tests {
     use super::*;
 
+    thread_local! {
+        pub(super) static METRIC_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     #[test]
     fn startup_size_stays_stable_when_the_primary_monitor_changes() {
         let screen = (2560, 1440);
@@ -5132,6 +5168,70 @@ mod tests {
     }
 
     #[test]
+    fn wide_runs_with_missing_glyphs_match_individual_cells() {
+        let mut fonts = crate::preferences::Fonts::defaults();
+        fonts.terminal_size = 15; // 125% と 175% では全角の幅に端数が出る。
+        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut resources = RenderResources::default();
+            let buffer = repaint::Buffer::new(null_mut(), 240, 64).unwrap();
+            let mut c = Surface::new(buffer.dc, dpi, &fonts, &mut resources);
+            // SAFETY: 書体を手放す前に描画先を破棄する。GDI の書き込み後にだけ画素を読む。
+            unsafe {
+                SetBkMode(c.dc, TRANSPARENT as i32);
+                for (font, italic) in [(Font::Mono, Font::Italic), (Font::Bold, Font::BoldItalic)] {
+                    // 日本語フォントの有無にかかわらず、実際に欠けている字を選ぶ。
+                    assert!(c.select_face(font, font as usize + 2, 4));
+                    let missing = "汉齿设한㐀"
+                        .chars()
+                        .find(|&ch| {
+                            let mut id = 0;
+                            let n = GetGlyphIndicesW(
+                                c.dc,
+                                &(ch as u16),
+                                1,
+                                &mut id,
+                                GGI_MARK_NONEXISTING_GLYPHS,
+                            );
+                            assert_eq!(n, 1);
+                            matches!(id, 0 | 0xffff)
+                        })
+                        .unwrap();
+                    for text in [
+                        missing.to_string(),
+                        format!("{missing}日本"),
+                        format!("日{missing}本"),
+                        format!("日本{missing}"),
+                        "汉语한글".into(),
+                    ] {
+                        let mut draw = |batch| {
+                            c.rect(0, 0, 240, 64, 0, 0);
+                            if batch {
+                                assert!(c.wide_run(3, 4, font, 0xffcc99, &text), "{text} at {dpi}");
+                            } else {
+                                for (i, ch) in text.chars().enumerate() {
+                                    let x = 3 + i as i32 * 2 * fonts.cell_width();
+                                    c.text(x, 4, font, 0xffcc99, ch.encode_utf8(&mut [0; 4]));
+                                }
+                            }
+                            let mut pixels = vec![0u32; 240 * 64];
+                            let bytes = size_of_val(&*pixels) as i32;
+                            GdiFlush();
+                            let bitmap = buffer.dib.bitmap();
+                            assert_eq!(
+                                GetBitmapBits(bitmap, bytes, pixels.as_mut_ptr().cast()),
+                                bytes
+                            );
+                            pixels
+                        };
+                        assert!(draw(false) == draw(true), "{text} at {dpi}");
+                    }
+                    assert!(!c.wide_run(3, 4, italic, 0xffcc99, &format!("日{missing}本")));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn mixed_terminal_text_stays_centered_without_lifting_descenders() {
         let mut fonts = crate::preferences::Fonts::defaults();
         // SAFETY: 描画後に GDI の書き込みを完了し、DIB の生存中にだけ行を調べる。
@@ -5617,6 +5717,72 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn titlebar_metrics_are_per_face_and_first_character() {
+        let fonts = crate::preferences::Fonts::defaults();
+        let mut resources = RenderResources::default();
+        let buffer = repaint::Buffer::new(null_mut(), 128, BAR).unwrap();
+        let mut c = Surface::new(buffer.dc, 1.0, &fonts, &mut resources);
+        METRIC_QUERIES.set(0);
+        for (font, text, queries) in [
+            (Font::Body, "", 0),
+            (Font::Body, "File", 1),
+            (Font::Body, "Find", 1),
+            (Font::Small, "File", 2),
+            (Font::Small, "設定", 3),
+            (Font::Body, "File", 3),
+        ] {
+            c.title_text(0, font, fonts.size, 0xffffff, text);
+            assert_eq!(METRIC_QUERIES.get(), queries);
+        }
+    }
+
+    #[test]
+    fn titlebar_reuses_metrics_and_matches_a_fresh_paint_after_settings_changes() {
+        use crate::language::Choice::{English, Japanese};
+        let mut app = App::empty(1120, 710, Arc::new(|| {}));
+        let mut resources = RenderResources::default();
+        for (dpi, size, family) in [
+            (1.0, 14, "Yu Gothic UI"),
+            (1.25, 14, "Yu Gothic UI"),
+            (1.25, 18, "Yu Gothic UI"),
+            (1.25, 18, "Segoe UI"),
+        ] {
+            app.font.size = size;
+            app.font.family = family.into();
+            let width = (app.width as f32 * dpi).round() as i32;
+            let height = (BAR as f32 * dpi).round() as i32;
+            let paint = |resources: &mut RenderResources| {
+                let buffer = repaint::Buffer::new(null_mut(), width, height).unwrap();
+                let mut pixels = vec![0u32; (width * height) as usize];
+                let bytes = size_of_val(&*pixels) as i32;
+                // SAFETY: the buffer owns the DC and the 32-bit bitmap until the copy completes.
+                unsafe {
+                    SetBkMode(buffer.dc, TRANSPARENT as i32);
+                    let mut c = Surface::new(buffer.dc, dpi, &app.font, resources);
+                    METRIC_QUERIES.set(0);
+                    paint::titlebar(&app, &mut c);
+                    GdiFlush();
+                    assert_eq!(
+                        GetBitmapBits(buffer.dib.bitmap(), bytes, pixels.as_mut_ptr().cast()),
+                        bytes
+                    );
+                }
+                (METRIC_QUERIES.get(), pixels)
+            };
+            for language in [Japanese, English] {
+                language.apply();
+                let (_, expected) = paint(&mut RenderResources::default());
+                let (first, pixels) = paint(&mut resources);
+                assert!(first > 0);
+                assert!(pixels == expected, "{dpi} {size} {family} {language:?}");
+                let (next, pixels) = paint(&mut resources);
+                assert_eq!(next, 0);
+                assert!(pixels == expected, "{dpi} {size} {family} {language:?}");
             }
         }
     }

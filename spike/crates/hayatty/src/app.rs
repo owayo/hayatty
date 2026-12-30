@@ -484,7 +484,7 @@ impl Tab {
                             update.directory_changed = true;
                             self.dir = path.into();
                             self.folder = folder_name(path);
-                            self.repository = RepositoryName::default();
+                            self.repository.directory_changed();
                         }
                     }
                     bytes.len()
@@ -500,7 +500,7 @@ impl Tab {
                 Output::Directory(path) => {
                     self.folder = folder_name(&path);
                     self.dir = path;
-                    self.repository = RepositoryName::default();
+                    self.repository.directory_changed();
                     update.directory_changed = true;
                     update.repaint = true;
                     0
@@ -1660,7 +1660,7 @@ impl App {
         if tab.dir != launch.dir {
             tab.dir.clone_from(&launch.dir);
             tab.folder = folder_name(&tab.dir);
-            tab.repository = RepositoryName::default();
+            tab.repository.directory_changed();
         }
         tab.term = term;
         crate::compression::enable(&mut tab.term, &self.wake);
@@ -2378,7 +2378,7 @@ impl App {
         }
         self.title_dirty |= git_changed;
         self.status_dirty |= git_changed;
-        self.chrome_dirty |= !cfg!(windows) && foreground.prompt;
+        self.chrome_dirty |= !cfg!(windows) && foreground.prompt && !self.split_view();
         repaint |= git_changed;
         if self.presentation.held() && self.selection.is_some() {
             repaint |= self.release_frame();
@@ -3481,7 +3481,7 @@ impl App {
             let first = &mut self.spaces[self.current].tabs[0];
             self.chrome_dirty |= first
                 .repository
-                .invalidate_if_changed(self.changes.value.as_ref());
+                .invalidate_if_changed(&first.dir, &self.changes);
         }
         changed
     }
@@ -6156,6 +6156,67 @@ pub(crate) mod tests {
         assert!(!a.remove_space(1));
         assert!(a.remove_space(0));
     }
+    #[test]
+    fn first_visit_and_cd_keep_the_resolved_workspace_name_until_the_check_finishes() {
+        let root = std::env::temp_dir().join(format!("hayatty-sidebar-{}", std::process::id()));
+        let project = root.join("project");
+        let src = project.join("src");
+        let docs = project.join("docs");
+        let other = root.join("other").join("src");
+        let plain = root.join("plain");
+        for dir in [&src, &docs, &other, &plain] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for dir in [&project, &root.join("other")] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "-q", "-b", "main"])
+                    .arg(dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let mut a = app();
+        let first = connect_output(&mut a.spaces[0].tabs[0]);
+        first.send(Output::Directory(src.clone())).unwrap();
+        a.sync_output();
+        let wait_for = |a: &mut App, expected: &str| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while a.workspace().display_name(a) != expected {
+                assert!(Instant::now() < deadline, "{expected}");
+                std::thread::sleep(Duration::from_millis(10));
+                a.sync_output();
+            }
+        };
+        wait_for(&mut a, "project");
+        // Select a different repository so the first visit clears the status bar.
+        let second = connect_output(&mut a.spaces[0].tabs[1]);
+        second.send(Output::Directory(other.clone())).unwrap();
+        a.sync_output();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while a.changes.value.is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+            a.sync_output();
+        }
+        a.changes.set_window_visible(false);
+        a.select_tab(0);
+        assert_eq!(a.workspace().display_name(&a), "project");
+        first.send(Output::Directory(docs)).unwrap();
+        a.sync_output();
+        assert_eq!(a.workspace().display_name(&a), "project");
+        a.changes.set_window_visible(true);
+        first.send(Output::Directory(other)).unwrap();
+        a.sync_output();
+        wait_for(&mut a, "other");
+        first.send(Output::Directory(plain)).unwrap();
+        a.sync_output();
+        wait_for(&mut a, "plain");
+        drop(a);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn workspace_names_follow_first_tab_changes_and_ignore_tab_titles() {
         let mut a = app();

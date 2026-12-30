@@ -2212,22 +2212,23 @@ impl OutputBands {
         }
         if app.split_view() {
             let lh = app.font.line_height();
-            let bands = app
-                .pane_updates(&damage.output, scale, |part, shift| {
-                    // Both source and destination must fit the pane. The flipped
-                    // view uses positive y below the origin, in whole points.
-                    let area = part.scroll_area();
-                    let dy = shift * lh;
-                    let source = rect(
-                        area.left,
-                        area.top + (-dy).max(0),
-                        area.width,
-                        area.height - dy.abs(),
-                    );
-                    damage.output.scroll.is_some()
-                        && scale.fract() == 0.
-                        && transfer(source, NSSize::new(0., f64::from(dy)))
-                })?
+            let updates = app.pane_updates(&damage.output, scale, |part, shift| {
+                // Both source and destination must fit the pane. The flipped
+                // view uses positive y below the origin, in whole points.
+                let area = part.scroll_area();
+                let dy = shift * lh;
+                let source = rect(
+                    area.left,
+                    area.top + (-dy).max(0),
+                    area.width,
+                    area.height - dy.abs(),
+                );
+                damage.output.scroll.is_some()
+                    && scale.fract() == 0.
+                    && transfer(source, NSSize::new(0., f64::from(dy)))
+            })?;
+            let bands = updates
+                .bands
                 .into_iter()
                 .map(|part| {
                     let area = part.area;
@@ -2245,8 +2246,8 @@ impl OutputBands {
                 .collect();
             return Some(Self {
                 bands,
-                title: false,
-                status: false,
+                title: updates.title,
+                status: updates.status,
             });
         }
         let mut bands = Some(Vec::new());

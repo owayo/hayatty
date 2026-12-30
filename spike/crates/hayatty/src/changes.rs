@@ -9,7 +9,7 @@ mod watch;
 #[path = "changes/macos.rs"]
 mod watch;
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{ChildStdout, Command, Stdio},
@@ -127,20 +127,43 @@ fn local_path(path: &Path) -> bool {
 
 // A restored tab may never start a shell. Resolve only the first tabs whose
 // names are shown, without running Git or starting watches for those tabs.
-type NameResult = OnceLock<Box<str>>;
+struct NameResult {
+    previous: Option<Box<str>>,
+    resolved: OnceLock<Option<Box<str>>>,
+}
+
+impl NameResult {
+    fn displayed(&self) -> Option<&str> {
+        self.resolved.get().unwrap_or(&self.previous).as_deref()
+    }
+}
 
 #[derive(Default)]
-pub(crate) struct RepositoryName(OnceCell<Arc<NameResult>>);
+pub(crate) struct RepositoryName {
+    lookup: OnceCell<Arc<NameResult>>,
+    previous: Cell<Option<Box<str>>>,
+}
 
 impl RepositoryName {
+    // Cancel the queued lookup but keep the last label until the new one is known.
+    pub fn directory_changed(&mut self) {
+        if let Some(slot) = self.lookup.take() {
+            self.previous.set(slot.displayed().map(Box::from));
+        }
+    }
+
     // Git can discover a new (or removed) repository without a directory change.
     // A branch or diff update alone should not repaint the sidebar.
-    pub fn invalidate_if_changed(&mut self, repo: Option<&Repository>) -> bool {
-        if let Some(slot) = self.0.get()
-            && slot.get().map(AsRef::as_ref) != repo.map(|r| r.name.as_str())
+    pub fn invalidate_if_changed(&mut self, path: &Path, tracker: &Tracker) -> bool {
+        let repo = tracker.value.as_ref();
+        if let Some(slot) = self.lookup.get()
+            && slot.displayed() != repo.map(|r| r.name.as_str())
         {
-            self.0.take();
-            return true;
+            self.directory_changed();
+            // An empty status can also mean the first check is still pending.
+            // The worker will request a repaint if the label actually changes.
+            let _ = self.get(path, tracker);
+            return repo.is_some();
         }
         false
     }
@@ -149,13 +172,20 @@ impl RepositoryName {
         if !local_path(path) {
             return None;
         }
-        let result = self.0.get_or_init(|| {
+        let result = self.lookup.get_or_init(|| {
+            let previous = self.previous.take();
             if tracker.current.as_ref().is_some_and(|r| r.path == path)
                 && let Some(repo) = &tracker.value
             {
-                return Arc::new(OnceLock::from(Box::<str>::from(repo.name.as_str())));
+                return Arc::new(NameResult {
+                    previous: None,
+                    resolved: OnceLock::from(Some(Box::from(repo.name.as_str()))),
+                });
             }
-            let result = Arc::new(OnceLock::new());
+            let result = Arc::new(NameResult {
+                previous,
+                resolved: OnceLock::new(),
+            });
             tracker.schedule(|state| {
                 // Dropping or changing a tab also cancels its queued lookup.
                 state.names.retain(|(_, slot)| slot.strong_count() != 0);
@@ -163,10 +193,7 @@ impl RepositoryName {
             });
             result
         });
-        result
-            .get()
-            .map(AsRef::as_ref)
-            .filter(|name| !name.trim().is_empty())
+        result.displayed().filter(|name| !name.trim().is_empty())
     }
 }
 
@@ -301,8 +328,40 @@ struct Monitor {
     watches: Vec<watch::Watch>,
     // The last check found every directory to watch and did not fail to count changes.
     read_all: bool,
+    last: Option<Repository>,
     links: Vec<Link>,
     remotes: Vec<(RemoteKey, Option<String>)>,
+}
+
+// Git follows directory links before walking up. An ambiguous path must go
+// through Git, including a bare repository or a directory we cannot inspect.
+enum Location {
+    Outside,
+    Worktree(PathBuf),
+    Unknown,
+}
+
+fn locate(path: &Path) -> Location {
+    if !local_path(path) || std::env::var_os("GIT_COMMON_DIR").is_some() {
+        return Location::Unknown;
+    }
+    let Ok(path) = path.canonicalize() else {
+        return Location::Unknown;
+    };
+    for root in path.ancestors() {
+        match root.join(".git").try_exists() {
+            Ok(true) => return Location::Worktree(root.to_owned()),
+            Ok(false) => {}
+            Err(_) => return Location::Unknown,
+        }
+        // A bare repository or the administrative directory of a worktree.
+        if !matches!(root.join("HEAD").try_exists(), Ok(false))
+            && !matches!(root.join("objects").try_exists(), Ok(false))
+        {
+            return Location::Unknown;
+        }
+    }
+    Location::Outside
 }
 
 impl Monitor {
@@ -373,12 +432,66 @@ impl Monitor {
         if trigger == Trigger::Prompt && self.can_skip_prompt(request) {
             return Inspection::Skipped;
         }
-        let (found, outdated) = self.check(request, shared);
+        if self
+            .target
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, request))
+        {
+            match locate(&request.path) {
+                Location::Outside => {
+                    self.clear_target();
+                    return Inspection::Read(None);
+                }
+                Location::Worktree(root) if self.can_reuse(request, &root) => {
+                    self.target = Some(request.clone());
+                    return Inspection::Read(self.last.clone());
+                }
+                _ => {}
+            }
+        }
+        let (mut found, outdated) = self.check(request, shared);
         if outdated {
             // The watches are there by now, and report the next change.
-            return self.check(request, shared).0;
+            found = self.check(request, shared).0;
+        }
+        if let Inspection::Read(value) = &found {
+            self.last.clone_from(value);
         }
         found
+    }
+
+    fn clear_target(&mut self) {
+        *self = Self {
+            links: std::mem::take(&mut self.links),
+            remotes: std::mem::take(&mut self.remotes),
+            ..Self::default()
+        };
+    }
+
+    fn can_reuse(&self, request: &Arc<Request>, root: &Path) -> bool {
+        let Some(old) = &self.target else {
+            return false;
+        };
+        if !self.read_all
+            || old.diff != request.diff
+            || old.path == request.path
+            || self
+                .roots
+                .first()
+                .and_then(|p| p.canonicalize().ok())
+                .as_deref()
+                != Some(root)
+            || !self.watching(&self.roots)
+        {
+            return false;
+        }
+        // Attach the stream to the new request before flushing. Notifications
+        // arriving after this point must schedule work for the new directory.
+        #[cfg(target_os = "macos")]
+        if !self.watches.iter().all(|watch| watch.retarget(request)) {
+            return false;
+        }
+        self.watches.iter().all(watch::Watch::quiet)
     }
 
     /// Also returns whether the branch changed after Git had read it, but before the watches started.
@@ -466,11 +579,7 @@ impl Monitor {
             host
         });
         let Some((value, counted)) = status else {
-            *self = Self {
-                links: std::mem::take(&mut self.links),
-                remotes: std::mem::take(&mut self.remotes),
-                ..Self::default()
-            };
+            self.clear_target();
             return (Inspection::Read(None), false);
         };
         // Git can fail if a file is written while it reads. Let the next prompt try again.
@@ -629,6 +738,7 @@ struct Schedule {
     next_file: Option<Instant>,
     late_until: Option<Instant>,
     result: Option<Repository>,
+    worktree: Option<PathBuf>,
     visible: bool,
     focused: bool,
     #[cfg(target_os = "macos")]
@@ -649,6 +759,7 @@ impl Schedule {
             next_file: None,
             late_until: None,
             result: None,
+            worktree: None,
             visible: true,
             focused: true,
             #[cfg(target_os = "macos")]
@@ -862,15 +973,17 @@ impl Shared {
                     .and(state.result.as_ref())
                     .map(|repo| Box::<str>::from(repo.name.as_str()));
                 drop(state);
-                if slot.strong_count() != 0
-                    && let Some(name) = known.or_else(|| repository_name(&path))
-                    && let Some(slot) = slot.upgrade()
-                {
-                    let changed = path.file_name().and_then(|s| s.to_str()) != Some(&*name);
-                    let _ = slot.set(name);
-                    if changed {
-                        self.name_ready.store(true, Ordering::Release);
-                        wake();
+                if slot.strong_count() != 0 {
+                    let name = known.or_else(|| repository_name(&path));
+                    if let Some(slot) = slot.upgrade() {
+                        let folder = path.file_name().and_then(|s| s.to_str());
+                        let changed =
+                            slot.previous.as_deref().or(folder) != name.as_deref().or(folder);
+                        let _ = slot.resolved.set(name);
+                        if changed {
+                            self.name_ready.store(true, Ordering::Release);
+                            wake();
+                        }
                     }
                 }
                 state = self.state.lock().unwrap();
@@ -911,10 +1024,15 @@ impl Shared {
             }
             let inspection = monitor.inspect(&request, &self, due.trigger);
             state = self.state.lock().unwrap();
-            if !state.cancelled
-                && let Inspection::Read(value) = inspection
-                && state.complete(&request, value, due.trigger, Instant::now())
-            {
+            if state.cancelled {
+                monitor.read_all = false;
+                continue;
+            }
+            if let Inspection::Read(value) = inspection {
+                state.worktree = monitor.roots.first().filter(|_| monitor.read_all).cloned();
+                if !state.complete(&request, value, due.trigger, Instant::now()) {
+                    continue;
+                }
                 self.ready.store(true, Ordering::Release);
                 drop(state);
                 wake();
@@ -1018,25 +1136,33 @@ impl Tracker {
         let mut repaint = false;
         if changed {
             let previous = self.value.take();
-            if let Some(request) = self.current.take() {
-                // A folder that has no result now must not show an old one later.
-                self.recent.retain(|(r, _)| **r != *request);
-                if let Some(value) = previous.clone() {
-                    remember(&mut self.recent, (request, value));
-                }
-            }
             let request = Arc::new(Request {
                 path: path.to_owned(),
                 diff,
             });
             let known = self.recent.iter().find(|(r, _)| **r == *request);
-            self.value = known.map(|(_, value)| value.clone());
-            repaint = self.value != previous;
+            let mut shown = known.map(|(_, value)| value.clone());
             self.current = Some(request.clone());
             let target = local_path(path).then_some(request);
-            self.shared.ready.store(false, Ordering::Relaxed);
-            let shown = self.value.clone();
-            self.schedule(|state| state.retarget(target, shown, Instant::now()));
+            self.schedule(|state| {
+                // Keep the status visible while the worker checks for nested
+                // repositories. Path comparisons here must not touch the disk.
+                if target.is_some()
+                    && state.target.as_ref().is_some_and(|old| old.diff == diff)
+                    && state
+                        .worktree
+                        .as_ref()
+                        .is_some_and(|root| path.starts_with(root))
+                {
+                    shown.clone_from(&state.result);
+                } else {
+                    state.worktree = None;
+                }
+                self.shared.ready.store(false, Ordering::Relaxed);
+                state.retarget(target, shown.clone(), Instant::now());
+            });
+            repaint = shown != previous;
+            self.value = shown;
         } else if refresh {
             self.schedule(|state| state.prompt(Instant::now()));
         }
@@ -1046,6 +1172,13 @@ impl Tracker {
             self.shared.ready.store(false, Ordering::Relaxed);
             if self.value != state.result {
                 self.value.clone_from(&state.result);
+                // Never cache a provisional result for a directory left mid-check.
+                if let Some(request) = &self.current {
+                    self.recent.retain(|(r, _)| **r != **request);
+                    if let Some(value) = self.value.clone() {
+                        remember(&mut self.recent, (request.clone(), value));
+                    }
+                }
                 repaint = true;
             }
         }
@@ -1911,6 +2044,95 @@ mod tests {
     }
 
     #[test]
+    fn checking_an_untracked_folder_starts_no_git_and_notices_a_new_parent_repository() {
+        let root = scratch("outside");
+        let path = root.join("nested");
+        std::fs::create_dir(&path).unwrap();
+        let request = Arc::new(Request { path, diff: false });
+        let tracker = Tracker::new(Arc::new(|| {}));
+        let mut monitor = Monitor::default();
+        let starts = GIT_STARTS.get();
+        for trigger in [Trigger::Refresh, Trigger::Prompt, Trigger::Prompt] {
+            assert_eq!(
+                monitor.inspect(&request, &tracker.shared, trigger),
+                Inspection::Read(None)
+            );
+        }
+        assert_eq!(GIT_STARTS.get(), starts);
+        git(&root, &["init", "-b", "new"]).unwrap();
+        assert_eq!(
+            branch_of(monitor.inspect(&request, &tracker.shared, Trigger::Prompt)),
+            "new"
+        );
+        drop(monitor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_quiet_worktree_keeps_its_status_across_directories_but_an_edit_is_read() {
+        let root = scratch("inside");
+        let make = |name: &str| {
+            let path = root.join(name);
+            std::fs::create_dir(&path).unwrap();
+            Arc::new(Request { path, diff: true })
+        };
+        let (src, docs, child) = (make("src"), make("docs"), make("child"));
+        repository(&root, "outer", "one\n");
+        repository(&child.path, "inner", "other\n");
+        let tracker = Tracker::new(Arc::new(|| {}));
+        let mut monitor = Monitor::default();
+        let earlier = monitor.inspect(&src, &tracker.shared, Trigger::Refresh);
+        assert_eq!(branch_of(earlier), "outer");
+        // Flush the notifications from the setup and Git's reads.
+        let limit = Instant::now() + Duration::from_secs(10);
+        while monitor.inspect(&src, &tracker.shared, Trigger::Prompt) != Inspection::Skipped {
+            assert!(Instant::now() < limit);
+        }
+        let starts = GIT_STARTS.get();
+        let later = monitor.inspect(&docs, &tracker.shared, Trigger::Refresh);
+        assert_eq!(branch_of(later), "outer");
+        assert_eq!(GIT_STARTS.get(), starts);
+        assert!(monitor.can_skip_prompt(&docs));
+        std::fs::write(root.join("a"), "one\ntwo\n").unwrap();
+        let Inspection::Read(Some(value)) =
+            monitor.inspect(&src, &tracker.shared, Trigger::Refresh)
+        else {
+            panic!("expected an updated count");
+        };
+        assert_eq!(value.changes.unwrap().added, 1);
+        assert_eq!(
+            branch_of(monitor.inspect(&child, &tracker.shared, Trigger::Refresh)),
+            "inner"
+        );
+        drop(monitor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn switching_inside_a_known_worktree_keeps_the_status_while_git_checks() {
+        let mut tracker = Tracker::new(Arc::new(|| {}));
+        *tracker.wake.get_mut() = None;
+        let root = std::env::temp_dir().join("Work");
+        let src = root.join("src");
+        let docs = root.join("docs");
+        tracker.switch(&src, false, true);
+        finish(&mut tracker, Some(sample()));
+        tracker.shared.state.lock().unwrap().worktree = Some(root.clone());
+        tracker.switch(&src, false, false);
+        assert!(!tracker.switch(&docs, false, true));
+        assert_eq!(tracker.value, Some(sample()));
+        // A nested repository can still be returned by the worker.
+        let inner = Repository {
+            name: "docs".into(),
+            ..sample()
+        };
+        assert!(finish(&mut tracker, Some(inner.clone())));
+        assert!(tracker.switch(&docs, false, false));
+        assert_eq!(tracker.value, Some(inner));
+    }
+
+    #[test]
     fn moving_between_repositories_looks_up_each_remote_once() {
         let root = std::env::temp_dir().join(format!("hayatty-remotes-{}", std::process::id()));
         let names = ["one", "two", "tree"];
@@ -1958,7 +2180,7 @@ mod tests {
         assert_eq!(check(&tree, 4), host("one"));
         for _ in 0..2 {
             // A folder outside any repository does not forget them.
-            assert_eq!(check(&root, 1), None);
+            assert_eq!(check(&root, 0), None);
             assert_eq!(check(&one, 2), host("one"));
             assert_eq!(check(&two, 2), host("two"));
             assert_eq!(check(&tree, 2), host("one"));
