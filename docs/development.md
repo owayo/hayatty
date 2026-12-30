@@ -56,7 +56,9 @@ The installer selects **Add "Open with Hayatty" to Explorer** by default. To cha
 
 Run `make setup` once, then `make ci` to check formatting, run Clippy and execute the tests. If mise is inactive in your shell, prefix each command with `mise exec --`.
 
-On pull requests and pushes to main, Ubuntu runs `make ci-linux` independently of Apple silicon runner availability. It checks formatting across the workspace, including the desktop app, then runs Clippy and tests on the terminal core and tools, excluding the `hayatty` app crate. Windows x64 and Apple silicon runners build the app, run platform-specific tests and verify installation.
+CI skips pushes and pull requests to `main` that change only the root README files or `docs/`. Changes to the [decision log](adr/12-decisions.md) still run CI because an integration test compares its index with its headings.
+
+Ubuntu runs `make ci-linux` to check formatting across the workspace and run Clippy and tests on the portable crates. Windows x64 and Apple silicon runners build the app, run platform-specific tests and verify installation. On macOS, [one runner](adr/0148-macos-ci.md) handles everything from the initial checks through uninstallation.
 
 The first build fetches the [emoji dictionaries](../spike/crates/hayatty/build/emoji.rs), verifies their SHA-256 checksums and caches them in `$CARGO_HOME/hayatty/emoji`. Set `HAYATTY_EMOJI_CACHE` to use a different directory. Searches work offline.
 
@@ -106,7 +108,7 @@ If verification fails just after publication, **rerun only the failed jobs** in 
 
 To repair the tap independently, run `gh workflow run homebrew.yml --ref main`. If the cask already matches the latest stable release, the job checks write access with `git push --dry-run` without making a commit. It stops if the checksum changes for the same version or the cask is newer. Run `make test-homebrew` to test publication retries and the cask update logic.
 
-Use a write-enabled deploy key dedicated to `owayo/homebrew-hayatty`. Store its private key as `HOMEBREW_DEPLOY_KEY` in the `homebrew` GitHub Actions environment restricted to the `main` branch. The job stops before checkout if the key is missing. If only manual runs succeed, check that the `homebrew` job in Release lists this name under `secrets`.
+The `Homebrew` environment limits the deploy key for `owayo/homebrew-hayatty` to the `main` branch. The job stops before checkout if the key is missing. If only manual runs succeed, check that the `homebrew` job in [Release](../.github/workflows/release.yml) passes the key to the [distribution workflow](../.github/workflows/homebrew.yml).
 
 **To test without publishing, check `dry_run` before starting the workflow.** The workflow verifies both installers without creating a commit, tag or release. You can download the artifacts from the workflow run.
 
@@ -273,7 +275,7 @@ The core stage feeds memory in 64 KiB chunks with history. The PTY stages includ
 
 On a quiet Windows x64 or Apple silicon desktop, run this command from the repository root. Setup, tests and CI never start measurements.
 
-```sh
+```bash
 make measure-ui
 ```
 
@@ -376,17 +378,15 @@ If the reply to a draft creation request never arrives, the job checks for a pen
 
 A submission at `CommitFailed` stays there so that you can find the cause. Look it up in Partner Center, delete the submission and rerun the job. If you edit a submission from the job in Partner Center, [the API can no longer commit it](https://learn.microsoft.com/en-us/windows/uwp/monetize/create-and-manage-submissions-using-windows-store-services).
 
-The credentials are in the `microsoft-store` GitHub environment, and only a Release run on main can use them. Run `make test-store-submit` to check the script against a local stand-in. It does not connect to the Store.
+The credentials are in the `Microsoft Store` GitHub environment, and only a Release run on main can use them. Run `make test-store-submit` to check the script against a local stand-in. It does not connect to the Store.
 
 #### Building locally
 
-To submit by hand in Partner Center, set three environment variables from the reserved Hayatty product identity and run `make store` at the release commit.
+For manual submission, open Hayatty’s product identity in Partner Center. Set the corresponding environment variables used by the [packaging script](../packaging/store/package.ps1) and run `make store` at the release commit. Use these three fields.
 
-| Environment variable | Partner Center |
-|---|---|
-| `STORE_IDENTITY_NAME` | Package/Identity/Name |
-| `STORE_PUBLISHER` | Package/Identity/Publisher (including `CN=`) |
-| `STORE_PUBLISHER_DISPLAY_NAME` | Package/Properties/PublisherDisplayName |
+- Package name (`Package/Identity/Name`)
+- Publisher (`Package/Identity/Publisher`, including the `CN=` prefix)
+- Publisher display name (`Package/Properties/PublisherDisplayName`)
 
 The unsigned MSIX under `dist/store/` is for Partner Center. A production Release run builds the same file from the GitHub Actions variables of the same names and saves it in the `store-msix` artifact. Dry runs and runs with all three variables absent only validate packaging. GitHub Releases continues to host the standalone installers and portable archives.
 

@@ -1,10 +1,13 @@
 name: CI
 
 on:
+  # The adr_index integration test reads the decision log directly.
   push:
     branches: [main]
+    paths: ['**', '!docs/**', '!README.md', '!README.*.md', 'docs/adr/12-decisions.md']
   pull_request:
     branches: [main]
+    paths: ['**', '!docs/**', '!README.md', '!README.*.md', 'docs/adr/12-decisions.md']
 
 permissions:
   contents: read
@@ -34,30 +37,6 @@ jobs:
         with:
           workspaces: spike
       - run: make ci-linux
-
-  quality:
-    name: Check and test (Apple silicon)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
-        with:
-          minimum_release_age: 14d
-          cache: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: spike
-      - run: make setup
-      - id: suite
-        run: make ci
-      - name: Run the 20-shell check without concurrent tests
-        if: ${{ !cancelled() && steps.suite.outcome != 'skipped' }}
-        working-directory: spike
-        run: >-
-          cargo test --locked -p hayatty --bin hayatty --
-          --exact shell::macos_tests::twenty_shells_need_no_more_threads_than_one
 
   # Windows builds before 24H2 have no ReleasePseudoConsole. Server 2022 (20348) is older than
   # every Windows 11 release and covers the inbox shutdown path that windows-latest cannot reach.
@@ -133,6 +112,19 @@ jobs:
           key: ${{ matrix.target }}
       - name: Add the Rust target
         run: rustup target add ${{ matrix.target }}
+      - name: Set up the workspace (Apple silicon)
+        if: runner.os == 'macOS'
+        run: make setup
+      - name: Check and test (Apple silicon)
+        if: runner.os == 'macOS'
+        id: suite
+        run: make ci
+      - name: Run the 20-shell check without concurrent tests
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.suite.outcome != 'skipped' }}
+        working-directory: spike
+        run: >-
+          cargo test --locked -p hayatty --bin hayatty --
+          --exact shell::macos_tests::twenty_shells_need_no_more_threads_than_one
       - name: Lint (Windows)
         if: runner.os == 'Windows'
         working-directory: spike

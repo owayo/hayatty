@@ -58,7 +58,7 @@ measure-ui: ## Measure a synthetic desktop session and write a timestamped JSON 
 measure-history: ## Compare inline and shared history compression with 150 MB of ASCII
 	$(RUN) cargo run $(CARGO_FLAGS) --manifest-path $(MANIFEST) -p hayatty-bench --release --example history-throughput
 
-comparison-inputs:
+comparison-inputs: ## Build the log generator for throughput comparisons
 	$(RUN) cargo build $(CARGO_FLAGS) --manifest-path $(MANIFEST) -p hayatty-bench --release --example throughput-inputs --target-dir "$(CLI_TARGET)"
 
 measure-pty: comparison-inputs ## Measure terminal, PTY and window stages on an idle desktop
@@ -82,7 +82,7 @@ endif
 ifneq ($(OS),Windows_NT)
 ifeq ($(shell uname -s),Darwin)
 .PHONY: compare-ghostty compare-ghostty-resources build-comparison
-build-comparison: comparison-inputs
+build-comparison: comparison-inputs ## Build Hayatty and the log generator for Ghostty comparisons on macOS
 	$(RUN) cargo build $(CLI_FLAGS) --release --target-dir "$(CLI_TARGET)"
 
 compare-ghostty: build-comparison ## Compare terminal throughput with Ghostty on an idle Mac

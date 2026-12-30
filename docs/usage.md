@@ -125,7 +125,7 @@ Run `hayatty --license` to read the app license and locate the copyright notices
 
 `hayatty --log <program> [args...]` opens a separate window even in single-window mode. Arguments go directly to the program. Hayatty does not interpret shell syntax such as pipelines or redirections. See the [Windows and Mac examples](../README.en.md#view-build-logs-directly).
 
-The log tab is read-only. Standard input returns EOF. Standard output and standard error appear as UTF-8 in arrival order. Press `Ctrl+C` to stop the command and see `Cancelled`. When the command exits normally, the tab shows `Exit` and the exit code. Closing the tab also stops the command. New tabs open regular shells. Hayatty skips the entire log window, including any tabs added to it, when restoring workspaces.
+The log tab is read-only. Standard input returns EOF. Standard output and standard error appear as UTF-8 in arrival order. Press `Ctrl` + `C` to stop the command and see `Cancelled`. When the command exits normally, the tab shows `Exit` and the exit code. Closing the tab also stops the command. New tabs open regular shells. Hayatty skips the entire log window, including any tabs added to it, when restoring workspaces.
 
 ## Fonts
 
@@ -279,8 +279,8 @@ Workspace and tab shortcuts follow [cmux](https://cmux.com/docs/keyboard-shortcu
 Press `Ctrl` + `Shift` + `P` to open the title bar menu. Use the arrow keys to navigate and Enter to choose a command. F10 still goes to the terminal. If you already assigned this shortcut to another action, Hayatty keeps that assignment. You can set a different shortcut for **Title bar menu** in **Settings → Keys**.
 
 - Choose **Window → Rename Tab** or **Rename Workspace** to edit the name. When editing a workspace name, press Tab to reach the emoji field and Space to open the picker.
-- In Settings, press Ctrl + Tab to change pages and Tab to move between controls. Add Shift to go back. Press Enter or Space to activate the outlined control. Press Esc to go back.
-- In the color editor, press Ctrl + Tab to change which color you edit. Use the arrow keys and Enter to choose a swatch. Use the left and right arrows to adjust the RGB values.
+- In Settings, press `Ctrl` + `Tab` to change pages and `Tab` to move between controls. Add `Shift` to go back. Press `Enter` or `Space` to activate the outlined control. Press `Esc` to go back.
+- In the color editor, press `Ctrl` + `Tab` to change which color you edit. Use the arrow keys and `Enter` to choose a swatch. Use the left and right arrows to adjust the RGB values.
 
 ## Send keys and paste text in terminal apps
 
@@ -290,7 +290,7 @@ On a Japanese JIS keyboard on macOS, press `¥` for a backslash (`\`) and `Optio
 
 Right-click in the terminal to paste at the cursor in the active tab. When Hayatty is sending mouse events to an app such as Vim or tmux, the app receives the right-click instead.
 
-On Windows, `Ctrl` + `V` pastes just like `Ctrl` + `Shift` + `V`. If you need `Ctrl` + `V` in a terminal app, for example as `quoted-insert` in bash, turn off **Settings → Input → Paste with Ctrl + V**. Vim also starts a block selection with `Ctrl` + `Q`. With nothing to paste, the app receives the key even while the setting is on.
+On Windows, `Ctrl` + `V` pastes just like `Ctrl` + `Shift` + `V`. If you need `Ctrl` + `V` in a terminal app, for example as `quoted-insert` in bash, turn off **Settings → Input → Paste with `Ctrl` + `V`**. Vim also starts a block selection with `Ctrl` + `Q`. With nothing to paste, the app receives the key even while the setting is on.
 
 Items chosen from clipboard history with `Win` + `V` are pasted even with the setting off. Hayatty identifies clipboard history by a zero scan code for `V`. Remote control tools that send the same code can also trigger a paste.
 
@@ -318,7 +318,7 @@ Images do not appear automatically when you start Claude Code in these ways:
 
 In those cases, set the image options when you start Claude Code. The following example uses a POSIX shell.
 
-```sh
+```bash
 CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1 CLAUDE_CODE_IMAGE_THUMBNAILS=1 claude
 ```
 

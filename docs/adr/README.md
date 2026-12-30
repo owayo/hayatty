@@ -6,6 +6,15 @@ Hayatty は、Windows と macOS で動く、軽くて速い端末である。日
 
 **[04 全体アーキテクチャ](04-architecture.md)、[06 描画とフォント](06-rendering.md)、[10 CLI とソケット API](10-cli-ipc.md)、[13 ロードマップ](13-roadmap.md) は当初案である。** 例として、`hayatty notify` と `hayatty open` は未実装。設定画面、描画、Windows の IME は当初案から変更した（ADR-02、03、09）。
 
+## 設計判断の一覧
+
+[ADR-01 から ADR-147 までの一覧と本文](12-decisions.md#一覧)
+
+| 番号 | 決めたこと | 状態 |
+|---|---|---|
+| ADR-148 | [macOS の CI で検査とビルドに同じランナーを使う](0148-macos-ci.md) | 決定 |
+| ADR-149 | [タブ幅を均等に分け、マウスを置くとタイトル全文を表示する](0149-tab-titles.md) | 決定 |
+
 ## 計測の記録
 
 macOS では[端末コア](../benchmarks/macos-core-2026-12-21.json)、[PTY](../benchmarks/macos-pty-2026-12-21.json)、[描画](../benchmarks/macos-rendering-2026-12-21.json)を計測した。Windows の[リソース使用量](../benchmarks/resources-2026-12-28.json)と[出力速度](../benchmarks/throughput-2026-12-28.json)も公開している。

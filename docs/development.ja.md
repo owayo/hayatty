@@ -46,7 +46,7 @@ mise exec -- make uninstall INSTALL_DIR="spike/target/local bin"
 
 別の `INSTALL_DIR` を指定した Windows 版は、ショートカットや「インストールされているアプリ」への登録を省きます。この場合と Mac へのローカル導入では、インストール先に SHA-256 を記録します。照合できないファイルは上書きも削除もしません。更新後の検証に失敗した場合は、元の実行ファイルを復元します。
 
-Windows でソースから導入するときや、導入テスト、配布物の作成では、初回に NuGet から `Microsoft.Windows.Console.ConPTY` を取得します。版と SHA-256 は [packaging/Directory.Packages.props](../packaging/Directory.Packages.props) にあります。オフラインでビルドする場合は、その版の `microsoft.windows.console.conpty.<版>.nupkg` を `spike/target/conpty-pkg/` に置きます。`packaging/conpty.ps1` はパッケージと x64 の DLL・EXE の SHA-256 および両ファイルの Microsoft 署名を照合し、MIT ライセンスと一緒にセットアップ EXE と ZIP に入れます。
+Windows でソースから導入するときや、導入テスト、配布物の作成では、初回に NuGet から `Microsoft.Windows.Console.ConPTY` を取得します。版と SHA-256 は [packaging/Directory.Packages.props](../packaging/Directory.Packages.props) にあります。オフラインでビルドする場合は、その版の `microsoft.windows.console.conpty.<バージョン>.nupkg` を `spike/target/conpty-pkg/` に置きます。`packaging/conpty.ps1` はパッケージと x64 の DLL・EXE の SHA-256 および両ファイルの Microsoft 署名を照合し、MIT ライセンスと一緒にセットアップ EXE と ZIP に入れます。
 
 通常の依存更新で ConPTY も対象になります。ConPTY だけを確認するには、リポジトリのルートで `mise exec -- depup --nuget --dry-run --diff` を実行します。適用するには `mise exec -- depup --nuget` を実行します。公開期間を満たす安定版があれば、`PackageVersion` の `Version` と depup 独自の `DepupSha256` の3行が一緒に更新されます。`.` はパッケージ全体、残りの2行はその中のファイルです。変更後はライセンスとパスを確認し、`make test-install` で本体が新しいファイルを受け入れることを確認してください。OpenConsole の起動のしかたは公開されていないため、同じ版の [microsoft/terminal](https://github.com/microsoft/terminal) にある `src/winconpty/winconpty.cpp` と [launch.rs](../spike/crates/hayatty-pty/src/launch.rs) を見比べます。最後に、[端末を並べて長く動かす道具](#windows-で端末を並べて長く動かす)で新しい版を 60 分動かします。NuGet 対応の depup は初回に mise がソースからビルドします。
 
@@ -56,7 +56,9 @@ Windows でソースから導入するときや、導入テスト、配布物の
 
 初回は `make setup` を実行します。`make ci` で整形の確認、Clippy、テストを実行できます。シェルで mise を有効にしていない場合は、コマンドの先頭に `mise exec --` を付けてください。
 
-PR と main への push では、Ubuntu の `make ci-linux` が Apple silicon の空き状況に関係なく走ります。デスクトップ本体を含むワークスペース全体の書式を確認し、`hayatty` を除く端末コアや検証ツールで Clippy とテストを実行します。本体のビルド、OS 固有のテスト、インストールの確認は Windows x64 と Apple silicon で行います。
+`main` への push と `main` 向けの PR では、ルートの README と `docs/` だけの変更なら CI を省きます。ただし、[技術選定の記録](adr/12-decisions.md)を変えた場合は、見出しと一覧を照合するテストがあるため CI を実行します。
+
+Ubuntu では `make ci-linux` でワークスペース全体の書式を確認し、`hayatty` を除く端末コアや検証ツールで Clippy とテストを実行します。Windows x64 と Apple silicon では、本体のビルド、OS 固有のテスト、インストールの確認を行います。macOS では [1 台のランナー](adr/0148-macos-ci.md)で検査からアンインストールまで順に実行します。
 
 初回ビルドでは[絵文字の検索辞書](../spike/crates/hayatty/build/emoji.rs)をダウンロードし、SHA-256 を照合してから `$CARGO_HOME/hayatty/emoji` に保存します。保存先は `HAYATTY_EMOJI_CACHE` で変更できます。検索時の通信はありません。
 
@@ -106,7 +108,7 @@ GitHub Actions の [Release](../.github/workflows/release.yml) では、`dry_run
 
 Homebrew だけを復旧するときは、`main` で `gh workflow run homebrew.yml --ref main` を実行します。最新の正式版と一致すれば、コミットを作らずに `git push --dry-run` で書き込み権限を確認します。同じ版のハッシュが変わった場合や Cask の方が新しい場合は停止します。`make test-homebrew` で、公開の再試行と Cask の更新処理を検査できます。
 
-書き込み用のデプロイキーは `owayo/homebrew-hayatty` 専用です。秘密鍵は `main` ブランチに限定した GitHub Actions の環境 `homebrew` に、`HOMEBREW_DEPLOY_KEY` として登録します。鍵を取得できないと、チェックアウト前に停止します。手動実行だけ成功する場合は、Release の `homebrew` ジョブが `secrets` でこの名前を指定しているか確認してください。
+`owayo/homebrew-hayatty` 専用のデプロイキーは、`main` だけに許可した `Homebrew` 環境で使います。鍵を取得できないと、チェックアウト前に停止します。手動実行だけ成功する場合は、[Release](../.github/workflows/release.yml) の `homebrew` ジョブが[配布先のワークフロー](../.github/workflows/homebrew.yml)に鍵を渡しているか確認してください。
 
 **公開せずに検証する場合は、実行前に `dry_run` にチェックを入れてください。** コミット、タグ、Release を作成せずに両 OS のインストーラーを検証します。成果物は実行結果からダウンロードできます。
 
@@ -280,7 +282,7 @@ Windows と macOS の両方で `make measure-pty` を使います。4 種類の�
 
 Windows x64 または Apple silicon のデスクトップで、ほかの負荷が落ち着いてからリポジトリのルートで実行します。準備、テスト、CI には計測を含めていません。
 
-```sh
+```bash
 make measure-ui
 ```
 
@@ -385,17 +387,15 @@ Release を本番で実行すると、GitHub Releases に公開した後、`stor
 
 `CommitFailed` になった申請は、理由を調べられるよう残します。Partner Center で原因を確かめ、申請を削除してから再実行してください。ジョブが作った申請を画面で編集すると、[API から確定できなくなります](https://learn.microsoft.com/en-us/windows/uwp/monetize/create-and-manage-submissions-using-windows-store-services)。
 
-認証情報は GitHub の Environment `microsoft-store` に置き、main で実行した Release だけが使います。提出スクリプトは `make test-store-submit` で検査できます。模擬のサーバーを使うので、Store には接続しません。
+認証情報は GitHub の Environment `Microsoft Store` に置き、main で実行した Release だけが使います。提出スクリプトは `make test-store-submit` で検査できます。模擬のサーバーを使うので、Store には接続しません。
 
 #### 手元での作成
 
-Partner Center に手動で提出するときは、予約した Hayatty の「製品 ID」にある 3 項目を環境変数に設定し、リリース対象のコミットで `make store` を実行します。
+手動で提出する場合は、Partner Center で Hayatty の「製品 ID」を開きます。次の 3 項目を[パッケージ作成スクリプト](../packaging/store/package.ps1)の対応する環境変数に設定し、リリース対象のコミットで `make store` を実行します。
 
-| 環境変数 | Partner Center |
-|---|---|
-| `STORE_IDENTITY_NAME` | Package/Identity/Name |
-| `STORE_PUBLISHER` | Package/Identity/Publisher（`CN=` を含む） |
-| `STORE_PUBLISHER_DISPLAY_NAME` | Package/Properties/PublisherDisplayName |
+- パッケージ名（`Package/Identity/Name`）
+- 発行元（`Package/Identity/Publisher`、先頭の `CN=` を含む）
+- 発行元の表示名（`Package/Properties/PublisherDisplayName`）
 
 `dist/store/` に出力した署名前の MSIX は Partner Center への提出用です。Release の本番実行でも、同名の GitHub Actions 変数を使って同じファイルを作り、`store-msix` 成果物に保存します。変数がすべて未設定の場合と `dry_run` では検査だけを行います。GitHub Releases には従来のインストーラーとポータブル版を掲載します。
 

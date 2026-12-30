@@ -290,7 +290,7 @@ jobs:
     uses: ./.github/workflows/homebrew.yml
     with:
       tag: ${{ needs.prepare-release.outputs.tag }}
-    # Name the secret here so the called job can read it from the homebrew environment.
+    # Name the secret here so the called job can read it from the Homebrew environment.
     secrets:
       HOMEBREW_DEPLOY_KEY: ${{ secrets.HOMEBREW_DEPLOY_KEY }}
 
@@ -301,7 +301,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment:
-      name: microsoft-store
+      name: Microsoft Store
       url: https://apps.microsoft.com/detail/9n071wjwh4v2
     env:
       VERSION: ${{ needs.prepare-release.outputs.version }}
