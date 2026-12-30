@@ -22,64 +22,17 @@
 </p>
 
 <p align="center">
-  <a href="https://apps.microsoft.com/detail/9n071wjwh4v2"><img src="https://get.microsoft.com/images/ja%20dark.svg" alt="Microsoft Store からダウンロード"></a>
-</p>
-
-<p align="center">
   <a href="README.md">日本語</a> |
   <a href="README.en.md">English</a>
 </p>
 
 ---
 
-Hayattyの名前は、**疾風（はやて）** と端末を表す **tty** に由来します。複数のシェルで大量のログを扱っていても、文字入力やタブの切り替えが軽快なターミナルを目指しています。
+Hayatty の名前は、**疾風（はやて）** と端末を表す **tty** に由来します。複数のシェルで大量のログを扱っていても、文字入力やタブの切り替えが軽快なターミナルを目指しています。
 
 <p align="center">
   <img src="docs/images/screenshot-windows.png" width="800" alt="Windows 版 Hayatty。左側に3つのワークスペースが並び、「ライブラリ」の PowerShell タブには5件のテストがすべて成功したと表示されています。">
 </p>
-
-## 動作環境
-
-- Windows 11（x64）
-- macOS 14 以降（Apple Silicon 搭載 Mac）
-
-## インストール
-
-Windows 版は [Microsoft Store](https://apps.microsoft.com/detail/9n071wjwh4v2) からインストールできます。
-
-Apple Silicon 搭載の Mac では [Homebrew](https://github.com/owayo/homebrew-hayatty) でもインストールできます。
-
-```sh
-brew install --cask owayo/hayatty/hayatty
-```
-
-Mac 版は Apple の公証を受けていないため、初回起動時に [macOS の警告](https://support.apple.com/ja-jp/102445) が出ることがあります。
-
-### GitHub Releases からダウンロード
-
-[GitHub Releases](https://github.com/owayo/hayatty/releases/latest) の **Assets** から、お使いの OS に合うインストーラーをダウンロードします。
-
-| OS | ファイル | インストールと起動 |
-|---|---|---|
-| Windows | `hayatty-<バージョン>-windows-x64-setup.exe` | インストーラーを実行し、スタートメニューから「Hayatty」を開きます。 |
-| macOS（推奨） | `hayatty-<バージョン>-macos-arm64.dmg` | DMG を開き、Hayatty を「アプリケーション」へドラッグします。 |
-| macOS | `hayatty-<バージョン>-macos-arm64.pkg` | パッケージを開いて画面の案内に従い、「アプリケーション」から「Hayatty」を開きます。 |
-
-`<バージョン>` は先頭の `v` を除いたリリース番号です。ポータブル版の ZIP（Windows）と tar.gz（macOS）も配布しています。各ファイルの SHA-256 は `SHA256SUMS-<バージョン>.txt` で確認できます。
-
-Mac で更新するときは、作業を保存して Hayatty を終了してからアプリを入れ替えてください。
-
-Windows で[ソースから更新](docs/development.ja.md)する場合、`install.bat` は更新先の Hayatty と MCP 中継を自動で終了します。先に作業を保存し、別のターミナルから実行してください。
-
-### Mac のフォント
-
-Mac 版には [Fira Code](https://github.com/tonsky/FiraCode/releases/latest) の通常体と太字、プロンプトのアイコンに使う [Symbols Nerd Font Mono](https://github.com/ryanoasis/nerd-fonts/tree/master/patched-fonts/NerdFontsSymbolsOnly) が入っています。どちらも追加のインストールは不要です。
-
-同じ書体を Mac にインストールしている場合は、インストールした版を先に使います。「設定」→「フォント」の「同梱版を優先」をオンにすると、同梱版に切り替わります。英数字の既定は Fira Code です。Menlo などほかの書体も同じ画面で選べます。
-
-### macOS のアクセス権
-
-「システム設定」→[「プライバシーとセキュリティ」](https://support.apple.com/ja-jp/guide/mac-help/mchl211c911f/mac)→ **フルディスクアクセス** で Hayatty をオンにしてください。
 
 ## 機能
 
@@ -99,6 +52,53 @@ Mac 版には [Fira Code](https://github.com/tonsky/FiraCode/releases/latest) �
 | Git の状態 | 選択中のタブのリポジトリ名とブランチ名は画面下部に、追加・削除行数は上部に表示されます。リポジトリ名の横には、`github.com` のような取得元のホスト名も表示されます。 |
 | [MCP 連携](docs/usage.ja.md#mcp-でタブを共有する) | AI にタブの現在の画面や選択範囲を共有できます。初回は「設定」→「MCP」から Codex または Claude Code 用の設定をコピーします。タブを右クリックして「MCP接続…」を選ぶと、読み取りに加えてコマンド送信や `Enter` を接続ごとに許可できます。 |
 | [LAN で AI 会話](docs/usage.ja.md#lan-で-ai-エージェント同士をつなぐ) | 同じ LAN の PC で、Codex CLI や Claude Code が 1 対 1 またはグループで相談できます。参加者ごとに接続を確認し、会話だけを共有します。 |
+
+## 動作環境
+
+- Windows 11（x64）
+- macOS 14 以降（Apple Silicon 搭載 Mac）
+
+## インストール
+
+Windows 版は [Microsoft Store](https://apps.microsoft.com/detail/9n071wjwh4v2) からインストールできます。
+
+<p align="center">
+  <a href="https://apps.microsoft.com/detail/9n071wjwh4v2"><img src="https://get.microsoft.com/images/ja%20dark.svg" alt="Microsoft Store からダウンロード"></a>
+</p>
+
+Apple Silicon 搭載の Mac では [Homebrew](https://github.com/owayo/homebrew-hayatty) でもインストールできます。
+
+```bash
+brew install --cask owayo/hayatty/hayatty
+```
+
+Mac 版は Apple の公証を受けていないため、初回起動時に [macOS の警告](https://support.apple.com/ja-jp/102445) が出ることがあります。
+
+### GitHub Releases からダウンロード
+
+[GitHub Releases](https://github.com/owayo/hayatty/releases/latest) の **Assets** から、お使いの OS に合うインストーラーをダウンロードします。
+
+| OS | ファイル | インストールと起動 |
+|---|---|---|
+| Windows | `hayatty-<バージョン>-windows-x64-setup.exe` | インストーラーを実行し、スタートメニューから「Hayatty」を開きます。 |
+| macOS（推奨） | `hayatty-<バージョン>-macos-arm64.dmg` | DMG を開き、Hayatty を「アプリケーション」へドラッグします。 |
+| macOS | `hayatty-<バージョン>-macos-arm64.pkg` | パッケージを開いて画面の案内に従い、「アプリケーション」から「Hayatty」を開きます。 |
+
+`<バージョン>` は先頭の `v` を除いたリリース番号です。ポータブル版の ZIP（Windows）と tar.gz（macOS）も配布しています。各ファイルの SHA-256 は `SHA256SUMS-<バージョン>.txt` で確認できます。
+
+Mac で更新するときは、作業を保存して Hayatty を終了してからアプリを入れ替えてください。
+
+ソースから更新する場合は、[開発ガイド](docs/development.ja.md)で実行中のシェルへの影響を確認してください。
+
+### Mac のフォント
+
+Mac 版には [Fira Code](https://github.com/tonsky/FiraCode/releases/latest) の通常体と太字、プロンプトのアイコンに使う [Symbols Nerd Font Mono](https://github.com/ryanoasis/nerd-fonts/tree/master/patched-fonts/NerdFontsSymbolsOnly) が入っています。どちらも追加のインストールは不要です。
+
+同じ書体を Mac にインストールしている場合は、インストールした版を先に使います。「設定」→「フォント」の「同梱版を優先」をオンにすると、同梱版に切り替わります。英数字の既定は Fira Code です。Menlo などほかの書体も同じ画面で選べます。
+
+### macOS のアクセス権
+
+「システム設定」→[「プライバシーとセキュリティ」](https://support.apple.com/ja-jp/guide/mac-help/mchl211c911f/mac)→ **フルディスクアクセス** で Hayatty をオンにしてください。
 
 ## Ghostty との性能比較（macOS）
 
@@ -299,4 +299,4 @@ Windows では、Hayatty に同梱した ConPTY でシェルを動かします�
 
 ## ライセンス
 
-[MIT ライセンス](LICENSE)で配布しています。アイコン、絵文字辞書、X11 の色名の利用条件も同じファイルに記載しています。Rust のライブラリの著作権表示とライセンスは [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) にまとめています。
+Hayatty のライセンスは [MIT](LICENSE) です。アイコン、絵文字辞書、X11 の色名の利用条件も同じファイルに記載しています。Rust のライブラリの著作権表示とライセンスは [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) にまとめています。

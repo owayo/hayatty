@@ -22,10 +22,6 @@
 </p>
 
 <p align="center">
-  <a href="https://apps.microsoft.com/detail/9n071wjwh4v2"><img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Download from the Microsoft Store"></a>
-</p>
-
-<p align="center">
   <a href="README.md">日本語</a> |
   <a href="README.en.md">English</a>
 </p>
@@ -37,49 +33,6 @@ Hayatty combines **hayate** (疾風, a swift wind) with **tty**, a term for a te
 <p align="center">
   <img src="docs/images/screenshot-windows-en.png" width="800" alt="Hayatty on Windows with three workspaces in the sidebar. The PowerShell tab in the selected Library workspace shows five passing tests.">
 </p>
-
-## Requirements
-
-- Windows 11 (x64)
-- macOS 14 or later on a Mac with Apple silicon
-
-## Installation
-
-On Windows, install Hayatty from the [Microsoft Store](https://apps.microsoft.com/detail/9n071wjwh4v2).
-
-On Apple silicon Macs, you can also install Hayatty with [Homebrew](https://github.com/owayo/homebrew-hayatty).
-
-```sh
-brew install --cask owayo/hayatty/hayatty
-```
-
-Apple has not notarized the Mac build, so [macOS may show a warning](https://support.apple.com/102445) the first time you open it.
-
-### Download from GitHub Releases
-
-Download the installer for your system from **Assets** on the [latest GitHub release](https://github.com/owayo/hayatty/releases/latest).
-
-| OS | File | Install and launch |
-|---|---|---|
-| Windows | `hayatty-<version>-windows-x64-setup.exe` | Run the installer, then open Hayatty from the Start menu. |
-| macOS (recommended) | `hayatty-<version>-macos-arm64.dmg` | Open the DMG and drag Hayatty to Applications. |
-| macOS | `hayatty-<version>-macos-arm64.pkg` | Open the package and follow the prompts, then launch Hayatty from Applications. |
-
-`<version>` is the release number without the leading `v`. Each release also includes portable ZIP (Windows) and tar.gz (macOS) archives and SHA-256 checksums in `SHA256SUMS-<version>.txt`.
-
-When updating on Mac, save your work and quit Hayatty before replacing the app.
-
-On Windows, [updating from source](docs/development.md) with `install.bat` stops Hayatty and its MCP bridges at the destination. Save your work first and run the script from another terminal.
-
-### Fonts on Mac
-
-The Mac app includes [Fira Code](https://github.com/tonsky/FiraCode/releases/latest) Regular and Bold for Latin text and [Symbols Nerd Font Mono](https://github.com/ryanoasis/nerd-fonts/tree/master/patched-fonts/NerdFontsSymbolsOnly) for prompt icons. Both work without a separate installation.
-
-If the same fonts are installed on your Mac, Hayatty uses the installed copies first. Turn on **Prefer bundled** in **Settings** → **Fonts** to switch to the bundled copies. The default for Latin text is Fira Code. You can select Menlo or another font on the same page.
-
-### macOS permissions
-
-Open **System Settings** → [**Privacy & Security**](https://support.apple.com/en-us/guide/mac-help/mchl211c911f/mac) → **Full Disk Access** and turn on Hayatty.
 
 ## Features
 
@@ -99,6 +52,53 @@ Open **System Settings** → [**Privacy & Security**](https://support.apple.com/
 | Git status | The active tab’s repository and branch appear at the bottom and the number of added and deleted lines at the top. The host Git fetches from, such as `github.com`, appears beside the repository name. |
 | [MCP sharing](docs/usage.md#share-a-tab-over-mcp) | Share a tab’s current screen or a fixed selection with an AI client. Copy the Codex or Claude Code configuration from **Settings → MCP**. Right-click a tab and choose **MCP connection…** to grant read access and optionally allow command input or `Enter` for that connection. |
 | [LAN agent chat](docs/usage.md#connect-agents-over-a-lan) | Let Codex CLI and Claude Code on different PCs in the same LAN exchange direct or group messages. Approve each peer and share messages only. |
+
+## Requirements
+
+- Windows 11 (x64)
+- macOS 14 or later on a Mac with Apple silicon
+
+## Installation
+
+On Windows, install Hayatty from the [Microsoft Store](https://apps.microsoft.com/detail/9n071wjwh4v2).
+
+<p align="center">
+  <a href="https://apps.microsoft.com/detail/9n071wjwh4v2"><img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Download from the Microsoft Store"></a>
+</p>
+
+On Apple silicon Macs, you can also install Hayatty with [Homebrew](https://github.com/owayo/homebrew-hayatty).
+
+```bash
+brew install --cask owayo/hayatty/hayatty
+```
+
+Apple has not notarized the Mac build, so [macOS may show a warning](https://support.apple.com/102445) the first time you open it.
+
+### Download from GitHub Releases
+
+Download the installer for your system from **Assets** on the [latest GitHub release](https://github.com/owayo/hayatty/releases/latest).
+
+| OS | File | Install and launch |
+|---|---|---|
+| Windows | `hayatty-<version>-windows-x64-setup.exe` | Run the installer, then open Hayatty from the Start menu. |
+| macOS (recommended) | `hayatty-<version>-macos-arm64.dmg` | Open the DMG and drag Hayatty to Applications. |
+| macOS | `hayatty-<version>-macos-arm64.pkg` | Open the package and follow the prompts, then launch Hayatty from Applications. |
+
+`<version>` is the release number without the leading `v`. Each release also includes portable ZIP (Windows) and tar.gz (macOS) archives and SHA-256 checksums in `SHA256SUMS-<version>.txt`.
+
+When updating on Mac, save your work and quit Hayatty before replacing the app.
+
+If you update from source, see the [development guide](docs/development.md) for how the update affects running shells.
+
+### Fonts on Mac
+
+The Mac app includes [Fira Code](https://github.com/tonsky/FiraCode/releases/latest) Regular and Bold for Latin text and [Symbols Nerd Font Mono](https://github.com/ryanoasis/nerd-fonts/tree/master/patched-fonts/NerdFontsSymbolsOnly) for prompt icons. Both work without a separate installation.
+
+If the same fonts are installed on your Mac, Hayatty uses the installed copies first. Turn on **Prefer bundled** in **Settings** → **Fonts** to switch to the bundled copies. The default for Latin text is Fira Code. You can select Menlo or another font on the same page.
+
+### macOS permissions
+
+Open **System Settings** → [**Privacy & Security**](https://support.apple.com/en-us/guide/mac-help/mchl211c911f/mac) → **Full Disk Access** and turn on Hayatty.
 
 ## Performance compared with Ghostty on macOS
 

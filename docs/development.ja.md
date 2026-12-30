@@ -46,7 +46,7 @@ mise exec -- make uninstall INSTALL_DIR="spike/target/local bin"
 
 別の `INSTALL_DIR` を指定した Windows 版は、ショートカットや「インストールされているアプリ」への登録を省きます。この場合と Mac へのローカル導入では、インストール先に SHA-256 を記録します。照合できないファイルは上書きも削除もしません。更新後の検証に失敗した場合は、元の実行ファイルを復元します。
 
-Windows でソースから導入するときや、導入テスト、配布物の作成では、初回に NuGet から `Microsoft.Windows.Console.ConPTY` を取得します。版と SHA-256 は [packaging/Directory.Packages.props](../packaging/Directory.Packages.props) にあります。オフラインでビルドする場合は、その版の `microsoft.windows.console.conpty.<版>.nupkg` を `spike/target/conpty-pkg/` に置きます。`packaging/conpty.ps1` はパッケージと x64 の DLL・EXE の SHA-256 および両ファイルの Microsoft 署名を照合し、MIT ライセンスと一緒にセットアップ EXE と ZIP に入れます。
+Windows でソースから導入するときや、導入テスト、配布物の作成では、初回に NuGet から `Microsoft.Windows.Console.ConPTY` を取得します。版と SHA-256 は [packaging/Directory.Packages.props](../packaging/Directory.Packages.props) にあります。オフラインでビルドする場合は、その版の `microsoft.windows.console.conpty.<バージョン>.nupkg` を `spike/target/conpty-pkg/` に置きます。`packaging/conpty.ps1` はパッケージと x64 の DLL・EXE の SHA-256 および両ファイルの Microsoft 署名を照合し、MIT ライセンスと一緒にセットアップ EXE と ZIP に入れます。
 
 通常の依存更新で ConPTY も対象になります。ConPTY だけを確認するには、リポジトリのルートで `mise exec -- depup --nuget --dry-run --diff` を実行します。適用するには `mise exec -- depup --nuget` を実行します。公開期間を満たす安定版があれば、`PackageVersion` の `Version` と depup 独自の `DepupSha256` の3行が一緒に更新されます。`.` はパッケージ全体、残りの2行はその中のファイルです。変更後はライセンスとパスを確認し、`make test-install` で本体が新しいファイルを受け入れることを確認してください。OpenConsole の起動のしかたは公開されていないため、同じ版の [microsoft/terminal](https://github.com/microsoft/terminal) にある `src/winconpty/winconpty.cpp` と [launch.rs](../spike/crates/hayatty-pty/src/launch.rs) を見比べます。最後に、[端末を並べて長く動かす道具](#windows-で端末を並べて長く動かす)で新しい版を 60 分動かします。NuGet 対応の depup は初回に mise がソースからビルドします。
 
