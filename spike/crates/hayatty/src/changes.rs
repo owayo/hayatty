@@ -9,7 +9,7 @@ mod watch;
 #[path = "changes/macos.rs"]
 mod watch;
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{ChildStdout, Command, Stdio},
@@ -127,20 +127,43 @@ fn local_path(path: &Path) -> bool {
 
 // A restored tab may never start a shell. Resolve only the first tabs whose
 // names are shown, without running Git or starting watches for those tabs.
-type NameResult = OnceLock<Box<str>>;
+struct NameResult {
+    previous: Option<Box<str>>,
+    resolved: OnceLock<Option<Box<str>>>,
+}
+
+impl NameResult {
+    fn displayed(&self) -> Option<&str> {
+        self.resolved.get().unwrap_or(&self.previous).as_deref()
+    }
+}
 
 #[derive(Default)]
-pub(crate) struct RepositoryName(OnceCell<Arc<NameResult>>);
+pub(crate) struct RepositoryName {
+    lookup: OnceCell<Arc<NameResult>>,
+    previous: Cell<Option<Box<str>>>,
+}
 
 impl RepositoryName {
+    // Cancel the queued lookup but keep the last label until the new one is known.
+    pub fn directory_changed(&mut self) {
+        if let Some(slot) = self.lookup.take() {
+            self.previous.set(slot.displayed().map(Box::from));
+        }
+    }
+
     // Git can discover a new (or removed) repository without a directory change.
     // A branch or diff update alone should not repaint the sidebar.
-    pub fn invalidate_if_changed(&mut self, repo: Option<&Repository>) -> bool {
-        if let Some(slot) = self.0.get()
-            && slot.get().map(AsRef::as_ref) != repo.map(|r| r.name.as_str())
+    pub fn invalidate_if_changed(&mut self, path: &Path, tracker: &Tracker) -> bool {
+        let repo = tracker.value.as_ref();
+        if let Some(slot) = self.lookup.get()
+            && slot.displayed() != repo.map(|r| r.name.as_str())
         {
-            self.0.take();
-            return true;
+            self.directory_changed();
+            // An empty status can also mean the first check is still pending.
+            // The worker will request a repaint if the label actually changes.
+            let _ = self.get(path, tracker);
+            return repo.is_some();
         }
         false
     }
@@ -149,13 +172,20 @@ impl RepositoryName {
         if !local_path(path) {
             return None;
         }
-        let result = self.0.get_or_init(|| {
+        let result = self.lookup.get_or_init(|| {
+            let previous = self.previous.take();
             if tracker.current.as_ref().is_some_and(|r| r.path == path)
                 && let Some(repo) = &tracker.value
             {
-                return Arc::new(OnceLock::from(Box::<str>::from(repo.name.as_str())));
+                return Arc::new(NameResult {
+                    previous: None,
+                    resolved: OnceLock::from(Some(Box::from(repo.name.as_str()))),
+                });
             }
-            let result = Arc::new(OnceLock::new());
+            let result = Arc::new(NameResult {
+                previous,
+                resolved: OnceLock::new(),
+            });
             tracker.schedule(|state| {
                 // Dropping or changing a tab also cancels its queued lookup.
                 state.names.retain(|(_, slot)| slot.strong_count() != 0);
@@ -163,10 +193,7 @@ impl RepositoryName {
             });
             result
         });
-        result
-            .get()
-            .map(AsRef::as_ref)
-            .filter(|name| !name.trim().is_empty())
+        result.displayed().filter(|name| !name.trim().is_empty())
     }
 }
 
@@ -862,15 +889,17 @@ impl Shared {
                     .and(state.result.as_ref())
                     .map(|repo| Box::<str>::from(repo.name.as_str()));
                 drop(state);
-                if slot.strong_count() != 0
-                    && let Some(name) = known.or_else(|| repository_name(&path))
-                    && let Some(slot) = slot.upgrade()
-                {
-                    let changed = path.file_name().and_then(|s| s.to_str()) != Some(&*name);
-                    let _ = slot.set(name);
-                    if changed {
-                        self.name_ready.store(true, Ordering::Release);
-                        wake();
+                if slot.strong_count() != 0 {
+                    let name = known.or_else(|| repository_name(&path));
+                    if let Some(slot) = slot.upgrade() {
+                        let folder = path.file_name().and_then(|s| s.to_str());
+                        let changed =
+                            slot.previous.as_deref().or(folder) != name.as_deref().or(folder);
+                        let _ = slot.resolved.set(name);
+                        if changed {
+                            self.name_ready.store(true, Ordering::Release);
+                            wake();
+                        }
                     }
                 }
                 state = self.state.lock().unwrap();
