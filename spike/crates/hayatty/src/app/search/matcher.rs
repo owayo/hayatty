@@ -1,6 +1,10 @@
 //! Match folded text but return offsets in the original terminal cells.
 use hayatty_vt::clusters::Clusters;
-use std::{ops::Range, task::Poll, time::Instant};
+use std::{
+    ops::Range,
+    task::{Poll, ready},
+    time::Instant,
+};
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -62,6 +66,8 @@ pub(super) struct Matcher {
     kana: bool,
     pattern: Vec<char>,
     fallback: Vec<usize>,
+    // Bytes checked and length of the folded prefix at the last prefilter yield.
+    filtered: (usize, usize),
     // Ring of source positions for the last pattern.len() folded characters.
     starts: Vec<u32>,
     offset: usize,
@@ -105,6 +111,7 @@ impl Matcher {
     }
 
     pub fn reset_line(&mut self) {
+        self.filtered = (0, 0);
         self.matched = 0;
         self.offset = 0;
         self.resume = 0;
@@ -123,10 +130,13 @@ impl Matcher {
         matched + usize::from(ch == self.pattern[matched])
     }
 
-    // Stream the same folded pattern without tracking grapheme or cell offsets.
-    // Only reject a line if every scalar folds independently in one step.
     pub(super) fn may_match(&self, text: &str, ascii: bool) -> bool {
-        let mut matched = 0;
+        self.filter_chunk(text, ascii, 0).is_none()
+    }
+
+    // Return the prefix length to carry into the next chunk. A possible match
+    // or a scalar that cannot be folded alone requires a full cell scan.
+    fn filter_chunk(&self, text: &str, ascii: bool, mut matched: usize) -> Option<usize> {
         let first = self.pattern[0];
         let mut push = |ch| {
             if matched == 0 && ch != first {
@@ -135,13 +145,39 @@ impl Matcher {
             matched = self.advance(matched, ch);
             matched == self.pattern.len()
         };
-        if ascii {
-            return first.is_ascii() && text.bytes().any(|b| push(b.to_ascii_lowercase() as char));
+        let candidate = if ascii {
+            first.is_ascii() && text.bytes().any(|b| push(b.to_ascii_lowercase() as char))
+        } else {
+            text.chars().any(|ch| match fold_alone(ch, self.kana) {
+                Some((ch, count)) => (0..count).any(|_| push(ch)),
+                None => true,
+            })
+        };
+        (!candidate).then_some(matched)
+    }
+
+    fn prefilter(&mut self, text: &str, ascii: bool, deadline: Instant) -> Poll<bool> {
+        const CHUNK: usize = 4096;
+        if text.len() <= CHUNK {
+            return Poll::Ready(self.may_match(text, ascii));
         }
-        text.chars().any(|ch| match fold_alone(ch, self.kana) {
-            Some((ch, count)) => (0..count).any(|_| push(ch)),
-            None => true,
-        })
+        let (from, mut matched) = self.filtered;
+        let mut rest = text.get(from..).unwrap_or_default();
+        loop {
+            let (chunk, tail) = rest.split_at(rest.floor_char_boundary(CHUNK));
+            let Some(prefix) = self.filter_chunk(chunk, ascii, matched) else {
+                return Poll::Ready(true);
+            };
+            if tail.is_empty() {
+                return Poll::Ready(false);
+            }
+            if Instant::now() >= deadline {
+                self.filtered = (text.len() - tail.len(), prefix);
+                return Poll::Pending;
+            }
+            matched = prefix;
+            rest = tail;
+        }
     }
 
     fn push(&mut self, ch: char, start: u32) -> Option<u32> {
@@ -159,7 +195,7 @@ impl Matcher {
     }
 
     pub fn partial(&self) -> bool {
-        self.resume != 0
+        self.filtered.0 != 0 || self.resume != 0
     }
 
     // Even a single wrapped line can fill many screens.
@@ -175,9 +211,8 @@ impl Matcher {
         if self.pattern.is_empty() || starts.is_empty() {
             return Poll::Ready(None);
         }
-        // Bound the uninterrupted work. Long wrapped lines keep their existing
-        // deadline checks, as do resumed searches that already found a match.
-        if !self.partial() && text.len() <= 4096 && !self.may_match(text, ascii) {
+        // Visit cells from the start of a candidate line, then resume only that pass.
+        if self.resume == 0 && !ready!(self.prefilter(text, ascii, deadline)) {
             return Poll::Ready(None);
         }
         self.match_cells(text, ascii, clusters, starts, previous, deadline)
@@ -323,6 +358,56 @@ mod tests {
             }
         }
         panic!("search stopped making progress");
+    }
+
+    #[test]
+    fn long_misses_yield_once_per_complete_chunk_and_finish_on_the_tail() {
+        for ch in ["x", "日", "🦀"] {
+            let units = 4096 / ch.len();
+            let text = ch.repeat(2 * units + 1);
+            let mut matcher = Matcher::new("q", false);
+            let step = |matcher: &mut Matcher| {
+                matcher.line(
+                    &text,
+                    text.is_ascii(),
+                    Clusters::default(),
+                    0..u32::MAX,
+                    true,
+                    Instant::now(),
+                )
+            };
+            for _ in 0..2 {
+                assert_eq!(step(&mut matcher), Poll::Pending, "{ch}");
+                assert!(matcher.partial());
+            }
+            assert_eq!(step(&mut matcher), Poll::Ready(None), "{ch}");
+            matcher.reset_line();
+            assert!(!matcher.partial());
+        }
+    }
+
+    #[test]
+    fn a_yield_inside_a_folded_match_preserves_the_original_cells() {
+        for (word, query) in [
+            ("AaAb", "aab"),
+            ("AéB", "aéb"),
+            ("Ｑ…ガ", "q...が"),
+            ("日🦀本", "日🦀本"),
+            ("👩‍💻Ａ", "👩‍💻a"),
+            ("Ae\u{301}Z", "aéz"),
+            ("Aか\u{3099}Z", "aガz"),
+            ("AｶﾞZ", "aがz"),
+        ] {
+            // Put the byte limit between scalars and inside each multi-byte scalar.
+            for before in 1..word.len() {
+                let text = format!("{}{word}!", "-".repeat(4096 - before));
+                for previous in [false, true] {
+                    let search = |filter| find(&text, query, true, previous, 0..u32::MAX, filter);
+                    let expected = search(false).unwrap();
+                    assert_eq!(search(true), Some(expected), "{word} {before} {previous}");
+                }
+            }
+        }
     }
 
     #[test]
