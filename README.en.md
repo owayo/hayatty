@@ -203,7 +203,7 @@ See the [benchmark results](docs/performance.md) for test conditions, throughput
 
 ## Privacy
 
-See the [privacy policy](docs/privacy.md#hayatty-privacy-policy) for local settings, scrollback and data shared over MCP.
+See the [privacy policy](docs/privacy.md) for local settings, scrollback and data shared over MCP.
 
 ## License
 
