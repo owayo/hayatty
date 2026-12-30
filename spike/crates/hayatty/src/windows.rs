@@ -1201,7 +1201,6 @@ impl Canvas for Surface<'_> {
             *slot = ch as u16;
         }
         // SAFETY: 全角 1 文字につき UTF-16、字形、送りを 1 個ずつ用意する。
-        // 字形がなければ TextOutW によるフォントリンクに任せる。
         unsafe {
             if !self.select_face(font, index, y)
                 || GetGlyphIndicesW(
@@ -1211,10 +1210,19 @@ impl Canvas for Surface<'_> {
                     glyphs.as_mut_ptr(),
                     GGI_MARK_NONEXISTING_GLYPHS,
                 ) != count as u32
-                || glyphs[..count].iter().any(|&g| matches!(g, 0 | 0xffff))
             {
                 return false;
             }
+            let (options, data) = if glyphs[..count].iter().any(|&g| matches!(g, 0 | 0xffff)) {
+                // 斜体は欠けた字だけを立体で描くため、1 字ずつ text に任せる。
+                if font.italic() {
+                    return false;
+                }
+                // 文字列のまま渡すと、同じ送りで GDI のフォントリンクを使える。
+                (0, units.as_ptr())
+            } else {
+                (ETO_GLYPH_INDEX, glyphs.as_ptr())
+            };
             let (top, advance) = self.text_origin(index, y);
             let origin = |i: usize| self.wide_left(x + i as i32 * 2 * self.cell.0, advance);
             let left = origin(0);
@@ -1229,9 +1237,9 @@ impl Canvas for Surface<'_> {
                 self.dc,
                 left,
                 top,
-                ETO_GLYPH_INDEX,
+                options,
                 null(),
-                glyphs.as_ptr(),
+                data,
                 count as u32,
                 dx.as_ptr(),
             ) != 0
@@ -5128,6 +5136,70 @@ mod tests {
                 assert_ne!(RestoreDC(dc, saved), 0);
             }
             DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn wide_runs_with_missing_glyphs_match_individual_cells() {
+        let mut fonts = crate::preferences::Fonts::defaults();
+        fonts.terminal_size = 15; // 125% と 175% では全角の幅に端数が出る。
+        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut resources = RenderResources::default();
+            let buffer = repaint::Buffer::new(null_mut(), 240, 64).unwrap();
+            let mut c = Surface::new(buffer.dc, dpi, &fonts, &mut resources);
+            // SAFETY: 書体を手放す前に描画先を破棄する。GDI の書き込み後にだけ画素を読む。
+            unsafe {
+                SetBkMode(c.dc, TRANSPARENT as i32);
+                for (font, italic) in [(Font::Mono, Font::Italic), (Font::Bold, Font::BoldItalic)] {
+                    // 日本語フォントの有無にかかわらず、実際に欠けている字を選ぶ。
+                    assert!(c.select_face(font, font as usize + 2, 4));
+                    let missing = "汉齿设한㐀"
+                        .chars()
+                        .find(|&ch| {
+                            let mut id = 0;
+                            let n = GetGlyphIndicesW(
+                                c.dc,
+                                &(ch as u16),
+                                1,
+                                &mut id,
+                                GGI_MARK_NONEXISTING_GLYPHS,
+                            );
+                            assert_eq!(n, 1);
+                            matches!(id, 0 | 0xffff)
+                        })
+                        .unwrap();
+                    for text in [
+                        missing.to_string(),
+                        format!("{missing}日本"),
+                        format!("日{missing}本"),
+                        format!("日本{missing}"),
+                        "汉语한글".into(),
+                    ] {
+                        let mut draw = |batch| {
+                            c.rect(0, 0, 240, 64, 0, 0);
+                            if batch {
+                                assert!(c.wide_run(3, 4, font, 0xffcc99, &text), "{text} at {dpi}");
+                            } else {
+                                for (i, ch) in text.chars().enumerate() {
+                                    let x = 3 + i as i32 * 2 * fonts.cell_width();
+                                    c.text(x, 4, font, 0xffcc99, ch.encode_utf8(&mut [0; 4]));
+                                }
+                            }
+                            let mut pixels = vec![0u32; 240 * 64];
+                            let bytes = size_of_val(&*pixels) as i32;
+                            GdiFlush();
+                            let bitmap = buffer.dib.bitmap();
+                            assert_eq!(
+                                GetBitmapBits(bitmap, bytes, pixels.as_mut_ptr().cast()),
+                                bytes
+                            );
+                            pixels
+                        };
+                        assert!(draw(false) == draw(true), "{text} at {dpi}");
+                    }
+                    assert!(!c.wide_run(3, 4, italic, 0xffcc99, &format!("日{missing}本")));
+                }
+            }
         }
     }
 

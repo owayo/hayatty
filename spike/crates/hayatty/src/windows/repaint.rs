@@ -2207,6 +2207,8 @@ mod tests {
                 "\x1b[?1049l",
                 "\x1b[1;1H\x1b]133;A\x07prompt\x1b]133;B\x07",
                 "\x1b[20;1H\r\noutput",
+                "\r\x1b[1m汉字例\x1b[0m",
+                "\r\n한글文字",
             ]
             .into_iter()
             .enumerate()
@@ -2227,6 +2229,13 @@ mod tests {
                         // 速いログと同じく、先頭の行と、下に空いた行に分かれる。
                         assert_eq!(slide.as_ref().map(|s| s.shift), Some(-6));
                         assert_eq!(parts, [0..1, 13..20]);
+                    }
+                    if step == 13 {
+                        assert_eq!(parts.len(), 1);
+                        assert_eq!(parts[0], 19..20);
+                    }
+                    if step == 14 {
+                        assert_eq!(slide.as_ref().map(|s| s.shift), Some(-1));
                     }
                     apply_updates(
                         &a,
