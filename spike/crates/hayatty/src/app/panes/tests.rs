@@ -651,7 +651,10 @@ fn pane_scroll_only_redraws_the_line_appended_to_a_log() {
             } else {
                 b"\x1b[3;5H1"
             });
-            let parts = a.pane_updates(&damage, 1., |_, _| unreachable!()).unwrap();
+            let parts = a
+                .pane_updates(&damage, 1., |_, _| unreachable!())
+                .unwrap()
+                .bands;
             assert_eq!(parts.len(), 1);
             assert_eq!(parts[0].rows, 2..3);
             damage.presented(&mut a, 1.);
@@ -679,14 +682,18 @@ fn pane_scroll_rejects_stale_pixels_and_keeps_independent_panes_separate() {
             attempts.push((part.index, dy));
             part.index == 2
         })
-        .unwrap();
+        .unwrap()
+        .bands;
     assert_eq!(attempts, [(1, -1), (2, 2)]);
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[0].rows, 0..40);
     assert_eq!(parts[1].rows, 0..2);
     damage.presented(&mut a, 1.);
     a.tab_mut().term.feed(b"\x1b[20S");
-    let parts = a.pane_updates(&damage, 1., |_, _| unreachable!()).unwrap();
+    let parts = a
+        .pane_updates(&damage, 1., |_, _| unreachable!())
+        .unwrap()
+        .bands;
     assert_eq!(parts[0].rows, 0..40);
     damage.presented(&mut a, 1.);
     a.tab_mut().term.feed(b"\x1b[S");
@@ -719,6 +726,54 @@ pub(crate) fn exercise_pane_scroll(
         a.tab_mut().term.feed(bytes);
         assert_eq!(present(a, label, true), expected, "{label}");
     };
+    a.update_hover(Target::Workspace(1), 0, 0);
+    check(&mut a, "enter sidebar", b"", None);
+    check(&mut a, "output over sidebar", b"\x1b[2;1HX", Some(1));
+    a.update_hover(Target::CloseWorkspace(1), 0, 0);
+    check(&mut a, "move in sidebar", b"", None);
+    a.update_hover(Target::None, 0, 0);
+    check(&mut a, "leave sidebar", b"", None);
+    for target in [
+        Target::Tab(0),
+        Target::Close(0),
+        Target::Toggle,
+        Target::GridSize,
+        Target::None,
+    ] {
+        a.update_hover(target, 0, 0);
+        check(&mut a, "move between strips", b"", Some(0));
+    }
+    a.mouse_enabled = true;
+    check(&mut a, "mouse enabled", b"\x1b[?1000h", Some(0));
+    check(&mut a, "mouse disabled", b"\x1b[?1000l", Some(0));
+    a.changes.value = Some(crate::changes::Repository {
+        name: "repo".into(),
+        host: None,
+        branch: "main".into(),
+        changes: Some(crate::changes::Changes {
+            added: 12,
+            removed: 3,
+        }),
+    });
+    a.title_dirty = true;
+    a.status_dirty = true;
+    check(&mut a, "git labels and counts", b"", Some(0));
+    let link = b"\x1b]8;;https://example.com/\x07link\x1b]8;;\x07";
+    for row in [5, 8] {
+        a.tab_mut().term.feed(format!("\x1b[{row};1H").as_bytes());
+        check(&mut a, "write link", link, Some(1));
+    }
+    for (row, count) in [(5, 1), (8, 2)] {
+        let x = a.pane_area().left + PAD + 1;
+        let y = a.pane_area().top + (row - 1) * a.font.line_height() + 1;
+        a.update_hover(Target::Screen, x, y);
+        assert!(a.hovered_link().is_some());
+        check(&mut a, "link underline and preview", b"", Some(count));
+    }
+    a.update_hover(Target::None, 0, 0);
+    check(&mut a, "link scrolls away", b"\x1b[S", Some(2));
+    fill_log(&mut a);
+    check(&mut a, "restore log", b"", Some(n));
     check(&mut a, "append", b"\r\nnext", Some(1));
     // The text from row four is now in row three and will move again.
     check(
@@ -787,8 +842,25 @@ pub(crate) fn exercise_pane_scroll(
     assert_eq!(present(&mut a, "image", true), Some(n));
     a.tab_mut().term.feed(b"\x1b[S");
     assert_eq!(present(&mut a, "image moved", true), Some(n));
-    a.tab_mut().term.feed(b"\x1bc");
+    a.tab_mut().term.feed(b"\x1bc\x1b[?25l");
     assert_eq!(present(&mut a, "reset", true), Some(n));
+    for (label, bytes, rows) in [
+        (
+            "command starts",
+            "\x1b[3;1H\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07",
+            n - 2,
+        ),
+        ("output", "done\r\n", 1),
+        ("command ends", "\x1b]133;D;0\x07", n - 4),
+        ("next prompt", "\x1b]133;A\x07$ ", 1),
+    ] {
+        a.tab_mut().term.feed(bytes.as_bytes());
+        assert_eq!(present(&mut a, label, true), Some(rows), "{label}");
+    }
+    for target in [Target::More(3), Target::None] {
+        a.update_hover(target, 0, 0);
+        assert_eq!(present(&mut a, "command dots", true), Some(1));
+    }
 }
 
 // Both native renderers also replay these updates and compare them to a full paint.
@@ -865,13 +937,13 @@ pub(crate) fn exercise_pane_damage(mut present: impl FnMut(&mut App, &str) -> Op
 
     a.update_hover(Target::Screen, x, TOP + 1);
     assert!(a.hovered_link().is_some());
-    check(&mut a, "show link preview", None);
+    check(&mut a, "show link preview", Some((1, 0..1)));
     progress(&mut a, first);
     check(&mut a, "link unchanged", Some((2, 4..5)));
     left.send(Output::from_bytes(b"\x1b[H\x1b[2Kgone")).unwrap();
     a.sync_output();
     assert!(a.hovered_link().is_none());
-    check(&mut a, "hide link preview", None);
+    check(&mut a, "hide link preview", Some((1, 0..1)));
 
     assert!(a.scroll(false, 3));
     check(&mut a, "enter history", None);
@@ -927,6 +999,75 @@ pub(crate) fn exercise_pane_damage(mut present: impl FnMut(&mut App, &str) -> Op
     check(&mut a, "image arrives", Some((2, 0..40)));
     a.pane_key('d', true);
     check(&mut a, "layout changed", None);
+}
+
+#[test]
+fn a_stationary_pointer_keeps_output_in_each_pane_local() {
+    let mut a = split_app();
+    let mut damage = OutputDamage::default();
+    for (i, target) in [
+        Target::Workspace(1),
+        Target::Tab(0),
+        Target::Toggle,
+        Target::GridSize,
+        Target::None,
+        Target::Screen,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        a.update_hover(target, 0, 0);
+        damage.presented(&mut a, 1.);
+        for index in [1, 2] {
+            a.spaces[0].tabs[index]
+                .term
+                .feed(format!("\x1b[4;1H{i}").as_bytes());
+            let updates = a.pane_damage(&damage).expect("partial paint");
+            assert!(!updates.title && !updates.status, "{target:?}");
+            assert!(a.dirty_headers().next().is_none(), "{target:?}");
+            let bands = updates.bands;
+            assert_eq!(bands.len(), 1, "{target:?}");
+            assert_eq!((bands[0].index, &bands[0].rows), (index, &(3..4)));
+            damage.presented(&mut a, 1.);
+        }
+    }
+}
+
+#[test]
+fn split_command_output_updates_only_changed_marks_and_actions() {
+    let mut a = split_app();
+    let tx = connect_output(a.tab_mut());
+    a.tab_mut().term.feed(b"\x1b[?25l");
+    let mut damage = OutputDamage::default();
+    damage.presented(&mut a, 1.);
+    for (bytes, status, rows) in [
+        (
+            "\x1b[4;1H\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07",
+            true,
+            3..40,
+        ),
+        ("done\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ", false, 4..40),
+    ] {
+        tx.send(Output::from_bytes(bytes.as_bytes())).unwrap();
+        assert!(a.handle_wake());
+        let updates = a.pane_damage(&damage).unwrap();
+        assert!(!updates.title);
+        assert_eq!(updates.status, status);
+        assert_eq!(updates.bands.len(), 1);
+        assert_eq!(updates.bands[0].index, 2);
+        assert_eq!(updates.bands[0].rows, rows);
+        damage.presented(&mut a, 1.);
+    }
+    // The dots and selection depend on the command, even when the text stays put.
+    let prompt = a.tab().term.commands()[0].prompt;
+    for selected in [Some(prompt), None] {
+        a.tab_mut().selected = selected;
+        let updates = a.pane_damage(&damage).unwrap();
+        assert!(updates.status && !updates.title);
+        assert_eq!(updates.bands.len(), 1);
+        assert_eq!(updates.bands[0].rows, 3..5);
+        damage.presented(&mut a, 1.);
+    }
 }
 
 #[test]
@@ -1105,7 +1246,7 @@ fn active_shell_exit_updates_the_status_bar_once_in_split_view() {
 }
 
 #[test]
-fn split_mouse_status_changes_request_a_full_repaint() {
+fn split_mouse_status_changes_leave_pane_rows_untouched() {
     let mut a = app();
     a.mouse_enabled = true;
     grid(&mut a, 120, 36);
@@ -1123,13 +1264,15 @@ fn split_mouse_status_changes_request_a_full_repaint() {
         active.send(Output::Data(PtyBytes::copy(mode))).unwrap();
         assert!(a.handle_wake());
         assert_eq!(a.mouse_status(), label);
-        assert!(a.pane_changes(&damage).is_none());
+        let updates = a.pane_damage(&damage).unwrap();
+        assert!(updates.status && !updates.title && updates.bands.is_empty());
         damage.presented(&mut a, 1.);
 
         active.send(Output::Data(PtyBytes::copy(mode))).unwrap();
         a.sync_output();
         assert_eq!(a.mouse_status(), label);
-        assert!(a.pane_changes(&damage).unwrap().is_empty());
+        let updates = a.pane_damage(&damage).unwrap();
+        assert!(!updates.status && !updates.title && updates.bands.is_empty());
     }
 }
 

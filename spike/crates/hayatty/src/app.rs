@@ -2378,7 +2378,7 @@ impl App {
         }
         self.title_dirty |= git_changed;
         self.status_dirty |= git_changed;
-        self.chrome_dirty |= !cfg!(windows) && foreground.prompt;
+        self.chrome_dirty |= !cfg!(windows) && foreground.prompt && !self.split_view();
         repaint |= git_changed;
         if self.presentation.held() && self.selection.is_some() {
             repaint |= self.release_frame();

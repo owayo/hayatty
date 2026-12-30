@@ -194,13 +194,18 @@ fn pane_updates(
     damage: &OutputDamage,
     dpi: f32,
     mut transfer: impl FnMut(RECT, i32) -> bool,
-) -> Option<Vec<crate::app::panes::Band>> {
-    app.pane_updates(damage, dpi, |part, shift| {
+) -> Option<(Vec<crate::app::panes::Band>, Bars)> {
+    let updates = app.pane_updates(damage, dpi, |part, shift| {
         let rows = app.workspace().tabs[part.index].term.rows();
         let rect = Band::pane(app, dpi, part.index, part.scroll_area(), 0..rows).rect;
         let dy = shift * RowGrid::new(app.font.line_height(), dpi).pixels();
         transfer(rect, dy)
-    })
+    })?;
+    let bars = Bars {
+        title: updates.title,
+        status: updates.status,
+    };
+    Some((updates.bands, bars))
 }
 
 // 絵文字の位置は DPI の倍率を掛ける前の行の上端で記録する。
@@ -381,7 +386,7 @@ impl Commands {
         Self {
             first,
             last,
-            actions: app.block().map(|_| app.tab().selected.is_some()),
+            actions: app.command_actions(),
         }
     }
 
@@ -670,6 +675,15 @@ impl Repaint {
         bars
     }
 
+    // A hover can move back before WM_PAINT. Its invalid rectangle still needs a paint.
+    fn include_pending_bars(&self, mut bars: Bars) -> Bars {
+        if let Some(pending) = &self.pending {
+            bars.status |= pending.bars.status;
+            bars.title |= pending.bars.title;
+        }
+        bars
+    }
+
     /// `invalidate` で無効にした範囲が、描かれるのを待っている。
     pub(super) fn scheduled(&self) -> bool {
         self.pending.is_some()
@@ -684,9 +698,9 @@ impl Repaint {
     ) -> bool {
         let dpi = scale(hwnd);
         if app.split_view() {
-            let ready = self.pending.take().is_none();
+            let ready = self.pending.is_none();
             let mut shifted = false;
-            if let Some(parts) = pane_updates(app, &self.damage, dpi, |rect, dy| {
+            if let Some((parts, bars)) = pane_updates(app, &self.damage, dpi, |rect, dy| {
                 // After the first move, the only invalid pixels belong to
                 // earlier, disjoint panes. Never move a pending frame twice.
                 let moved = ready
@@ -697,7 +711,8 @@ impl Repaint {
             }) {
                 // A blink delayed until the next output frame can be in a different pane.
                 let mut changed = !parts.is_empty() || self.cursor.is_some();
-                for strip in Band::strips(app, dpi, Bars::default()) {
+                let bars = self.include_pending_bars(bars);
+                for strip in Band::strips(app, dpi, bars) {
                     changed = true;
                     if unsafe { InvalidateRect(hwnd, &strip.rect, 0) } == 0 {
                         return unsafe { InvalidateRect(hwnd, null(), 0) != 0 };
@@ -717,12 +732,13 @@ impl Repaint {
                 if changed {
                     self.pending = Some(Pending {
                         band: Band::new(app, dpi, 0..app.grid_rows()),
-                        bars: Bars::default(),
+                        bars,
                         shifted,
                     });
                 }
                 return changed;
             }
+            self.pending = None;
             return unsafe { InvalidateRect(hwnd, null(), 0) != 0 };
         }
         let Some(band) = self.band(app, dpi) else {
@@ -743,11 +759,7 @@ impl Repaint {
                 ok &= unsafe { InvalidateRect(hwnd, &rect, 0) != 0 };
             },
         );
-        let mut bars = self.bars(app);
-        if let Some(pending) = &self.pending {
-            bars.status |= pending.bars.status;
-            bars.title |= pending.bars.title;
-        }
+        let bars = self.include_pending_bars(self.bars(app));
         for strip in Band::strips(app, dpi, bars) {
             changed = true;
             let rect = strip.rect;
@@ -1037,7 +1049,7 @@ impl Repaint {
         dpi: f32,
         available: bool,
     ) -> Option<usize> {
-        let parts = pane_updates(app, &self.damage, dpi, |r, dy| {
+        let (parts, bars) = pane_updates(app, &self.damage, dpi, |r, dy| {
             if !available {
                 return false;
             }
@@ -1057,7 +1069,7 @@ impl Repaint {
                 ) != 0
             }
         })?;
-        for strip in Band::strips(app, dpi, Bars::default()) {
+        for strip in Band::strips(app, dpi, bars) {
             self.copy(dst, resources, app, dpi, strip.rect, Some(&strip));
         }
         let mut count = 0;
@@ -1440,9 +1452,10 @@ mod tests {
         let mut screen = Vec::new();
         let mut repaint = Repaint::default();
         crate::app::panes::tests::exercise_pane_damage(|a, label| {
-            let parts = a.pane_changes(&repaint.damage);
-            if let Some(parts) = &parts {
+            let updates = pane_updates(a, &repaint.damage, dpi, |_, _| false);
+            if let Some((parts, bars)) = &updates {
                 let width = a.width as usize;
+                apply_strips(a, dpi, &mut screen, width, *bars);
                 for part in parts {
                     let strip = Band::pane(a, dpi, part.index, part.area, part.rows.clone());
                     apply_strip(a, dpi, &mut screen, width, &strip);
@@ -1455,7 +1468,7 @@ mod tests {
                 screen = pixels(a, dpi, None);
             }
             repaint.presented(a, dpi);
-            parts
+            updates.map(|(parts, _)| parts)
         });
     }
 

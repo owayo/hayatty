@@ -1,7 +1,5 @@
 //! A workspace owns its terminals once. Leaves only refer to stable tab IDs.
-use super::{
-    App, Highlight, OutputDamage, PAD, TOP, Tab, Target, TextPos, Workspace, repaint::CommandState,
-};
+use super::{App, Highlight, OutputDamage, PAD, TOP, Tab, Target, TextPos, Workspace};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
@@ -139,7 +137,7 @@ struct Painted {
     images: u64,
     alternate: bool,
     running: bool,
-    command: (Option<TextPos>, Option<CommandState>),
+    has_marks: bool,
     history: Option<(TextPos, usize)>,
     cursor: Option<(usize, usize, hayatty_vt::CursorShape, bool)>,
     overlay: bool,
@@ -172,7 +170,7 @@ pub(crate) struct Splits {
     #[serde(skip)]
     painted_pinned: Option<String>,
     #[serde(skip)]
-    painted_command: Option<TextPos>,
+    painted_actions: Option<bool>,
 }
 
 impl Axis {
@@ -526,7 +524,7 @@ impl Splits {
             painted_mouse_status: None,
             painted_highlight: None,
             painted_pinned: None,
-            painted_command: None,
+            painted_actions: None,
         }
     }
 
@@ -630,6 +628,12 @@ impl Workspace {
             .find(|&i| ids.is_none_or(|ids| ids.contains(&self.tabs[i].id)))
             .unwrap()
     }
+}
+
+pub(crate) struct Updates {
+    pub bands: Vec<Band>,
+    pub title: bool,
+    pub status: bool,
 }
 
 pub(crate) struct Band {
@@ -1052,14 +1056,14 @@ impl App {
         damage: &OutputDamage,
         scale: f32,
         mut transfer: impl FnMut(&Band, i32) -> bool,
-    ) -> Option<Vec<Band>> {
+    ) -> Option<Updates> {
         // Changing the scale also rebuilds the layout and drops all Painted records.
         if scale != self.display_scale() {
             return None;
         }
-        let mut parts = self.pane_changes(damage)?;
+        let mut updates = self.pane_damage(damage)?;
         let mut failed = None;
-        parts.retain_mut(|part| {
+        updates.bands.retain_mut(|part| {
             if failed == Some(part.index) {
                 return false;
             }
@@ -1069,25 +1073,23 @@ impl App {
             }
             true
         });
-        Some(parts)
+        Some(updates)
     }
 
+    #[cfg(test)]
     pub(crate) fn pane_changes(&self, damage: &OutputDamage) -> Option<Vec<Band>> {
+        self.pane_damage(damage).map(|updates| updates.bands)
+    }
+
+    fn pane_damage(&self, damage: &OutputDamage) -> Option<Updates> {
         let ws = self.workspace();
         let splits = ws.splits.as_ref()?;
+        let pointer = self.pointer_damage();
         if self.chrome_dirty
             || !self.terminal_input_active()
             || self.insertion_line().is_some()
-            || self.status_dirty
-            || self.title_dirty
-            // A link changes both its underline and the preview in the status bar.
-            || self.pointer_damage().status
-            || self.mouse_status() != splits.painted_mouse_status
-            || self.pinned_name() != splits.painted_pinned.as_deref()
-            || self.tab().selected != splits.painted_command
             || self.marked != splits.painted_preedit
-            || !self.pane_hover()
-            || self.split_hover_changed()
+            || pointer.window
         {
             return None;
         }
@@ -1101,7 +1103,6 @@ impl App {
             let active = index == ws.active;
             if before.overlay
                 || now.overlay
-                || before.command != now.command
                 || (active && (before.running != now.running || before.alternate != now.alternate))
                 // Entering or leaving history toggles the Latest button.
                 || (active && before.history.is_some() != now.history.is_some())
@@ -1138,9 +1139,10 @@ impl App {
                 // 下半分のプレビューをスクロールの画素転送に巻き込まない。
                 && !(active && self.hover == Target::Split(Axis::Down))
                 && now.history.is_none()
-                && now.command.0.is_none()
+                && !before.has_marks
+                && !now.has_marks
                 && self.pane_images(index).is_none()
-                && (!active || (self.marked.is_empty() && self.hovered_link().is_none()))
+                && (!active || self.marked.is_empty())
                 && let Some(shift) = now.shift_from(before, rows.end)
             {
                 let target = shift.max(0) as usize..rows.end - (-shift).max(0) as usize;
@@ -1149,6 +1151,9 @@ impl App {
                     |row| {
                         !target.contains(&row)
                             || (row == 0 && close_changed)
+                            || (active
+                                && pointer
+                                    .row_changed(row.saturating_add_signed(-shift as isize), row))
                             || text_changed(row)
                             || now.cursor.is_some_and(|c| c.0 == row)
                             || before
@@ -1174,11 +1179,21 @@ impl App {
             let full = full || scrolled;
             let selection = active && highlight != splits.painted_highlight;
             // A wrap above a prompt can move its dots without changing the text on either row.
-            let mut marks = (now.command.0.is_some() && !now.alternate && !full)
+            // Compare against plain rows when the first command arrives. If we
+            // released the old marks while idle, their rows are unknown.
+            let mut marks = ((now.has_marks || before.has_marks) && !full)
                 .then(|| super::repaint::pane_marks(self, index));
             let changed = |row: usize| {
-                marks.as_mut().is_some_and(|m| m.next() != painted.and_then(|p| p.marks.get(row).copied()))
+                marks.as_mut().is_some_and(|m| {
+                    let old = if before.has_marks {
+                        painted.and_then(|p| p.marks.get(row).copied())
+                    } else {
+                        Some(0)
+                    };
+                    m.next() != old
+                })
                     || (row == 0 && close_changed)
+                    || (active && pointer.row_changed(row, row))
                     || (now.cursor != before.cursor
                     && [now.cursor, before.cursor]
                         .into_iter()
@@ -1198,18 +1213,13 @@ impl App {
                 super::runs(rows, changed, paint);
             }
         }
-        Some(bands)
-    }
-
-    fn pane_hover(&self) -> bool {
-        matches!(
-            self.hover,
-            Target::None
-                | Target::Screen
-                | Target::PaneResize(_)
-                | Target::ClosePane(_)
-                | Target::Split(_)
-        )
+        Some(Updates {
+            bands,
+            title: pointer.title || self.pinned_name() != splits.painted_pinned.as_deref(),
+            status: pointer.status
+                || self.mouse_status() != splits.painted_mouse_status
+                || self.command_actions() != splits.painted_actions,
+        })
     }
 
     fn painted_pane(&self, index: usize) -> Painted {
@@ -1231,6 +1241,7 @@ impl App {
             None
         };
         let scroll = self.pane_scroll(index);
+        let alternate = self.pane_alternate(index);
         Painted {
             scroll,
             // A synchronized frame can still be displaying the old row order.
@@ -1238,9 +1249,9 @@ impl App {
             palette: self.pane_palette(index).generation(),
             reverse_video: self.pane_reverse_video(index),
             images: self.pane_images(index).map_or(0, |i| i.version()),
-            alternate: self.pane_alternate(index),
+            alternate,
             running: tab.shell.is_some(),
-            command: self.pane_commands(index),
+            has_marks: !alternate && self.pane_commands(index).0.is_some(),
             history: tab.history.rows.first().map(|row| {
                 (
                     TextPos {
@@ -1252,22 +1263,19 @@ impl App {
             }),
             cursor,
             close_hover: self.hover == Target::ClosePane(tab.id),
-            overlay: active
-                && (!self.terminal_input_active()
-                    || self.insertion_line().is_some()
-                    || !self.pane_hover()),
+            overlay: active && (!self.terminal_input_active() || self.insertion_line().is_some()),
         }
     }
 
     pub(super) fn record_panes(&mut self, damage: &mut OutputDamage) {
         let mouse_status = self.mouse_status();
         let highlight = Highlight::new(self);
-        let selected = self.tab().selected;
+        let actions = self.command_actions();
         let pinned = self.pinned.as_ref().and_then(|p| p.name.as_deref());
         let splits = self.spaces[self.current].splits.as_mut().unwrap();
         splits.painted_mouse_status = mouse_status;
         splits.painted_highlight = highlight;
-        splits.painted_command = selected;
+        splits.painted_actions = actions;
         if splits.painted_pinned.as_deref() != pinned {
             splits.painted_pinned = pinned.map(String::from);
         }
@@ -1293,7 +1301,7 @@ impl App {
                 } else {
                     pane.text.record_pane(self, index, n);
                 }
-                if painted.command.0.is_some() && !painted.alternate {
+                if painted.has_marks {
                     pane.marks.clear();
                     pane.marks.extend(super::repaint::pane_marks(self, index));
                 } else {
