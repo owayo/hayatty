@@ -596,7 +596,7 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
     if app.searching() {
         app.draw_search(c);
     } else {
-        let count = (app.workspace().tabs.len() - app.workspace().first).min(app.capacity());
+        let count = app.visible_tab_count();
         draw_tabs(app, c, &mut names, 0..count);
         let x = app.header_x(count);
         if app.hover == Target::Add {
@@ -2309,6 +2309,23 @@ fn settings_hint(app: &App) -> &str {
     if let Some(message) = &app.message {
         return message;
     }
+    if let Target::Preference(i) = app.hover {
+        match SETTINGS[i].0 {
+            Setting::AutoTabWidth => {
+                return tr!(
+                    "タブ列の空き幅を各タブに均等に分けます。",
+                    "Share the available space equally across tabs."
+                );
+            }
+            Setting::CursorBlink => {
+                return tr!(
+                    "しばらく操作しないと、点灯したまま止まります。",
+                    "Stays lit after a while without activity."
+                );
+            }
+            _ => {}
+        }
+    }
     if app.hover == Target::WorkspaceName(crate::preferences::WorkspaceName::Repository) {
         return tr!(
             "先頭タブが Git 管理外ならフォルダ名を使います。",
@@ -3170,10 +3187,6 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 Setting::BundledConpty => Some(tr!(
                     "大量の出力をより速く処理できます。次のシェルから有効です。",
                     "Faster heavy output. Applies to new shells."
-                )),
-                Setting::CursorBlink => Some(tr!(
-                    "しばらく操作しないと、点灯したまま止まります。",
-                    "Stays lit after a while without activity."
                 )),
                 Setting::Case => Some(tr!(
                     "コマンド出力のフィルタに適用します。",
@@ -4087,6 +4100,31 @@ mod tests {
                 assert!(grid.text_width(font, text) <= width - 90);
                 assert_eq!(text == label, width == 420);
             }
+        }
+    }
+
+    #[test]
+    fn tab_titles_use_spare_space_and_keep_the_full_tooltip_when_narrow() {
+        let mut a = crate::app::tests::app();
+        let title = "日本語の長いタイトルの末尾";
+        a.tab_mut().custom_name = Some(title.into());
+        for (width, fits) in [(680, false), (1100, true), (580, false)] {
+            a.resize(width, 500);
+            let ws = a.workspace();
+            let slot = ws.active - ws.first;
+            let mut grid = Grid::default();
+            headers(&a, &mut grid, slot..slot + 1);
+            let (x, y, _, _, label) = grid
+                .glyphs
+                .iter()
+                .find(|g| g.2 == Font::Body as usize)
+                .unwrap();
+            assert_eq!(label == title, fits);
+            assert_eq!(label.ends_with('…'), !fits);
+            assert_eq!(a.tab_tooltip_at(*x, *y).as_deref(), Some(title));
+            let end = a.header_x(slot + 1);
+            assert_eq!(a.hit(end - 10, *y), Target::Close(ws.active));
+            assert_eq!(a.hit(end + 20, *y), Target::Add);
         }
     }
 

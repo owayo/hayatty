@@ -1136,6 +1136,7 @@ pub struct App {
     pub(crate) restore_error: Option<crate::session::LayoutError>,
     pub changes: Tracker,
     pub workspace_name: WorkspaceName,
+    auto_tab_width: bool,
     pub show_git: bool,
     pub case_sensitive: bool,
     copy_prompt: bool,
@@ -1281,6 +1282,7 @@ impl App {
             mcp_panel: None,
             changes: Tracker::new(wake.clone()),
             workspace_name: WorkspaceName::read(config),
+            auto_tab_width: read_from(config, Setting::AutoTabWidth),
             show_git: read_from(config, Setting::Git),
             case_sensitive: read_from(config, Setting::Case),
             copy_prompt: read_from(config, Setting::CopyPrompt),
@@ -1498,10 +1500,21 @@ impl App {
         self.width - self.left() - TAB_MARGIN - buttons
     }
     pub fn tab_width(&self) -> i32 {
-        (self.tab_space() / self.workspace().tabs.len().max(1) as i32).clamp(MIN_TAB_WIDTH, 190)
+        // Keep the close buttons in place as applications update their titles.
+        let width =
+            (self.tab_space() / self.workspace().tabs.len().max(1) as i32).max(MIN_TAB_WIDTH);
+        if self.auto_tab_width {
+            width
+        } else {
+            width.min(190)
+        }
     }
     pub fn capacity(&self) -> usize {
         (self.tab_space() / self.tab_width()).max(1) as usize
+    }
+    pub(crate) fn visible_tab_count(&self) -> usize {
+        let ws = self.workspace();
+        (ws.tabs.len() - ws.first).min(self.capacity())
     }
     pub fn new_space(&mut self, launch: Launch) {
         self.append_space();
@@ -3132,7 +3145,7 @@ impl App {
             }
             let n = offset / self.tab_width();
             let ws = self.workspace();
-            let count = self.capacity().min(ws.tabs.len());
+            let count = self.visible_tab_count();
             if (n as usize) < count {
                 let i = ws.first + n as usize;
                 return if offset % self.tab_width() >= self.tab_width() - 32 {
@@ -3716,7 +3729,7 @@ impl App {
         if self.page == Page::General {
             41
         } else if self.page == Page::Appearance {
-            38
+            29
         } else if self.page == Page::Controls {
             // Windows では Ctrl + V の行が加わる。
             if cfg!(windows) { 40 } else { 43 }
@@ -3822,6 +3835,10 @@ impl App {
                 if on != self.sidebar {
                     self.toggle();
                 }
+            }
+            Setting::AutoTabWidth => {
+                self.auto_tab_width = on;
+                self.chrome_dirty = true;
             }
             Setting::Git => {
                 self.show_git = on;
@@ -6321,6 +6338,48 @@ pub(crate) mod tests {
             Some(1)
         );
     }
+    #[test]
+    fn auto_tab_width_shares_space_equally_and_saves_the_switch() {
+        let Some(_) = preferences::test_settings("auto-tab-width") else {
+            return;
+        };
+        let mut a = app();
+        let title = "A very long tab name ".repeat(3);
+        a.spaces[0].tabs[0].custom_name = Some("x".into());
+        a.tab_mut().custom_name = Some(title.clone());
+        let equal = a.tab_space() / 2;
+        assert!(equal > 190);
+        assert_eq!(a.tab_width(), equal);
+        let start = a.header_x(0);
+        for i in 0..2 {
+            let left = start + i as i32 * equal;
+            assert_eq!(a.hit(left + 45, BAR + 20), Target::Tab(i));
+            assert_eq!(a.hit(left + equal - 1, BAR + 20), Target::Close(i));
+        }
+        a.open_settings();
+        a.page = Page::Appearance;
+        let (row, (i, _)) = a
+            .page_settings()
+            .enumerate()
+            .find(|(_, (i, _))| SETTINGS[*i].0 == Setting::AutoTabWidth)
+            .unwrap();
+        let (x, y) = a.settings_origin();
+        let y = y + a.options_y() + row as i32 * a.preference_height() + 10;
+        for (on, width) in [(false, 190), (true, equal)] {
+            assert_eq!(a.hit(x + 460, y), Target::Preference(i));
+            a.click(x + 460, y);
+            assert_eq!(a.options[i], on);
+            assert_eq!(a.tab_width(), width);
+            assert_eq!(app().tab_width(), width);
+            a.open_settings();
+            assert_eq!(
+                a.tab_tooltip_at(start + width + 45, BAR + 20).as_deref(),
+                Some(title.as_str())
+            );
+            a.open_settings();
+        }
+    }
+
     #[test]
     fn settings_and_toggle_stay_on_left_even_without_sidebar() {
         let mut a = app();

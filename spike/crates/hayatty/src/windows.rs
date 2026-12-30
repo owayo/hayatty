@@ -26,7 +26,7 @@ use windows_sys::{
         Graphics::{Dwm::*, Gdi::*, GdiPlus as gp},
         System::{Console::*, DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*},
         UI::{
-            Controls::{TASKDIALOG_BUTTON, WM_MOUSELEAVE},
+            Controls::{TASKDIALOG_BUTTON, WM_MOUSEHOVER, WM_MOUSELEAVE},
             HiDpi::*,
             Input::{Ime::*, KeyboardAndMouse::*},
             Shell::{DragFinish, DragQueryFileW, DragQueryPoint, HDROP, ShellExecuteW},
@@ -148,6 +148,8 @@ mod repaint;
 mod rounded;
 #[path = "windows/styled.rs"]
 mod styled;
+#[path = "windows/tab_tooltip.rs"]
+mod tab_tooltip;
 const DATA: u32 = WM_APP + 1;
 const LANGUAGE_TIMER: usize = SYNC_TIMER + 3;
 const DRAG_TIMER: usize = SYNC_TIMER + 4;
@@ -2376,6 +2378,7 @@ fn act(hwnd: HWND, action: Action) {
 // モーダルの操作は TranslateMessage より先に処理し、Enter や空白を
 // WM_CHAR として端末へ渡さない。lParam のビット 30 は押し続けているキーを示す。
 fn dispatch_key(msg: &MSG, repaint: &mut bool) -> bool {
+    tab_tooltip::track(msg.hwnd, None);
     let k = msg.wParam as u16;
     if matches!(k, VK_PROCESSKEY | VK_PACKET) || state(|s| s.composing) == Some(true) {
         return false;
@@ -2939,6 +2942,21 @@ fn save_window_size(hwnd: HWND) {
 // are valid until this procedure returns.
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
+        if matches!(
+            msg,
+            WM_MOUSELEAVE
+                | WM_KILLFOCUS
+                | WM_SIZE
+                | WM_MOVE
+                | WM_DESTROY
+                | WM_LBUTTONDOWN
+                | WM_RBUTTONDOWN
+                | WM_MBUTTONDOWN
+                | WM_MOUSEWHEEL
+                | WM_MOUSEHWHEEL
+        ) {
+            tab_tooltip::track(hwnd, None);
+        }
         match msg {
             WM_GETOBJECT => return accessibility::object(hwnd, w, l),
             accessibility::TAB_CHANGED => {
@@ -3196,9 +3214,16 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 });
                 return 0;
             }
+            WM_MOUSEHOVER => {
+                if w & 0x13 == 0 && GetFocus() == hwnd {
+                    tab_tooltip::show(hwnd, position(hwnd, l));
+                }
+                return 0;
+            }
             WM_MOUSEMOVE => {
                 let pointer = position(hwnd, l);
                 let (x, y) = pointer.logical;
+                let mut tab = None;
                 let changed = with_app(|a| {
                     if a.reporting_drag() {
                         a.mouse_moved_at(pointer, mouse_modifiers(w));
@@ -3211,6 +3236,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         return changed;
                     }
                     let hover = a.hit(x, y);
+                    if w & 0x13 == 0 {
+                        tab = hover.tab_index();
+                    }
                     // Ignore movement from a button press outside the terminal.
                     if hover == Target::Screen && w & 0x13 == 0 && a.wants_hover() {
                         a.mouse_moved_at(pointer, mouse_modifiers(w));
@@ -3240,6 +3268,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     ));
                     changed
                 });
+                tab_tooltip::track(hwnd, tab);
                 if changed != Some(true) {
                     return 0;
                 }

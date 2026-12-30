@@ -13,6 +13,7 @@ pub enum Setting {
     Confirm,
     ClipboardWrite,
     Sidebar,
+    AutoTabWidth,
     Git,
     CursorBlink,
     Case,
@@ -69,6 +70,10 @@ pub const SETTINGS: &[(Setting, crate::language::Label)] = &[
     (
         Setting::Sidebar,
         label!("起動時にサイドバーを表示", "Show sidebar on startup"),
+    ),
+    (
+        Setting::AutoTabWidth,
+        label!("タブ幅を自動調整", "Auto-adjust tab width"),
     ),
     (
         Setting::Git,
@@ -184,7 +189,7 @@ impl Setting {
             | Self::Restore
             | Self::Confirm
             | Self::ClipboardWrite => Page::General,
-            Self::Sidebar | Self::Git | Self::CursorBlink => Page::Appearance,
+            Self::Sidebar | Self::AutoTabWidth | Self::Git | Self::CursorBlink => Page::Appearance,
             Self::Case
             | Self::CopyOnSelect
             | Self::CopyPrompt
@@ -249,6 +254,7 @@ fn key_name(key: Setting) -> Option<&'static str> {
         Setting::Restore => "restore-workspaces",
         Setting::Confirm => "confirm-workspace-close",
         Setting::Sidebar => "show-sidebar",
+        Setting::AutoTabWidth => "auto-tab-width",
         Setting::Git => "show-git-diff",
         Setting::CursorBlink => "cursor-blink",
         Setting::Case => "case-sensitive",

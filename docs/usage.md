@@ -52,6 +52,10 @@ Choose **Settings → Theme → Workspace name** to set how Hayatty names worksp
 
 Switching tabs keeps the same name. Changing the first tab’s folder or moving a different tab to the first position updates the automatic name. A name you set takes priority, even after you change the setting or restore a session. To return to automatic naming, right-click the workspace and choose **Reset workspace name**, or clear the name and save. The workspace emoji and tab names stay intact.
 
+Hover over any tab to read its full title without switching tabs.
+
+**Settings → Theme → Auto-adjust tab width** is on by default. Tabs divide the available space equally, regardless of title length. Turn it off to limit each tab to 190 logical pixels. You can still hover to read the full title.
+
 Right-click a tab to rename or close it. Choose MCP connection… to switch to that tab and open the [MCP panel](#share-a-tab-over-mcp). Sharing requires approval in the panel.
 
 Until you name a tab, it shows the title the app sends with OSC 0 or 2. An empty title or a shell exit restores the original label. An app can use `CSI 22 t` and `CSI 23 t` to save and restore up to 10 temporary titles in reverse order. Only names you set yourself are saved for the next launch.
@@ -161,6 +165,7 @@ bundled-conpty = true # Windows
 copy-on-select = true
 paste-with-ctrl-v = true # Windows
 clipboard-write = true
+auto-tab-width = true
 cursor-blink = true
 ```
 
