@@ -110,11 +110,57 @@ pub(super) fn wait(event: &OwnedHandle, watches: &mut Vec<Watch>) -> bool {
 }
 
 pub(super) fn rearm(watches: &mut Vec<Watch>) {
+    // A single save can signal again as soon as we rearm. Git is about to read
+    // all these writes. Leave any further signals for the next check if writes
+    // keep coming, so a busy directory cannot hold up Git.
+    const MAX_NOTIFICATIONS: usize = 8;
     watches.retain(|watch| unsafe {
-        match WaitForSingleObject(watch.handle, 0) {
-            WAIT_TIMEOUT => true,
-            WAIT_OBJECT_0 => FindNextChangeNotification(watch.handle) != 0,
-            _ => false,
+        for _ in 0..MAX_NOTIFICATIONS {
+            match WaitForSingleObject(watch.handle, 0) {
+                WAIT_TIMEOUT => return true,
+                WAIT_OBJECT_0 if FindNextChangeNotification(watch.handle) != 0 => {}
+                _ => return false,
+            }
         }
+        true
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Tracker;
+    use super::*;
+    use std::{fs, io::Write};
+
+    #[test]
+    fn rearming_clears_each_save_and_leaves_the_next_one_visible() {
+        let path = std::env::temp_dir().join(format!("hayatty-rearm-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let tracker = Tracker::new(Arc::new(|| {}));
+        let request = Arc::new(Request { path, diff: true });
+        let mut watches = vec![Watch::new(&request.path, &tracker.shared, &request).unwrap()];
+        let mut check = |operation| {
+            assert!(!watches[0].quiet(), "missed {operation}");
+            rearm(&mut watches);
+            assert!(watches[0].quiet(), "duplicate notification for {operation}");
+        };
+        let file = request.path.join("document");
+        fs::write(&file, "new").unwrap();
+        check("create");
+        fs::write(&file, "updated").unwrap();
+        check("overwrite");
+        fs::File::options()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(b" again")
+            .unwrap();
+        check("append");
+        let replacement = request.path.join("temporary");
+        fs::write(&replacement, "saved").unwrap();
+        fs::rename(replacement, &file).unwrap();
+        check("replace");
+        drop(watches);
+        fs::remove_dir_all(&request.path).unwrap();
+    }
 }
