@@ -282,7 +282,7 @@ Windows と macOS の両方で `make measure-pty` を使います。4 種類の�
 
 Windows x64 または Apple silicon のデスクトップで、ほかの負荷が落ち着いてからリポジトリのルートで実行します。準備、テスト、CI には計測を含めていません。
 
-```sh
+```bash
 make measure-ui
 ```
 

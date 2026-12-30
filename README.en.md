@@ -112,7 +112,7 @@ Hayatty remembers the emoji you save for the first tab’s working directory. Op
 
 Drag to select text and release to copy it. On the primary screen, drag past the top or bottom of the terminal to scroll and extend the selection beyond the visible rows. Right-click in the terminal to paste at the cursor. In PowerShell and zsh, hold `Shift` and right-click a result to copy the command, its output or both.
 
-On the primary screen with shell integration enabled, you can scroll back to read previous output after pressing `Ctrl+L` at a prompt. This works when there’s no output below the prompt and the shell leaves scrollback intact.
+On the primary screen with shell integration enabled, you can scroll back to read previous output after pressing `Ctrl` + `L` at a prompt. This works when there’s no output below the prompt and the shell leaves scrollback intact.
 
 To copy just a column of a table, hold `Alt` on Windows or `Option` on Mac while dragging.
 
@@ -136,13 +136,13 @@ Use `--log` on Windows or macOS for commands that need no input. Hayatty runs th
 & "$env:LOCALAPPDATA\Programs\Hayatty\hayatty.exe" --log cargo build --color always
 ```
 
-```sh
+```bash
 /Applications/Hayatty.app/Contents/MacOS/hayatty --log cargo build --color always
 ```
 
 Standard input returns EOF. Hayatty reads standard output and standard error from one pipe and displays UTF-8 in arrival order. Buffering in the command can affect that order. ANSI colors work, though some programs omit colors or progress updates when writing to a pipe.
 
-Press `Ctrl+C` or close the tab to cancel. The tab keeps the final output and shows the command’s exit code, such as `Exit 0`. Use a regular tab for interactive programs or commands that require console APIs. Windows `--batch` continues to use ConPTY.
+Press `Ctrl` + `C` or close the tab to cancel. The tab keeps the final output and shows the command’s exit code, such as `Exit 0`. Use a regular tab for interactive programs or commands that require console APIs. Windows `--batch` continues to use ConPTY.
 
 ### Keyboard shortcuts
 

@@ -275,7 +275,7 @@ The core stage feeds memory in 64 KiB chunks with history. The PTY stages includ
 
 On a quiet Windows x64 or Apple silicon desktop, run this command from the repository root. Setup, tests and CI never start measurements.
 
-```sh
+```bash
 make measure-ui
 ```
 
