@@ -542,8 +542,17 @@ fn erase_uses_background_color() {
     let cell = t.row_cells(0)[5];
     // 背景色つきで消したセルは、色を持つが、文字は書かれていない。
     assert!(cell.is_unwritten());
-    assert_eq!(t.style_of(cell).bg, Color::indexed(4));
+    let background = Style {
+        bg: Color::indexed(4),
+        ..Style::default()
+    };
+    assert_eq!(t.style_of(cell), background);
     assert_eq!(t.row_text(0), "abc");
+
+    // 文字にも色や太字が付いていれば、消去したセルには背景色だけを残す。
+    t.feed(b"\x1b[1;31;44mx\x1b[K");
+    assert_eq!(style_at(&t, 0, 3).fg, Color::indexed(1));
+    assert_eq!(style_at(&t, 0, 4), background);
 }
 
 #[test]

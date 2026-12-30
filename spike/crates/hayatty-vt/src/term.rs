@@ -964,7 +964,13 @@ impl Terminal {
                 bg: self.cur_style.bg,
                 ..Style::default()
             };
-            Cell::blank(self.styles.intern(bg))
+            // 背景色だけの書式なら、直前に引いた番号を消去用のセルにも使える。
+            let erase_id = if bg == self.cur_style {
+                id
+            } else {
+                self.styles.intern(bg)
+            };
+            Cell::blank(erase_id)
         };
         self.style_cache[slot] = StyleCacheEntry {
             style: self.cur_style,
