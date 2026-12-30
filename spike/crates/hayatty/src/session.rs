@@ -632,6 +632,36 @@ mod tests {
     }
 
     #[test]
+    fn only_explicit_workspace_names_survive_restore_and_reset() {
+        use crate::{app::Target, preferences::WorkspaceName};
+
+        let mut app = deferred_app(&[2]);
+        app.spaces[0].custom_name = None;
+        app.workspace_name = WorkspaceName::Directory;
+        let folder = app.workspace().tabs[0].folder.clone();
+        assert_eq!(app.workspace().display_name(&app), folder);
+        assert!(Layout::capture(&app).spaces[0].name.is_none());
+
+        // Even a deliberate name identical to the suggestion is an override.
+        app.begin_rename(Target::Workspace(0));
+        app.write(&folder);
+        app.finish_rename(true);
+        let mut restored = deferred_app(&[]);
+        restored.workspace_name = WorkspaceName::Number;
+        Layout::capture(&app).apply(&mut restored, false).unwrap();
+        assert_eq!(restored.workspace().display_name(&restored), folder);
+        restored.begin_rename(Target::Workspace(0));
+        restored.write("\x08");
+        restored.finish_rename(true);
+        assert_eq!(
+            restored.workspace().display_name(&restored),
+            "ワークスペース 1"
+        );
+        assert!(Layout::capture(&restored).spaces[0].name.is_none());
+        assert!(restored.workspace().tabs.iter().all(|t| t.shell.is_none()));
+    }
+
+    #[test]
     fn layouts_at_and_above_128_tabs_restore_in_order_and_stay_lazy() {
         for counts in [&[128][..], &[129], &[32, 64, 33]] {
             let layout = Layout::capture(&deferred_app(counts));
@@ -646,7 +676,7 @@ mod tests {
             assert_eq!(app.current, counts.len() / 2);
             assert_eq!(app.spaces.len(), counts.len());
             for (i, ws) in app.spaces.iter().enumerate() {
-                assert_eq!(ws.display_name(), format!("project {i}"));
+                assert_eq!(ws.display_name(&app), format!("project {i}"));
                 assert_eq!(ws.tabs.len(), counts[i]);
                 assert_eq!(ws.active, counts[i] / 2);
                 for (j, tab) in ws.tabs.iter().enumerate() {
@@ -736,7 +766,7 @@ mod tests {
                 save(&app).unwrap();
             } else if role == "restart" {
                 assert!(restore(&mut app, false));
-                let mut names: Vec<_> = app.spaces.iter().map(|s| s.display_name()).collect();
+                let mut names: Vec<_> = app.spaces.iter().map(|s| s.display_name(&app)).collect();
                 names.sort();
                 assert_eq!(names, ["A", "B"]);
                 assert_eq!(app.spaces[1].tabs[1].display_name(), "updated");
@@ -802,12 +832,12 @@ mod tests {
         }
         let mut parent = deferred_app(&[]);
         assert!(try_restore(&mut parent, false, false, None, || Ok(42)).unwrap());
-        assert_eq!(parent.workspace().display_name(), "window 1");
+        assert_eq!(parent.workspace().display_name(&parent), "window 1");
         assert!(parent.remove_space(0));
         close(&parent, 30_000);
         let mut child = deferred_app(&[]);
         assert!(try_restore(&mut child, false, false, Some(42), || unreachable!()).unwrap());
-        assert_eq!(child.workspace().display_name(), "window 2");
+        assert_eq!(child.workspace().display_name(&child), "window 2");
         close(&deferred_app(&[1]), 40_000);
         close(&deferred_app(&[1]), 51_000);
         assert_eq!(read_windows().unwrap().len(), 2);
@@ -870,7 +900,7 @@ mod tests {
         let mut restored = deferred_app(&[]);
         assert!(restore(&mut restored, false));
         assert_eq!(restored.spaces.len(), 1);
-        assert_eq!(restored.workspace().display_name(), "today");
+        assert_eq!(restored.workspace().display_name(&restored), "today");
         let saved = fs::read(&file).unwrap();
         fs::write(&config, "restore-workspaces = false\n").unwrap();
         enable(&mut deferred_app(&[1])).unwrap();
@@ -1062,7 +1092,7 @@ mod tests {
             .apply(&mut restored, false)
             .unwrap();
         assert_eq!((restored.current, restored.workspace().active), (1, 0));
-        assert_eq!(restored.workspace().display_name(), "project");
+        assert_eq!(restored.workspace().display_name(&restored), "project");
         assert_eq!(restored.tab().display_name(), "build");
     }
 
@@ -1181,7 +1211,7 @@ mod tests {
             .apply(&mut restored, true)
             .unwrap();
         assert_eq!(restored.spaces.len(), 2);
-        assert_eq!(restored.workspace().display_name(), "開発");
+        assert_eq!(restored.workspace().display_name(&restored), "開発");
         assert_eq!(restored.workspace().emoji, "🧑‍💻");
         assert_eq!(restored.tab().custom_name.as_deref(), Some("日本語"));
         assert_eq!(restored.tab().dir, app.tab().dir);

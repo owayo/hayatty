@@ -524,22 +524,29 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
                     c.rect(23 + dx, y + 19 + dy, 6, 6, 1, ink);
                 }
             }
-            let label = space.display_name();
+            let label = space.display_name(app);
             let preview = app.notices.preview(space.id);
             let bell = preview.is_some() || space.tabs.iter().any(|t| t.term.has_bell());
-            let name = names.fit_name(c, &label, left - if bell { 106 } else { 90 });
-            c.text(48, y + 5, Font::Body, ui.fg, name);
-            if bell {
-                draw_bell(c, left - 54, y + 8, ui.warning);
-            }
             use hayatty_vt::ProgramState::{Idle, Working};
-            let (detail, ink) = match (space.program_state(), preview) {
-                (None | Some(Idle | Working), Some(message)) => (message, ui.warning),
-                (Some(state), _) => (program_label(state), program_color(ui, state)),
-                (None, None) => (space.tab().display_folder(), ui.muted),
+            let detail = match (space.program_state(), preview) {
+                (None | Some(Idle | Working), Some(message)) => Some((message, ui.warning)),
+                (Some(state), _) => Some((program_label(state), program_color(ui, state))),
+                (None, None) => {
+                    let folder = space.tab().display_folder();
+                    (space.custom_name.is_some() || folder != label).then_some((folder, ui.muted))
+                }
             };
-            let detail = names.fit_prefix(detail, |s| c.text_width(Font::Small, s) <= left - 90);
-            c.text(48, y + 28, Font::Small, ink, detail);
+            let name = names.fit_name(c, &label, left - if bell { 106 } else { 90 });
+            let name_y = y + if detail.is_some() { 5 } else { 16 };
+            c.text(48, name_y, Font::Body, ui.fg, name);
+            if bell {
+                draw_bell(c, left - 54, name_y + 3, ui.warning);
+            }
+            if let Some((detail, ink)) = detail {
+                let detail =
+                    names.fit_prefix(detail, |s| c.text_width(Font::Small, s) <= left - 90);
+                c.text(48, y + 28, Font::Small, ink, detail);
+            }
             if hover || active {
                 c.text(
                     left - 35,
@@ -2242,6 +2249,12 @@ fn settings_hint(app: &App) -> &str {
     if let Some(message) = &app.message {
         return message;
     }
+    if app.hover == Target::WorkspaceName(crate::preferences::WorkspaceName::Repository) {
+        return tr!(
+            "先頭タブが Git 管理外ならフォルダ名を使います。",
+            "Outside Git, use the first tab’s folder name."
+        );
+    }
     #[cfg(target_os = "macos")]
     match app.hover {
         Target::FontLink(_) => {
@@ -2352,7 +2365,7 @@ pub(crate) fn status_bar(app: &App, c: &mut impl Canvas) {
         let label = tr_format!(
             "通知  {} / {}  {}",
             "Notification  {} / {}  {}",
-            truncate_cells(&w.display_name(), 20),
+            truncate_cells(&w.display_name(app), 20),
             truncate_cells(&t.display_name(), 20),
             n.text,
         );
@@ -2980,19 +2993,28 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 }
             }
         }
-        if app.page == Page::General {
+        if matches!(app.page, Page::General | Page::Appearance) {
             use crate::language::{BUTTONS, HEIGHT, TOP};
-            let top = y + TOP;
-            c.text(
-                x + 22,
-                top + text_y - 2,
-                Font::Body,
-                ui.fg,
-                tr!("表示言語", "Display language"),
-            );
-            for (left, width, choice, label) in BUTTONS {
-                let selected = app.language == choice;
-                let hover = app.hover == Target::Language(choice);
+            let (top, heading, selected, buttons) = if app.page == Page::General {
+                (
+                    y + TOP,
+                    tr!("表示言語", "Display language"),
+                    Target::Language(app.language),
+                    BUTTONS.map(|(x, w, mode, label)| (x, w, Target::Language(mode), label)),
+                )
+            } else {
+                (
+                    y + WORKSPACE_NAME_Y,
+                    tr!("ワークスペース名", "Workspace name"),
+                    Target::WorkspaceName(app.workspace_name),
+                    WORKSPACE_NAME_BUTTONS
+                        .map(|(x, w, mode, label)| (x, w, Target::WorkspaceName(mode), label)),
+                )
+            };
+            c.text(x + 22, top + text_y - 2, Font::Body, ui.fg, heading);
+            for (left, width, target, label) in buttons {
+                let selected = selected == target;
+                let hover = app.hover == target;
                 let fill = if selected {
                     ui.active
                 } else if hover {
@@ -3936,6 +3958,35 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_keeps_the_workspace_name_above_the_agent_status() {
+        use crate::app::tests::{app, connect_output};
+        use crate::shell::Output;
+        let mut a = app();
+        let first = connect_output(&mut a.spaces[0].tabs[0]);
+        let path = std::env::temp_dir().join("sample");
+        first.send(Output::Directory(path.clone())).unwrap();
+        let second = connect_output(a.tab_mut());
+        second.send(Output::Directory(path)).unwrap();
+        a.workspace_name = crate::preferences::WorkspaceName::Directory;
+        let lines = |app: &App| {
+            let mut grid = Grid::default();
+            draw(app, &mut grid);
+            grid.glyphs
+                .into_iter()
+                .filter(|g| g.0 == 48 && (LIST..LIST + ITEM).contains(&g.1))
+                .map(|g| g.4)
+                .collect::<Vec<_>>()
+        };
+        a.sync_output();
+        assert_eq!(lines(&a), ["sample"]);
+        first
+            .send(Output::from_bytes(b"\x1b]7501;state=working\x07"))
+            .unwrap();
+        a.sync_output();
+        assert_eq!(lines(&a), ["sample", "実行中"]);
+    }
+
+    #[test]
     fn sidebar_fits_both_workspace_lines_to_the_current_width() {
         let mut a = crate::app::tests::app();
         let label = "long-workspace-name-for-a-project";
@@ -4221,6 +4272,47 @@ mod tests {
         let (x, y) = a.settings_origin();
         a.click(x + 25, y + 55);
         assert!(a.settings_focus.is_none());
+    }
+
+    #[test]
+    fn workspace_name_buttons_fit_and_save_the_mode_for_the_next_window() {
+        use crate::preferences::{WorkspaceName, test_settings};
+        let Some(_) = test_settings("workspace-name") else {
+            return;
+        };
+        let mut a = crate::app::tests::app();
+        a.font.size = 18;
+        a.resize(580, 370);
+        a.open_settings();
+        a.page = Page::Appearance;
+        let (x, y) = a.settings_origin();
+        let top = y + WORKSPACE_NAME_Y;
+        let height = crate::language::HEIGHT;
+        const { assert!(CURSOR_Y + 36 < WORKSPACE_NAME_Y) };
+        assert!(WORKSPACE_NAME_Y + height < a.options_y());
+        assert_eq!(a.workspace_name, WorkspaceName::Repository);
+        for language in [
+            crate::language::Choice::Japanese,
+            crate::language::Choice::English,
+        ] {
+            language.apply();
+            let mut grid = Grid::default();
+            overlays(&a, &mut grid);
+            for (left, width, mode, label) in WORKSPACE_NAME_BUTTONS {
+                let text = grid.glyphs.iter().find(|g| g.4 == label.get()).unwrap();
+                assert!(text.0 >= x + left);
+                assert!(text.0 + grid.text_width(Font::Body, label.get()) <= x + left + width);
+                assert_eq!(a.hit(x + left, top), Target::WorkspaceName(mode));
+                assert_eq!(
+                    a.hit(x + left + width - 1, top + height - 1),
+                    Target::WorkspaceName(mode)
+                );
+                a.click(x + left + width / 2, top + height / 2);
+                assert_eq!(a.workspace_name, mode);
+                assert_eq!(crate::app::tests::app().workspace_name, mode);
+            }
+        }
+        crate::language::Choice::Japanese.apply();
     }
 
     #[test]
