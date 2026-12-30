@@ -299,7 +299,7 @@ mod tests {
             ws.next_tab += 1;
             ws.tabs.push(tab);
         }
-        a.resize(580, 370);
+        a.resize(620, 370);
         assert_eq!((a.capacity(), a.visible()), (2, 3));
         a
     }

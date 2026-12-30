@@ -1,6 +1,6 @@
 use super::*;
 use crate::app::{
-    Action, Input, Output, OutputDamage, PtyBytes, Shell, Target,
+    Action, BAR, Input, Output, OutputDamage, PtyBytes, Shell, Target,
     menubar::Command,
     tests::{app, connect_output, grid},
 };
@@ -31,6 +31,91 @@ pub(crate) fn split_app() -> App {
     grid(&mut a, 120, 40);
     a.select_tab(2);
     a
+}
+
+#[test]
+fn split_buttons_follow_the_active_pane_and_match_the_final_grid() {
+    let mut a = app();
+    a.set_display_scale(1.25);
+    a.resize(1101, 703);
+    let buttons = a.split_buttons().collect::<Vec<_>>();
+    assert_eq!(buttons.len(), 2);
+    for &(axis, button) in &buttons {
+        let (x, y) = (button.left + 10, button.top + 10);
+        assert_eq!(a.hit(x, y), Target::Split(axis));
+        a.update_hover(a.hit(x, y), x, y);
+        let destination = a.split_destination(axis).unwrap();
+        let count = a.workspace().tabs.len();
+        assert_eq!(a.click(x, y), Action::None);
+        assert_eq!(a.workspace().tabs.len(), count + 1);
+        assert_eq!(a.pane_area(), destination);
+        assert_eq!(a.hover, Target::None);
+        assert_eq!(a.split_buttons().collect::<Vec<_>>(), buttons);
+    }
+    assert_eq!(a.panes().count(), 3);
+}
+
+#[test]
+fn disabled_split_clicks_leave_input_and_layout_alone() {
+    let mut a = app();
+    grid(&mut a, 100, 4);
+    let (_, down) = a.split_buttons().last().unwrap();
+    let (x, y) = (down.left + 10, down.top + 10);
+    let disabled = |a: &mut App| {
+        assert_eq!(a.hit(x, y), Target::Split(Axis::Down));
+        assert!(!a.menu_enabled(Command::SplitDown));
+        assert!(a.split_destination(Axis::Down).is_err());
+        let before = a.workspace().tabs.len();
+        assert_eq!(a.click(x, y), Action::None);
+        assert_eq!(a.workspace().tabs.len(), before);
+    };
+    assert!(a.menu_enabled(Command::SplitRight));
+    disabled(&mut a);
+    grid(&mut a, 100, 5);
+    assert!(a.menu_enabled(Command::SplitDown));
+    a.marked.push('あ');
+    disabled(&mut a);
+    assert_eq!(a.marked, "あ");
+    a.marked.clear();
+    a.tab_mut()
+        .term
+        .feed(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07");
+    a.toggle_filter();
+    assert!(a.filtering());
+    disabled(&mut a);
+    assert!(a.filtering());
+    a.toggle_filter();
+    a.menu_action(Command::SplitRight);
+    a.menu_action(Command::ZoomPane);
+    disabled(&mut a);
+    a.menu_action(Command::ZoomPane);
+    assert!(a.menu_enabled(Command::SplitDown));
+    a.menu_action(Command::Find);
+    assert!(!matches!(a.hit(x, y), Target::Split(_)));
+}
+
+#[test]
+fn split_buttons_reserve_space_for_tabs_and_the_add_button() {
+    let mut a = app();
+    let left = a.left();
+    let y = BAR + 20;
+    for width in 200..700 {
+        a.resize(left + width, 600);
+        let count = a.capacity().min(a.workspace().tabs.len());
+        let plus = a.header_x(count);
+        assert_eq!(a.hit(plus + 39, y), Target::Add);
+        for (axis, button) in a.split_buttons() {
+            assert!(button.left >= plus + 40);
+            assert_eq!(a.hit(button.left, y), Target::Split(axis));
+            assert_eq!(
+                a.hit(button.left + button.width - 1, y),
+                Target::Split(axis)
+            );
+        }
+    }
+    a.resize(left + 220, 600);
+    assert_eq!(a.split_buttons().count(), 0);
+    assert!(a.menu_enabled(Command::SplitDown));
 }
 
 #[test]
@@ -749,6 +834,17 @@ pub(crate) fn exercise_pane_damage(mut present: impl FnMut(&mut App, &str) -> Op
     check(&mut a, "hover inactive close button", Some((2, 0..1)));
     a.update_hover(Target::None, 0, 0);
     check(&mut a, "leave close button", Some((2, 0..1)));
+    a.update_hover(Target::Split(Axis::Right), 0, 0);
+    check(&mut a, "preview right", None);
+    progress(&mut a, second);
+    check(&mut a, "output outside preview", Some((2, 4..5)));
+    a.update_hover(Target::Split(Axis::Down), 0, 0);
+    check(&mut a, "preview down", None);
+    left.send(Output::from_bytes(b"\x1b[32;1Hchanged")).unwrap();
+    a.sync_output();
+    check(&mut a, "output inside preview", Some((1, 31..32)));
+    a.update_hover(Target::None, 0, 0);
+    check(&mut a, "leave preview", None);
     progress(&mut a, first);
     check(&mut a, "plain", Some((2, 4..5)));
     progress(&mut a, b"\x1b[5;1H\x1b[2K42%\x1b[9;1H\x1b[32mgreen\x1b[m");

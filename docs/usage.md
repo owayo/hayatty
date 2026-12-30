@@ -14,7 +14,11 @@ Choose **Hayatty** from the Windows Start menu or open `Hayatty.app` on Mac. Use
 
 Drag the right edge of the sidebar to resize it. When you release the mouse button, Hayatty saves the width under `sidebar-width` in `config.toml` for the next launch. The default width is `228` logical pixels. A value below `160` falls back to the default. If you narrow the window, the sidebar takes up at most half of it. Widen the window to restore the saved width.
 
-Choose **File → Split Right** or **Split Down** to keep a log in view while you type. Click a pane to focus it. A line on its left edge marks the input destination. Move the pointer over a divider to see which way it moves. Drag anywhere along it to change the width or height. If the window is too small to fit all panes, only the focused pane is shown until the window grows again.
+To keep a log in view while you type, click the pane you want to split. A line on its left edge marks the input destination. Choose **Split Right** or **Split Down** at the right end of the tab bar or in the **File** menu.
+
+Hover over a button to highlight the space the new pane will occupy. The title bar shows the action and its shortcut, if assigned. Hover over a dimmed button for a hint, such as widening the pane. The buttons are hidden while the search field is open or the tab bar is too narrow.
+
+Move the pointer over a divider to see which way it moves. Drag anywhere along it to change the width or height. If the window is too small to fit all panes, only the focused pane is shown until the window grows again.
 
 The tab strip lists all tabs in the workspace. `Ctrl` + `Tab` cycles through the focused pane’s tabs. Click **×** in the upper-right corner of a pane to see its visible tab’s name and how many tabs will close. You can also choose **File → Close Pane…** for the focused pane.
 

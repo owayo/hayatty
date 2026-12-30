@@ -246,6 +246,33 @@ impl Tile {
 }
 
 impl Surface<'_> {
+    // The same solid pixel covers every preview size, including partial paints.
+    pub(super) fn tint_rect(&mut self, [x, y, w, h]: [i32; 4], color: u32, alpha: u8) {
+        let key = Key {
+            width: 1,
+            height: 1,
+            radius: 0,
+            color,
+            corner: None,
+        };
+        let dc = self.dc;
+        let Some(tile) = self.tile(key, |s| {
+            let mut image = Dib::new(s.dc, 1, 1)?;
+            image.pixels()?[0] = color;
+            Some(Tile { key, image })
+        }) else {
+            return;
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: alpha,
+            AlphaFormat: 0,
+        };
+        // SAFETY: the 1×1 source is selected in a separate DC for this call.
+        unsafe { AlphaBlend(dc, x, y, w, h, tile.image.dc, 0, 0, 1, 1, blend) };
+    }
+
     // 角と両端の直線を 1 回で合成する。透明な部分には隣の字形を残す。
     pub(super) fn paint_line_corner(&mut self, corner: Corner, color: u32) -> bool {
         let [x, y, w, h] = corner.cell;

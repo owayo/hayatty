@@ -199,8 +199,11 @@ fn rect(x: i32, y: i32, w: i32, h: i32) -> NSRect {
     )
 }
 fn rgb(col: u32) -> Retained<NSColor> {
+    rgba(col, 255)
+}
+fn rgba(col: u32, alpha: u8) -> Retained<NSColor> {
     let ch = |shift: u32| ((col >> shift) & 255) as f64 / 255.0;
-    NSColor::colorWithSRGBRed_green_blue_alpha(ch(16), ch(8), ch(0), 1.0)
+    NSColor::colorWithSRGBRed_green_blue_alpha(ch(16), ch(8), ch(0), f64::from(alpha) / 255.)
 }
 
 #[path = "macos/bundled_fonts.rs"]
@@ -1664,6 +1667,13 @@ impl Canvas for AppKitSurface<'_> {
             },
         );
     }
+    fn tint(&mut self, [x, y, w, h]: [i32; 4], color: u32, alpha: u8) {
+        self.flush_ascii();
+        if let Some(pass) = &self.pass {
+            pass.fill_with(&rgba(color, alpha).CGColor());
+            pass.fill_rect(x, y, w, h);
+        }
+    }
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, col: u32) {
         if r == 0 {
             self.make_way([x, y, w, h]);
@@ -2165,6 +2175,7 @@ impl OutputBand {
         let background = app.terminal_background();
         canvas.rect(left, top, width, bottom - top, 0, background);
         paint::terminal_rows(app, canvas, self.rows.clone());
+        paint::split_preview(app, canvas, top..bottom);
     }
 }
 
@@ -2884,7 +2895,9 @@ define_class!(
             } else if matches!(target, Target::PaneResize(crate::app::panes::Axis::Down)) {
                 #[allow(deprecated)]
                 NSCursor::resizeUpDownCursor().set();
-            } else if matches!(target, Target::FontLink(_) | Target::ClosePane(_)) || app.hovered_link().is_some() {
+            } else if matches!(target, Target::FontLink(_) | Target::ClosePane(_))
+                || matches!(target, Target::Split(axis) if app.menu_enabled(axis.command()))
+                || app.hovered_link().is_some() {
                 NSCursor::pointingHandCursor().set();
             } else {
                 NSCursor::arrowCursor().set();

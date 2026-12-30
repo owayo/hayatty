@@ -141,6 +141,10 @@ fn action_width(text: &str, em: i32) -> i32 {
 
 pub const PAD: i32 = 18;
 pub const BAR: i32 = 40;
+const MIN_TAB_WIDTH: i32 = 125;
+// 左の余白と新規タブボタン、右の余白。
+const TAB_MARGIN: i32 = 50;
+const SPLIT_BUTTON: i32 = 34;
 pub const PINNED_X: i32 = TOGGLE_X + 132;
 pub const TOGGLE_X: i32 = if cfg!(windows) { 44 } else { 116 };
 pub const ABOUT_SIZE: i32 = 30;
@@ -865,6 +869,7 @@ pub enum Target {
     CloseWorkspace(usize),
     SidebarResize,
     PaneResize(panes::Axis),
+    Split(panes::Axis),
     ClosePane(usize),
     Toggle,
     Add,
@@ -1462,12 +1467,41 @@ impl App {
     pub(crate) fn header_x(&self, slot: usize) -> i32 {
         self.left() + 4 + self.tab_width() * slot as i32
     }
+    // タブを1つと「＋」を残せない幅では、メニューとキーから分割する。
+    fn split_buttons_fit(&self) -> bool {
+        self.width - self.left() >= MIN_TAB_WIDTH + TAB_MARGIN + 2 * SPLIT_BUTTON
+    }
+    pub(crate) fn split_buttons(&self) -> impl Iterator<Item = (panes::Axis, panes::Area)> {
+        let end = self.width - 5;
+        [panes::Axis::Right, panes::Axis::Down]
+            .into_iter()
+            .take(if self.split_buttons_fit() { 2 } else { 0 })
+            .enumerate()
+            .map(move |(i, axis)| {
+                (
+                    axis,
+                    panes::Area {
+                        left: end - (2 - i as i32) * SPLIT_BUTTON,
+                        top: BAR + 4,
+                        width: SPLIT_BUTTON,
+                        height: 33,
+                    },
+                )
+            })
+    }
+    fn tab_space(&self) -> i32 {
+        let buttons = if self.split_buttons_fit() {
+            2 * SPLIT_BUTTON
+        } else {
+            0
+        };
+        self.width - self.left() - TAB_MARGIN - buttons
+    }
     pub fn tab_width(&self) -> i32 {
-        ((self.width - self.left() - 50) / self.workspace().tabs.len().max(1) as i32)
-            .clamp(125, 190)
+        (self.tab_space() / self.workspace().tabs.len().max(1) as i32).clamp(MIN_TAB_WIDTH, 190)
     }
     pub fn capacity(&self) -> usize {
-        ((self.width - self.left() - 50) / self.tab_width()).max(1) as usize
+        (self.tab_space() / self.tab_width()).max(1) as usize
     }
     pub fn new_space(&mut self, launch: Launch) {
         self.append_space();
@@ -3089,6 +3123,9 @@ impl App {
                 }
                 return Target::Screen;
             }
+            if let Some((axis, _)) = self.split_buttons().find(|(_, area)| area.contains(x, y)) {
+                return Target::Split(axis);
+            }
             let offset = x - self.left() - 4;
             if offset < 0 {
                 return Target::None;
@@ -3310,6 +3347,7 @@ impl App {
             Target::TerminalFontSize(delta) => self.set_terminal_size(Some(delta)),
             Target::ResetTerminalFonts => self.set_terminal_size(None),
             Target::Menu(_) | Target::Caption | Target::Emoji(_) => {}
+            Target::Split(axis) => return self.menu_action(axis.command()),
             Target::Add => self.add(),
             Target::Tab(i) => {
                 self.select_tab(i);

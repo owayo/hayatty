@@ -69,6 +69,8 @@ struct SplitRatio {
 }
 
 impl SplitRatio {
+    const HALF: Self = Self::from_per_mille(500);
+
     fn from_parts(first: f64, span: i32) -> Self {
         let parts = (first * 1000.0 / f64::from(span)).clamp(1.0, 999.0);
         Self {
@@ -77,7 +79,7 @@ impl SplitRatio {
         }
     }
 
-    fn from_per_mille(per_mille: u16) -> Self {
+    const fn from_per_mille(per_mille: u16) -> Self {
         Self {
             per_mille,
             remainder: 0,
@@ -174,6 +176,21 @@ pub(crate) struct Splits {
 }
 
 impl Axis {
+    pub(crate) fn command(self) -> super::menubar::Command {
+        use super::menubar::Command;
+        match self {
+            Self::Right => Command::SplitRight,
+            Self::Down => Command::SplitDown,
+        }
+    }
+
+    fn minimum(self, line: i32, [(w1, h1), (w2, h2)]: [(i32, i32); 2]) -> (i32, i32) {
+        match self {
+            Self::Right => (w1 + GAP + w2, h1.max(h2)),
+            Self::Down => (w1.max(w2), h1 + line + h2),
+        }
+    }
+
     fn partition(
         self,
         area: Area,
@@ -181,7 +198,21 @@ impl Axis {
         ratio: SplitRatio,
         children: &[Node; 2],
     ) -> (Area, Area, Area) {
-        let [(w1, h1), (w2, h2)] = children.each_ref().map(|c| c.minimum(cell));
+        self.divide(
+            area,
+            cell.1,
+            ratio,
+            children.each_ref().map(|c| c.minimum(cell)),
+        )
+    }
+
+    fn divide(
+        self,
+        area: Area,
+        line: i32,
+        ratio: SplitRatio,
+        [(w1, h1), (w2, h2)]: [(i32, i32); 2],
+    ) -> (Area, Area, Area) {
         match self {
             Axis::Right => {
                 let span = area.width - GAP;
@@ -201,17 +232,17 @@ impl Axis {
                 )
             }
             Axis::Down => {
-                let span = area.height - cell.1;
-                let height = (ratio.portion(span / cell.1) * cell.1).clamp(h1, span - h2);
+                let span = area.height - line;
+                let height = (ratio.portion(span / line) * line).clamp(h1, span - h2);
                 (
                     Area { height, ..area },
                     Area {
                         top: area.top + height,
-                        height: cell.1,
+                        height: line,
                         ..area
                     },
                     Area {
-                        top: area.top + height + cell.1,
+                        top: area.top + height + line,
                         height: span - height,
                         ..area
                     },
@@ -333,15 +364,15 @@ impl Node {
         }
     }
 
+    fn leaf_minimum(cell: (i32, i32)) -> (i32, i32) {
+        (2 * PAD + 8 * cell.0, MIN_ROWS * cell.1)
+    }
+
     fn minimum(&self, cell: (i32, i32)) -> (i32, i32) {
         match self {
-            Self::Leaf { .. } => (2 * PAD + 8 * cell.0, MIN_ROWS * cell.1),
+            Self::Leaf { .. } => Self::leaf_minimum(cell),
             Self::Split { axis, children, .. } => {
-                let [(w1, h1), (w2, h2)] = children.each_ref().map(|c| c.minimum(cell));
-                match axis {
-                    Axis::Right => (w1 + GAP + w2, h1.max(h2)),
-                    Axis::Down => (w1.max(w2), h1 + cell.1 + h2),
-                }
+                axis.minimum(cell.1, children.each_ref().map(|c| c.minimum(cell)))
             }
         }
     }
@@ -750,22 +781,45 @@ impl App {
         }
     }
 
-    pub(super) fn can_split(&self, axis: Axis) -> bool {
-        let a = self.pane_area();
-        let (cw, lh) = (self.font.cell_width(), self.font.line_height());
-        let fits = match axis {
-            Axis::Right => a.width >= 2 * (2 * PAD + 8 * cw) + GAP,
-            Axis::Down => a.height >= (2 * MIN_ROWS + 1) * lh,
+    // 初回も、下の余白を除いた実際の行数で判定する。
+    pub(crate) fn split_destination(&self, axis: Axis) -> Result<Area, &'static str> {
+        if !self.marked.is_empty() {
+            return Err(tr!("変換を確定してください", "Finish composing text"));
+        }
+        if self.filtering() {
+            return Err(tr!("フィルタを閉じてください", "Close the filter"));
+        }
+        if !self.terminal_input_active() {
+            return Err(tr!("端末に戻ってください", "Return to the terminal"));
+        }
+        let area = if let Some(s) = &self.workspace().splits {
+            if s.zoom {
+                return Err(tr!(
+                    "「表示」でペインを復元してください",
+                    "Restore the pane in View"
+                ));
+            }
+            if s.dividers.is_empty() {
+                return Err(tr!("ウィンドウを広げてください", "Enlarge the window"));
+            }
+            self.pane_area()
+        } else {
+            self.whole_area()
         };
-        fits && self
-            .workspace()
-            .splits
-            .as_ref()
-            .is_none_or(|s| !s.dividers.is_empty())
+        let line = self.font.line_height();
+        let children = [Node::leaf_minimum((self.font.cell_width(), line)); 2];
+        let (width, height) = axis.minimum(line, children);
+        if area.width < width {
+            return Err(tr!("幅を広げてください", "Widen the pane"));
+        }
+        if area.height < height {
+            return Err(tr!("高さを増やしてください", "Make the pane taller"));
+        }
+        Ok(axis.divide(area, line, SplitRatio::HALF, children).2)
     }
 
     fn split(&mut self, axis: Axis) {
-        if !self.can_split(axis) {
+        if self.split_destination(axis).is_err() {
             return;
         }
         let launch = self.tab().shell_launch();
@@ -785,7 +839,7 @@ impl App {
         let node = splits.root.leaf_mut(old).unwrap();
         *node = Node::Split {
             axis,
-            ratio: SplitRatio::from_per_mille(500),
+            ratio: SplitRatio::HALF,
             children: Box::new([
                 std::mem::take(node),
                 Node::Leaf {
@@ -1033,6 +1087,7 @@ impl App {
             || self.tab().selected != splits.painted_command
             || self.marked != splits.painted_preedit
             || !self.pane_hover()
+            || self.split_hover_changed()
         {
             return None;
         }
@@ -1080,6 +1135,8 @@ impl App {
             let close_changed = before.close_hover != now.close_hover;
             if scrolled
                 && !full
+                // 下半分のプレビューをスクロールの画素転送に巻き込まない。
+                && !(active && self.hover == Target::Split(Axis::Down))
                 && now.history.is_none()
                 && now.command.0.is_none()
                 && self.pane_images(index).is_none()
@@ -1147,7 +1204,11 @@ impl App {
     fn pane_hover(&self) -> bool {
         matches!(
             self.hover,
-            Target::None | Target::Screen | Target::PaneResize(_) | Target::ClosePane(_)
+            Target::None
+                | Target::Screen
+                | Target::PaneResize(_)
+                | Target::ClosePane(_)
+                | Target::Split(_)
         )
     }
 
