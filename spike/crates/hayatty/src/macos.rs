@@ -22,8 +22,8 @@ use objc2_app_kit::{
     NSGraphicsContext, NSImage, NSLayoutManager, NSMenu, NSMenuItem, NSPasteboard,
     NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
     NSPasteboardTypeTIFF, NSStringDrawing, NSTextInputClient, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask as Mask,
-    NSWorkspace,
+    NSTrackingAreaOptions, NSView, NSViewToolTipOwner, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask as Mask, NSWorkspace,
 };
 use objc2_core_foundation::{CFRange, CFRetained, CFString, Type};
 use objc2_core_graphics::{CGColor, CGContext};
@@ -2573,6 +2573,16 @@ define_class!(
     #[ivars = RefCell<App>]
     struct View;
     unsafe impl NSObjectProtocol for View {}
+    unsafe impl NSViewToolTipOwner for View {
+        #[unsafe(method_id(view:stringForToolTip:point:userData:))]
+        unsafe fn tab_tooltip(&self, _view: &NSView, _tag: objc2_app_kit::NSToolTipTag,
+            point: NSPoint, _data: *mut std::ffi::c_void) -> Retained<NSString> {
+            self.ivars().try_borrow().ok()
+                .and_then(|app| app.tab_tooltip_at(point.x as i32, point.y as i32)
+                    .map(|title| NSString::from_str(&title)))
+                .unwrap_or_default()
+        }
+    }
     unsafe impl NSDraggingDestination for View {
         #[unsafe(method(draggingEntered:))]
         fn drag_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
@@ -2735,6 +2745,9 @@ define_class!(
             let resized = (w,h)!=(app.width,app.height);
             if resized {app.resize(w,h);}
             let bands = OUTPUT_BANDS.take().filter(|b| !resized && Some(dirty) == b.bounds(&app));
+            if bands.is_none() {
+                self.sync_tab_tooltips(&app);
+            }
             let complete = full || bands.is_some();
             FRAMES.with_borrow_mut(|frames|frames.painting(begin,interval,complete));
             app.omit_cursor = cursor::prepare(self,&mut app,begin,full);
@@ -3023,6 +3036,29 @@ define_class!(
     }
 );
 impl View {
+    fn sync_tab_tooltips(&self, app: &App) {
+        // One region per visible slot lets AppKit switch tips between adjacent tabs.
+        // The owner resolves the current tab and its title only when the tip opens.
+        thread_local! {
+            static STRIP: std::cell::Cell<(i32, i32, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+        }
+        let count = if app.searching() {
+            0
+        } else {
+            app.visible_tab_count()
+        };
+        let strip = (app.header_x(0), app.tab_width(), count);
+        if STRIP.replace(strip) == strip {
+            return;
+        }
+        self.removeAllToolTips();
+        for slot in 0..count {
+            let area = rect(app.header_x(slot), BAR, app.tab_width(), 42);
+            // SAFETY: the owner is this view and implements NSViewToolTipOwner. No user data.
+            unsafe { self.addToolTipRect_owner_userData(area, self, std::ptr::null_mut()) };
+        }
+    }
+
     fn sync_display_scale(&self) {
         if let Some(window) = self.window()
             && let Ok(mut app) = self.ivars().try_borrow_mut()

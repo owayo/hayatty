@@ -1,7 +1,7 @@
 //! Only title changes request a delayed frame. Drawing for another reason can
 //! always use the latest title, even while the request is pending.
-use super::{App, Tab, sync_output::HOLD};
-use std::time::Instant;
+use super::{App, Tab, Target, sync_output::HOLD};
+use std::{borrow::Cow, time::Instant};
 
 pub(super) struct Refresh {
     next: Instant,
@@ -45,7 +45,25 @@ impl Tab {
     }
 }
 
+impl Target {
+    pub(crate) fn tab_index(self) -> Option<usize> {
+        match self {
+            Self::Tab(i) | Self::Close(i) | Self::Mcp(i) => Some(i),
+            _ => None,
+        }
+    }
+}
+
 impl App {
+    // The strip or title can change between entering a tab and the system asking for its text.
+    pub(crate) fn tab_tooltip_at(&self, x: i32, y: i32) -> Option<Cow<'_, str>> {
+        if self.reorder.is_some() {
+            return None;
+        }
+        let index = self.hit(x, y).tab_index()?;
+        Some(self.workspace().tabs.get(index)?.display_name())
+    }
+
     pub(super) fn flush_titles(&mut self, now: Instant, force: bool) -> bool {
         let mut changed = false;
         let capacity = self.capacity();
@@ -80,10 +98,38 @@ impl App {
 #[cfg(test)]
 mod tests {
     use crate::app::{
-        Output,
+        BAR, Output,
         tests::{app, connect_output},
     };
     use std::time::Instant;
+
+    #[test]
+    fn tab_tooltip_reads_the_full_current_title_without_selecting_the_tab() {
+        let mut a = app();
+        let bg = connect_output(&mut a.spaces[0].tabs[0]);
+        let x = a.header_x(0) + 42;
+        let y = BAR + 20;
+        let title = "ビルド結果と次の作業 & 確認事項 🔍 最後まで表示";
+        bg.send(Output::from_bytes(format!("\x1b]2;{title}\x07").as_bytes()))
+            .unwrap();
+        a.sync_output();
+        assert_eq!(a.tab_tooltip_at(x, y).as_deref(), Some(title));
+        assert_eq!(
+            a.tab_tooltip_at(a.header_x(1) - 8, y).as_deref(),
+            Some(title)
+        );
+        assert_eq!(a.workspace().active, 1);
+        assert_eq!(
+            a.tab_tooltip_at(a.header_x(1) + 42, y).as_deref(),
+            Some("test 2")
+        );
+        a.spaces[0].tabs[0].custom_name = Some("作業用".into());
+        assert_eq!(a.tab_tooltip_at(x, y).as_deref(), Some("作業用"));
+        assert!(a.tab_tooltip_at(a.header_x(2) + 10, y).is_none());
+        assert!(a.tab_tooltip_at(x, BAR + 42).is_none());
+        a.toggle_history_search();
+        assert!(a.tab_tooltip_at(x, y).is_none());
+    }
 
     #[test]
     fn title_is_temporary_and_a_manual_name_wins() {

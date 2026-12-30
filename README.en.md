@@ -91,7 +91,8 @@ Open **System Settings** → [**Privacy & Security**](https://support.apple.com/
 | Cursor | Blinks while waiting and lights up as soon as you press a key or output arrives. Editors can select a block, underline or bar, blinking or steady, with DECSCUSR. |
 | [Image previews](docs/usage.md#see-images-you-paste-into-claude-code) | Click an image thumbnail in Claude Code to view it at native size. Windows requires bundled ConPTY, the default. |
 | Reverse video | `CSI ?5h` swaps the default text and background colors in the current tab. `CSI ?5l` restores them. |
-| Tab titles | Tabs show the title set by the app with OSC 0 or 2. A name you set takes precedence. |
+| Tab titles | Tabs show the title set by the app with OSC 0 or 2. A name you set takes precedence. Hover over a tab to read its full title. |
+| Tab width | Tabs share the available space equally. You can toggle this in **Settings → Theme → Auto-adjust tab width**. |
 | Tab progress | See the progress of tools that send OSC 9;4 next to the tab name. |
 | Agent status | See when a tool that sends OSC 7501 needs approval or finishes. Click its notification to open the tab. |
 | Window size | Click the columns × rows display in the status bar to resize the window. Save frequently used sizes as presets. |
