@@ -129,17 +129,28 @@ impl PrefixSearch {
         }
     }
 
+    // 続きを読まなくても、検索語を含むと決まったか。
+    pub(super) fn found(&self) -> bool {
+        match self {
+            Self::Plain(suffix) => suffix.is_none(),
+            Self::Sigma { suffixes, .. } => suffixes.iter().all(Option::is_none),
+        }
+    }
+
     pub(super) fn includes(&self, query: &Query, text: &str) -> bool {
-        query.includes(|| match self {
-            Self::Plain(suffix) => suffix.as_ref().is_none_or(|previous| {
-                let mut joined = previous.clone();
-                joined.push_str(text);
-                query.matcher()(&joined)
-            }),
-            Self::Sigma { cased, suffixes } => {
-                let before = if *cased { 'a' } else { ' ' };
-                sigma_suffix(query, suffixes, before, text, ' ').is_none()
-            }
+        query.includes(|| {
+            self.found()
+                || match self {
+                    Self::Plain(suffix) => suffix.as_ref().is_some_and(|previous| {
+                        let mut joined = previous.clone();
+                        joined.push_str(text);
+                        query.matcher()(&joined)
+                    }),
+                    Self::Sigma { cased, suffixes } => {
+                        let before = if *cased { 'a' } else { ' ' };
+                        sigma_suffix(query, suffixes, before, text, ' ').is_none()
+                    }
+                }
         })
     }
 

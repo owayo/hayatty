@@ -43,13 +43,7 @@ impl Viewport {
     }
 
     pub(super) fn count(self, text: &str) -> usize {
-        if text.len() <= usize::from(self.cols) {
-            1
-        } else if text.is_ascii() {
-            hayatty_vt::wrap::row_count(text, true, self.cols) as usize
-        } else {
-            Wrap::from_text(text, self.cols).count()
-        }
+        hayatty_vt::wrap::text_row_count(text, self.cols) as usize
     }
 
     // end は現在の表示行（含まない）、または最終行の次。通った論理行だけ数える。

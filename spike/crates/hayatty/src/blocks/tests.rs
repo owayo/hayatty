@@ -1,4 +1,5 @@
 use super::*;
+mod log;
 mod split;
 
 impl Filter {
@@ -265,11 +266,11 @@ fn check_large_filter(count: usize) {
     }
     finish_scan(&mut f, &mut t);
     assert_eq!((f.matched(), f.total()), (count, count));
-    assert_eq!(f.paged().view.len(), 40);
+    assert_eq!(f.visible_rows(usize::MAX).count(), 40);
     f.extend_query("z", 120);
     finish_scan(&mut f, &mut t);
     assert_eq!((f.matched(), f.total()), (0, count));
-    assert!(f.paged().view.is_empty());
+    assert_eq!(f.visible_rows(usize::MAX).count(), 0);
 }
 
 fn finish_scan(f: &mut Filter, t: &mut Terminal) {

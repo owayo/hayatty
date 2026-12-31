@@ -181,7 +181,7 @@ impl Filter {
 
     pub fn hide(&mut self) {
         if let Index::Paged(scan) = &mut self.index {
-            scan.view = Vec::new();
+            scan.hide();
         }
     }
 
@@ -215,14 +215,14 @@ impl Filter {
     }
 
     pub fn visible_rows(&self, count: usize) -> impl Iterator<Item = &str> {
-        let (buffer, view) = match &self.index {
-            Index::Buffered(buffer) => (Some(buffer), &[][..]),
-            Index::Paged(scan) => (None, scan.view.as_slice()),
+        let (buffer, scan) = match &self.index {
+            Index::Buffered(buffer) => (Some(buffer), None),
+            Index::Paged(scan) => (None, Some(scan)),
         };
         buffer
             .into_iter()
             .flat_map(Buffered::visible_rows)
-            .chain(view.iter().map(String::as_str))
+            .chain(scan.into_iter().flat_map(Paged::visible_rows))
             .take(count)
     }
 
