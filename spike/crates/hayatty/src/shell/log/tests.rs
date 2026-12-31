@@ -3,6 +3,8 @@ use crate::{
     app::App,
     shell::{Input, Launch, PtyBytes},
 };
+#[cfg(windows)]
+use std::process::Stdio;
 use std::{
     fs, thread,
     time::{Duration, Instant},
@@ -149,25 +151,256 @@ fn drains_both_streams_in_pipe_order_through_the_unterminated_tail() {
 
 fn remove_log_dir(dir: &std::path::Path) -> io::Result<()> {
     // A background process can briefly retain the working directory after
-    // the log has ended. Retry only that sharing violation, never the test.
+    // the log has ended.
     #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
-        let start = Instant::now();
-        loop {
-            match fs::remove_dir(dir) {
-                Err(e)
-                    if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
-                        && start.elapsed() < TIMEOUT =>
-                {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                result => return result,
-            }
-        }
-    }
+    return remove_unused(|| fs::remove_dir(dir));
     #[cfg(not(windows))]
     fs::remove_dir(dir)
+}
+
+/// Retry only a sharing violation, never the test.
+#[cfg(windows)]
+fn remove_unused(remove: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    let start = Instant::now();
+    loop {
+        match remove() {
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+                    && start.elapsed() < TIMEOUT =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// Runs once, as soon as the next command of this thread exists.
+    pub(super) static SPAWNED: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
+
+#[cfg(windows)]
+const EXIT_ARGS: [&str; 3] = [
+    "--ignored",
+    "--exact",
+    "shell::log::tests::exits_while_starting_a_command",
+];
+#[cfg(windows)]
+const EXIT_ROLE: &str = "HAYATTY_TEST_LOG_EXIT";
+
+#[cfg(windows)]
+#[test]
+#[ignore = "subprocess fixture for a_process_that_ends_while_starting_a_command_leaves_nothing"]
+fn exits_while_starting_a_command() {
+    let Ok(role) = std::env::var(EXIT_ROLE) else {
+        return;
+    };
+    if role == "command" {
+        thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(EXIT_ARGS).env(EXIT_ROLE, "command");
+    let run = |command| {
+        Control::new().capture(command, |mut out| io::copy(&mut out, &mut io::sink()).ok())
+    };
+    if role == "created" {
+        SPAWNED.set(Some(Box::new(|| std::process::exit(9))));
+        run(command);
+        unreachable!("the command did not start");
+    }
+    let delay = Duration::from_micros(role.parse().unwrap());
+    let (ready, started) = mpsc::channel();
+    thread::spawn(move || {
+        ready.send(()).unwrap();
+        run(command);
+    });
+    started.recv().unwrap();
+    let start = Instant::now();
+    while start.elapsed() < delay {
+        std::hint::spin_loop();
+    }
+    std::process::exit(9);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_process_that_ends_while_starting_a_command_leaves_nothing() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let dir = std::env::temp_dir().join(format!("hayatty-log-exit-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let log = dir.join("output.log");
+    let exe = std::env::current_exe().unwrap();
+    // End right after the command exists, then at several points of its start.
+    let delays = (0..24).map(|i| (i * 250).to_string());
+    for role in std::iter::once("created".to_owned()).chain(delays) {
+        // Like a redirection in PowerShell, this does not let anyone delete a file in use.
+        let output = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&log)
+            .unwrap();
+        let mut parent = Command::new(&exe)
+            .args(EXIT_ARGS)
+            .env(EXIT_ROLE, &role)
+            .stdin(Stdio::null())
+            .stdout(output)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(parent.wait().unwrap().code(), Some(9), "{role}");
+        // `parent` keeps its process ID from being used again.
+        let start = Instant::now();
+        loop {
+            let mut left = hayatty_pty::child_processes(parent.id()).unwrap();
+            left.retain(|child| exe.file_name().is_some_and(|name| *name == *child.exe));
+            if left.is_empty() {
+                break;
+            }
+            assert!(start.elapsed() < TIMEOUT, "after {role}: {left:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+        remove_unused(|| fs::remove_file(&log)).unwrap();
+    }
+    fs::remove_dir(&dir).unwrap();
+}
+
+#[cfg(windows)]
+const REPORT_ARGS: [&str; 4] = [
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "shell::log::tests::reports_how_it_started",
+];
+#[cfg(windows)]
+const REPORT_HANDLE: &str = "HAYATTY_TEST_LOG_HANDLE";
+#[cfg(windows)]
+const REPORT_BYTES: usize = 54_321;
+
+#[cfg(windows)]
+#[test]
+#[ignore = "subprocess fixture for commands_start_like_those_of_the_standard_library"]
+fn reports_how_it_started() {
+    use std::{mem::ManuallyDrop, os::windows::io::FromRawHandle};
+
+    let Ok(handle) = std::env::var(REPORT_HANDLE) else {
+        return;
+    };
+    println!("arguments {:?}", std::env::args_os().collect::<Vec<_>>());
+    println!("variables {:?}", std::env::vars_os().collect::<Vec<_>>());
+    println!("directory {:?}", std::env::current_dir().unwrap());
+    println!("input {:?}", io::read_to_string(io::stdin()).unwrap());
+    eprintln!("error output");
+    let handle = handle.parse::<usize>().unwrap() as *mut std::ffi::c_void;
+    // SAFETY: only the size is read, and the handle is never closed. Without a file behind the
+    // number, the call fails.
+    let file = ManuallyDrop::new(unsafe { fs::File::from_raw_handle(handle) });
+    let inherited = file
+        .metadata()
+        .is_ok_and(|m| m.len() == REPORT_BYTES as u64);
+    println!("inherited {inherited}");
+    std::process::exit(-7);
+}
+
+#[cfg(windows)]
+#[test]
+fn commands_start_like_those_of_the_standard_library() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+    let dir = std::env::temp_dir().join(format!("hayatty 起動 {}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    // A file that this process passes on, like an output that its own parent redirected.
+    fs::write(dir.join("open"), [0; REPORT_BYTES]).unwrap();
+    let open = fs::File::open(dir.join("open")).unwrap();
+    // SAFETY: the file stays open until the end of the test.
+    let marked = unsafe {
+        SetHandleInformation(
+            open.as_raw_handle(),
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    };
+    assert_ne!(marked, 0);
+
+    // The extension is added to a path as well as to a name.
+    let exe = std::env::current_exe().unwrap().with_extension("");
+    let command = || {
+        let mut command = Command::new(&exe);
+        command
+            .args(REPORT_ARGS)
+            .args([
+                "two words",
+                "",
+                r#"say "hi""#,
+                r#"no"space"#,
+                r"C:\dir\",
+                r"C:\a b\",
+            ])
+            .args([r#"C:\a b\" c"#, "tab\there", "line\nbreak", "日本語 の 値"])
+            .env(REPORT_HANDLE, (open.as_raw_handle() as usize).to_string())
+            .env("HAYATTY_test_値", "a=b 値")
+            .env_remove("temp")
+            .current_dir(&dir);
+        command
+    };
+    let start = |command, errors: Option<PipeWriter>| {
+        let control = Control::new();
+        let (mut reader, writer) = io::pipe().unwrap();
+        let (mut child, group) = platform::spawn(command, writer, errors).unwrap();
+        control.attach(group);
+        let mut output = String::new();
+        reader.read_to_string(&mut output).unwrap();
+        (output, platform::wait(&mut child, &control).unwrap().0)
+    };
+    let expected = command().stdin(Stdio::null()).output().unwrap();
+    let text = String::from_utf8(expected.stdout).unwrap();
+    // The standard library passes on every handle, which kept logs open.
+    assert!(text.contains("inherited true"), "{text}");
+    let text = text.replace("inherited true", "inherited false");
+    let (output, status) = start(command(), None);
+    assert_eq!(output, text);
+    assert_eq!(status, expected.status);
+    assert_eq!(status.code(), Some(-7));
+
+    let (mut reader, writer) = io::pipe().unwrap();
+    assert_eq!(start(command(), Some(writer)).0, text);
+    let mut errors = String::new();
+    reader.read_to_string(&mut errors).unwrap();
+    assert_eq!(errors.trim_end(), "error output");
+
+    // A name is looked up outside of the current directory, and has to be a program.
+    let mut shell = Command::new("cmd");
+    shell.args(["/d", "/c", "echo two  words"]);
+    assert_eq!(start(shell, None).0, "two  words\r\n");
+    for (name, kind) in [
+        ("hayatty-test-missing", io::ErrorKind::NotFound),
+        ("", io::ErrorKind::InvalidInput),
+        ("a\0b", io::ErrorKind::InvalidInput),
+    ] {
+        let (_reader, writer) = io::pipe().unwrap();
+        let error = platform::spawn(Command::new(name), writer, None)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), kind, "{name:?}");
+    }
+    let batch = dir.join("script.cmd");
+    fs::write(&batch, "@exit /b 0\r\n").unwrap();
+    for name in [batch.clone(), dir.join("script.cmd. ")] {
+        let (_reader, writer) = io::pipe().unwrap();
+        assert!(platform::spawn(Command::new(name), writer, None).is_err());
+    }
+    drop(open);
+    for file in [dir.join("open"), batch] {
+        remove_unused(|| fs::remove_file(&file)).unwrap();
+    }
+    remove_log_dir(&dir).unwrap();
 }
 
 #[cfg(windows)]

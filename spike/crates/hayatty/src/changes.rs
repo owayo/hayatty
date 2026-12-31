@@ -9,10 +9,10 @@ mod watch;
 #[path = "changes/macos.rs"]
 mod watch;
 use std::{
-    cell::{Cell, OnceCell, RefCell},
-    io::{BufRead, BufReader, Read},
+    cell::{Cell, OnceCell},
+    io::{BufRead, BufReader, PipeReader, Read},
     path::{Path, PathBuf},
-    process::{ChildStdout, Command, Stdio},
+    process::Command,
     sync::{
         Arc, Condvar, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
@@ -161,7 +161,7 @@ impl RepositoryName {
         {
             self.directory_changed();
             // An empty status can also mean the first check is still pending.
-            // The worker will request a repaint if the label actually changes.
+            // The lookup will request a repaint if the label actually changes.
             let _ = self.get(path, tracker);
             return repo.is_some();
         }
@@ -186,15 +186,39 @@ impl RepositoryName {
                 previous,
                 resolved: OnceLock::new(),
             });
-            tracker.schedule(|state| {
-                // Dropping or changing a tab also cancels its queued lookup.
-                state.names.retain(|(_, slot)| slot.strong_count() != 0);
-                state.names.push((path.to_owned(), Arc::downgrade(&result)));
-            });
+            tracker.look_up(path, &result);
             result
         });
         result.displayed().filter(|name| !name.trim().is_empty())
     }
+}
+
+/// Drives with a lookup under way at the same time. Usually there is one, for a few milliseconds.
+const MAX_SEARCHES: usize = 4;
+
+/// The drive of a folder, read from its path alone. A drive that does not answer blocks every
+/// access to it, but not to the others.
+fn drive(path: &Path) -> &Path {
+    // `C:\`, `/Volumes/name` or `/`.
+    let parts = match path.starts_with("/Volumes") {
+        _ if cfg!(windows) => 2,
+        true => 3,
+        false => 1,
+    };
+    let below = path.components().count().saturating_sub(parts);
+    path.ancestors().nth(below).unwrap_or(path)
+}
+
+/// The name of the canonical folder of a repository, as `read_status` gives it.
+fn root_name(root: &Path) -> Option<Box<str>> {
+    if let Some(name) = root.file_name() {
+        return Some(name.to_string_lossy().into());
+    }
+    // The repository is a whole drive. A network share is left without a name.
+    let root = root.to_str()?;
+    #[cfg(windows)]
+    let root = root.strip_prefix(r"\\?\")?.strip_suffix('\\')?;
+    (!root.starts_with("UNC")).then(|| root.into())
 }
 
 fn repository_name(path: &Path) -> Option<Box<str>> {
@@ -212,7 +236,7 @@ fn repository_name(path: &Path) -> Option<Box<str>> {
                     .is_ok()
                 && &header == b"gitdir: ")
         {
-            return Some(root.file_name()?.to_string_lossy().into());
+            return root_name(root);
         }
     }
     None
@@ -223,7 +247,7 @@ fn run_git<T>(
     shared: &Shared,
     path: &Path,
     args: &[&str],
-    parse: impl FnOnce(ChildStdout) -> Option<T>,
+    parse: impl FnOnce(PipeReader) -> Option<T>,
 ) -> Option<(bool, T)> {
     if !local_path(path) {
         return None;
@@ -242,9 +266,7 @@ fn run_git<T>(
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
+        .env("GIT_NO_LAZY_FETCH", "1");
     shared.capture(git, |out| {
         #[cfg(feature = "measure-ui")]
         crate::measure::git_started();
@@ -727,6 +749,8 @@ struct Check {
 // 通知が重なっても、今のタブについて次に調べる時刻と最後の結果だけを持つ。
 struct Schedule {
     names: Vec<(PathBuf, Weak<NameResult>)>,
+    /// The drives that a thread is reading for `names`.
+    searching: Vec<PathBuf>,
     target: Option<Arc<Request>>,
     // The one status worker can be between commands when the user leaves.
     // Keep cancellation in effect until it starts the next check.
@@ -750,6 +774,7 @@ impl Schedule {
     fn new() -> Self {
         Self {
             names: Vec::new(),
+            searching: Vec::new(),
             target: None,
             cancelled: false,
             git: None,
@@ -766,6 +791,26 @@ impl Schedule {
             retry_git: false,
             closed: false,
         }
+    }
+
+    /// Reserve a drive that has a lookup waiting and no thread yet.
+    fn next_drive(&mut self) -> Option<PathBuf> {
+        if !self.visible || self.closed || self.searching.len() >= MAX_SEARCHES {
+            return None;
+        }
+        let mut waiting = self.names.iter().map(|(path, _)| drive(path));
+        let free = waiting.find(|drive| !self.searching.iter().any(|busy| busy == drive))?;
+        let free = free.to_owned();
+        self.searching.push(free.clone());
+        Some(free)
+    }
+
+    /// The name that Git gave this folder. What a new target shows before its check does not count.
+    fn checked_name(&self, path: &Path) -> Option<Box<str>> {
+        let checked =
+            self.earliest.is_some() && self.target.as_ref().is_some_and(|t| t.path == path);
+        let repo = self.result.as_ref().filter(|_| checked)?;
+        Some(repo.name.as_str().into())
     }
 
     fn refresh(&mut self, now: Instant) {
@@ -921,13 +966,16 @@ struct Shared {
     changed: Condvar,
     ready: AtomicBool,
     name_ready: AtomicBool,
+    /// Stands in for a drive that does not answer.
+    #[cfg(test)]
+    before_lookup: OnceLock<tests::BeforeLookup>,
 }
 
 impl Shared {
     fn capture<T>(
         &self,
         command: Command,
-        parse: impl FnOnce(ChildStdout) -> Option<T>,
+        parse: impl FnOnce(PipeReader) -> Option<T>,
     ) -> Option<(bool, T)> {
         let control = ProcessControl::new();
         {
@@ -949,6 +997,56 @@ impl Shared {
         watch::signal(self);
     }
 
+    fn next_drive(&self) -> Option<PathBuf> {
+        self.state.lock().unwrap().next_drive()
+    }
+
+    /// Read the queued names of `drive`, then those of any drive that has no thread. It takes no
+    /// lock while it reads, and Git never waits for it.
+    fn search(&self, mut drive: PathBuf, wake: &Wake) {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            let next = state
+                .names
+                .iter()
+                .position(|(path, _)| self::drive(path) == drive)
+                .filter(|_| state.visible && !state.closed);
+            let Some(next) = next else {
+                state.searching.retain(|busy| *busy != drive);
+                let Some(other) = state.next_drive() else {
+                    return;
+                };
+                drive = other;
+                continue;
+            };
+            let (path, slot) = state.names.remove(next);
+            if slot.strong_count() == 0 {
+                continue;
+            }
+            drop(state);
+            #[cfg(test)]
+            if let Some(wait) = self.before_lookup.get() {
+                wait(&path);
+            }
+            let found = repository_name(&path);
+            state = self.state.lock().unwrap();
+            let Some(slot) = slot.upgrade() else {
+                continue;
+            };
+            // Git may have read the same folder in the meantime, and its answer counts.
+            let name = state.checked_name(&path).or(found);
+            let folder = path.file_name().and_then(|s| s.to_str());
+            let changed = slot.previous.as_deref().or(folder) != name.as_deref().or(folder);
+            let _ = slot.resolved.set(name);
+            // One request to repaint covers every name found before the window gets to it.
+            if changed && !self.name_ready.swap(true, Ordering::AcqRel) {
+                drop(state);
+                wake();
+                state = self.state.lock().unwrap();
+            }
+        }
+    }
+
     fn monitor(self: Arc<Self>, wake: Wake) {
         let mut monitor = Monitor::default();
         let mut state = self.state.lock().unwrap();
@@ -956,36 +1054,6 @@ impl Shared {
             if monitor.target.is_some() && (!state.visible || state.target.is_none()) {
                 drop(state);
                 monitor = Monitor::default();
-                state = self.state.lock().unwrap();
-                continue;
-            }
-            // A due status check has priority. Do no file I/O under the lock.
-            if state.visible
-                && !state.names.is_empty()
-                && state.due.is_none_or(|due| due.at > Instant::now())
-                && let Some((path, slot)) = state.names.pop()
-            {
-                // The selected tab's check may have finished while this was queued.
-                let known = state
-                    .target
-                    .as_ref()
-                    .filter(|target| target.path == path)
-                    .and(state.result.as_ref())
-                    .map(|repo| Box::<str>::from(repo.name.as_str()));
-                drop(state);
-                if slot.strong_count() != 0 {
-                    let name = known.or_else(|| repository_name(&path));
-                    if let Some(slot) = slot.upgrade() {
-                        let folder = path.file_name().and_then(|s| s.to_str());
-                        let changed =
-                            slot.previous.as_deref().or(folder) != name.as_deref().or(folder);
-                        let _ = slot.resolved.set(name);
-                        if changed {
-                            self.name_ready.store(true, Ordering::Release);
-                            wake();
-                        }
-                    }
-                }
                 state = self.state.lock().unwrap();
                 continue;
             }
@@ -1044,7 +1112,9 @@ impl Shared {
 
 pub struct Tracker {
     shared: Arc<Shared>,
-    wake: RefCell<Option<Wake>>,
+    wake: Wake,
+    /// The status thread has started.
+    monitoring: Cell<bool>,
     current: Option<Arc<Request>>,
     // The last results of the folders shown before.
     recent: Vec<(Arc<Request>, Repository)>,
@@ -1061,8 +1131,11 @@ impl Tracker {
                 changed: Condvar::new(),
                 ready: AtomicBool::new(false),
                 name_ready: AtomicBool::new(false),
+                #[cfg(test)]
+                before_lookup: OnceLock::new(),
             }),
-            wake: RefCell::new(Some(wake)),
+            wake,
+            monitoring: Cell::new(false),
             current: None,
             recent: Vec::new(),
             value: None,
@@ -1079,7 +1152,6 @@ impl Tracker {
         let previous = state.due;
         update(&mut state);
         let due = state.due;
-        let names = state.visible && !state.closed && !state.names.is_empty();
         let stop = if state.cancelled {
             state.git.take()
         } else {
@@ -1090,21 +1162,42 @@ impl Tracker {
             control.cancel();
         }
         // 初めて表示中のタブに有効なパスが来るまでスレッドを作らない。
-        let mut pending = self.wake.borrow_mut();
-        if (due.is_some() || names)
-            && let Some(wake) = pending.as_ref()
-        {
-            let shared = self.shared.clone();
-            let notify = wake.clone();
-            if std::thread::Builder::new()
+        if due.is_some() && !self.monitoring.get() {
+            let (shared, wake) = (self.shared.clone(), self.wake.clone());
+            let started = std::thread::Builder::new()
                 .name("git-status".into())
-                .spawn(move || shared.monitor(notify))
-                .is_ok()
-            {
-                *pending = None;
-            }
-        } else if names || previous != due || due.is_none() {
+                .spawn(move || shared.monitor(wake));
+            self.monitoring.set(started.is_ok());
+        } else if previous != due || due.is_none() {
             self.shared.notify();
+        }
+    }
+
+    fn look_up(&self, path: &Path, result: &Arc<NameResult>) {
+        let mut state = self.shared.state.lock().unwrap();
+        // Dropping or changing a tab also cancels its queued lookup.
+        state.names.retain(|(_, slot)| slot.strong_count() != 0);
+        state.names.push((path.to_owned(), Arc::downgrade(result)));
+        drop(state);
+        self.start_searches();
+    }
+
+    /// A lookup takes far less time than the first check of Git, so it does not wait for one. The
+    /// threads end with the queue. If a drive does not answer, its own thread is the only one held.
+    fn start_searches(&self) {
+        while let Some(drive) = self.shared.next_drive() {
+            let (shared, wake) = (self.shared.clone(), self.wake.clone());
+            let reserved = drive.clone();
+            let started = std::thread::Builder::new()
+                .name("repository-names".into())
+                .stack_size(128 * 1024)
+                .spawn(move || shared.search(drive, &wake));
+            if started.is_err() {
+                // The names stay in the queue for the next request.
+                let mut state = self.shared.state.lock().unwrap();
+                state.searching.retain(|busy| *busy != reserved);
+                return;
+            }
         }
     }
 
@@ -1126,6 +1219,7 @@ impl Tracker {
                 state.refresh(Instant::now());
             }
         });
+        self.start_searches();
     }
 
     pub fn switch(&mut self, path: &Path, diff: bool, refresh: bool) -> bool {
@@ -1205,6 +1299,8 @@ mod tests {
         super::git(&tracker.shared, path, args)
     }
 
+    pub(super) type BeforeLookup = Box<dyn Fn(&Path) + Send + Sync>;
+
     // Count actual process starts only on the thread running the synthetic check.
     thread_local! {
         pub(super) static GIT_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1268,10 +1364,198 @@ mod tests {
         assert!(tracker.take_name_change());
         assert!(!tracker.take_name_change());
         assert_eq!(name.get(&child, &tracker), Some("project"));
+        assert!(!tracker.monitoring.get());
         assert!(tracker.current.is_none());
         assert!(tracker.value.is_none());
         std::fs::write(child.join(".git"), "gitdir: ../.git/modules/src\n").unwrap();
         assert_eq!(repository_name(&child).as_deref(), Some("src"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `count` repositories, each with a subfolder. The folders of the restored workspaces.
+    fn subfolders(root: &Path, count: usize) -> Vec<PathBuf> {
+        (0..count)
+            .map(|i| {
+                let project = root.join(format!("project-{i}"));
+                let git = project.join(".git");
+                for folder in [
+                    &git.join("objects"),
+                    &git.join("refs"),
+                    &project.join("src"),
+                ] {
+                    std::fs::create_dir_all(folder).unwrap();
+                }
+                std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+                project.join("src")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn names_appear_while_git_is_still_reading_the_selected_tab() {
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        let root = scratch("names-first");
+        let folders = subfolders(&root, 20);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake: Wake = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let mut tracker = Tracker::new(wake.clone());
+        // This test runs the status thread itself, to hold its first check halfway.
+        tracker.monitoring.set(true);
+        tracker.switch(&folders[0], true, false);
+        let (reached, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let worker = tracker.shared.clone();
+        let git = std::thread::spawn(move || {
+            BEFORE_WATCHES.set(Some(Box::new(move || {
+                reached.send(()).unwrap();
+                let _ = released.recv();
+            })));
+            worker.monitor(wake);
+        });
+        held.recv_timeout(TIMEOUT).unwrap();
+
+        let names: Vec<_> = folders.iter().map(|_| RepositoryName::default()).collect();
+        let known = || {
+            let known = folders.iter().zip(&names).enumerate();
+            known
+                .filter(|(i, (path, name))| {
+                    name.get(path, &tracker) == Some(&*format!("project-{i}"))
+                })
+                .count()
+        };
+        while known() < folders.len() {
+            // Twenty names on one drive need one thread.
+            assert!(tracker.shared.state.lock().unwrap().searching.len() <= 1);
+            rx.recv_timeout(TIMEOUT)
+                .expect("the names wait for the check of the selected tab");
+            assert!(tracker.take_name_change());
+        }
+        // The selected tab still waits for Git, which was asked for nothing more.
+        assert!(!tracker.shared.ready.load(Ordering::Acquire));
+        drop(release);
+        while !tracker.shared.ready.load(Ordering::Acquire) {
+            rx.recv_timeout(TIMEOUT).unwrap();
+        }
+        assert!(tracker.switch(&folders[0], true, false));
+        assert_eq!(tracker.value.as_ref().unwrap().name, "project-0");
+        drop(tracker);
+        git.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_drive_that_does_not_answer_holds_up_only_its_own_names() {
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        let root = scratch("names-dead");
+        let folders = subfolders(&root, 3);
+        let dead = |name: &str| {
+            if cfg!(windows) {
+                PathBuf::from(format!(r"{name}:\src"))
+            } else {
+                PathBuf::from(format!("/Volumes/hayatty-test-{name}/src"))
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut tracker = Tracker::new(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let (reached, held) = std::sync::mpsc::channel();
+        let live = root.clone();
+        let hook = tracker.shared.before_lookup.set(Box::new(move |path| {
+            if !path.starts_with(&live) {
+                reached.send(path.to_owned()).unwrap();
+                let _ = released.lock().unwrap().recv();
+            }
+        }));
+        assert!(hook.is_ok());
+        let searching = |tracker: &Tracker| tracker.shared.state.lock().unwrap().searching.len();
+
+        // However many folders of the drive are shown, they hold one thread.
+        let stuck: Vec<_> = (0..20).map(|_| RepositoryName::default()).collect();
+        for name in &stuck {
+            assert_eq!(name.get(&dead("Q"), &tracker), None);
+        }
+        assert_eq!(held.recv_timeout(TIMEOUT).unwrap(), dead("Q"));
+        assert_eq!(searching(&tracker), 1);
+
+        // The names on another drive and the status of the selected tab still arrive.
+        tracker.switch(&folders[0], true, false);
+        let names: Vec<_> = folders.iter().map(|_| RepositoryName::default()).collect();
+        let known = |tracker: &Tracker| {
+            let mut all = folders.iter().zip(&names);
+            all.all(|(path, name)| name.get(path, tracker).is_some())
+        };
+        while !known(&tracker) || tracker.value.is_none() {
+            rx.recv_timeout(TIMEOUT).unwrap();
+            tracker.take_name_change();
+            tracker.switch(&folders[0], true, false);
+        }
+        assert!(
+            stuck
+                .iter()
+                .all(|name| name.get(&dead("Q"), &tracker).is_none())
+        );
+
+        // More such drives add threads only up to the limit.
+        let more: Vec<_> = ["R", "S", "T", "U", "V"].map(dead).into();
+        let waiting: Vec<_> = more.iter().map(|_| RepositoryName::default()).collect();
+        for (path, name) in more.iter().zip(&waiting) {
+            assert_eq!(name.get(path, &tracker), None);
+        }
+        for _ in 1..MAX_SEARCHES {
+            held.recv_timeout(TIMEOUT).unwrap();
+        }
+        assert_eq!(searching(&tracker), MAX_SEARCHES);
+        assert!(held.try_recv().is_err());
+
+        // Closing does not wait for the drives, and the threads end once they answer.
+        let shared = tracker.shared.clone();
+        drop(tracker);
+        drop(release);
+        let start = Instant::now();
+        while !shared.state.lock().unwrap().searching.is_empty() {
+            assert!(start.elapsed() < TIMEOUT);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(held.try_recv().is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_name_that_git_reads_replaces_a_quick_lookup() {
+        let root = scratch("names-git");
+        let (project, elsewhere) = (root.join("project"), root.join("elsewhere"));
+        repository(&project, "main", "one\n");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let setting = ["config", "core.worktree", elsewhere.to_str().unwrap()];
+        git(&project, &setting).unwrap();
+        assert_eq!(repository_name(&project).as_deref(), Some("project"));
+
+        let mut tracker = Tracker::new(Arc::new(|| {}));
+        tracker.monitoring.set(true);
+        tracker.switch(&project, false, false);
+        let mut name = RepositoryName::default();
+        assert_eq!(name.get(&project, &tracker), None);
+        while name.get(&project, &tracker).is_none() {
+            std::thread::yield_now();
+        }
+        assert_eq!(name.get(&project, &tracker), Some("project"));
+        let value = read(tracker.current.as_ref().unwrap());
+        assert!(finish(&mut tracker, value));
+        // A lookup that ends after the check already uses its answer.
+        let late = RepositoryName::default();
+        assert_eq!(late.get(&project, &tracker), None);
+        while late.get(&project, &tracker).is_none() {
+            std::thread::yield_now();
+        }
+        assert_eq!(late.get(&project, &tracker), Some("elsewhere"));
+        assert!(tracker.switch(&project, false, false));
+        assert!(name.invalidate_if_changed(&project, &tracker));
+        assert_eq!(name.get(&project, &tracker), Some("elsewhere"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1294,6 +1578,12 @@ mod tests {
         request.diff = true;
         assert!(read(&request).unwrap().changes.is_some());
         std::fs::remove_dir_all(root).unwrap();
+        // A lookup finds a repository in the root of a drive under the same name.
+        let top = std::env::temp_dir().canonicalize().unwrap();
+        assert_eq!(
+            root_name(top.ancestors().last().unwrap()).as_deref(),
+            Some(name)
+        );
     }
 
     #[test]
@@ -1855,7 +2145,7 @@ mod tests {
         std::fs::write(commit_one_line(&two), "one\ntwo\n").unwrap();
         for action in ["switch", "hide", "close"] {
             let mut tracker = Tracker::new(Arc::new(|| {}));
-            *tracker.wake.get_mut() = None;
+            tracker.monitoring.set(true);
             tracker.switch(&one, true, true);
             let shared = tracker.shared.clone();
             {
@@ -1955,7 +2245,7 @@ mod tests {
     #[test]
     fn folders_shown_before_start_from_their_last_result() {
         let mut tracker = Tracker::new(Arc::new(|| {}));
-        *tracker.wake.get_mut() = None;
+        tracker.monitoring.set(true);
         let dir = |name: &str| std::env::temp_dir().join(name);
         let on = |branch: &str| {
             Some(Repository {
@@ -2112,7 +2402,7 @@ mod tests {
     #[test]
     fn switching_inside_a_known_worktree_keeps_the_status_while_git_checks() {
         let mut tracker = Tracker::new(Arc::new(|| {}));
-        *tracker.wake.get_mut() = None;
+        tracker.monitoring.set(true);
         let root = std::env::temp_dir().join("Work");
         let src = root.join("src");
         let docs = root.join("docs");
@@ -2617,17 +2907,17 @@ mod tests {
             let _ = tx.send(());
         }));
         tracker.switch(Path::new("relative"), false, true);
-        assert!(tracker.wake.borrow().is_some());
+        assert!(!tracker.monitoring.get());
         tracker.set_window_visible(false);
         tracker.switch(&root.join("other"), true, true);
         tracker.switch(&root, false, true);
         tracker.set_window_focus(false);
         tracker.set_window_focus(true);
         assert!(tracker.shared.state.lock().unwrap().due.is_none());
-        assert!(tracker.wake.borrow().is_some());
+        assert!(!tracker.monitoring.get());
         assert!(rx.try_recv().is_err());
         tracker.set_window_visible(true);
-        assert!(tracker.wake.borrow().is_none());
+        assert!(tracker.monitoring.get());
         rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(tracker.switch(&root, false, false));
         assert_eq!(tracker.value.as_ref().unwrap().branch, "feature/visible");

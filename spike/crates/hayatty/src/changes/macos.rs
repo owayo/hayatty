@@ -155,13 +155,13 @@ mod tests {
         const MUST_SCAN_SUB_DIRS: u32 = 0x01;
         const EVENT_IDS_WRAPPED: u32 = 0x08;
         const ROOT_CHANGED: u32 = 0x20;
-        let mut tracker = Tracker::new(Arc::new(|| {}));
+        let tracker = Tracker::new(Arc::new(|| {}));
         let request = Arc::new(Request {
             path: "/Work".into(),
             diff: false,
         });
         let shared = tracker.shared.clone();
-        *tracker.wake.get_mut() = None;
+        tracker.monitoring.set(true);
         shared.state.lock().unwrap().target = Some(request.clone());
         let target = Target {
             shared: shared.clone(),

@@ -167,7 +167,13 @@ pub(crate) fn register_primary_menu(script: &std::path::Path) -> io::Result<()> 
             "Available under “Show more options”."
         )));
     }
-    registration_result(register(script)?.status()?.code())
+    let mut command = register(script)?;
+    let mut child = {
+        // The script may wait for consent, so it must not hold the pipe of a Git command.
+        let _inheriting = hayatty_pty::inheritance_lock();
+        command.spawn()?
+    };
+    registration_result(child.wait()?.code())
 }
 
 fn registration_result(code: Option<i32>) -> io::Result<()> {

@@ -3484,13 +3484,16 @@ impl App {
     }
 
     fn refresh_git(&mut self, force: bool) -> bool {
-        let tab = self.spaces[self.current].tab();
+        let space = &self.spaces[self.current];
+        let tab = space.tab();
         #[cfg(target_os = "macos")]
         if tab.reported_directory().is_some() {
             return self.changes.switch(std::path::Path::new(""), false, false);
         }
+        // Another tab in the folder of the first one checks the name of the workspace, too.
+        let names_it = space.tabs[0].dir == tab.dir;
         let changed = self.changes.switch(&tab.dir, self.show_git, force);
-        if changed && self.workspace().active == 0 {
+        if changed && names_it {
             let first = &mut self.spaces[self.current].tabs[0];
             self.chrome_dirty |= first
                 .repository
@@ -6232,6 +6235,55 @@ pub(crate) mod tests {
         wait_for(&mut a, "plain");
         drop(a);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn creating_or_deleting_the_repository_renames_the_workspace_from_any_tab_in_its_folder() {
+        let root =
+            std::env::temp_dir().join(format!("hayatty-sidebar-init-{}", std::process::id()));
+        let project = root.join("project");
+        let src = project.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        // On Windows, a check that is still running keeps its folder in use.
+        let remove = |path: &std::path::Path| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while let Err(error) = std::fs::remove_dir_all(path) {
+                assert!(Instant::now() < deadline, "{error}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        for active in [0, 1] {
+            let mut a = app();
+            a.select_tab(active);
+            for tab in &mut a.spaces[0].tabs {
+                let output = connect_output(tab);
+                output.send(Output::Directory(src.clone())).unwrap();
+            }
+            let mut wait_for = |expected: &str| {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                a.sync_output();
+                while a.workspace().display_name(&a) != expected
+                    || a.changes.value.is_some() != (expected == "project")
+                {
+                    assert!(Instant::now() < deadline, "{expected} with tab {active}");
+                    std::thread::sleep(Duration::from_millis(10));
+                    // Coming back to the window asks Git again, as a prompt does.
+                    a.changes.set_window_focus(false);
+                    a.changes.set_window_focus(true);
+                    a.sync_output();
+                }
+            };
+            wait_for("src");
+            let init = std::process::Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .arg(&project)
+                .status();
+            assert!(init.unwrap().success());
+            wait_for("project");
+            remove(&project.join(".git"));
+            wait_for("src");
+        }
+        remove(&root);
     }
 
     #[test]

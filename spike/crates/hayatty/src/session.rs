@@ -471,10 +471,14 @@ fn spawn_window() -> io::Result<u32> {
     #[cfg(target_os = "macos")]
     return crate::platform::spawn_window(None);
     #[cfg(windows)]
-    Ok(process::Command::new(std::env::current_exe()?)
-        .arg(CHILD_FLAG)
-        .spawn()?
-        .id())
+    {
+        // A window that inherits the pipe of a Git command would keep it open until it closes.
+        let _inheriting = hayatty_pty::inheritance_lock();
+        Ok(process::Command::new(std::env::current_exe()?)
+            .arg(CHILD_FLAG)
+            .spawn()?
+            .id())
+    }
 }
 
 // Only the first normal launch restores the whole session. Shared locks disappear

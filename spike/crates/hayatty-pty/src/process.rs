@@ -2,27 +2,36 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::ffi::c_void;
+use std::ffi::{OsStr, OsString, c_void};
+use std::fs::File;
 use std::io;
 use std::marker::PhantomData;
-use std::path::Path;
-use std::ptr::{null, null_mut};
+use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle as StdHandle};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr::{from_ref, null, null_mut};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use windows_sys::Win32::Foundation::{
-    FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_BAD_EXE_FORMAT, ERROR_FILE_NOT_FOUND, FILETIME, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Globalization::{
     CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal,
 };
+use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
 use windows_sys::Win32::System::Console::HPCON;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetCurrentThread, GetExitCodeProcess,
-    GetProcessTimes, GetThreadTimes, InitializeProcThreadAttributeList, OpenProcess,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetCurrentThread, GetExitCodeProcess, GetProcessTimes, GetThreadTimes,
+    InitializeProcThreadAttributeList, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, STARTF_USESTDHANDLES,
     STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
@@ -494,23 +503,23 @@ impl<'a> AttributeList<'a> {
         })
     }
 
-    /// 属性を 1 つだけ持つ一覧を作る。
+    /// 属性を `attributes` 個まで足せる、空の一覧を作る。
+    fn new(attributes: u32) -> io::Result<Self> {
+        let size = Self::required_bytes(attributes)?;
+        Self::initialize(vec![0usize; size.div_ceil(size_of::<usize>())], attributes)
+    }
+
+    /// 属性を 1 つ足す。
     ///
     /// # Safety
     ///
     /// `value` と `bytes` は、`attribute` の決まりどおりであること。`value` が指す領域は、一覧を
     /// 使い終えるまで有効であること。
-    unsafe fn with_attribute(
-        attribute: u32,
-        value: *const c_void,
-        bytes: usize,
-    ) -> io::Result<Self> {
-        let size = Self::required_bytes(1)?;
-        let mut list = Self::initialize(vec![0usize; size.div_ceil(size_of::<usize>())], 1)?;
+    unsafe fn add(&mut self, attribute: u32, value: *const c_void, bytes: usize) -> io::Result<()> {
         // SAFETY: 一覧は初期化済みである。値と大きさは、呼び出し側が決まりどおりに渡す。
         let ok = unsafe {
             UpdateProcThreadAttribute(
-                list.ptr(),
+                self.ptr(),
                 0,
                 attribute as usize,
                 value,
@@ -522,31 +531,42 @@ impl<'a> AttributeList<'a> {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(list)
+        Ok(())
     }
 
     fn with_pseudoconsole(hpc: HPCON) -> io::Result<Self> {
+        let mut list = Self::new(1)?;
         // SAFETY: 疑似コンソールの属性は、値そのもの（HPCON）をポインタの位置に渡す決まりである。
         // 大きさは HPCON の大きさを渡す。
         unsafe {
-            Self::with_attribute(
+            list.add(
                 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
                 hpcon_as_ptr(hpc),
                 size_of::<HPCON>(),
-            )
+            )?;
         }
+        Ok(list)
     }
 
     /// 子プロセスへ渡すハンドルを、並びにあるものだけに限る。
     pub(crate) fn with_handles(handles: &'a [HANDLE]) -> io::Result<Self> {
+        let mut list = Self::new(1)?;
+        list.add_handles(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles)?;
+        Ok(list)
+    }
+
+    /// 渡すハンドルを並びにあるものだけに限り、子プロセスを作ると同時に `jobs` へ入れる。
+    fn with_handles_in_jobs(handles: &'a [HANDLE], jobs: &'a [HANDLE]) -> io::Result<Self> {
+        let mut list = Self::new(2)?;
+        list.add_handles(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles)?;
+        list.add_handles(PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs)?;
+        Ok(list)
+    }
+
+    /// 値がハンドルの並びである属性を足す。
+    fn add_handles(&mut self, attribute: u32, handles: &'a [HANDLE]) -> io::Result<()> {
         // SAFETY: 並びの先頭と、並び全体の大きさを渡す決まりである。並びは一覧より長く生きる。
-        unsafe {
-            Self::with_attribute(
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                handles.as_ptr().cast(),
-                size_of_val(handles),
-            )
-        }
+        unsafe { self.add(attribute, handles.as_ptr().cast(), size_of_val(handles)) }
     }
 
     pub(crate) fn ptr(&mut self) -> *mut c_void {
@@ -697,6 +717,277 @@ pub fn spawn(pc: &PseudoConsole, options: &SpawnOptions<'_>) -> io::Result<Child
         }
     }
     Ok(child)
+}
+
+/// 標準ライブラリの型へ渡す。[`spawn_in_job`] に渡すパイプを、大きさを決めて作るのに使う。
+impl From<OwnedHandle> for StdHandle {
+    fn from(handle: OwnedHandle) -> Self {
+        // SAFETY: 開いた自分のハンドルである。`into_raw` は閉じずに手放すので、持ち主は 1 つのままになる。
+        unsafe { StdHandle::from_raw_handle(handle.into_raw()) }
+    }
+}
+
+/// 継承できるハンドルを開いている間、持っておく鍵。
+///
+/// `std::process::Command` は、自分のプロセスの継承できるハンドルを全部、子へ渡す。[`spawn_in_job`] が
+/// パイプの書く側を継承できるようにしている間に、ほかのスレッドが `Command` で子を作ると、その子も
+/// 書く側を持つ。その子が終わるまで、パイプの終わりが読む側に届かない。動いたまま残る子を `Command` で
+/// 作るときは、この鍵を取ってから作る。
+pub fn inheritance_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 端末につながない子プロセスを、`job` に入れた状態で作る。
+///
+/// 標準入力は空にする。`errors` が無ければ、標準エラー出力は捨てる。コンソールのウィンドウは出さない。
+/// `output` と `errors` は、戻るまでに閉じる。
+///
+/// # 作ると同時にジョブへ入れる
+///
+/// 作った後に `AssignProcessToJobObject` を呼ぶと、その間に自分のプロセスが終わったときに、ジョブに
+/// 入っていない子が残る。ジョブを属性で渡せば、OS は子を作ると同時にジョブへ入れる。
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` を付けたジョブなら、自分がいつ終わっても子は残らない。
+///
+/// # 継承するハンドル
+///
+/// 子へ渡すのは標準入出力の 3 つだけである。自分が親から継承したハンドル（向け直された標準出力の
+/// ファイルなど）は渡さない。
+///
+/// # `Command` の扱い
+///
+/// 実行ファイルの探し方、引数の囲み方、環境変数、作業ディレクトリは、`Command::spawn` と同じである。
+/// `Command` から読み取れない指定（標準入出力、`creation_flags`、`env_clear`）は使わない。`raw_arg` も
+/// ふつうの引数として囲む。バッチファイルは、引数の読み方が違うので断る。
+pub fn spawn_in_job(
+    command: &Command,
+    job: &OwnedHandle,
+    output: StdHandle,
+    errors: Option<StdHandle>,
+) -> io::Result<Child> {
+    let program = find_program(command)?;
+    let application = terminated(
+        program.as_os_str().encode_wide(),
+        crate::PtyError::CommandNul,
+    )?;
+    // 名前は囲むだけにする。パスに引用符は入らない。
+    let mut line = vec![u16::from(b'"')];
+    line.extend(command.get_program().encode_wide());
+    line.push(u16::from(b'"'));
+    for arg in command.get_args() {
+        line.push(u16::from(b' '));
+        push_arg(&mut line, arg);
+    }
+    let mut line = terminated(line, crate::PtyError::CommandNul)?;
+    let directory = command
+        .get_current_dir()
+        .map(|dir| terminated(dir.as_os_str().encode_wide(), crate::PtyError::DirectoryNul))
+        .transpose()?;
+    let environment = changed_environment(command)?;
+
+    let input = StdHandle::from(File::open(r"\\.\NUL")?);
+    let errors = match errors {
+        Some(errors) => errors,
+        None => File::options().write(true).open(r"\\.\NUL")?.into(),
+    };
+    // 鍵を放すのは、継承できるハンドルを閉じた後である。後に作った変数から先に捨てられる。
+    let _inheriting = inheritance_lock();
+    let streams = [input, output, errors];
+    let handles = streams.each_ref().map(|stream| stream.as_raw_handle());
+    for handle in handles {
+        // SAFETY: `streams` が持つ、開いたハンドルである。
+        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let jobs = [job.as_raw()];
+    let mut attributes = AttributeList::with_handles_in_jobs(&handles, &jobs)?;
+    // SAFETY: この構造体は、整数とポインタだけからなる。全部のビットが 0 の値は正しい値である。
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    let [input, output, errors] = handles;
+    startup.StartupInfo.hStdInput = input;
+    startup.StartupInfo.hStdOutput = output;
+    startup.StartupInfo.hStdError = errors;
+    startup.lpAttributeList = attributes.ptr();
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY: 文字列はどれも NUL で終わり、コマンドラインは書き換えてよい領域にある。環境のブロックは
+    // NUL 2 つで終わる UTF-16 で、その印を付けている。起動の情報は拡張版で、その印を付けている。
+    // ポインタは拡張版の構造体の全体を指す。並びに入れたハンドルとジョブは、呼び出しの間、開いている。
+    let ok = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            line.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            environment.as_ref().map_or(null(), |e| e.as_ptr().cast()),
+            directory.as_ref().map_or(null(), |d| d.as_ptr()),
+            from_ref(&startup).cast::<STARTUPINFOW>(),
+            &mut info,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: 成功したので、2 つとも、いま作られた自分のハンドルである。スレッドは使わないので閉じる。
+    let process = unsafe {
+        drop(OwnedHandle::from_raw(info.hThread));
+        OwnedHandle::from_raw(info.hProcess)
+    };
+    let process = process.ok_or_else(|| {
+        io::Error::other(crate::PtyError::InvalidHandle("CreateProcessW (hProcess)"))
+    })?;
+    Ok(Child {
+        process,
+        pid: info.dwProcessId,
+        removed_env: Vec::new(),
+    })
+}
+
+/// NUL で終わる UTF-16 にする。途中に NUL があると、そこで切れて違う意味になるので断る。
+fn terminated(text: impl IntoIterator<Item = u16>, nul: crate::PtyError) -> io::Result<Vec<u16>> {
+    let mut text: Vec<u16> = text.into_iter().collect();
+    if text.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, nul));
+    }
+    text.push(0);
+    Ok(text)
+}
+
+/// 引数 1 つを、`std::process::Command` と同じ形で足す。
+///
+/// [`quote_arg`] は、空白が無くても囲むことがある。`cmd /c` に渡す文字列では、読まれ方が変わる。
+fn push_arg(line: &mut Vec<u16>, arg: &OsStr) {
+    let bytes = arg.as_encoded_bytes();
+    let quote = bytes.is_empty() || bytes.iter().any(|b| matches!(b, b' ' | b'\t'));
+    let (quotation, backslash) = (u16::from(b'"'), u16::from(b'\\'));
+    if quote {
+        line.push(quotation);
+    }
+    let mut backslashes = 0;
+    for unit in arg.encode_wide() {
+        if unit == backslash {
+            backslashes += 1;
+        } else {
+            if unit == quotation {
+                // 引用符の前の `\` は 2 倍にし、引用符そのものにも `\` を付ける。
+                line.extend(std::iter::repeat_n(backslash, backslashes + 1));
+            }
+            backslashes = 0;
+        }
+        line.push(unit);
+    }
+    if quote {
+        // 閉じる引用符の前の `\` は 2 倍にする。
+        line.extend(std::iter::repeat_n(backslash, backslashes));
+        line.push(quotation);
+    }
+}
+
+/// `command` が環境変数を変えるなら、変えた結果のブロックを返す。変えないなら `None`（親と同じ）。
+fn changed_environment(command: &Command) -> io::Result<Option<Vec<u16>>> {
+    if command.get_envs().len() == 0 {
+        return Ok(None);
+    }
+    let key = |name: &OsStr| EnvName(name.encode_wide().collect());
+    let mut vars: BTreeMap<EnvName, OsString> = std::env::vars_os()
+        .map(|(name, value)| (key(&name), value))
+        .collect();
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => vars.insert(key(name), value.to_owned()),
+            None => vars.remove(&key(name)),
+        };
+    }
+    let mut block = Vec::new();
+    for (EnvName(name), value) in vars {
+        let nul = crate::PtyError::EnvValueNul(String::from_utf16_lossy(&name));
+        let equals = u16::from(b'=');
+        let entry = name.into_iter().chain([equals]).chain(value.encode_wide());
+        block.extend(terminated(entry, nul)?);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Ok(Some(block))
+}
+
+/// 起動する実行ファイル。`std::process::Command` と同じ順で探す。
+///
+/// `CreateProcessW` に名前だけを渡すと、`PATH` より先に、自分の作業ディレクトリを探す。そこに同じ
+/// 名前のファイルがあれば、それを起動してしまう。
+fn find_program(command: &Command) -> io::Result<PathBuf> {
+    fn folders(paths: &OsStr) -> impl Iterator<Item = PathBuf> {
+        std::env::split_paths(paths).filter(|path| !path.as_os_str().is_empty())
+    }
+    let program = command.get_program();
+    let bytes = program.as_encoded_bytes();
+    let separator = |b: &u8| matches!(b, b'\\' | b'/');
+    if bytes.last().is_none_or(separator) || bytes.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let found = if bytes.iter().any(separator) {
+        let named = bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe");
+        let mut with_extension = program.to_owned();
+        with_extension.push(".exe");
+        if !named && exists(with_extension.as_ref()) {
+            with_extension.into()
+        } else {
+            PathBuf::from(program)
+        }
+    } else {
+        let mut changes = command.get_envs();
+        let changed = changes.find(|(name, _)| name.eq_ignore_ascii_case("PATH"));
+        let own = std::env::current_exe().ok();
+        let inherited = std::env::var_os("PATH");
+        let extension = bytes.contains(&b'.');
+        changed
+            .and_then(|(_, paths)| paths)
+            .into_iter()
+            .flat_map(folders)
+            .chain(own.as_deref().and_then(Path::parent).map(Path::to_owned))
+            .chain(system_folder(GetSystemDirectoryW))
+            .chain(system_folder(GetWindowsDirectoryW))
+            .chain(inherited.as_deref().into_iter().flat_map(folders))
+            .map(|folder| {
+                let mut path = folder.join(program);
+                if !extension {
+                    path.set_extension("exe");
+                }
+                path
+            })
+            .find(|path| exists(path))
+            .ok_or_else(|| io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND as i32))?
+    };
+    // 末尾の空白と点は、OS がファイルを開くときに落とす。落とした後の名前で見る。
+    let batch = std::path::absolute(&found)?
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"));
+    if batch {
+        return Err(io::Error::from_raw_os_error(ERROR_BAD_EXE_FORMAT as i32));
+    }
+    Ok(found)
+}
+
+/// `path` があるか。リンクはたどらない。
+fn exists(path: &Path) -> bool {
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: NUL で終わる文字列である。
+    unsafe { GetFileAttributesW(path.as_ptr()) != INVALID_FILE_ATTRIBUTES }
+}
+
+/// Windows のフォルダを、`read` で尋ねる。
+fn system_folder(read: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Option<PathBuf> {
+    let mut buf = [0u16; 260];
+    // SAFETY: 書き込める領域と、その長さ（文字の数）を渡す。足りなければ、要る長さが返る。
+    let len = unsafe { read(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    (1..buf.len())
+        .contains(&len)
+        .then(|| OsString::from_wide(&buf[..len]).into())
 }
 
 /// プロセスの一覧の 1 件。

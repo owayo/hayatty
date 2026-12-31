@@ -9,6 +9,7 @@
 //! |---|---|
 //! | [`PseudoConsole`] | 疑似コンソール。作る、大きさを変える、参照を手放す、閉じる |
 //! | [`spawn`] | 疑似コンソールにつないだ子プロセスを起動する |
+//! | [`spawn_in_job`] | 端末につながない子プロセスを、ジョブに入れた状態で起動する |
 //! | [`hub`] | 1 本のスレッドで全部の疑似コンソールを読み書きする。製品のタブが使う |
 //! | [`Session`] | 疑似コンソールごとにスレッドを持つ。記録と計測の道具が使う |
 //! | [`EnvPlan`] | 子プロセスへ渡す環境変数の足し引き |
@@ -57,8 +58,9 @@ pub use handle::{
 #[cfg(windows)]
 pub use process::{
     Child, CpuTimes, EnvPlan, HostProcess, ProcessEntry, ResolvedEnv, SpawnOptions,
-    child_processes, command_line, current_thread_cpu_times, open_process_for_query,
-    process_cpu_times, process_exit_time, quote_arg, self_cpu_times, spawn, wait_process,
+    child_processes, command_line, current_thread_cpu_times, inheritance_lock,
+    open_process_for_query, process_cpu_times, process_exit_time, quote_arg, self_cpu_times, spawn,
+    spawn_in_job, wait_process,
 };
 #[cfg(windows)]
 pub use session::{

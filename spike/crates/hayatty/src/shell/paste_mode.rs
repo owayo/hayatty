@@ -119,13 +119,16 @@ pub(super) fn confirmed(question: Question, pid: u32) -> bool {
     cmd.args(["--exact", "shell::paste_mode::check_child"])
         .env("HAYATTY_TEST_PROBE", question.flag())
         .env("HAYATTY_TEST_PROBE_PID", pid.to_string());
-    let Ok(mut child) = cmd
-        .creation_flags(DETACHED_PROCESS)
+    cmd.creation_flags(DETACHED_PROCESS)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    let spawned = {
+        // 同時に作る Git のパイプを受け継がせない。待つ間は、ほかの起動を止めない。
+        let _inheriting = hayatty_pty::inheritance_lock();
+        cmd.spawn()
+    };
+    let Ok(mut child) = spawned else {
         return false;
     };
     // SAFETY: 子のハンドルを借りて待つ。応答がなければ通常の貼り付け確認に戻す。
