@@ -95,6 +95,129 @@ fn scroll_ten_times(lines: i32) -> impl FnOnce(&mut Filter, &mut Terminal) {
 }
 
 #[test]
+fn narrowing_and_copying_skip_settled_pages_without_matches() {
+    let (mut t, b) = log(10_000, japanese);
+    let mut f = Filter::new(&mut t, &b, false, 120);
+    f.fit(ROWS);
+    f.extend_query("need", 120);
+    finish_scan(&mut f, &mut t);
+    for letter in ["l", "e"] {
+        for copy in [false, true] {
+            let unpacked = t.history().stats().unpacked;
+            paged::READ.set([0; 2]);
+            if copy {
+                assert_eq!(f.copy_result(&mut t), "needle");
+            } else {
+                f.extend_query(letter, 120);
+                finish_scan(&mut f, &mut t);
+                assert_eq!((f.total(), f.matched()), (10_000, 1));
+                assert!(f.visible_rows(ROWS).eq(["needle"]));
+            }
+            assert!(paged::READ.get()[0] <= 40, "{:?}", paged::READ.get());
+            assert_eq!(t.history().stats().unpacked, unpacked);
+        }
+    }
+}
+
+#[test]
+fn copying_and_narrowing_keep_the_order_during_a_scan_and_after_edits() {
+    let (mut t, b) = log(12_000, |i| match i {
+        2 => "Needle A\r\n".to_owned(),
+        5_000 => "needless B\r\n".to_owned(),
+        10_000 => "need C\r\n".to_owned(),
+        _ => "other\r\n".to_owned(),
+    });
+    let mut f = Filter::new(&mut t, &b, false, 120);
+    f.fit(ROWS);
+    f.extend_query("need", 120);
+    for _ in 0..3 {
+        f.step(&mut t);
+    }
+    assert!(f.scanning());
+    assert_eq!(
+        f.copy_result(&mut t),
+        "Needle A\nneedless B\nneed C\nneedle"
+    );
+    f.extend_query("le", 120);
+    assert_eq!(f.copy_result(&mut t), "Needle A\nneedless B\nneedle");
+    finish_scan(&mut f, &mut t);
+    paged::READ.set([0; 2]);
+    assert_eq!(f.copy_result(&mut t), "Needle A\nneedless B\nneedle");
+    assert!(paged::READ.get()[0] <= 256 + paged::LINES + 40);
+    f.toggle_case(120);
+    finish_scan(&mut f, &mut t);
+    assert_eq!(f.copy_result(&mut t), "needless B\nneedle");
+    f.backspace(120);
+    f.backspace(120);
+    finish_scan(&mut f, &mut t);
+    assert_eq!(f.copy_result(&mut t), "needless B\nneed C\nneedle");
+    // 上書きした画面の内容は、次の更新を待たずにコピーに反映する。
+    t.feed(b"\x1b[Aneedle D\r\n");
+    assert_eq!(f.copy_result(&mut t), "needless B\nneed C\nneedle D");
+    f.extend_query("le", 120);
+    finish_scan(&mut f, &mut t);
+    assert_eq!((f.total(), f.matched()), (12_000, 2));
+    assert!(f.visible_rows(ROWS).eq(["needless B", "needle D"]));
+    t.feed(b"\x1b[3J");
+    assert_eq!(f.copy_result(&mut t), "needle D");
+    f.refresh(&mut t, &b, 120);
+    finish_scan(&mut f, &mut t);
+    assert_eq!(f.matched(), 1);
+    assert!(f.visible_rows(ROWS).eq(["needle D"]));
+}
+
+#[test]
+fn changing_the_lowercase_prefix_or_extending_an_exclusion_can_restore_a_page() {
+    let (mut t, b) = log(6_000, |_| "ΑΣΑ\r\n".to_owned());
+    let mut f = Filter::new(&mut t, &b, false, 120);
+    f.extend_query("ΑΣ", 120);
+    finish_scan(&mut f, &mut t);
+    assert_eq!(f.matched(), 0);
+    f.extend_query("Α", 120);
+    finish_scan(&mut f, &mut t);
+    assert_eq!(f.matched(), 5_999);
+    f.toggle_exclude(120);
+    finish_scan(&mut f, &mut t);
+    assert_eq!(f.copy_result(&mut t), "needle");
+    f.extend_query("Α", 120);
+    finish_scan(&mut f, &mut t);
+    assert_eq!(f.matched(), 6_000);
+    assert_eq!(f.copy_result(&mut t), "ΑΣΑ\n".repeat(5_999) + "needle");
+}
+
+#[test]
+#[ignore = "large synthetic history"]
+fn sparse_search_reports_the_cost_of_narrowing_and_copying() {
+    for (scene, line) in [
+        ("ascii", ascii as fn(usize) -> String),
+        ("japanese", japanese),
+    ] {
+        let stages = Stages { scene };
+        for count in [100_000, 500_000] {
+            let (mut t, b) = log(count, line);
+            let mut f = Filter::new(&mut t, &b, false, 120);
+            f.fit(ROWS);
+            for _ in 0..6 {
+                if f.query().is_empty() {
+                    f.extend_query("needl", 120);
+                } else {
+                    f.backspace(120);
+                }
+                finish(&mut f, &mut t);
+                stages.run(&format!("{count} narrow"), &mut f, &mut t, |f, t| {
+                    f.extend_query("e", 120);
+                    finish(f, t);
+                });
+                assert_eq!((f.total(), f.matched()), (count, 1));
+                stages.run(&format!("{count} copy"), &mut f, &mut t, |f, t| {
+                    assert_eq!(f.copy_result(t), "needle");
+                });
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "large synthetic history"]
 fn half_a_million_lines_report_the_cost_of_appending_and_scrolling() {
     for (scene, wide) in [("ascii", false), ("japanese", true)] {

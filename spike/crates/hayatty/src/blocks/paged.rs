@@ -32,7 +32,13 @@ struct Batch {
 }
 
 impl Batch {
-    fn read(term: &mut Terminal, start: TextPos, end: TextPos, limit: usize) -> Self {
+    fn read(
+        term: &mut Terminal,
+        start: TextPos,
+        end: TextPos,
+        limit: usize,
+        stop: Option<TextPos>,
+    ) -> Self {
         let mut text = String::new();
         let mut next = None;
         let screen = term.first_primary_line_id();
@@ -54,7 +60,7 @@ impl Batch {
                     || text.len() >= BYTES
                     || (id + 2 == end.line && lines + 2 >= limit);
                 let tail = id + 1 == screen && (lines >= 128 || text.len() >= BYTES / 4);
-                if id < screen && id + 1 < end.line && (full || tail) {
+                if id < screen && id + 1 < end.line && (full || tail || Some(line) == stop) {
                     next = Some(TextPos { line: id, cell: 0 });
                     return None;
                 }
@@ -91,6 +97,23 @@ impl Batch {
     }
 }
 
+// 本文を持たず、一致しなかった区間を次の検索でも数えられるようにする。
+struct Miss {
+    start: TextPos,
+    stop: TextPos,
+    bytes: usize,
+    total: usize,
+}
+
+impl Miss {
+    fn covers(&self, start: TextPos, end: TextPos, term: &Terminal) -> bool {
+        self.start == start
+            && self.stop < end
+            && self.stop.line < term.first_primary_line_id()
+            && start >= term.history().first_pos()
+    }
+}
+
 struct Page {
     start: TextPos,
     long: Option<Box<LongLine>>,
@@ -119,6 +142,8 @@ impl Page {
 
 pub(super) struct Paged {
     pages: VecDeque<Page>,
+    // 語を延ばしている間だけ、先頭から順に pop できるよう逆順で持つ。
+    misses: Vec<Miss>,
     // まだ改行や画面に到達していない論理行。確定したら末尾の区間に引き渡す。
     open: Option<Box<LongLine>>,
     next: Option<TextPos>,
@@ -157,6 +182,7 @@ impl Paged {
     fn new(first: TextPos, end: TextPos, cols: usize, visible: usize) -> Self {
         Self {
             pages: VecDeque::new(),
+            misses: Vec::new(),
             open: None,
             next: (first < end).then_some(first),
             end,
@@ -273,6 +299,28 @@ impl Paged {
 
     pub(super) fn restart(&mut self, first: TextPos, cols: usize) {
         *self = Self::new(first, self.end, cols, self.visible);
+    }
+
+    // 次の区間の先頭までが履歴に確定している。画面を含み得る末尾と、
+    // 途中で分割した長い行は、書き換えや行の続きを見落とさないよう読み直す。
+    fn misses(&self) -> impl DoubleEndedIterator<Item = Miss> + '_ {
+        self.pages
+            .iter()
+            .zip(self.pages.iter().skip(1))
+            .filter_map(|(page, next)| {
+                (page.matched == 0 && page.long.is_none()).then_some(Miss {
+                    start: page.start,
+                    stop: next.start,
+                    bytes: page.bytes,
+                    total: page.total,
+                })
+            })
+    }
+
+    pub(super) fn narrow(&mut self, first: TextPos, cols: usize) {
+        let misses = self.misses().rev().collect();
+        self.restart(first, cols);
+        self.misses = misses;
     }
 
     pub(super) fn retain(&mut self, term: &mut Terminal, first: TextPos, query: &Query) {
@@ -436,12 +484,40 @@ impl Paged {
             return;
         }
         let Some(start) = self.next else { return };
+        let before = self.last();
+        let base = self.pages.back().map_or(0, |p| p.byte + p.bytes);
+        // 履歴の先頭が消えたら、残った行を途中から読み直す。
+        while self.misses.last().is_some_and(|m| m.start < start) {
+            self.misses.pop();
+        }
+        if self.open.is_none()
+            && self
+                .misses
+                .last()
+                .is_some_and(|m| m.covers(start, self.end, term))
+        {
+            let miss = self.misses.pop().unwrap();
+            self.pages.push_back(Page {
+                start,
+                long: None,
+                byte: base,
+                bytes: miss.bytes,
+                before,
+                rows: 0,
+                total: miss.total,
+                matched: 0,
+            });
+            self.total += miss.total;
+            self.next = Some(miss.stop);
+            return;
+        }
         let limit = if self.pages.is_empty() {
             self.visible.clamp(256, LINES)
         } else {
             LINES
         };
-        let mut batch = Batch::read(term, start, self.end, limit);
+        let stop = self.misses.last().map(|m| m.start);
+        let mut batch = Batch::read(term, start, self.end, limit, stop);
         if batch.continues {
             let next = batch.next.unwrap();
             self.open
@@ -450,8 +526,6 @@ impl Paged {
             self.next = Some(next);
             return;
         }
-        let before = self.last();
-        let base = self.pages.back().map_or(0, |p| p.byte + p.bytes);
         let mut long = self.open.take();
         if let Some(line) = &mut long {
             line.included = line.matches(query, batch.text.lines().next().unwrap_or_default());
@@ -521,6 +595,7 @@ impl Paged {
         self.screen = term.first_primary_line_id();
         self.generation = term.scroll_generation();
         if self.next.is_none() {
+            self.misses = Vec::new();
             self.scroll(if self.to_end { -i32::MAX } else { 0 }, self.visible);
         }
     }
@@ -545,7 +620,17 @@ impl Paged {
         let mut long = None;
         // 含めると決まった長い行の先頭。
         let mut found = None;
+        let mut misses = self.misses().peekable();
         while let Some(start) = next.filter(|p| *p < self.end) {
+            while misses.peek().is_some_and(|m| m.start < start) {
+                misses.next();
+            }
+            if long.is_none()
+                && let Some(miss) = misses.next_if(|m| m.covers(start, self.end, term))
+            {
+                next = Some(miss.stop);
+                continue;
+            }
             let batch = if long.is_none() && (found == next || self.expects(start, query)) {
                 let (rest, included) =
                     copy_long_line(term, start, self.end, query, separator, &mut result);
@@ -554,7 +639,7 @@ impl Paged {
                 }
                 rest
             } else {
-                Batch::read(term, start, self.end, LINES)
+                Batch::read(term, start, self.end, LINES, misses.peek().map(|m| m.start))
             };
             next = batch.next;
             if batch.continues {
