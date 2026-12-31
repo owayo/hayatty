@@ -4,8 +4,12 @@ use crate::{
     paint::{Canvas, Font},
     theme::Theme,
 };
+use std::rc::Rc;
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
+
+#[cfg(any(windows, test))]
+pub(crate) mod font;
 
 include!("emoji_normalize.rs");
 const KEYWORDS: &str = include_str!(concat!(env!("OUT_DIR"), "/emoji_keywords.tsv"));
@@ -15,6 +19,13 @@ const HEIGHT: i32 = 350;
 const COLS: usize = 11;
 const PAGE: usize = COLS * 5;
 const STEP: i32 = 42;
+/// 描画した絵文字の画像を残す枚数。端末の出力だけで増え続けないようにする。
+#[cfg(any(windows, test))]
+pub(crate) const IMAGES: usize = 64;
+/// 一覧の表示中に残す枚数。一覧だけで分類と 1 ページの 64 枚が並び、ポインターや選択で背景の
+/// 違う数枚が加わる。後ろの端末やサイドバーの絵文字も同じ所に入る。
+#[cfg(any(windows, test))]
+pub(crate) const PICKER_IMAGES: usize = 160;
 const TOP: i32 = 93;
 // Where the category name starts, and where the numbers beside it end.
 const NAME: i32 = 118;
@@ -47,22 +58,8 @@ pub struct Picker {
     first: usize,
     pub query: String,
     // The font on this computer has no glyph for these.
-    missing: Vec<char>,
+    missing: Rc<[char]>,
     values: Vec<&'static str>,
-}
-
-/// The characters of the emoji in `text`, once each, leaving out joiners, variation
-/// selectors and tags. Those only change how the others are drawn.
-#[cfg(windows)]
-fn characters(text: &[&str]) -> Vec<char> {
-    let mut chars: Vec<_> = text
-        .iter()
-        .flat_map(|glyphs| glyphs.chars())
-        .filter(|c| !matches!(c, ' ' | '\u{200d}' | '\u{fe0f}' | '\u{e0020}'..='\u{e007f}'))
-        .collect();
-    chars.sort_unstable();
-    chars.dedup();
-    chars
 }
 
 fn offered<'a>(glyphs: &'a str, missing: &[char]) -> impl Iterator<Item = &'a str> {
@@ -92,21 +89,21 @@ fn normalize_query(text: &str) -> String {
 
 impl Picker {
     pub fn new(current: &str) -> Self {
-        // The list knows newer emoji than the font may have. Ask on every opening,
-        // so that a font update makes them available.
+        // The list knows newer emoji than the font may have. Every opening checks
+        // for a font update, which makes them available.
         #[cfg(windows)]
-        let missing = crate::platform::missing_emoji(characters(GROUPS));
+        let missing = font::missing();
         #[cfg(not(windows))]
-        let missing = Vec::new();
+        let missing = [];
         Self::without(current, missing)
     }
-    fn without(current: &str, missing: Vec<char>) -> Self {
+    fn without(current: &str, missing: impl Into<Rc<[char]>>) -> Self {
         let mut p = Self {
             category: 0,
             index: 0,
             first: 0,
             query: String::new(),
-            missing,
+            missing: missing.into(),
             values: Vec::new(),
         };
         if !current.is_empty() {
@@ -162,7 +159,7 @@ impl Picker {
             if !q
                 .split_ascii_whitespace()
                 .all(|word| keywords.contains(word))
-                || glyph.contains(self.missing.as_slice())
+                || glyph.contains(&*self.missing)
             {
                 continue;
             }
@@ -580,13 +577,84 @@ mod tests {
     #[test]
     fn the_font_decides_which_characters_are_missing() {
         // U+10FFFF is a noncharacter, so no version of the font has it.
-        let chars = characters(&["😀 #️⃣ 👩‍💻 \u{10ffff} 🏴\u{e0067}\u{e007f}", "😀"]);
-        assert_eq!(chars.len(), 7, "{chars:?}");
-        assert_eq!(crate::platform::missing_emoji(chars), ['\u{10ffff}']);
-        assert!(crate::platform::missing_emoji(Vec::new()).is_empty());
+        let ask = crate::platform::missing_emoji;
+        for refresh in [false, true] {
+            let (missing, file) = ask(&['😀', '👩', '\u{10ffff}'], refresh).unwrap();
+            assert_eq!(missing, ['\u{10ffff}']);
+            // Without the file, every opening would ask the font again.
+            assert!(file.is_some());
+        }
+        assert!(ask(&[], false).unwrap().0.is_empty());
         let p = Picker::new("");
         assert!(p.values.contains(&"😀") && p.values.len() > 100);
-        assert_eq!(p.missing.capacity(), p.missing.len());
+        assert!(Rc::ptr_eq(&p.missing, &Picker::new("").missing));
+        font::changed();
+        assert_eq!(Picker::new("").missing, p.missing);
+    }
+
+    #[derive(Default)]
+    struct Images {
+        kept: crate::paint::recent::Recent<(String, u32, u32)>,
+        limit: usize,
+        drawn: usize,
+    }
+    impl Canvas for Images {
+        fn emoji(&mut self, _: i32, _: i32, ink: u32, background: u32, text: &str) {
+            let key = (text.to_owned(), ink, background);
+            if self.kept.find(|k| *k == key).is_none() {
+                self.drawn += 1;
+                self.kept.push(key, self.limit);
+            }
+        }
+        fn text_width(&self, _: Font, text: &str) -> i32 {
+            text.chars().count() as i32
+        }
+        fn text(&mut self, _: i32, _: i32, _: Font, _: u32, _: &str) {}
+        fn rect(&mut self, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32) {}
+        fn ui_icon(&mut self, _: i32, _: i32, _: crate::paint::UiIcon, _: bool) {}
+    }
+
+    #[test]
+    fn moving_over_the_list_only_draws_the_emoji_that_look_different() {
+        let ui = &crate::theme::THEMES[0];
+        let mut p = Picker::without("", []);
+        // 端末とサイドバーに出ている絵文字も、同じ描画の中で使われる。
+        let paint = |p: &Picker, c: &mut Images, hover| {
+            for i in 0..40 {
+                c.emoji(0, 0, ui.fg, ui.base, &format!("terminal {i}"));
+            }
+            c.drawn = 0;
+            p.draw(c, ui, 640, 400, hover, "");
+            c.drawn
+        };
+        let mut images = Images {
+            limit: PICKER_IMAGES,
+            ..Default::default()
+        };
+        // 選択中の「😀」は、分類と一覧で同じ画像を使う。
+        assert_eq!(paint(&p, &mut images, None), CATEGORIES.len() + PAGE - 1);
+        assert_eq!(paint(&p, &mut images, None), 0);
+        for round in 0..2 {
+            let items = (0..PAGE)
+                .map(Item::Glyph)
+                .chain((0..CATEGORIES.len()).map(Item::Category));
+            for item in items {
+                // 新しくポインターが載った 1 枚と、選択中の色が戻る 1 枚まで。
+                let drawn = paint(&p, &mut images, Some(item));
+                assert!(drawn <= 2, "{round} {item:?}: {drawn}");
+            }
+        }
+        for _ in 0..PAGE {
+            p.step(1, 0);
+            let drawn = paint(&p, &mut images, None);
+            // 端では 1 行だけ送る。
+            assert!(drawn <= COLS + 2, "{drawn}");
+        }
+        assert!(images.kept.len() <= PICKER_IMAGES);
+        // 閉じた後は、次に描く 1 枚で元の枚数へ戻る。
+        images.limit = IMAGES;
+        images.emoji(0, 0, 0, 0, "next");
+        assert_eq!(images.kept.len(), IMAGES);
     }
     #[test]
     fn scroll_tracks_rows_and_keeps_the_selection_visible() {

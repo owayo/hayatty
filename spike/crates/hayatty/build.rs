@@ -85,9 +85,11 @@ fn emoji_groups() {
     let mut dictionary = emoji::dictionary();
     let mut keywords = String::new();
     use emojis::Group;
-    use std::{env, fmt::Write, path::PathBuf};
+    use std::{collections::BTreeSet, env, fmt::Write, path::PathBuf};
     let windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     let mut groups = String::from("&[\n");
+    // Joiners, variation selectors and tags only change how the others are drawn.
+    let mut characters = BTreeSet::new();
     // The picker keeps the names and icons of these categories in the same order.
     for group in [
         Group::SmileysAndEmotion,
@@ -112,6 +114,10 @@ fn emoji_groups() {
             }
             glyphs.push_str(text);
             glyphs.push(' ');
+            characters.extend(
+                text.chars()
+                    .filter(|c| !matches!(c, '\u{200d}' | '\u{fe0f}' | '\u{e0020}'..='\u{e007f}')),
+            );
             dictionary
                 .remove(&emoji::plain(text))
                 .unwrap_or_default()
@@ -122,5 +128,7 @@ fn emoji_groups() {
     groups.push(']');
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     std::fs::write(out.join("emoji_groups.rs"), groups).unwrap();
+    let characters = format!("&{:?}", Vec::from_iter(characters));
+    std::fs::write(out.join("emoji_characters.rs"), characters).unwrap();
     std::fs::write(out.join("emoji_keywords.tsv"), keywords).unwrap();
 }

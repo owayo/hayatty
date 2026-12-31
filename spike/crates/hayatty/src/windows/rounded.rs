@@ -245,32 +245,63 @@ impl Tile {
     }
 }
 
+// The same solid pixel covers every preview size, including partial paints.
+fn blend_solid(dst: HDC, [x, y, w, h]: [i32; 4], color: u32, alpha: u8) -> bool {
+    let Some(mut source) = Dib::new(dst, 1, 1) else {
+        return false;
+    };
+    let Some(pixels) = source.pixels() else {
+        return false;
+    };
+    pixels[0] = color;
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: alpha,
+        AlphaFormat: 0,
+    };
+    // SAFETY: the 1×1 source is selected in a separate DC for this call.
+    unsafe { AlphaBlend(dst, x, y, w, h, source.dc, 0, 0, 1, 1, blend) != 0 }
+}
+
+/// AlphaBlend の丸めを推測せず、すべての明るさに 1 回だけ重ねて調べる。
+fn tint_table(dc: HDC, color: u32, alpha: u8) -> Option<paint::tint::Table> {
+    paint::tint::Table::new(color, alpha, |levels| {
+        let Some(mut image) = Dib::new(dc, levels.len() as i32, 1) else {
+            return false;
+        };
+        let Some(pixels) = image.pixels() else {
+            return false;
+        };
+        pixels.copy_from_slice(levels);
+        if !blend_solid(image.dc, [0, 0, levels.len() as i32, 1], color, alpha) {
+            return false;
+        }
+        let Some(pixels) = image.pixels() else {
+            return false;
+        };
+        levels.copy_from_slice(pixels);
+        true
+    })
+}
+
 impl Surface<'_> {
-    // The same solid pixel covers every preview size, including partial paints.
-    pub(super) fn tint_rect(&mut self, [x, y, w, h]: [i32; 4], color: u32, alpha: u8) {
-        let key = Key {
-            width: 1,
-            height: 1,
-            radius: 0,
-            color,
-            corner: None,
-        };
-        let dc = self.dc;
-        let Some(tile) = self.tile(key, |s| {
-            let mut image = Dib::new(s.dc, 1, 1)?;
-            image.pixels()?[0] = color;
-            Some(Tile { key, image })
-        }) else {
-            return;
-        };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: alpha,
-            AlphaFormat: 0,
-        };
-        // SAFETY: the 1×1 source is selected in a separate DC for this call.
-        unsafe { AlphaBlend(dc, x, y, w, h, tile.image.dc, 0, 0, 1, 1, blend) };
+    /// 描画先の画素を読めるときは、AlphaBlend の結果を写した表で塗る。
+    /// 1 画素を引き伸ばす AlphaBlend は、画面の半分を塗るだけで 1 ms 近くかかる。
+    pub(super) fn tint_rect(&mut self, area: [i32; 4], color: u32, alpha: u8) {
+        if self.dib.is_some() {
+            if !matches!(self.tint, Some(table) if table.matches(color, alpha)) {
+                *self.tint = tint_table(self.dc, color, alpha).map(Box::new);
+            }
+            if let (Some(table), Some(dib)) = (self.tint.as_deref(), self.dib.as_deref_mut()) {
+                let stride = dib.width() as usize;
+                if let Some(pixels) = dib.pixels() {
+                    table.apply(pixels, stride, area);
+                    return;
+                }
+            }
+        }
+        blend_solid(self.dc, area, color, alpha);
     }
 
     // 角と両端の直線を 1 回で合成する。透明な部分には隣の字形を残す。
@@ -512,6 +543,33 @@ mod tests {
                 }
             }
             assert!(s.tiles.iter().any(|tile| tile.key.corner.is_some()));
+        }
+    }
+
+    #[test]
+    fn a_tint_table_matches_alpha_blend_for_every_level() {
+        const SIDE: i32 = 64;
+        for (color, alpha) in [(0x4080f0, 36), (0xffffff, 36), (0, 36), (0xc02040, 200)] {
+            // すべての明るさを、チャンネルごとに違う順番で並べる。
+            let source: Vec<_> = (0..SIDE * SIDE)
+                .map(|i| {
+                    let [r, g, b] = [i, i * 7 + 31, i * 29 + 5].map(|v| v as u32 & 255);
+                    r << 16 | g << 8 | b
+                })
+                .collect();
+            let mut blended = Dib::new(null_mut(), SIDE, SIDE).unwrap();
+            blended.pixels().unwrap().copy_from_slice(&source);
+            let area = [3, 5, 50, 41];
+            assert!(blend_solid(blended.dc, area, color, alpha));
+            let table = tint_table(blended.dc, color, alpha).unwrap();
+            let mut mixed = source;
+            table.apply(&mut mixed, SIDE as usize, area);
+            let blended = blended.pixels().unwrap();
+            let wrong = mixed
+                .iter()
+                .zip(blended)
+                .position(|(a, b)| (a ^ *b) & 0xffffff != 0);
+            assert_eq!(wrong, None, "{color:06x} at {alpha}");
         }
     }
 
