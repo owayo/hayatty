@@ -256,7 +256,7 @@ fn threads() -> usize {
 
 fn wait_full(shell: &Shell) {
     let start = Instant::now();
-    while !shell.ready.as_ref().unwrap().stopped() {
+    while !shell.console().unwrap().stopped() {
         assert!(start.elapsed() < LIMIT);
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -647,7 +647,7 @@ fn output_that_nobody_takes_does_not_stop_other_tabs() {
     let quickest = answers.min().unwrap();
     // Leave room for a slow machine.
     assert!(quickest < Duration::from_millis(20), "{quickest:?}");
-    assert!(full.ready.as_ref().unwrap().stopped());
+    assert!(full.console().unwrap().stopped());
 }
 
 #[test]

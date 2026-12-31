@@ -489,19 +489,37 @@ enum Destination {
     Log(log::Control),
 }
 
+/// A live terminal already has a mailbox. Only logs and synthetic shells need a channel.
+enum Source {
+    Terminal(Console),
+    Channel(Receiver<Output>),
+}
+
 pub struct Shell {
     input: Destination,
     motion: Cell<Option<Motion>>,
-    /// The terminal that delivers the output instead of the queue. Dropping it closes the
-    /// terminal.
-    ready: Option<Console>,
-    output: Receiver<Output>,
+    output: Source,
 }
 impl Shell {
+    fn with_console(input: Sender<Input>, console: Console) -> Self {
+        Self {
+            input: Destination::Pty(input),
+            motion: Cell::new(None),
+            output: Source::Terminal(console),
+        }
+    }
+
+    fn console(&self) -> Option<&Console> {
+        match &self.output {
+            Source::Terminal(console) => Some(console),
+            Source::Channel(_) => None,
+        }
+    }
+
     pub fn try_output(&self) -> Option<Output> {
-        match &self.ready {
-            Some(console) => console.take(),
-            None => self.output.try_recv().ok(),
+        match &self.output {
+            Source::Terminal(console) => console.take(),
+            Source::Channel(output) => output.try_recv().ok(),
         }
     }
 
@@ -509,7 +527,7 @@ impl Shell {
     /// can tell.
     pub fn has_more(&self) -> Option<bool> {
         #[cfg(windows)]
-        if let Some(console) = &self.ready {
+        if let Some(console) = self.console() {
             return Some(console.has_more());
         }
         // On macOS, new output wakes the UI only after a try has found nothing (ADR-81).
@@ -520,7 +538,7 @@ impl Shell {
     /// can have arrived before that input was written.
     pub fn may_answer(&self) -> bool {
         #[cfg(windows)]
-        if let Some(console) = &self.ready {
+        if let Some(console) = self.console() {
             return console.may_answer();
         }
         true
@@ -529,15 +547,15 @@ impl Shell {
     /// Whether the other side wraps the visible rows again after a new size and sends them all.
     pub fn reflows(&self) -> bool {
         #[cfg(windows)]
-        return self.ready.as_ref().is_some_and(Console::reflows);
+        return self.console().is_some_and(Console::reflows);
         #[cfg(not(windows))]
         false
     }
 
     /// Output of the selected tab is shown at once. Other tabs share fewer wakes.
     pub fn set_foreground(&self, foreground: bool) {
-        if let Some(ready) = &self.ready {
-            ready.set_foreground(foreground);
+        if let Some(console) = self.console() {
+            console.set_foreground(foreground);
         }
     }
 
@@ -546,9 +564,11 @@ impl Shell {
         &self,
         timeout: std::time::Duration,
     ) -> Result<Output, mpsc::RecvTimeoutError> {
-        match &self.ready {
-            Some(console) => console.wait(timeout).ok_or(mpsc::RecvTimeoutError::Timeout),
-            None => self.output.recv_timeout(timeout),
+        match &self.output {
+            Source::Terminal(console) => {
+                console.wait(timeout).ok_or(mpsc::RecvTimeoutError::Timeout)
+            }
+            Source::Channel(output) => output.recv_timeout(timeout),
         }
     }
 
@@ -557,14 +577,13 @@ impl Shell {
         Self {
             input: Destination::Pty(input),
             motion: Cell::new(None),
-            output,
-            ready: None,
+            output: Source::Channel(output),
         }
     }
 
     #[cfg(windows)]
     pub fn is_conpty(&self) -> bool {
-        self.ready.is_some()
+        self.console().is_some()
     }
 
     pub fn is_log(&self) -> bool {
@@ -616,7 +635,7 @@ impl Shell {
         };
         // Before the I/O thread can write it.
         #[cfg(windows)]
-        if let Some(console) = &self.ready
+        if let Some(console) = self.console()
             && matches!(
                 command,
                 Input::Write(_) | Input::Paste(_) | Input::PasteImage(_)
@@ -625,8 +644,8 @@ impl Shell {
             console.sent();
         }
         input.send(command).map_err(|_| io::ErrorKind::BrokenPipe)?;
-        if let Some(ready) = &self.ready {
-            ready.notify();
+        if let Some(console) = self.console() {
+            console.notify();
         }
         Ok(())
     }
@@ -641,19 +660,9 @@ impl Shell {
             let (tx, output) = mpsc::sync_channel(OUTPUT_SLOTS);
             let sink = Sink { output: tx, wake };
             std::thread::spawn(move || crate::measure::echo(commands, |event| sink.send(event)));
-            return Self {
-                input: Destination::Pty(input),
-                output,
-                motion: Cell::new(None),
-                ready: None,
-            };
+            return Self::mock(input, output);
         }
-        Self {
-            input: Destination::Pty(input),
-            motion: Cell::new(None),
-            output: mpsc::channel().1,
-            ready: Some(terminal::open(launch, cols, rows, commands, wake)),
-        }
+        Self::with_console(input, terminal::open(launch, cols, rows, commands, wake))
     }
 }
 
@@ -662,6 +671,38 @@ impl Drop for Shell {
         // 端末の子プロセスの後始末は、Console を捨てるときに頼む。
         self.cancel_log();
     }
+}
+
+#[test]
+fn shell_keeps_room_for_only_one_output_source() {
+    // The old layout retained the receiver of an unused channel in every live tab.
+    type Both = (
+        Destination,
+        Cell<Option<Motion>>,
+        Option<Console>,
+        Receiver<Output>,
+    );
+    assert!(size_of::<Shell>() < size_of::<Both>());
+}
+
+#[test]
+fn queued_output_delivers_the_last_bytes_and_exit_before_disconnect() {
+    use std::time::Duration;
+    let (tx, rx) = mpsc::channel();
+    let shell = Shell::mock(mpsc::channel().0, rx);
+    assert!(shell.console().is_none());
+    assert!(shell.try_output().is_none());
+    tx.send(Output::from_bytes(b"tail")).unwrap();
+    tx.send(Output::End("Exit 0".into())).unwrap();
+    drop(tx);
+    assert!(matches!(shell.try_output(), Some(Output::Data(bytes)) if bytes.as_slice() == b"tail"));
+    assert!(
+        matches!(shell.recv_output(Duration::ZERO), Ok(Output::End(status)) if status == "Exit 0")
+    );
+    assert!(matches!(
+        shell.recv_output(Duration::ZERO),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
 }
 
 #[test]
@@ -801,18 +842,12 @@ impl Shell {
     /// A console without a process. The function adds what the I/O thread would.
     pub fn mock_console() -> (Self, impl Fn(Output)) {
         let (console, add) = console::Console::mock();
-        let shell = Self {
-            input: Destination::Pty(mpsc::channel().0),
-            motion: Cell::new(None),
-            ready: Some(console),
-            output: mpsc::channel().1,
-        };
-        (shell, add)
+        (Self::with_console(mpsc::channel().0, console), add)
     }
 
     /// The I/O thread writes one input to the mock console.
     pub fn mock_writing(&self) {
-        self.ready.as_ref().unwrap().writing();
+        self.console().unwrap().writing();
     }
 
     /// Run a command in a console of its own, on the I/O thread that tabs use.
@@ -834,12 +869,7 @@ impl Shell {
             options.cols = cols;
             Connection::open(&options)
         });
-        Self {
-            input: Destination::Pty(input),
-            motion: Cell::new(None),
-            ready: Some(console),
-            output: mpsc::channel().1,
-        }
+        Self::with_console(input, console)
     }
 }
 
@@ -877,7 +907,7 @@ mod tests {
         if matches!(backend, hayatty_pty::Backend::Bundled(_)) {
             // Let the mailbox fill up. The program then blocks until the tab catches up.
             let start = std::time::Instant::now();
-            while !shell.ready.as_ref().unwrap().stopped() {
+            while !shell.console().unwrap().stopped() {
                 assert!(start.elapsed() < Duration::from_secs(20));
                 std::thread::sleep(Duration::from_millis(5));
             }

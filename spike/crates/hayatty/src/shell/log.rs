@@ -1,7 +1,7 @@
 //! Read-only command output. There is no PTY, line editor or input worker.
 #[cfg(test)]
 mod tests;
-use super::{Destination, Output, Shell, Sink, Wake, Worker};
+use super::{Destination, Output, Shell, Sink, Source, Wake, Worker};
 use std::{
     cell::Cell,
     ffi::OsString,
@@ -104,8 +104,7 @@ pub(super) fn open(command: PathBuf, args: Vec<OsString>, dir: PathBuf, wake: Wa
     Shell {
         input,
         motion: Cell::new(None),
-        output,
-        ready: None,
+        output: Source::Channel(output),
     }
 }
 
