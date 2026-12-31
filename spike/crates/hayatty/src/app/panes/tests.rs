@@ -730,6 +730,32 @@ fn pane_scroll_only_redraws_the_line_appended_to_a_log() {
 }
 
 #[test]
+fn pane_scroll_repaints_the_down_preview_border_only_in_the_active_pane() {
+    let mut a = app();
+    grid(&mut a, 120, 40);
+    assert!(a.pane_key('d', false));
+    fill_log(&mut a);
+    a.update_hover(Target::Split(Axis::Down), 0, 0);
+    let mut damage = OutputDamage::default();
+    damage.presented(&mut a, 1.);
+    a.spaces[0].tabs[1].term.feed(b"\x1b[S");
+    a.tab_mut().term.feed(b"\r\nnext");
+    let bands = a.pane_changes(&damage).unwrap();
+    let rows: Vec<_> = bands
+        .into_iter()
+        .map(|b| (b.index, b.rows, b.shift))
+        .collect();
+    // The preview starts at row 21. Its border would move up to row 20.
+    assert_eq!(rows, [(1, 39..40, -1), (2, 20..22, -1), (2, 39..40, 0)]);
+    // A failed transfer must replace both preview bands with one full repaint.
+    let retried = a
+        .pane_updates(&damage, 1., |part, _| part.index == 1)
+        .unwrap();
+    assert_eq!(retried.bands.len(), 2);
+    assert_eq!(retried.bands[1].rows, 0..40);
+}
+
+#[test]
 fn pane_scroll_rejects_stale_pixels_and_keeps_independent_panes_separate() {
     let mut a = app();
     grid(&mut a, 160, 40);
@@ -800,6 +826,14 @@ pub(crate) fn exercise_pane_scroll(
     check(&mut a, "move in sidebar", b"", None);
     a.update_hover(Target::None, 0, 0);
     check(&mut a, "leave sidebar", b"", None);
+    for (axis, rows) in [(Axis::Right, 1), (Axis::Down, 3)] {
+        a.update_hover(Target::Split(axis), 0, 0);
+        check(&mut a, "show split preview", b"", None);
+        check(&mut a, "scroll under preview", b"\x1b[S", Some(rows));
+        check(&mut a, "reverse under preview", b"\x1b[T", Some(rows));
+    }
+    a.update_hover(Target::None, 0, 0);
+    check(&mut a, "hide split preview", b"", None);
     for target in [
         Target::Tab(0),
         Target::Close(0),

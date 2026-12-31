@@ -1143,8 +1143,6 @@ impl App {
             let close_changed = before.close_hover != now.close_hover;
             if scrolled
                 && !full
-                // 下半分のプレビューをスクロールの画素転送に巻き込まない。
-                && !(active && self.hover == Target::Split(Axis::Down))
                 && now.history.is_none()
                 && !before.has_marks
                 && !now.has_marks
@@ -1153,14 +1151,20 @@ impl App {
                 && let Some(shift) = now.shift_from(before, rows.end)
             {
                 let target = shift.max(0) as usize..rows.end - (-shift).max(0) as usize;
+                // 右分割のプレビューはどの行も同じ位置に色と境界線が付く。
+                let preview = if active && self.hover == Target::Split(Axis::Down) {
+                    crate::paint::PreviewRows::new(self)
+                } else {
+                    None
+                };
                 super::runs(
                     rows.clone(),
-                    |row| {
+                    |row: usize| {
+                        let source = row.saturating_add_signed(-shift as isize);
                         !target.contains(&row)
                             || (row == 0 && close_changed)
-                            || (active
-                                && pointer
-                                    .row_changed(row.saturating_add_signed(-shift as isize), row))
+                            || (active && pointer.row_changed(source, row))
+                            || preview.as_ref().is_some_and(|p| p.moved(source, row))
                             || text_changed(row)
                             || now.cursor.is_some_and(|c| c.0 == row)
                             || before

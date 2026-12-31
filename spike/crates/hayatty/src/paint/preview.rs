@@ -31,8 +31,7 @@ pub(crate) fn split_preview(app: &App, c: &mut impl Canvas, band: Range<i32>) {
     c.rows(None);
 }
 
-/// ペインを分けていない画面で、プレビューが行ごとに付ける色と境界線。
-#[cfg(any(windows, test))]
+/// アクティブなペインの先頭を基準にしたプレビューの色と境界線。
 pub(crate) struct PreviewRows {
     tinted: Range<i32>,
     // 右への分割の境界線は、どの行でも同じ所を通る。
@@ -40,7 +39,6 @@ pub(crate) struct PreviewRows {
     height: i32,
 }
 
-#[cfg(any(windows, test))]
 #[derive(Clone, Copy, PartialEq)]
 enum Shade {
     Plain,
@@ -49,26 +47,26 @@ enum Shade {
     Mixed,
 }
 
-#[cfg(any(windows, test))]
 impl PreviewRows {
     pub(crate) fn new(app: &App) -> Option<Self> {
         let Target::Split(axis) = app.hover else {
             return None;
         };
         let area = app.split_destination(axis).ok()?;
+        let top = area.top - app.pane_area().top;
         let border = match axis {
             Axis::Right => 0,
             Axis::Down => BORDER,
         };
         Some(Self {
-            tinted: area.top..area.top + area.height,
-            border: area.top..area.top + border,
+            tinted: top..top + area.height,
+            border: top..top + border,
             height: app.font.line_height(),
         })
     }
 
     fn shade(&self, row: usize) -> Shade {
-        let top = crate::app::TOP + row as i32 * self.height;
+        let top = row as i32 * self.height;
         let bottom = top + self.height;
         if bottom <= self.tinted.start || self.tinted.end <= top {
             Shade::Plain
@@ -222,8 +220,8 @@ mod tests {
     #[test]
     fn a_boundary_inside_a_row_never_travels_with_its_pixels() {
         let preview = PreviewRows {
-            tinted: TOP + 25..TOP + 75,
-            border: TOP + 25..TOP + 27,
+            tinted: 25..75,
+            border: 25..27,
             height: 10,
         };
         let shades = [
