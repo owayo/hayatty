@@ -22,9 +22,12 @@ pub mod commands;
 pub mod drag;
 mod echo_frames;
 pub mod headers;
+mod machine;
+mod operations;
 pub mod pipeline;
 pub mod terminals;
 mod updates;
+mod validity;
 // `make compare-ghostty-resources` plays the same clip.
 #[path = "../../hayatty-bench/src/rain.rs"]
 mod rain;
@@ -152,6 +155,7 @@ fn launch(root: &Path, report: &Path) -> io::Result<()> {
             data[clip] = collect(&dir, None, Some(clip))?;
         }
     }
+    let incomplete = validity::incomplete(&data);
     if let Ok(head) = Command::new("git")
         .args(["rev-parse", "--short=12", "HEAD"])
         .output()
@@ -159,7 +163,14 @@ fn launch(root: &Path, report: &Path) -> io::Result<()> {
     {
         data["head"] = Value::String(String::from_utf8_lossy(&head.stdout).trim().to_owned());
     }
-    fs::File::create_new(report)?.write_all(&serde_json::to_vec_pretty(&data)?)
+    fs::File::create_new(report)?.write_all(&serde_json::to_vec_pretty(&data)?)?;
+    if incomplete {
+        return Err(io::Error::other(format!(
+            "trial did not complete; keep the window visible and untouched. {} has the reasons",
+            report.display()
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Default, Copy, Clone)]
@@ -205,6 +216,8 @@ struct Samples {
     counts: Counts,
     prompt_received: bool,
     first_ns: Option<u128>,
+    focus: validity::Focus,
+    producer: Option<Producer>,
     pending: Option<Instant>,
     echoed: bool,
     end_received: bool,
@@ -228,7 +241,7 @@ pub fn active() -> bool {
 
 /// Whether a synthetic worker stands in for the shell.
 pub fn synthetic() -> bool {
-    active() && !pipeline::active() && !terminals::active()
+    operations::running() || active() && !pipeline::active() && !terminals::active()
 }
 
 pub fn trial() -> ExitCode {
@@ -398,18 +411,40 @@ pub fn echo(input: Receiver<Input>, send: impl Fn(Output) -> bool) {
                 send(Output::from_bytes(screen.as_bytes()));
             }
             b"!" => {
-                for _ in 0..BURST {
-                    if !send(Output::from_bytes(b"\r\noutput 0123456789")) {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(4));
-                }
+                let Some(producer) = burst(&send) else {
+                    return;
+                };
+                samples().producer = Some(producer);
                 send(Output::from_bytes(END));
             }
             b"V" => video::play(&send),
             _ => {}
         }
     }
+}
+
+/// What the synthetic shell spent on the lines, apart from the app that shows them.
+struct Producer {
+    total: Duration,
+    /// Longer than requested if the system delays the thread, as it does in the background.
+    slept: Duration,
+}
+
+fn burst(send: impl Fn(Output) -> bool) -> Option<Producer> {
+    let start = Instant::now();
+    let mut slept = Duration::ZERO;
+    for _ in 0..BURST {
+        if !send(Output::from_bytes(b"\r\noutput 0123456789")) {
+            return None;
+        }
+        let pause = Instant::now();
+        thread::sleep(Duration::from_millis(4));
+        slept += pause.elapsed();
+    }
+    Some(Producer {
+        total: start.elapsed(),
+        slept,
+    })
 }
 
 pub fn git_started() {
@@ -476,6 +511,7 @@ pub fn painted(begin: Instant, app: &App) {
     // A window background alone does not complete the synthetic echo trial.
     if s.prompt_received {
         s.first_ns.get_or_insert_with(now_ns);
+        s.focus.painted(app.focused);
     }
     let echo_row = headers::painted(&mut s, app);
     // Only the fixed-log trial sends keys after its setup marker.
@@ -527,15 +563,30 @@ pub fn drive(post: impl Fn(Option<u8>) + Send + 'static) {
     }
 }
 
+/// Run a section of the trial and add how busy the machine was meanwhile.
+fn measured(run: impl FnOnce() -> Option<Value>) -> Option<Value> {
+    let section = machine::Section::begin()?;
+    let mut report = run()?;
+    section.end(&mut report)?;
+    let in_front = machine::in_front();
+    samples().focus.check(in_front);
+    Some(report)
+}
+
 fn quiet(seconds: u64) -> Option<Value> {
     let before = samples().counts;
+    let thread = machine::thread_cpu_ms()?;
     let (cpu, wakes) = platform::usage()?;
     let start = Instant::now();
     thread::sleep(Duration::from_secs(seconds));
     let elapsed = start.elapsed().as_secs_f64();
     let (cpu_end, wake_end) = platform::usage()?;
+    let measuring = machine::thread_cpu_ms()? - thread;
     Some(json!({
         "seconds": elapsed, "cpu_ms": cpu_end - cpu, "wakes": wake_end - wakes,
+        // The thread of the measurement and all the others. The first clock is read outside of
+        // the second one, so rounding must not make the difference negative.
+        "threads": {"measure_cpu_ms": measuring, "app_cpu_ms": (cpu_end - cpu - measuring).max(0.)},
         "source": if cfg!(windows) {"GetMessageW + MsgWaitForMultipleObjectsEx"} else {"ri_interrupt_wkups"},
         "wakes_per_s": (wake_end - wakes) as f64 / elapsed, "events": samples().counts.delta(before)
     }))
@@ -602,12 +653,35 @@ fn typing_under_load(post: &impl Fn(Option<u8>)) -> Option<Value> {
     }))
 }
 
+fn output_trial(post: &impl Fn(Option<u8>)) -> Option<Value> {
+    let before = {
+        let mut s = samples();
+        s.burst_paints = Some(Vec::with_capacity(BURST + 1));
+        s.counts
+    };
+    let start = Instant::now();
+    post(Some(b'!'));
+    let after = wait(|s| s.end_painted)?;
+    let seconds = start.elapsed().as_secs_f64();
+    let mut s = samples();
+    let draw = distribution(s.burst_paints.take()?);
+    // The shell reports before it sends the marker that ends the trial.
+    let producer = s.producer.take()?;
+    Some(json!({
+        "lines": BURST, "seconds": seconds, "draw_ms": draw,
+        "producer_ms": producer.total.as_secs_f64() * 1000.,
+        "producer_sleep_ms": producer.slept.as_secs_f64() * 1000.,
+        "paints_per_s": (after.paints - before.paints) as f64 / seconds,
+        "events": after.delta(before)
+    }))
+}
+
 fn row_session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     post(Some(b'@'));
     thread::sleep(Duration::from_millis(200));
-    let single = typing_trial(post, KEYS, |_| 40)?;
+    let single = measured(|| typing_trial(post, KEYS, |_| 40))?;
     post(Some(b'+'));
-    let pair = typing_trial(post, KEYS, |_| 40)?;
+    let pair = measured(|| typing_trial(post, KEYS, |_| 40))?;
     let mut report = json!({"schema": 1, "grid": samples().grid, "single": single, "pair": pair});
     for (key, name) in [(b'A', "ascii"), (b'J', "japanese")] {
         let before = {
@@ -644,8 +718,6 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     if echo_frames::enabled() {
         return echo_frames::session(post);
     }
-    let first = samples().first_ns?;
-    let process = platform::process_start_ns()?;
     thread::sleep(Duration::from_secs(2));
     let initial = samples().counts;
     if initial.git == 0 {
@@ -659,6 +731,17 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
     if wheel::enabled() {
         return wheel::session(post);
     }
+    let in_front = machine::in_front();
+    samples().focus.begin(in_front);
+    let report = visible_session(post, initial);
+    let in_front = machine::in_front();
+    let mut s = samples();
+    s.focus.check(in_front);
+    // Even a trial that gave up tells why its window was not the one to measure.
+    Some(validity::judge(report, &s.focus))
+}
+
+fn visible_session(post: &impl Fn(Option<u8>), initial: Counts) -> Option<Value> {
     if video::enabled() {
         return video::session(post);
     }
@@ -676,49 +759,41 @@ fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
             post(Some(b'0' + scene));
             wait(|s| s.end_painted)?;
             thread::sleep(Duration::from_millis(100));
-            let typing = typing_trial(post, KEYS, |i| 8 + (i * 13 % 7) as u64)?;
+            let typing = measured(|| typing_trial(post, KEYS, |i| 8 + (i * 13 % 7) as u64))?;
             let (colors, symbols) = log_case(scene);
             runs.push(json!({"colors": colors, "symbols": symbols, "typing": typing}));
         }
         return Some(json!({"schema": 1, "fixed_log": runs}));
     }
-    let typing = typing_trial(post, KEYS, |i| 35 + (i * 13 % 31) as u64)?;
+    let first = samples().first_ns?;
+    let process = platform::process_start_ns()?;
+    let typing = measured(|| typing_trial(post, KEYS, |i| 35 + (i * 13 % 31) as u64))?;
     // On a 60 Hz display, these echoes can arrive within the previous frame interval.
-    let rapid_typing = typing_trial(post, KEYS, |i| 8 + (i * 13 % 7) as u64)?;
+    let rapid_typing = measured(|| typing_trial(post, KEYS, |i| 8 + (i * 13 % 7) as u64))?;
     thread::sleep(Duration::from_millis(35));
-    let before = {
-        let mut s = samples();
-        s.burst_paints = Some(Vec::with_capacity(BURST + 1));
-        s.counts
-    };
-    let start = Instant::now();
-    post(Some(b'!'));
-    let after = wait(|s| s.end_painted)?;
-    let burst_s = start.elapsed().as_secs_f64();
-    let burst_draw = distribution(samples().burst_paints.take()?);
+    let output = measured(|| output_trial(post))?;
     // Let the paint buffer and history timers expire before the idle samples.
     thread::sleep(Duration::from_secs(2));
-    let blink = quiet(10)?;
+    let blink = measured(|| quiet(10))?;
     // The cursor rests about 15 seconds after the last output.
     thread::sleep(Duration::from_secs(5));
-    let idle = quiet(10)?;
+    let idle = measured(|| quiet(10))?;
+    let memory = machine::memory();
     let mut report = json!({
         "schema": 1,
         "os": env::consts::OS, "arch": env::consts::ARCH, "version": crate::version(),
         "budgets": { "first_ms": if cfg!(windows) {100} else {60}, "idle_wakes_per_s": 1,
+                     "other_cpu_percent": validity::BUSY_PERCENT,
                      "median_delta_to_minimal_app_ms": if cfg!(windows) {5} else {3} },
         "launch_to_first_paint_ms": first.checked_sub(*START.get()?)? as f64 / 1e6,
         "process_to_first_paint_ms": first.checked_sub(process)? as f64 / 1e6,
         "initial_git_children": initial.git,
-        "typing": typing, "rapid_typing": rapid_typing,
-        "output": { "lines": BURST, "seconds": burst_s, "draw_ms": burst_draw,
-            "paints_per_s": (after.paints - before.paints) as f64 / burst_s,
-            "events": after.delta(before) },
-        "blink": blink, "idle": idle
+        "typing": typing, "rapid_typing": rapid_typing, "output": output,
+        "blink": blink, "idle": idle, "memory": memory
     });
     if env::var_os("HAYATTY_MEASURE_SPLIT").is_some() {
         report["split_echo"] = json!(true);
-        report["typing_under_load"] = typing_under_load(post)?;
+        report["typing_under_load"] = measured(|| typing_under_load(post))?;
     }
     Some(report)
 }
@@ -750,7 +825,7 @@ pub fn offscreen(app: &mut App) {
         || echo_frames::enabled()
         || video::enabled()
         || row_trial()
-        || samples().report.is_none()
+        || samples().report.as_ref().is_none_or(validity::incomplete)
     {
         return;
     }
@@ -968,10 +1043,14 @@ pub fn offscreen(app: &mut App) {
                 "draw_ms": distribution(durations) }));
         }
     }
+    // These open apps of their own. Keep them after the other samples, which stay comparable
+    // with earlier versions that way.
+    let operations = operations::run();
     // Receiving output takes the same lock, so finish every case first.
     if let Some(report) = samples().report.as_mut() {
         report["offscreen"] = Value::Array(cases);
         report["updates"] = Value::Array(updates);
+        report["operations"] = Value::Array(operations);
     }
 }
 
@@ -1069,6 +1148,24 @@ mod tests {
                 [PROMPT, b"\x1b7\x1b[999Hx\x1b8x", b"\x1b7\x1b[999Hy\x1b8x"]
             );
         }
+    }
+
+    #[test]
+    fn the_time_of_the_synthetic_shell_tells_sleep_from_sending() {
+        const SLOW: Duration = Duration::from_millis(30);
+        let sent = std::cell::Cell::new(0);
+        let producer = burst(|_| {
+            // One write waits, as it does when the app falls behind.
+            if sent.replace(sent.get() + 1) == 0 {
+                thread::sleep(SLOW);
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(sent.get(), BURST);
+        assert!(producer.slept >= Duration::from_millis(4) * BURST as u32);
+        assert!(producer.total >= producer.slept + SLOW);
+        assert!(burst(|_| false).is_none());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Play a synthetic clip at a fixed rate. `video` gives every cell its own pair of 24-bit
 //! colors, as tools that show images as text do, so reusing a few colors cannot hide the cost.
 //! `rain` changes some of the cells in every frame and draws letters that are not ASCII.
-use super::{END, distribution, rain, samples, wait};
+use super::{END, distribution, measured, rain, samples, wait};
 use crate::{platform, shell::Output};
 use serde_json::{Value, json};
 use std::{
@@ -70,6 +70,10 @@ pub(super) fn session(post: &impl Fn(Option<u8>)) -> Option<Value> {
         Ok("rain") => rain::clip(grid.0, grid.1, FRAMES as usize),
         _ => rainbow(grid.0, grid.1),
     });
+    measured(|| show(post, grid))
+}
+
+fn show(post: &impl Fn(Option<u8>), grid: (usize, usize)) -> Option<Value> {
     let before = {
         let mut s = samples();
         s.burst_paints = Some(Vec::new());

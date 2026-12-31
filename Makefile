@@ -54,6 +54,13 @@ run: ## Run the debug binary (arguments via ARGS="...")
 measure-ui: ## Measure a synthetic desktop session and write a timestamped JSON report
 	$(RUN) cargo run $(CLI_FLAGS) --release --features measure-ui -- --measure-ui "$(CLI_TARGET)"
 
+.PHONY: compare-builds test-compare-builds
+compare-builds: ## Alternate UI measurements of two commits or builds (ARGS="BEFORE AFTER")
+	$(RUN) $(PYTHON) scripts/compare-builds.py --target "$(CLI_TARGET)" $(ARGS)
+
+test-compare-builds: ## Check the comparison of two builds without opening a window
+	$(RUN) $(PYTHON) -B scripts/test_compare_builds.py
+
 .PHONY: measure-pty comparison-inputs measure-history
 measure-history: ## Compare inline and shared history compression with 150 MB of ASCII
 	$(RUN) cargo run $(CARGO_FLAGS) --manifest-path $(MANIFEST) -p hayatty-bench --release --example history-throughput
@@ -158,7 +165,7 @@ check-targets: ## Run Clippy on the app for Windows and macOS on any OS
 	$(RUN) cargo clippy $(CLI_FLAGS) --all-targets --features measure-ui --keep-going --target x86_64-pc-windows-msvc --target aarch64-apple-darwin -- -D warnings
 
 .PHONY: ci-linux
-ci-linux: fmt-check test-store-submit test-homebrew check-notices check-targets ## Check all formatting, lint and test portable crates and lint the app for both OSes on Linux
+ci-linux: fmt-check test-store-submit test-homebrew test-compare-builds check-notices check-targets ## Check all formatting, lint and test portable crates and lint the app for both OSes on Linux
 	$(RUN) cargo clippy $(CARGO_FLAGS) --workspace --exclude hayatty --all-targets --features hayatty-icons/export --manifest-path $(MANIFEST) -- -D warnings
 	$(RUN) cargo test $(CARGO_FLAGS) --workspace --exclude hayatty --manifest-path $(MANIFEST)
 
