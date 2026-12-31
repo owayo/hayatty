@@ -218,8 +218,8 @@ fn ask_while(shell: &Shell, line: &str, meanwhile: impl Fn()) -> Duration {
 }
 
 /// Run the calling test again in a process of its own, because other tests start threads
-/// and shells at the same time. Return whether this is that process.
-fn alone(test: &str) -> bool {
+/// and shells at the same time. That process gets `vars`, too. Return whether this is it.
+fn alone(test: &str, vars: &[(&str, &str)]) -> bool {
     const CHILD: &str = "HAYATTY_TEST_ALONE";
     if std::env::var_os(CHILD).is_some() {
         return true;
@@ -227,6 +227,7 @@ fn alone(test: &str) -> bool {
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &format!("shell::macos_tests::{test}")])
         .env(CHILD, "1")
+        .envs(vars.iter().copied())
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&output.stdout);
@@ -585,7 +586,10 @@ fn all_data_precedes_exit_across_multiple_pauses() {
 
 #[test]
 fn twenty_shells_need_no_more_threads_than_one() {
-    if !alone("twenty_shells_need_no_more_threads_than_one") {
+    // Without LANG, the first shell asks macOS for the locale. That starts threads of the
+    // system in this process, and they stay for seconds after the answer.
+    let lang = [("LANG", "en_US.UTF-8")];
+    if !alone("twenty_shells_need_no_more_threads_than_one", &lang) {
         return;
     }
     let command = script(&format!("#!/bin/sh\n{ECHO}"));
@@ -694,7 +698,10 @@ fn tabs_that_ignore_hangups_end_together_and_delay_nobody() {
 
 #[test]
 fn leaving_the_app_ends_shells_that_were_just_closed_or_still_start() {
-    if !alone("leaving_the_app_ends_shells_that_were_just_closed_or_still_start") {
+    if !alone(
+        "leaving_the_app_ends_shells_that_were_just_closed_or_still_start",
+        &[],
+    ) {
         return;
     }
     let command = script("#!/bin/sh\ntrap '' HUP; echo $$; sleep 12");
