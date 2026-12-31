@@ -328,6 +328,73 @@ fn divider_grab_preserves_offset_and_defers_hidden_tabs_until_release() {
 }
 
 #[test]
+fn divider_drag_keeps_other_layouts_until_the_window_changes() {
+    let mut a = split_app();
+    a.select(1);
+    assert!(a.pane_key('d', false));
+    OutputDamage::default().presented(&mut a, 1.);
+    a.select(0);
+    let other = |a: &App| {
+        a.spaces[1].splits.as_ref().unwrap().panes[0]
+            .painted
+            .is_some()
+    };
+    assert!(other(&a));
+    let bar = a.dividers().next().unwrap();
+    assert!(a.begin_divider(bar.left, bar.top));
+    assert!(a.drag_divider(bar.left + 32, bar.top));
+    assert!(other(&a));
+    let before = a.spaces[1].tabs[0].term.cols();
+    grid(&mut a, 160, 40);
+    assert!(!other(&a));
+    assert_eq!(a.spaces[1].tabs[0].term.cols(), before);
+    a.stop_divider();
+    assert!(a.spaces[1].tabs[0].term.cols() > before);
+}
+
+#[test]
+fn divider_motion_skips_row_copies_and_release_keeps_the_painted_layout() {
+    let mut a = split_app();
+    assert!(a.pane_key('d', true));
+    let output = connect_output(&mut a.spaces[0].tabs[0]);
+    let mut damage = OutputDamage::default();
+    damage.presented(&mut a, 1.);
+    assert_eq!(damage.panes.len(), 3);
+    let dx = 4 * a.font.cell_width();
+    let dy = 3 * a.font.line_height();
+    for (index, dx, dy) in [(0, dx, 0), (1, 0, dy)] {
+        let bar = a.dividers().nth(index).unwrap();
+        let (x, y) = (bar.left + 1, bar.top + 1);
+        assert!(a.begin_divider(x, y));
+        for offset in [1, -1, 1, -1] {
+            output.send(Output::from_bytes(b"log\r\n")).unwrap();
+            a.sync_output();
+            assert!(a.drag_divider(x + offset * dx, y + offset * dy));
+            assert!(a.pane_changes(&damage).is_none());
+            damage.presented(&mut a, 1.);
+            assert!(damage.panes.is_empty());
+        }
+        assert!(!a.finish_layout_drag(x - dx, y - dy));
+        assert!(a.pane_changes(&damage).unwrap().is_empty());
+        assert_eq!(
+            a.hit(x - dx, y - dy),
+            Target::PaneResize(if index == 0 { Axis::Right } else { Axis::Down })
+        );
+        // The first update after release must work without a saved row.
+        a.spaces[0].tabs[1]
+            .term
+            .feed(format!("\x1b[3;1H{index}").as_bytes());
+        let changes = a.pane_changes(&damage).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].index, 1);
+        assert_eq!(changes[0].rows, 2..3);
+        damage.presented(&mut a, 1.);
+        assert_eq!(damage.panes.len(), 3);
+    }
+    assert!(a.spaces[0].tabs[0].term.row_text(7).contains("log"));
+}
+
+#[test]
 #[ignore = "synthetic divider timings; run on an idle desktop"]
 fn divider_round_trips_during_output() {
     let mut a = split_app();

@@ -120,10 +120,19 @@ impl App {
         }
         self.width = w;
         self.height = h;
+        self.arrange_panes();
+        self.apply_layout();
+        // Resizing only changes which tabs fit. It must not re-select the
+        // current tab, cancel composition or start a Git refresh on every pixel.
+        self.reveal_workspace();
+        self.reveal_tab();
+    }
+
+    pub(super) fn apply_layout(&mut self) {
         self.links = Default::default();
         self.grid_button.set(None);
         self.notices.button.set(None);
-        self.arrange_panes();
+        self.prune_pane_frames();
         let (cols, rows) = self.size();
         if (cols, rows) != (self.tab().term.cols(), self.tab().term.rows()) {
             self.stop_mouse();
@@ -134,25 +143,7 @@ impl App {
             self.tab_mut().term.cancel_sync_output();
         }
         if !self.resizing() {
-            let window = self.window_layout();
-            let whole = window.for_area(window.whole);
-            for (i, ws) in self.spaces.iter_mut().enumerate() {
-                let visible = i == self.current && !self.presentation.hidden;
-                let show_others = ws.tab().filter.is_none();
-                for (j, tab) in ws.tabs.iter_mut().enumerate() {
-                    if let Some(splits) = &ws.splits {
-                        // 最大化中や幅不足で領域がないペインは、再表示時に反映する。
-                        if let Some(area) = splits.area(tab.id) {
-                            let shown = visible
-                                && (j == ws.active || show_others && splits.selected(tab.id));
-                            window.for_area(area).apply(tab, shown);
-                        }
-                    } else {
-                        whole.apply(tab, visible && j == ws.active);
-                    }
-                }
-            }
-            self.enforce_scrollback();
+            self.resize_all_tabs();
         }
         if self.split_view() {
             self.chrome_dirty = true;
@@ -160,13 +151,31 @@ impl App {
         } else if self.live_resize && !self.presentation.hidden {
             self.sync_tab_size(self.current, self.workspace().active);
         }
-        // Resizing only changes which tabs fit. It must not re-select the
-        // current tab, cancel composition or start a Git refresh on every pixel.
-        self.reveal_workspace();
-        self.reveal_tab();
         self.search_tick(true);
         self.wake_filter();
         self.refresh_pinned();
+    }
+
+    pub(super) fn resize_all_tabs(&mut self) {
+        let window = self.window_layout();
+        let whole = window.for_area(window.whole);
+        for (i, ws) in self.spaces.iter_mut().enumerate() {
+            let visible = i == self.current && !self.presentation.hidden;
+            let show_others = ws.tab().filter.is_none();
+            for (j, tab) in ws.tabs.iter_mut().enumerate() {
+                if let Some(splits) = &ws.splits {
+                    // 最大化中や幅不足で領域がないペインは、再表示時に反映する。
+                    if let Some(area) = splits.area(tab.id) {
+                        let shown =
+                            visible && (j == ws.active || show_others && splits.selected(tab.id));
+                        window.for_area(area).apply(tab, shown);
+                    }
+                } else {
+                    whole.apply(tab, visible && j == ws.active);
+                }
+            }
+        }
+        self.enforce_scrollback();
     }
 }
 

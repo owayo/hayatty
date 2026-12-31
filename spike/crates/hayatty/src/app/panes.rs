@@ -733,7 +733,6 @@ impl App {
                 s.layout(ws.tabs[ws.active].id, area, cell);
             }
         }
-        self.prune_pane_frames();
     }
 
     pub(super) fn select_pane_tab(&mut self, index: usize) {
@@ -984,7 +983,9 @@ impl App {
     }
 
     pub(super) fn drag_divider(&mut self, x: i32, y: i32) -> bool {
-        let Some(s) = &mut self.spaces[self.current].splits else {
+        let area = self.whole_area();
+        let ws = &mut self.spaces[self.current];
+        let Some(s) = &mut ws.splits else {
             return false;
         };
         let Some(Drag { mut index, offset }) = s.dragging else {
@@ -1023,7 +1024,9 @@ impl App {
             return false;
         }
         *ratio = SplitRatio::from_parts(f64::from(position), span);
-        self.resize(self.width, self.height);
+        // Only the current workspace changed. The window and tab strip still fit as before.
+        s.layout(ws.tabs[ws.active].id, area, cell);
+        self.apply_layout();
         true
     }
 
@@ -1037,7 +1040,11 @@ impl App {
     pub(super) fn stop_divider(&mut self) {
         if self.dragging_divider() {
             self.spaces[self.current].splits.as_mut().unwrap().dragging = None;
-            self.resize(self.width, self.height);
+            // The last move already placed the panes. Catch up deferred sizes
+            // without invalidating a paint that finished before release.
+            if !self.live_resize {
+                self.resize_all_tabs();
+            }
         }
     }
 
@@ -1285,7 +1292,12 @@ impl App {
         }
         let n = splits.panes.len();
         // タブの入れ替えや再配置で同じ位置に別の端末が来る。履歴と絞り込みも比較しない。
-        if self.presentation.hidden || self.filtering() {
+        // 次の移動で捨てる行の写しは作らない。境界が止まった後の出力は、
+        // アイドル時に写しを解放した場合と同じく、変更の印から描き直せる。
+        if self.presentation.hidden
+            || self.filtering()
+            || (self.chrome_dirty && self.dragging_divider())
+        {
             damage.panes = Vec::new();
         } else if self.chrome_dirty || damage.panes.len() != n {
             damage.panes = (0..n).map(|_| Default::default()).collect();
