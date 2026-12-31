@@ -18,6 +18,30 @@ pub fn char_width(c: char) -> u8 {
     run_width(c, false)
 }
 
+// 幅 2 の句読点、かな、漢字かどうかを、2 つの形で判定する。結果はどの文字でも同じで、速い形が CPU で違う。
+// 間にある結合文字などの幅は表に任せる。範囲を直すときは両方を直す。
+// 関数にすると `run_width` に展開された後の命令列が変わるので、マクロにして式のまま埋め込む。
+
+/// 句読点から漢字までの範囲から、例外を除く形。
+macro_rules! japanese_by_exclusion {
+    ($cp:expr) => {
+        (0x3000..=0x9FFF).contains(&$cp)
+            && !(0x302A..=0x3040).contains(&$cp)
+            && !(0x3097..=0x309F).contains(&$cp)
+            && !(0x3100..=0x4DFF).contains(&$cp)
+    };
+}
+
+/// 漢字、ひらがな、カタカナ、句読点の範囲を `|` でまとめる形。
+macro_rules! japanese_by_union {
+    ($cp:expr) => {
+        (0x4E00..=0x9FFF).contains(&$cp)
+            | (0x3041..=0x3096).contains(&$cp)
+            | (0x30A0..=0x30FF).contains(&$cp)
+            | (0x3000..=0x3029).contains(&$cp)
+    };
+}
+
 /// 3 バイト文字を連続して書ける幅。直前の単独の文字につながり得るときは 0 を返す。
 /// 結合判定が無効なら、バイト数によらず通常の文字幅を返す。
 #[inline]
@@ -27,13 +51,14 @@ pub(crate) fn run_width(c: char, graphemes: bool) -> u8 {
     if (0x20..0x7F).contains(&cp) {
         return 1;
     }
-    // かなと漢字が交互に来ても同じ向きに分岐するように、句読点から漢字までを
-    // まとめて判定する。間にある結合文字などの幅は表に任せる。
-    if (0x3000..=0x9FFF).contains(&cp)
-        && !(0x302A..=0x3040).contains(&cp)
-        && !(0x3097..=0x309F).contains(&cp)
-        && !(0x3100..=0x4DFF).contains(&cp)
-    {
+    // x86_64 の Ryzen 7 5700X では、範囲を分けて調べると、かなと漢字が入れ替わるたびに分岐の予測が外れた。
+    // aarch64 の Apple M2 では、例外を除く形にすると、1 文字あたり約 16% 遅かった。
+    // 測ったのはこの 2 つだけで、ほかの CPU では測っていない。
+    if cfg!(target_arch = "x86_64") {
+        if japanese_by_exclusion!(cp) {
+            return 2;
+        }
+    } else if japanese_by_union!(cp) {
         return 2;
     }
     if (0xFF01..=0xFF60).contains(&cp) {
@@ -97,6 +122,19 @@ mod tests {
                     assert!(!may_join(c), "U+{cp:04X}");
                 }
             }
+        }
+    }
+
+    /// `run_width` は CPU ごとに片方の形だけを使う。もう片方との食い違いを、どの環境でも見つける。
+    #[test]
+    fn japanese_checks_agree_for_every_character() {
+        for c in '\0'..=char::MAX {
+            let cp = c as u32;
+            assert_eq!(
+                japanese_by_exclusion!(cp),
+                japanese_by_union!(cp),
+                "U+{cp:04X}"
+            );
         }
     }
 
