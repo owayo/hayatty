@@ -150,8 +150,15 @@ check-notices: ## Check the distributed Rust licenses against the locked depende
 	$(RUN) $(PYTHON) -B packaging/test_notices.py
 	$(RUN) $(PYTHON) -B packaging/notices.py --check
 
+# Nothing is linked, so Linux can find errors in the code for either OS without waiting for its
+# runner. The variable makes build.rs skip the C code, which needs Apple's headers.
+.PHONY: check-targets
+check-targets: export HAYATTY_CHECK_ONLY := 1
+check-targets: ## Run Clippy on the app for Windows and macOS on any OS
+	$(RUN) cargo clippy $(CLI_FLAGS) --all-targets --features measure-ui --keep-going --target x86_64-pc-windows-msvc --target aarch64-apple-darwin -- -D warnings
+
 .PHONY: ci-linux
-ci-linux: fmt-check test-store-submit test-homebrew check-notices ## Check all formatting and lint and test portable crates on Linux
+ci-linux: fmt-check test-store-submit test-homebrew check-notices check-targets ## Check all formatting, lint and test portable crates and lint the app for both OSes on Linux
 	$(RUN) cargo clippy $(CARGO_FLAGS) --workspace --exclude hayatty --all-targets --features hayatty-icons/export --manifest-path $(MANIFEST) -- -D warnings
 	$(RUN) cargo test $(CARGO_FLAGS) --workspace --exclude hayatty --manifest-path $(MANIFEST)
 

@@ -8,9 +8,14 @@ fn main() {
     emoji_groups();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=src/changes/events.c");
-        cc::Build::new()
-            .file("src/changes/events.c")
-            .compile("hayatty_events");
+        // Only `make check-targets` sets this. It links nothing, so it can run without Apple's
+        // headers. Do not decide by the host: a real cross build still needs this C code.
+        println!("cargo:rerun-if-env-changed=HAYATTY_CHECK_ONLY");
+        if std::env::var("HAYATTY_CHECK_ONLY").as_deref() != Ok("1") {
+            cc::Build::new()
+                .file("src/changes/events.c")
+                .compile("hayatty_events");
+        }
         println!("cargo:rustc-link-lib=framework=CoreServices");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
     }

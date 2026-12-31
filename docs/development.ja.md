@@ -58,7 +58,9 @@ Windows でソースから導入するときや、導入テスト、配布物の
 
 `main` への push と `main` 向けの PR では、ルートの README と `docs/` だけの変更なら CI を省きます。ただし、[技術選定の記録](adr/12-decisions.md)を変えた場合は、見出しと一覧を照合するテストがあるため CI を実行します。
 
-Ubuntu では `make ci-linux` でワークスペース全体の書式を確認し、`hayatty` を除く端末コアや検証ツールで Clippy とテストを実行します。Windows x64 と Apple silicon では、本体のビルド、OS 固有のテスト、インストールの確認を行います。macOS では [1 台のランナー](adr/0148-macos-ci.md)で検査からアンインストールまで順に実行します。
+PR に push すると、その PR の古い実行は取り消されます。`main` では push ごとに Ubuntu と Windows の結果が残ります。macOS のジョブは、実行中の 1 つと、待っている中で最も新しい 1 つだけを残します。
+
+Ubuntu では `make ci-linux` でワークスペース全体の書式を確認し、`hayatty` を除く端末コアや検証ツールで Clippy とテストを実行します。本体には `make check-targets` で Windows と macOS に向けた Clippy だけをかけ、片方の OS のコードだけにある間違いを macOS のランナーを待たずに見つけます。C と C++ のコード、リンク、実行時の動作は確かめません。Windows x64 と Apple silicon では、本体のビルド、OS 固有のテスト、インストールの確認を行います。macOS では [1 台のランナー](adr/0148-macos-ci.md)で検査からアンインストールまで順に実行します。
 
 初回ビルドでは[絵文字の検索辞書](../spike/crates/hayatty/build/emoji.rs)をダウンロードし、SHA-256 を照合してから `$CARGO_HOME/hayatty/emoji` に保存します。保存先は `HAYATTY_EMOJI_CACHE` で変更できます。検索時の通信はありません。
 
@@ -84,7 +86,8 @@ Ubuntu では `make ci-linux` でワークスペース全体の書式を確認�
 | `make fmt-check` | ファイルを変更せずに整形を確認する |
 | `make check` | 整形を確認して Clippy を実行する |
 | `make ci` | Windows または macOS で本体を含む検査とテストを実行する |
-| `make ci-linux` | 全体の書式と Linux で動く共通コードを検査する |
+| `make check-targets` | 本体に Windows と macOS に向けた Clippy をかける（`rustup target add` で両方のターゲットを追加しておく） |
+| `make ci-linux` | 全体の書式と Linux で動く共通コードを検査し、本体に両方の OS に向けた Clippy をかける |
 | `make help` | コマンドの一覧を表示する |
 
 `make release` は手元にアプリと検証ツールを作ります。`make installer` は Windows でユーザーごとのセットアップ EXE（NSIS）と ZIP、Mac で arm64 の DMG（推奨）、PKG、Hayatty.app を含む tar.gz を作ります。

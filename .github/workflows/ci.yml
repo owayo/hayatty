@@ -12,9 +12,10 @@ on:
 permissions:
   contents: read
 
+# Only a pull request cancels its older runs. Every push to main keeps its own result.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   MISE_LOCKED: "1"
@@ -36,6 +37,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: spike
+          key: check-targets
+      - name: Add the Rust targets for checking the app
+        run: rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin
       - run: make ci-linux
 
   # Windows builds before 24H2 have no ReleasePseudoConsole. Server 2022 (20348) is older than
@@ -91,6 +95,11 @@ jobs:
             target: x86_64-pc-windows-msvc
           - os: macos-latest
             target: aarch64-apple-darwin
+    # Apple silicon runners are scarce, so main holds at most two: one running and the newest one
+    # waiting. A started job always finishes, and the newest commit includes the skipped ones.
+    concurrency:
+      group: ci-${{ matrix.target }}-${{ github.event_name == 'push' && matrix.os == 'macos-latest' && github.ref || github.run_id }}
+      cancel-in-progress: false
     steps:
       - name: Keep LF line endings
         if: runner.os == 'Windows'

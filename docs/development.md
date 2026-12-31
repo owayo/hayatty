@@ -58,7 +58,9 @@ Run `make setup` once, then `make ci` to check formatting, run Clippy and execut
 
 CI skips pushes and pull requests to `main` that change only the root README files or `docs/`. Changes to the [decision log](adr/12-decisions.md) still run CI because an integration test compares its index with its headings.
 
-Ubuntu runs `make ci-linux` to check formatting across the workspace and run Clippy and tests on the portable crates. Windows x64 and Apple silicon runners build the app, run platform-specific tests and verify installation. On macOS, [one runner](adr/0148-macos-ci.md) handles everything from the initial checks through uninstallation.
+A new push to a pull request cancels its older runs. On `main`, every push keeps its Ubuntu and Windows results. For macOS, only the job in progress and the newest waiting job are kept.
+
+Ubuntu runs `make ci-linux` to check formatting across the workspace and run Clippy and tests on the portable crates. For the app, `make check-targets` only runs Clippy on the code for Windows and macOS. This finds mistakes in the code for one OS without waiting for a macOS runner. It does not check the C and C++ code, linking or behavior at run time. Windows x64 and Apple silicon runners build the app, run platform-specific tests and verify installation. On macOS, [one runner](adr/0148-macos-ci.md) handles everything from the initial checks through uninstallation.
 
 The first build fetches the [emoji dictionaries](../spike/crates/hayatty/build/emoji.rs), verifies their SHA-256 checksums and caches them in `$CARGO_HOME/hayatty/emoji`. Set `HAYATTY_EMOJI_CACHE` to use a different directory. Searches work offline.
 
@@ -84,7 +86,8 @@ The first build fetches the [emoji dictionaries](../spike/crates/hayatty/build/e
 | `make fmt-check` | Check the formatting (no changes) |
 | `make check` | Run fmt-check and lint (no changes) |
 | `make ci` | Check and test the full workspace on Windows or macOS |
-| `make ci-linux` | Check all formatting and run Clippy and tests on portable crates |
+| `make check-targets` | Run Clippy on the app for Windows and macOS (add both targets with `rustup target add` first) |
+| `make ci-linux` | Check all formatting, run Clippy and tests on portable crates and run Clippy on the app for both systems |
 | `make help` | Show this help |
 
 `make release` builds the app and tools locally. `make installer` creates a per-user NSIS setup executable and ZIP on Windows. On Mac it creates an arm64 DMG (recommended), a PKG and a tar.gz of Hayatty.app.
