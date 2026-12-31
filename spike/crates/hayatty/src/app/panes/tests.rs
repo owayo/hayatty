@@ -328,6 +328,73 @@ fn divider_grab_preserves_offset_and_defers_hidden_tabs_until_release() {
 }
 
 #[test]
+fn divider_drag_keeps_other_layouts_until_the_window_changes() {
+    let mut a = split_app();
+    a.select(1);
+    assert!(a.pane_key('d', false));
+    OutputDamage::default().presented(&mut a, 1.);
+    a.select(0);
+    let other = |a: &App| {
+        a.spaces[1].splits.as_ref().unwrap().panes[0]
+            .painted
+            .is_some()
+    };
+    assert!(other(&a));
+    let bar = a.dividers().next().unwrap();
+    assert!(a.begin_divider(bar.left, bar.top));
+    assert!(a.drag_divider(bar.left + 32, bar.top));
+    assert!(other(&a));
+    let before = a.spaces[1].tabs[0].term.cols();
+    grid(&mut a, 160, 40);
+    assert!(!other(&a));
+    assert_eq!(a.spaces[1].tabs[0].term.cols(), before);
+    a.stop_divider();
+    assert!(a.spaces[1].tabs[0].term.cols() > before);
+}
+
+#[test]
+fn divider_motion_skips_row_copies_and_release_keeps_the_painted_layout() {
+    let mut a = split_app();
+    assert!(a.pane_key('d', true));
+    let output = connect_output(&mut a.spaces[0].tabs[0]);
+    let mut damage = OutputDamage::default();
+    damage.presented(&mut a, 1.);
+    assert_eq!(damage.panes.len(), 3);
+    let dx = 4 * a.font.cell_width();
+    let dy = 3 * a.font.line_height();
+    for (index, dx, dy) in [(0, dx, 0), (1, 0, dy)] {
+        let bar = a.dividers().nth(index).unwrap();
+        let (x, y) = (bar.left + 1, bar.top + 1);
+        assert!(a.begin_divider(x, y));
+        for offset in [1, -1, 1, -1] {
+            output.send(Output::from_bytes(b"log\r\n")).unwrap();
+            a.sync_output();
+            assert!(a.drag_divider(x + offset * dx, y + offset * dy));
+            assert!(a.pane_changes(&damage).is_none());
+            damage.presented(&mut a, 1.);
+            assert!(damage.panes.is_empty());
+        }
+        assert!(!a.finish_layout_drag(x - dx, y - dy));
+        assert!(a.pane_changes(&damage).unwrap().is_empty());
+        assert_eq!(
+            a.hit(x - dx, y - dy),
+            Target::PaneResize(if index == 0 { Axis::Right } else { Axis::Down })
+        );
+        // The first update after release must work without a saved row.
+        a.spaces[0].tabs[1]
+            .term
+            .feed(format!("\x1b[3;1H{index}").as_bytes());
+        let changes = a.pane_changes(&damage).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].index, 1);
+        assert_eq!(changes[0].rows, 2..3);
+        damage.presented(&mut a, 1.);
+        assert_eq!(damage.panes.len(), 3);
+    }
+    assert!(a.spaces[0].tabs[0].term.row_text(7).contains("log"));
+}
+
+#[test]
 #[ignore = "synthetic divider timings; run on an idle desktop"]
 fn divider_round_trips_during_output() {
     let mut a = split_app();
@@ -663,6 +730,32 @@ fn pane_scroll_only_redraws_the_line_appended_to_a_log() {
 }
 
 #[test]
+fn pane_scroll_repaints_the_down_preview_border_only_in_the_active_pane() {
+    let mut a = app();
+    grid(&mut a, 120, 40);
+    assert!(a.pane_key('d', false));
+    fill_log(&mut a);
+    a.update_hover(Target::Split(Axis::Down), 0, 0);
+    let mut damage = OutputDamage::default();
+    damage.presented(&mut a, 1.);
+    a.spaces[0].tabs[1].term.feed(b"\x1b[S");
+    a.tab_mut().term.feed(b"\r\nnext");
+    let bands = a.pane_changes(&damage).unwrap();
+    let rows: Vec<_> = bands
+        .into_iter()
+        .map(|b| (b.index, b.rows, b.shift))
+        .collect();
+    // The preview starts at row 21. Its border would move up to row 20.
+    assert_eq!(rows, [(1, 39..40, -1), (2, 20..22, -1), (2, 39..40, 0)]);
+    // A failed transfer must replace both preview bands with one full repaint.
+    let retried = a
+        .pane_updates(&damage, 1., |part, _| part.index == 1)
+        .unwrap();
+    assert_eq!(retried.bands.len(), 2);
+    assert_eq!(retried.bands[1].rows, 0..40);
+}
+
+#[test]
 fn pane_scroll_rejects_stale_pixels_and_keeps_independent_panes_separate() {
     let mut a = app();
     grid(&mut a, 160, 40);
@@ -733,6 +826,14 @@ pub(crate) fn exercise_pane_scroll(
     check(&mut a, "move in sidebar", b"", None);
     a.update_hover(Target::None, 0, 0);
     check(&mut a, "leave sidebar", b"", None);
+    for (axis, rows) in [(Axis::Right, 1), (Axis::Down, 3)] {
+        a.update_hover(Target::Split(axis), 0, 0);
+        check(&mut a, "show split preview", b"", None);
+        check(&mut a, "scroll under preview", b"\x1b[S", Some(rows));
+        check(&mut a, "reverse under preview", b"\x1b[T", Some(rows));
+    }
+    a.update_hover(Target::None, 0, 0);
+    check(&mut a, "hide split preview", b"", None);
     for target in [
         Target::Tab(0),
         Target::Close(0),

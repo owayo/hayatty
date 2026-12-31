@@ -20,7 +20,6 @@ pub(crate) mod rounded;
 pub(crate) mod tint;
 use names::NameFit;
 pub(crate) use names::NameFits;
-#[cfg(windows)]
 pub(crate) use preview::PreviewRows;
 pub(crate) use preview::split_preview;
 

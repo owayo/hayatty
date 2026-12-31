@@ -1447,11 +1447,23 @@ mod tests {
                     assert_ne!(BitBlt(dc, 0, 0, w, h, dst, 0, 0, SRCCOPY), 0);
                 });
                 let expected = pixels(a, dpi, None);
-                if let Some(i) = actual.iter().zip(expected).position(|(x, y)| *x != y) {
+                // プレビューの色変換表と GDI では予約バイトが異なる。表示する RGB を比べる。
+                let mask = if matches!(a.hover, Target::Split(_)) {
+                    0xffffff
+                } else {
+                    u32::MAX
+                };
+                if let Some(i) = actual
+                    .iter()
+                    .zip(&expected)
+                    .position(|(x, y)| (x ^ y) & mask != 0)
+                {
                     panic!(
-                        "{label}, dpi {dpi}: ({}, {})",
+                        "{label}, dpi {dpi}: ({}, {}) {:#010x} != {:#010x}",
                         i % w as usize,
-                        i / w as usize
+                        i / w as usize,
+                        actual[i],
+                        expected[i]
                     );
                 }
                 repaint.presented(a, dpi);

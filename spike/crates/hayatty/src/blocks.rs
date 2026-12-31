@@ -292,13 +292,16 @@ impl Filter {
         let Some(before) = self.query.extend(text) else {
             return;
         };
-        if let Index::Buffered(buffer) = &mut self.index
-            && buffer.lines.len() < buffer.total
-            && self.query.can_narrow(before)
-        {
-            buffer.narrow(&self.query, cols);
-        } else {
+        if !self.query.can_narrow(before) {
             self.apply(cols);
+            return;
+        }
+        match &mut self.index {
+            Index::Buffered(buffer) if buffer.lines.len() < buffer.total => {
+                buffer.narrow(&self.query, cols);
+            }
+            Index::Paged(scan) => scan.narrow(self.first, cols),
+            _ => self.apply(cols),
         }
     }
 

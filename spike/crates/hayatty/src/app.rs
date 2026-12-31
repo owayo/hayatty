@@ -3597,7 +3597,7 @@ impl App {
         self.menu = None;
         self.message = None;
         self.selection = None;
-        self.options.clear();
+        self.options = Vec::new();
         if self.settings {
             let config = preferences::config().unwrap_or_else(|e| {
                 if self.restore_error.is_none() && e.kind() == std::io::ErrorKind::InvalidData {
@@ -4073,7 +4073,7 @@ impl App {
             return true;
         }
         if self.settings {
-            self.settings = false;
+            self.open_settings();
         } else if self.menu.is_some() {
             self.finish_menu(Target::None);
         } else if self.searching() {
@@ -4227,6 +4227,30 @@ pub(crate) mod tests {
         app.spaces[1].set_visible(false);
         app.refresh_terminal_colors();
         app
+    }
+
+    #[test]
+    fn closing_settings_releases_the_snapshot_and_message() {
+        let mut a = app();
+        for escape in [true, false] {
+            a.open_settings();
+            assert_eq!(a.options.len(), SETTINGS.len());
+            a.message = Some("settings error".into());
+            #[cfg(windows)]
+            {
+                a.settings_focus = Some([10, 10, 100, 20]);
+            }
+            if escape {
+                assert!(a.escape());
+            } else {
+                a.open_settings();
+            }
+            assert!(!a.settings);
+            assert_eq!(a.options.capacity(), 0);
+            assert!(a.message.is_none());
+            #[cfg(windows)]
+            assert!(a.settings_focus.is_none());
+        }
     }
 
     #[cfg(windows)]

@@ -171,9 +171,7 @@ fn attach_started(hub: &Hub, started: Started, wake: Wake) -> Shell {
     let output = Arc::new(Mailbox::new(true));
     let outbox = Outbox::new(output.clone(), wake);
     let handle = Some(hub.attach(input, outbox, started));
-    let mut ui = Shell::mock(tx, mpsc::channel().1);
-    ui.ready = Some(Console { output, handle });
-    ui
+    Shell::with_console(tx, Console { output, handle })
 }
 
 fn run(hub: &Hub) {
@@ -187,7 +185,7 @@ fn run(hub: &Hub) {
 }
 
 fn console(ui: &Shell) -> &Console {
-    ui.ready.as_ref().unwrap()
+    ui.console().unwrap()
 }
 
 fn close(ui: &Shell) {
@@ -1263,9 +1261,7 @@ fn connect(
     connect: impl FnOnce() -> io::Result<Started> + Send + 'static,
 ) -> Shell {
     let (tx, input) = mpsc::channel();
-    let mut ui = Shell::mock(tx, mpsc::channel().1);
-    ui.ready = Some(start(Ok(hub), input, wake, connect));
-    ui
+    Shell::with_console(tx, start(Ok(hub), input, wake, connect))
 }
 
 fn ask(ui: &Shell, text: &str) {
