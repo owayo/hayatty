@@ -1433,11 +1433,21 @@ impl Canvas for Surface<'_> {
     fn text_width(&self, font: Font, text: &str) -> i32 {
         #[cfg(test)]
         tests::WIDTH_QUERIES.set(tests::WIDTH_QUERIES.get() + 1);
-        let units: Vec<_> = text.encode_utf16().collect();
+        let units: Vec<_> = text.encode_utf16().chain(Some(0)).collect();
+        let count = units.len() as i32 - 1;
         let mut size = SIZE::default();
+        // Right after another font was selected, `GetTextExtentPoint32W` takes over ten times as long
+        // for ASCII text. In some fonts, the two functions disagree about control characters.
+        // SAFETY: the font set owns the font, and `units` holds `count` units and a NUL. No fit or
+        // advance output is requested.
         unsafe {
             SelectObject(self.dc, self.fonts[font.upright() as usize]);
-            GetTextExtentPoint32W(self.dc, units.as_ptr(), units.len() as i32, &mut size);
+            let (start, none) = (units.as_ptr(), null_mut());
+            if text.contains(char::is_control)
+                || GetTextExtentExPointW(self.dc, start, count, 0, none, none, &mut size) == 0
+            {
+                GetTextExtentPoint32W(self.dc, start, count, &mut size);
+            }
         }
         (size.cx as f32 / self.dpi).ceil() as i32
     }
@@ -5792,6 +5802,64 @@ mod tests {
         ] {
             c.title_text(0, font, fonts.size, 0xffffff, text);
             assert_eq!(METRIC_QUERIES.get(), queries);
+        }
+    }
+
+    #[test]
+    fn text_is_as_wide_as_gdi_draws_it_in_every_font() {
+        let mut resources = RenderResources::default();
+        for family in [
+            "Yu Gothic UI",
+            "Segoe UI",
+            "Tahoma",
+            "Arial",
+            "Consolas",
+            "MS Gothic",
+            // GDI makes the bold and italic faces of these two itself. The second one is a bitmap.
+            "Segoe UI Symbol",
+            "MS Sans Serif",
+        ] {
+            for (dpi, size) in [(1.0, 14), (1.25, 14), (1.5, 18), (2.0, 11)] {
+                let mut fonts = crate::preferences::Fonts::defaults();
+                (fonts.family, fonts.size) = (family.into(), size);
+                // The next surface deletes the fonts, and none may be selected by then.
+                let buffer = repaint::Buffer::new(null_mut(), 8, 8).unwrap();
+                let c = Surface::new(buffer.dc, dpi, &fonts, &mut resources);
+                for font in [
+                    Font::Body,
+                    Font::Strong,
+                    Font::Small,
+                    Font::Status,
+                    Font::Mono,
+                ] {
+                    for text in [
+                        "",
+                        "ws03",
+                        "AVAWA To. fi…",
+                        "作業用",
+                        "ﾊﾔｯﾃｨ e\u{301} project-日本語",
+                        "🧪👨‍👩‍👧‍👦 한국어 简体",
+                        "a\tb",
+                        "a\r\nb",
+                        "a\0b\u{7f}\u{85}",
+                    ] {
+                        let units: Vec<_> = text.encode_utf16().collect();
+                        let mut drawn = SIZE::default();
+                        // SAFETY: the font set owns the font, and `units` holds the whole text.
+                        unsafe {
+                            SelectObject(c.dc, c.fonts[font as usize]);
+                            let count = units.len() as i32;
+                            GetTextExtentPoint32W(c.dc, units.as_ptr(), count, &mut drawn);
+                            // As in a window, the measurement follows text in another font.
+                            SelectObject(c.dc, c.fonts[Font::UiMono as usize]);
+                        }
+                        let drawn = (drawn.cx as f32 / dpi).ceil() as i32;
+                        let measured = c.text_width(font, text);
+                        assert_eq!(measured, drawn, "{family} {dpi} {font:?} {text:?}");
+                        assert_eq!(measured == 0, text.is_empty(), "{family} {dpi} {text:?}");
+                    }
+                }
+            }
         }
     }
 
