@@ -765,7 +765,7 @@ pub fn spawn_in_job(
     output: StdHandle,
     errors: Option<StdHandle>,
 ) -> io::Result<Child> {
-    let program = find_program(command)?;
+    let program = resolve_program(command)?;
     let application = terminated(
         program.as_os_str().encode_wide(),
         crate::PtyError::CommandNul,
@@ -916,11 +916,11 @@ fn changed_environment(command: &Command) -> io::Result<Option<Vec<u16>>> {
     Ok(Some(block))
 }
 
-/// 起動する実行ファイル。`std::process::Command` と同じ順で探す。
+/// [`spawn_in_job`] が起動する実行ファイル。`std::process::Command` と同じ順で探す。
 ///
 /// `CreateProcessW` に名前だけを渡すと、`PATH` より先に、自分の作業ディレクトリを探す。そこに同じ
 /// 名前のファイルがあれば、それを起動してしまう。
-fn find_program(command: &Command) -> io::Result<PathBuf> {
+pub fn resolve_program(command: &Command) -> io::Result<PathBuf> {
     fn folders(paths: &OsStr) -> impl Iterator<Item = PathBuf> {
         std::env::split_paths(paths).filter(|path| !path.as_os_str().is_empty())
     }

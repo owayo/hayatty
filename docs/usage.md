@@ -200,7 +200,7 @@ The status bar shows the repository name and current branch for the active tab, 
 
 The host of Git’s default fetch remote, such as `github.com` or `gitlab.example.org`, appears to the right of the repository name. Hayatty reads it from the local Git configuration without contacting the server. SSH aliases appear as written. User names, passwords and port numbers in the URL are never shown. `github.com` is purple, names containing `gitlab` are orange and other hosts use a color from the theme. Hayatty omits the host when the remote is a local path or when all three labels would not fit.
 
-Hayatty refreshes Git status when you switch tabs or directories, return to the prompt or refocus the window. On filesystems with change notifications, edits made in other apps appear within a few seconds. Minimizing the window pauses Git monitoring. Commands keep running and the terminal continues to receive output.
+Hayatty refreshes Git status when you switch tabs or directories, return to the prompt or refocus the window. The first time you open a directory, the repository and branch appear first, then the line counts and the host. On filesystems with change notifications, edits made in other apps appear within a few seconds. Minimizing the window pauses Git monitoring. Commands keep running and the terminal continues to receive output.
 
 ## Inline suggestions
 

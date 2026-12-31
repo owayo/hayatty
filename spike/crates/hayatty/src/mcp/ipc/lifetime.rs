@@ -370,7 +370,16 @@ mod tests {
         let bridge = platform::Watch::new(&path).unwrap();
         check();
         drop(bridge);
-        remove_stale_pair(&path).unwrap();
+        // Another test may be starting a process, which holds a copy of the lock for a moment.
+        let start = std::time::Instant::now();
+        while let Err(error) = remove_stale_pair(&path) {
+            let waiting = start.elapsed() < Duration::from_secs(10);
+            assert!(
+                waiting && error.kind() == io::ErrorKind::WouldBlock,
+                "{error}"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
         assert!(!path.exists() && !generation.exists());
     }
 

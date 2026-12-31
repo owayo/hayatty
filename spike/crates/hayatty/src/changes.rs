@@ -8,6 +8,8 @@ mod watch;
 #[cfg(target_os = "macos")]
 #[path = "changes/macos.rs"]
 mod watch;
+#[cfg(any(windows, test))]
+mod windows_git;
 use std::{
     cell::{Cell, OnceCell},
     io::{BufRead, BufReader, PipeReader, Read},
@@ -209,7 +211,7 @@ fn drive(path: &Path) -> &Path {
     path.ancestors().nth(below).unwrap_or(path)
 }
 
-/// The name of the canonical folder of a repository, as `read_status` gives it.
+/// The name of the canonical folder of a repository, as `Checkout::read` gives it.
 fn root_name(root: &Path) -> Option<Box<str>> {
     if let Some(name) = root.file_name() {
         return Some(name.to_string_lossy().into());
@@ -255,7 +257,7 @@ fn run_git<T>(
     #[cfg(target_os = "macos")]
     let mut git = mac_git::command()?;
     #[cfg(windows)]
-    let mut git = Command::new("git");
+    let mut git = windows_git::command();
     // `git diff` は --no-optional-locks を付けても、更新時刻だけが変わったファイルを見つけると
     // 索引を書き直す。その間は index.lock を取り、利用者の `git add` などを失敗させる。
     git.args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
@@ -471,10 +473,10 @@ impl Monitor {
                 _ => {}
             }
         }
-        let (mut found, outdated) = self.check(request, shared);
+        let (mut found, outdated) = self.check(request, shared, false);
         if outdated {
             // The watches are there by now, and report the next change.
-            found = self.check(request, shared).0;
+            found = self.check(request, shared, true).0;
         }
         if let Inspection::Read(value) = &found {
             self.last.clone_from(value);
@@ -517,96 +519,152 @@ impl Monitor {
     }
 
     /// Also returns whether the branch changed after Git had read it, but before the watches started.
-    fn check(&mut self, request: &Arc<Request>, shared: &Arc<Shared>) -> (Inspection, bool) {
+    /// The first check then stops, and `again` goes on with what it has.
+    fn check(
+        &mut self,
+        request: &Arc<Request>,
+        shared: &Arc<Shared>,
+        again: bool,
+    ) -> (Inspection, bool) {
         watch::rearm(&mut self.watches);
-        let mut outdated = false;
-        let status = read_status(shared, request, |root, branch| {
-            #[cfg(test)]
-            if let Some(change) = tests::BEFORE_WATCHES.take() {
-                change();
-            }
-            let dot = root.join(".git");
-            // A linked worktree stores HEAD and index in the common repo's
-            // worktrees directory. Ask Git for the location only in that case.
-            let (own, common) = if dot.is_file() {
-                let text = Link::read(root).unwrap_or_default();
-                let common = self.common_dir(shared, root, &text, &request.path);
-                (Link::directory(root, &text), common)
-            } else {
-                // 作業ツリーの監視だけでは、リンクやジャンクションの先にある
-                // HEAD や index の変更が届かない。解決できなければ次のプロンプトで再確認する。
-                let common = match dot.symlink_metadata() {
-                    Ok(meta) if meta.is_dir() => Some(dot.clone()),
-                    Ok(meta) if meta.is_symlink() => dot.canonicalize().ok().filter(|p| p.is_dir()),
-                    _ => None,
-                };
-                (None, common)
-            };
-            self.read_all = common.is_some();
-            let own = own.as_deref().unwrap_or(&dot);
-            let common = common.as_deref().unwrap_or(&dot);
-            // Every program writes somewhere on a drive. If all of it is the repository, watch only
-            // the data of Git, and count the changes at each prompt.
-            let drive = root.parent().is_none();
-            self.read_all &= !drive;
-            let mut roots = Vec::with_capacity(2);
-            if !drive {
-                roots.push(root.to_owned());
-            }
-            if drive || !common.starts_with(root) {
-                roots.push(common.to_owned());
-            }
-            if !self.watching(&roots)
-                || !self
-                    .target
-                    .as_ref()
-                    .is_some_and(|t| Arc::ptr_eq(t, request))
-            {
-                self.watches.clear();
-                self.roots = roots;
-                self.target = Some(request.clone());
-                self.watches.extend(
-                    self.roots
-                        .iter()
-                        .filter_map(|p| watch::Watch::new(p, shared, request)),
-                );
-                match head_is(own, branch) {
-                    Some(same) => outdated = !same,
-                    // Compare again at the next prompt.
-                    None => self.read_all = false,
-                }
-            }
-            let config = common.join("config");
-            let key = RemoteKey {
-                modified: stamp(&config),
-                config,
-                worktree: stamp(&own.join("config.worktree")),
-                branch: branch.to_owned(),
-            };
-            if key.modified.is_some()
-                && let Some((_, host)) = self.remotes.iter().find(|(known, _)| *known == key)
-            {
-                return host.clone();
-            }
-            // --get-url resolves insteadOf locally and never contacts the server.
-            // A cancelled command tells us nothing about the configured remote.
-            let (ok, url) = git_line(shared, &request.path, &["ls-remote", "--get-url"])?;
-            let host = if ok { remote_host(&url) } else { None };
-            // An older entry for this branch can never match again.
-            self.remotes
-                .retain(|(known, _)| known.config != key.config || known.branch != key.branch);
-            if key.modified.is_some() {
-                remember(&mut self.remotes, (key, host.clone()));
-            }
-            host
-        });
-        let Some((value, counted)) = status else {
+        let Some(found) = Checkout::read(shared, &request.path) else {
             self.clear_target();
             return (Inspection::Read(None), false);
         };
-        // Git can fail if a file is written while it reads. Let the next prompt try again.
-        self.read_all &= counted;
+        let (key, git_dir, outdated) = self.follow(request, shared, &found);
+        if outdated && !again {
+            return (Inspection::Read(None), true);
+        }
+        let count = request.diff && found.committed;
+        let known = self.known_host(&key);
+        let mut value = Repository {
+            name: found.name,
+            host: known.clone().flatten(),
+            branch: found.branch,
+            changes: None,
+        };
+        // Each command takes a while. Show what is known before the next one.
+        if count {
+            shared.report(request, &value);
+            value.changes = count_changes(shared, &request.path);
+            // Git can fail if a file is written while it reads. Let the next prompt try again.
+            self.read_all &= value.changes.is_some();
+        }
+        // The host rarely changes and is usually known. It can wait for the counts.
+        if known.is_none() {
+            if !count || value.changes.is_some() {
+                shared.report(request, &value);
+            }
+            value.host = self.ask_host(shared, &request.path, &git_dir, key);
+        }
         (Inspection::Read(Some(value)), outdated)
+    }
+
+    /// Watch the folders of the repository. Returns what its host depends on, the folder with `HEAD`,
+    /// and whether the branch is another one by now.
+    fn follow(
+        &mut self,
+        request: &Arc<Request>,
+        shared: &Arc<Shared>,
+        found: &Checkout,
+    ) -> (RemoteKey, PathBuf, bool) {
+        #[cfg(test)]
+        if let Some(change) = tests::BEFORE_WATCHES.take() {
+            change();
+        }
+        let mut outdated = false;
+        let root = found.root.as_path();
+        let dot = root.join(".git");
+        // A linked worktree stores HEAD and index in the common repo's
+        // worktrees directory. Ask Git for the location only in that case.
+        let (own, common) = if dot.is_file() {
+            let text = Link::read(root).unwrap_or_default();
+            let common = self.common_dir(shared, root, &text, &request.path);
+            (Link::directory(root, &text), common)
+        } else {
+            // 作業ツリーの監視だけでは、リンクやジャンクションの先にある
+            // HEAD や index の変更が届かない。解決できなければ次のプロンプトで再確認する。
+            let common = match dot.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => Some(dot.clone()),
+                Ok(meta) if meta.is_symlink() => dot.canonicalize().ok().filter(|p| p.is_dir()),
+                _ => None,
+            };
+            (None, common)
+        };
+        self.read_all = common.is_some();
+        let own = own.as_deref().unwrap_or(&dot);
+        let common = common.as_deref().unwrap_or(&dot);
+        // Every program writes somewhere on a drive. If all of it is the repository, watch only
+        // the data of Git, and count the changes at each prompt.
+        let drive = root.parent().is_none();
+        self.read_all &= !drive;
+        let mut roots = Vec::with_capacity(2);
+        if !drive {
+            roots.push(root.to_owned());
+        }
+        if drive || !common.starts_with(root) {
+            roots.push(common.to_owned());
+        }
+        if !self.watching(&roots)
+            || !self
+                .target
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(t, request))
+        {
+            self.watches.clear();
+            self.roots = roots;
+            self.target = Some(request.clone());
+            self.watches.extend(
+                self.roots
+                    .iter()
+                    .filter_map(|p| watch::Watch::new(p, shared, request)),
+            );
+            match head_is(own, &found.branch) {
+                Some(same) => outdated = !same,
+                // Compare again at the next prompt.
+                None => self.read_all = false,
+            }
+        }
+        let config = common.join("config");
+        let key = RemoteKey {
+            modified: stamp(&config),
+            config,
+            worktree: stamp(&own.join("config.worktree")),
+            branch: found.branch.clone(),
+        };
+        (key, own.to_owned(), outdated)
+    }
+
+    /// The host found before with the same settings. It can be absent.
+    fn known_host(&self, key: &RemoteKey) -> Option<Option<String>> {
+        key.modified?;
+        let (_, host) = self.remotes.iter().find(|(known, _)| known == key)?;
+        Some(host.clone())
+    }
+
+    fn ask_host(
+        &mut self,
+        shared: &Shared,
+        path: &Path,
+        git_dir: &Path,
+        key: RemoteKey,
+    ) -> Option<String> {
+        // --get-url resolves insteadOf locally and never contacts the server.
+        // A cancelled command tells us nothing about the configured remote.
+        let (ok, url) = git_line(shared, path, &["ls-remote", "--get-url"])?;
+        let host = if ok { remote_host(&url) } else { None };
+        // Git answers for the branch of this moment, which can have another remote. The watches
+        // report the switch.
+        if head_is(git_dir, &key.branch) == Some(false) {
+            return None;
+        }
+        // An older entry for this branch can never match again.
+        self.remotes
+            .retain(|(known, _)| known.config != key.config || known.branch != key.branch);
+        if key.modified.is_some() {
+            remember(&mut self.remotes, (key, host.clone()));
+        }
+        host
     }
 }
 
@@ -625,97 +683,87 @@ fn head_is(dir: &Path, branch: &str) -> Option<bool> {
         .then(|| reference.strip_prefix("refs/heads/") == Some(branch))
 }
 
-#[cfg(test)]
-fn read(request: &Request) -> Option<Repository> {
-    let tracker = Tracker::new(Arc::new(|| {}));
-    read_status(&tracker.shared, request, |_, _| {
-        git(&tracker.shared, &request.path, &["ls-remote", "--get-url"])
-            .as_deref()
-            .and_then(remote_host)
-    })
-    .map(|(value, _)| value)
+/// The working tree and its branch, which the first command tells.
+struct Checkout {
+    root: PathBuf,
+    name: String,
+    branch: String,
+    /// The branch has a commit to compare with.
+    committed: bool,
 }
 
-/// The repository, and `false` if Git failed to count its changes.
-fn read_status(
-    shared: &Shared,
-    request: &Request,
-    host_for: impl FnOnce(&Path, &str) -> Option<String>,
-) -> Option<(Repository, bool)> {
-    let path = &request.path;
-    let (committed, info) = git_line(
-        shared,
-        path,
-        &[
-            "rev-parse",
-            "--show-toplevel",
-            "--symbolic-full-name",
-            "--verify",
-            "HEAD",
-        ],
-    )?;
-    let (root, branch) = if committed {
-        // ルートのパスには改行が入り得る。末尾の参照名だけを切り出す。
-        let (root, reference) = info.rsplit_once('\n')?;
-        #[cfg(windows)]
-        let root = root.strip_suffix('\r').unwrap_or(root);
-        let branch = if reference == "HEAD" {
-            DETACHED.to_owned() + &git(shared, path, &["rev-parse", "--short", "HEAD"])?
-        } else {
-            reference.strip_prefix("refs/heads/")?.to_owned()
-        };
-        (root, branch)
-    } else {
-        // 初回コミット前はルートだけを出力して --verify が失敗する。
-        if info.is_empty() {
-            return None;
-        }
-        let reference = git(shared, path, &["symbolic-ref", "--quiet", "HEAD"])?;
-        (
-            info.as_str(),
-            reference.strip_prefix("refs/heads/")?.to_owned(),
-        )
-    };
-    let name = match Path::new(root).file_name() {
-        Some(name) => name.to_string_lossy().into_owned(),
-        // The repository is a whole drive, such as `D:/`.
-        None if root.len() > 1 => root.trim_end_matches('/').to_owned(),
-        None => root.to_owned(),
-    };
-    let host = host_for(Path::new(root), &branch);
-    let count = request.diff && committed;
-    let changes = if count {
-        run_git(
+impl Checkout {
+    fn read(shared: &Shared, path: &Path) -> Option<Self> {
+        let (committed, info) = git_line(
             shared,
             path,
             &[
-                "diff",
-                "--no-color",
-                "--no-relative",
-                "--no-ext-diff",
-                "--no-textconv",
-                // Edits inside a submodule never add to the counts. Looking for them
-                // starts one more Git process per submodule. A new commit still counts.
-                "--ignore-submodules=dirty",
-                "--numstat",
-                "-z",
+                "rev-parse",
+                "--show-toplevel",
+                "--symbolic-full-name",
+                "--verify",
                 "HEAD",
-                "--",
             ],
-            |out| numstat(BufReader::new(out)),
-        )
-        .and_then(|(ok, counts)| ok.then_some(counts))
-    } else {
-        None
-    };
-    let counted = changes.is_some() || !count;
-    let value = Repository {
-        name,
-        host,
-        branch,
-        changes,
-    };
-    Some((value, counted))
+        )?;
+        let (root, branch) = if committed {
+            // ルートのパスには改行が入り得る。末尾の参照名だけを切り出す。
+            let (root, reference) = info.rsplit_once('\n')?;
+            #[cfg(windows)]
+            let root = root.strip_suffix('\r').unwrap_or(root);
+            let branch = if reference == "HEAD" {
+                DETACHED.to_owned() + &git(shared, path, &["rev-parse", "--short", "HEAD"])?
+            } else {
+                reference.strip_prefix("refs/heads/")?.to_owned()
+            };
+            (root, branch)
+        } else {
+            // 初回コミット前はルートだけを出力して --verify が失敗する。
+            if info.is_empty() {
+                return None;
+            }
+            let reference = git(shared, path, &["symbolic-ref", "--quiet", "HEAD"])?;
+            (
+                info.as_str(),
+                reference.strip_prefix("refs/heads/")?.to_owned(),
+            )
+        };
+        let name = match Path::new(root).file_name() {
+            Some(name) => name.to_string_lossy().into_owned(),
+            // The repository is a whole drive, such as `D:/`.
+            None if root.len() > 1 => root.trim_end_matches('/').to_owned(),
+            None => root.to_owned(),
+        };
+        Some(Self {
+            root: root.into(),
+            name,
+            branch,
+            committed,
+        })
+    }
+}
+
+/// `None` if Git failed.
+fn count_changes(shared: &Shared, path: &Path) -> Option<Changes> {
+    let (ok, counts) = run_git(
+        shared,
+        path,
+        &[
+            "diff",
+            "--no-color",
+            "--no-relative",
+            "--no-ext-diff",
+            "--no-textconv",
+            // Edits inside a submodule never add to the counts. Looking for them
+            // starts one more Git process per submodule. A new commit still counts.
+            "--ignore-submodules=dirty",
+            "--numstat",
+            "-z",
+            "HEAD",
+            "--",
+        ],
+        |out| numstat(BufReader::new(out)),
+    )?;
+    ok.then_some(counts)
 }
 
 /// How many folders to remember results for, so that returning to one starts from them.
@@ -761,6 +809,8 @@ struct Schedule {
     earliest: Option<Instant>,
     next_file: Option<Instant>,
     late_until: Option<Instant>,
+    /// What the check under way has found so far. Only for a target that has nothing else to show.
+    partial: Option<Repository>,
     result: Option<Repository>,
     worktree: Option<PathBuf>,
     visible: bool,
@@ -783,6 +833,7 @@ impl Schedule {
             earliest: None,
             next_file: None,
             late_until: None,
+            partial: None,
             result: None,
             worktree: None,
             visible: true,
@@ -807,10 +858,25 @@ impl Schedule {
 
     /// The name that Git gave this folder. What a new target shows before its check does not count.
     fn checked_name(&self, path: &Path) -> Option<Box<str>> {
-        let checked =
-            self.earliest.is_some() && self.target.as_ref().is_some_and(|t| t.path == path);
-        let repo = self.result.as_ref().filter(|_| checked)?;
+        self.target.as_ref().filter(|t| t.path == path)?;
+        let result = self.result.as_ref().filter(|_| self.earliest.is_some());
+        let repo = self.partial.as_ref().or(result)?;
         Some(repo.name.as_str().into())
+    }
+
+    /// What the window displays for the target.
+    fn shown(&self) -> Option<&Repository> {
+        self.partial.as_ref().or(self.result.as_ref())
+    }
+
+    /// 同じパスへ戻っても、その間にタブが入れ替われば別の要求になる。
+    fn wants(&self, request: &Arc<Request>) -> bool {
+        !self.closed
+            && self.visible
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(t, request))
     }
 
     fn refresh(&mut self, now: Instant) {
@@ -854,6 +920,7 @@ impl Schedule {
     fn retarget(&mut self, target: Option<Arc<Request>>, shown: Option<Repository>, now: Instant) {
         self.cancelled = true;
         self.target = target;
+        self.partial = None;
         self.result = shown;
         self.earliest = None;
         self.next_file = None;
@@ -875,13 +942,7 @@ impl Schedule {
     }
 
     fn files_changed(&mut self, request: &Arc<Request>, now: Instant) {
-        if self.visible
-            && !self.closed
-            && self
-                .target
-                .as_ref()
-                .is_some_and(|t| Arc::ptr_eq(t, request))
-        {
+        if self.wants(request) {
             if let Some(check) = &mut self.due {
                 if check.trigger == Trigger::Prompt {
                     // Windows reports writes at once and keeps its usual intervals.
@@ -904,6 +965,16 @@ impl Schedule {
         }
     }
 
+    /// Returns whether to show `value` before the check completes. A status that is already shown
+    /// stays whole until then.
+    fn progress(&mut self, request: &Arc<Request>, value: &Repository) -> bool {
+        if self.cancelled || !self.wants(request) || self.result.is_some() {
+            return false;
+        }
+        self.partial = Some(value.clone());
+        true
+    }
+
     fn complete(
         &mut self,
         request: &Arc<Request>,
@@ -911,14 +982,7 @@ impl Schedule {
         trigger: Trigger,
         now: Instant,
     ) -> bool {
-        // 同じパスへ戻っても、その間にタブが入れ替われば古い結果を捨てる。
-        if self.closed
-            || !self.visible
-            || !self
-                .target
-                .as_ref()
-                .is_some_and(|r| Arc::ptr_eq(r, request))
-        {
+        if !self.wants(request) {
             return false;
         }
         let changed = self.result != value;
@@ -955,11 +1019,13 @@ impl Schedule {
         if changed {
             self.result = value;
         }
-        changed
+        // The window still shows the partial status, and has to remember this one.
+        self.partial.take().is_some() || changed
     }
 }
 
 struct Shared {
+    wake: Wake,
     #[cfg(windows)]
     signal: Option<std::os::windows::io::OwnedHandle>,
     state: Mutex<Schedule>,
@@ -997,13 +1063,22 @@ impl Shared {
         watch::signal(self);
     }
 
+    fn report(&self, request: &Arc<Request>, value: &Repository) {
+        let mut state = self.state.lock().unwrap();
+        if state.progress(request, value) {
+            self.ready.store(true, Ordering::Release);
+            drop(state);
+            (self.wake)();
+        }
+    }
+
     fn next_drive(&self) -> Option<PathBuf> {
         self.state.lock().unwrap().next_drive()
     }
 
     /// Read the queued names of `drive`, then those of any drive that has no thread. It takes no
     /// lock while it reads, and Git never waits for it.
-    fn search(&self, mut drive: PathBuf, wake: &Wake) {
+    fn search(&self, mut drive: PathBuf) {
         let mut state = self.state.lock().unwrap();
         loop {
             let next = state
@@ -1041,13 +1116,13 @@ impl Shared {
             // One request to repaint covers every name found before the window gets to it.
             if changed && !self.name_ready.swap(true, Ordering::AcqRel) {
                 drop(state);
-                wake();
+                (self.wake)();
                 state = self.state.lock().unwrap();
             }
         }
     }
 
-    fn monitor(self: Arc<Self>, wake: Wake) {
+    fn monitor(self: Arc<Self>) {
         let mut monitor = Monitor::default();
         let mut state = self.state.lock().unwrap();
         while !state.closed {
@@ -1103,7 +1178,7 @@ impl Shared {
                 }
                 self.ready.store(true, Ordering::Release);
                 drop(state);
-                wake();
+                (self.wake)();
                 state = self.state.lock().unwrap();
             }
         }
@@ -1112,7 +1187,6 @@ impl Shared {
 
 pub struct Tracker {
     shared: Arc<Shared>,
-    wake: Wake,
     /// The status thread has started.
     monitoring: Cell<bool>,
     current: Option<Arc<Request>>,
@@ -1125,6 +1199,7 @@ impl Tracker {
     pub fn new(wake: Wake) -> Self {
         Self {
             shared: Arc::new(Shared {
+                wake,
                 #[cfg(windows)]
                 signal: watch::new_signal(),
                 state: Mutex::new(Schedule::new()),
@@ -1134,7 +1209,6 @@ impl Tracker {
                 #[cfg(test)]
                 before_lookup: OnceLock::new(),
             }),
-            wake,
             monitoring: Cell::new(false),
             current: None,
             recent: Vec::new(),
@@ -1163,10 +1237,10 @@ impl Tracker {
         }
         // 初めて表示中のタブに有効なパスが来るまでスレッドを作らない。
         if due.is_some() && !self.monitoring.get() {
-            let (shared, wake) = (self.shared.clone(), self.wake.clone());
+            let shared = self.shared.clone();
             let started = std::thread::Builder::new()
                 .name("git-status".into())
-                .spawn(move || shared.monitor(wake));
+                .spawn(move || shared.monitor());
             self.monitoring.set(started.is_ok());
         } else if previous != due || due.is_none() {
             self.shared.notify();
@@ -1186,12 +1260,12 @@ impl Tracker {
     /// threads end with the queue. If a drive does not answer, its own thread is the only one held.
     fn start_searches(&self) {
         while let Some(drive) = self.shared.next_drive() {
-            let (shared, wake) = (self.shared.clone(), self.wake.clone());
+            let shared = self.shared.clone();
             let reserved = drive.clone();
             let started = std::thread::Builder::new()
                 .name("repository-names".into())
                 .stack_size(128 * 1024)
-                .spawn(move || shared.search(drive, &wake));
+                .spawn(move || shared.search(drive));
             if started.is_err() {
                 // The names stay in the queue for the next request.
                 let mut state = self.shared.state.lock().unwrap();
@@ -1264,15 +1338,17 @@ impl Tracker {
         if self.shared.ready.load(Ordering::Acquire) {
             let state = self.shared.state.lock().unwrap();
             self.shared.ready.store(false, Ordering::Relaxed);
-            if self.value != state.result {
-                self.value.clone_from(&state.result);
-                // Never cache a provisional result for a directory left mid-check.
-                if let Some(request) = &self.current {
-                    self.recent.retain(|(r, _)| **r != **request);
-                    if let Some(value) = self.value.clone() {
-                        remember(&mut self.recent, (request.clone(), value));
-                    }
+            // Never cache a provisional result for a directory left mid-check.
+            if state.partial.is_none()
+                && let Some(request) = &self.current
+            {
+                self.recent.retain(|(r, _)| **r != **request);
+                if let Some(value) = state.result.clone() {
+                    remember(&mut self.recent, (request.clone(), value));
                 }
+            }
+            if self.value.as_ref() != state.shown() {
+                self.value = state.shown().cloned();
                 repaint = true;
             }
         }
@@ -1297,6 +1373,21 @@ mod tests {
     fn git(path: &Path, args: &[&str]) -> Option<String> {
         let tracker = Tracker::new(Arc::new(|| {}));
         super::git(&tracker.shared, path, args)
+    }
+
+    fn read(request: &Request) -> Option<Repository> {
+        let tracker = Tracker::new(Arc::new(|| {}));
+        let (shared, path) = (&tracker.shared, &request.path);
+        let found = Checkout::read(shared, path)?;
+        let count = request.diff && found.committed;
+        Some(Repository {
+            name: found.name,
+            host: git(path, &["ls-remote", "--get-url"])
+                .as_deref()
+                .and_then(remote_host),
+            branch: found.branch,
+            changes: count.then(|| count_changes(shared, path)).flatten(),
+        })
     }
 
     pub(super) type BeforeLookup = Box<dyn Fn(&Path) + Send + Sync>;
@@ -1397,10 +1488,9 @@ mod tests {
         let root = scratch("names-first");
         let folders = subfolders(&root, 20);
         let (tx, rx) = std::sync::mpsc::channel();
-        let wake: Wake = Arc::new(move || {
+        let mut tracker = Tracker::new(Arc::new(move || {
             let _ = tx.send(());
-        });
-        let mut tracker = Tracker::new(wake.clone());
+        }));
         // This test runs the status thread itself, to hold its first check halfway.
         tracker.monitoring.set(true);
         tracker.switch(&folders[0], true, false);
@@ -1412,7 +1502,7 @@ mod tests {
                 reached.send(()).unwrap();
                 let _ = released.recv();
             })));
-            worker.monitor(wake);
+            worker.monitor();
         });
         held.recv_timeout(TIMEOUT).unwrap();
 
@@ -2144,7 +2234,10 @@ mod tests {
         std::fs::create_dir_all(&two).unwrap();
         std::fs::write(commit_one_line(&two), "one\ntwo\n").unwrap();
         for action in ["switch", "hide", "close"] {
-            let mut tracker = Tracker::new(Arc::new(|| {}));
+            let (wake, woke) = std::sync::mpsc::channel();
+            let mut tracker = Tracker::new(Arc::new(move || {
+                let _ = wake.send(());
+            }));
             tracker.monitoring.set(true);
             tracker.switch(&one, true, true);
             let shared = tracker.shared.clone();
@@ -2155,7 +2248,6 @@ mod tests {
             }
             let (ready, started) = std::sync::mpsc::channel();
             let (done, finished) = std::sync::mpsc::channel();
-            let (wake, woke) = std::sync::mpsc::channel();
             let worker = shared.clone();
             let thread = std::thread::spawn(move || {
                 let result = worker.capture(slow_git(), |out| {
@@ -2169,9 +2261,7 @@ mod tests {
                 assert!(worker.capture(slow_git(), |_| Some(())).is_none());
                 done.send(result).unwrap();
                 if action == "switch" {
-                    worker.monitor(Arc::new(move || {
-                        let _ = wake.send(());
-                    }));
+                    worker.monitor();
                 }
             });
             started.recv_timeout(TIMEOUT).unwrap();
@@ -2198,11 +2288,10 @@ mod tests {
             if let Some(mut tracker) = next
                 && action == "switch"
             {
-                woke.recv_timeout(Duration::from_secs(60)).unwrap();
-                tracker.switch(&two, true, false);
-                let value = tracker.value.as_ref().unwrap();
-                assert_eq!(value.branch, "main");
-                assert_eq!(value.changes.unwrap().added, 1);
+                wait_for(&mut tracker, &woke, |v| {
+                    assert_eq!(v.branch, "main");
+                    v.changes.is_some_and(|c| c.added == 1)
+                });
             }
             thread.join().unwrap();
         }
@@ -2240,6 +2329,245 @@ mod tests {
         let changed = state.complete(&request, value, Trigger::Refresh, Instant::now());
         tracker.shared.ready.store(changed, Ordering::Release);
         changed
+    }
+
+    type Steps = Arc<Mutex<Vec<(usize, Option<Repository>)>>>;
+
+    /// A tracker whose checks run on the thread of the test. Each wake records how many commands
+    /// have started by then, and what the window shows.
+    fn recorded() -> (Tracker, Steps) {
+        let (steps, source) = (Steps::default(), Arc::new(OnceLock::<Weak<Shared>>::new()));
+        let (log, shared) = (steps.clone(), source.clone());
+        let tracker = Tracker::new(Arc::new(move || {
+            let shared = shared.get().unwrap().upgrade().unwrap();
+            let shown = shared.state.lock().unwrap().shown().cloned();
+            log.lock().unwrap().push((GIT_STARTS.get(), shown));
+        }));
+        assert!(source.set(Arc::downgrade(&tracker.shared)).is_ok());
+        tracker.monitoring.set(true);
+        (tracker, steps)
+    }
+
+    /// Begin the check that is due, as the status thread does.
+    fn begin(tracker: &Tracker) -> Arc<Request> {
+        let mut state = tracker.shared.state.lock().unwrap();
+        let due = state.due.unwrap();
+        state.start(due, Instant::now());
+        tracker.current.clone().unwrap()
+    }
+
+    #[test]
+    fn a_new_folder_shows_what_each_command_adds() {
+        let root = scratch("steps");
+        let names = ["main", "linked", "empty"];
+        let [main, linked, empty] = names.map(|name| root.join(name));
+        repository(&main, "topic", "one\n");
+        let url = "https://example.org/project";
+        git(&main, &["remote", "add", "origin", url]).unwrap();
+        let add = ["worktree", "add", "-b", "other", linked.to_str().unwrap()];
+        git(&main, &add).unwrap();
+        std::fs::write(main.join("a"), "one\ntwo\n").unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        git(&empty, &["init", "-b", "new"]).unwrap();
+        let status = |name: &str, branch: &str, host: bool, added: Option<u64>| {
+            Some(Repository {
+                name: name.into(),
+                host: host.then(|| "example.org".into()),
+                branch: branch.into(),
+                changes: added.map(|added| Changes { added, removed: 0 }),
+            })
+        };
+        let mut monitor = Monitor::default();
+        let mut check = |(tracker, steps): &mut (Tracker, Steps), path: &Path, diff: bool| {
+            tracker.switch(path, diff, true);
+            let request = begin(tracker);
+            let before = GIT_STARTS.get();
+            let found = monitor.inspect(&request, &tracker.shared, Trigger::Refresh);
+            let Inspection::Read(value) = found else {
+                panic!("{path:?} was skipped");
+            };
+            let mut steps: Vec<_> = steps.lock().unwrap().drain(..).collect();
+            steps.push((GIT_STARTS.get(), value.clone()));
+            for (starts, _) in &mut steps {
+                *starts -= before;
+            }
+            finish(tracker, value.clone());
+            tracker.switch(path, diff, false);
+            assert_eq!(tracker.value, value);
+            steps
+        };
+        let mut window = recorded();
+        assert_eq!(
+            check(&mut window, &main, true),
+            [
+                (1, status("main", "topic", false, None)),
+                (2, status("main", "topic", false, Some(1))),
+                (3, status("main", "topic", true, Some(1))),
+            ]
+        );
+        // The second command finds the common folder of the worktree.
+        assert_eq!(
+            check(&mut window, &linked, true),
+            [
+                (2, status("linked", "other", false, None)),
+                (3, status("linked", "other", false, Some(0))),
+                (4, status("linked", "other", true, Some(0))),
+            ]
+        );
+        // A folder shown before keeps its last status until the check completes.
+        std::fs::write(main.join("a"), "one\ntwo\nthree\n").unwrap();
+        assert_eq!(
+            check(&mut window, &main, true),
+            [(2, status("main", "topic", true, Some(2)))]
+        );
+        // With a known host and no counts, there is nothing to wait for.
+        assert_eq!(
+            check(&mut window, &main, false),
+            [(1, status("main", "topic", true, None))]
+        );
+        // A known host comes with the branch.
+        assert_eq!(
+            check(&mut recorded(), &main, true),
+            [
+                (1, status("main", "topic", true, None)),
+                (2, status("main", "topic", true, Some(2))),
+            ]
+        );
+        // Before the first commit, Git tells the branch with one more command.
+        let new = status("empty", "new", false, None);
+        assert_eq!(
+            check(&mut window, &empty, true),
+            [(2, new.clone()), (3, new)]
+        );
+        drop(monitor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_branch_switched_during_a_check_does_not_pass_its_host_to_the_other_one() {
+        let root = scratch("switched");
+        repository(&root, "one", "one\n");
+        git(&root, &["branch", "two"]).unwrap();
+        for name in ["one", "two"] {
+            let url = format!("https://{name}.example.org/project");
+            git(&root, &["remote", "add", name, &url]).unwrap();
+            git(&root, &["config", &format!("branch.{name}.remote"), name]).unwrap();
+        }
+        let head = |name: &str| {
+            let branch = format!("refs/heads/{name}");
+            git(&root, &["symbolic-ref", "HEAD", &branch]).unwrap();
+        };
+        // The branch changes when the window gets the name, right before Git looks for the remote.
+        let next = Arc::new(Mutex::new(Some(root.clone())));
+        let mut tracker = Tracker::new(Arc::new(move || {
+            if let Some(root) = next.lock().unwrap().take() {
+                git(&root, &["symbolic-ref", "HEAD", "refs/heads/two"]).unwrap();
+            }
+        }));
+        tracker.monitoring.set(true);
+        tracker.switch(&root, false, true);
+        let request = begin(&tracker);
+        let mut monitor = Monitor::default();
+        let mut check = || {
+            let found = monitor.inspect(&request, &tracker.shared, Trigger::Refresh);
+            let Inspection::Read(Some(value)) = found else {
+                panic!("{found:?}");
+            };
+            (value.branch, value.host)
+        };
+        let status = |name: &str| (name.to_owned(), Some(format!("{name}.example.org")));
+        assert_eq!(check(), ("one".to_owned(), None));
+        assert_eq!(check(), status("two"));
+        head("one");
+        assert_eq!(check(), status("one"));
+        drop(monitor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_status_still_being_read_is_shown_but_never_kept() {
+        let (mut tracker, _) = recorded();
+        let [one, two] = ["one", "two"].map(|name| std::env::temp_dir().join(name));
+        let report = |tracker: &Tracker, request: &Arc<Request>, branch: &str| {
+            let value = Repository {
+                branch: branch.into(),
+                ..sample()
+            };
+            tracker.shared.report(request, &value);
+            tracker.shared.ready.load(Ordering::Acquire)
+        };
+        let branch = |tracker: &Tracker| tracker.value.as_ref().map(|v| v.branch.clone());
+        tracker.switch(&one, true, true);
+        let left = tracker.current.clone().unwrap();
+        // The worker has not seen the new target yet.
+        assert!(!report(&tracker, &left, "a"));
+        begin(&tracker);
+        assert!(report(&tracker, &left, "a"));
+        assert!(tracker.switch(&one, true, false));
+        assert_eq!(branch(&tracker).as_deref(), Some("a"));
+        // Its name is the one that Git gave.
+        let name = |path: &Path| tracker.shared.state.lock().unwrap().checked_name(path);
+        assert_eq!((name(&one).as_deref(), name(&two)), (Some("Work"), None));
+
+        // Leaving before the check completes forgets it, also after returning to the folder.
+        assert!(tracker.switch(&two, true, true));
+        assert_eq!(tracker.value, None);
+        begin(&tracker);
+        assert!(!report(&tracker, &left, "a"));
+        tracker.switch(&one, true, true);
+        assert_eq!(tracker.value, None);
+        let request = begin(&tracker);
+        assert!(!report(&tracker, &left, "a"));
+
+        // The repository was removed in the meantime.
+        assert!(report(&tracker, &request, "a"));
+        assert!(tracker.switch(&one, true, false));
+        assert!(finish(&mut tracker, None));
+        assert!(tracker.switch(&one, true, false));
+        assert_eq!((branch(&tracker), tracker.recent.len()), (None, 0));
+
+        // The rest of the check found nothing more. Keep the status without another repaint.
+        assert!(report(&tracker, &request, "main"));
+        assert!(tracker.switch(&one, true, false));
+        assert!(finish(&mut tracker, Some(sample())));
+        assert!(!tracker.switch(&one, true, false));
+        assert_eq!(
+            (tracker.value.clone(), tracker.recent.len()),
+            (Some(sample()), 1)
+        );
+        let interval = tracker.shared.state.lock().unwrap().file_interval;
+        assert_eq!(interval, FILE_INTERVAL);
+        // A complete status is not replaced by a part of the next one.
+        assert!(!report(&tracker, &request, "b"));
+        tracker.switch(&two, true, true);
+        tracker.switch(&one, true, true);
+        assert_eq!(tracker.value, Some(sample()));
+        let request = begin(&tracker);
+        assert!(!report(&tracker, &request, "b"));
+
+        // A check cut short by hiding the window leaves its status until the next one completes.
+        tracker.switch(&two, true, true);
+        let request = begin(&tracker);
+        assert!(report(&tracker, &request, "b"));
+        assert!(tracker.switch(&two, true, false));
+        tracker.set_window_visible(false);
+        tracker.set_window_visible(true);
+        assert_eq!(branch(&tracker).as_deref(), Some("b"));
+        begin(&tracker);
+        assert!(finish(&mut tracker, None));
+        assert!(tracker.switch(&two, true, false));
+        assert_eq!(tracker.value, None);
+        tracker.switch(&one, true, true);
+
+        // A hidden window gets nothing.
+        tracker.switch(&two, true, true);
+        let request = begin(&tracker);
+        tracker.set_window_visible(false);
+        assert!(!report(&tracker, &request, "b"));
+        tracker.set_window_visible(true);
+        assert!(!report(&tracker, &request, "b"));
+        begin(&tracker);
+        assert!(report(&tracker, &request, "b"));
     }
 
     #[test]
@@ -2690,6 +3018,22 @@ mod tests {
         }
     }
 
+    /// Take each status that arrives until `done` accepts it at the end of a check. A check can report
+    /// more than once.
+    fn wait_for(
+        tracker: &mut Tracker,
+        woke: &std::sync::mpsc::Receiver<()>,
+        done: impl Fn(&Repository) -> bool,
+    ) {
+        let request = tracker.current.clone().unwrap();
+        let reading = |tracker: &Tracker| tracker.shared.state.lock().unwrap().partial.is_some();
+        while reading(tracker) || !tracker.value.as_ref().is_some_and(&done) {
+            woke.recv_timeout(Duration::from_secs(60))
+                .unwrap_or_else(|_| panic!("no more changes after {:?}", tracker.value));
+            tracker.switch(&request.path, request.diff, false);
+        }
+    }
+
     fn commit_one_line(root: &Path) -> PathBuf {
         git(root, &["init", "-b", "main"]).unwrap();
         let file = root.join("file.txt");
@@ -2825,14 +3169,10 @@ mod tests {
         let mut tracker = Tracker::new(Arc::new(move || {
             let _ = tx.send(());
         }));
-        let next = |tracker: &mut Tracker| {
-            rx.recv_timeout(Duration::from_secs(60))
-                .expect("change notification from linked .git");
-            tracker.switch(&repo, true, false);
-            tracker.value.clone().unwrap()
-        };
         tracker.switch(&repo, true, true);
-        assert_eq!(next(&mut tracker).changes.unwrap().added, 1);
+        wait_for(&mut tracker, &rx, |v| {
+            v.changes.is_some_and(|c| c.added == 1)
+        });
 
         let hooks = ["-c", "core.hooksPath=.disabled"];
         let user = [
@@ -2844,11 +3184,11 @@ mod tests {
         let commit = ["commit", "--no-gpg-sign", "-am", "second"];
         git(&repo, &[&hooks[..], &user, &commit].concat()).unwrap();
         tracker.switch(&repo, true, true);
-        assert_eq!(next(&mut tracker).changes, Some(Changes::default()));
+        wait_for(&mut tracker, &rx, |v| v.changes == Some(Changes::default()));
 
         // No prompt this time. Only the external Git directory changes.
         git(&repo, &[&hooks[..], &["checkout", "-b", "topic"]].concat()).unwrap();
-        assert_eq!(next(&mut tracker).branch, "topic");
+        wait_for(&mut tracker, &rx, |v| v.branch == "topic");
         drop(tracker);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2864,16 +3204,14 @@ mod tests {
             let _ = tx.send(());
         }));
         tracker.switch(&sub, true, true);
-        let next = |tracker: &mut Tracker| {
-            rx.recv_timeout(Duration::from_secs(60))
-                .expect("change notification");
-            assert!(tracker.switch(&sub, true, false));
-            tracker.value.clone().unwrap()
-        };
-        assert_eq!(next(&mut tracker).branch, "main");
+        wait_for(&mut tracker, &rx, |v| {
+            v.branch == "main" && v.changes == Some(Changes::default())
+        });
         tracker.set_window_focus(false);
         std::fs::write(&file, "one\ntwo\n").unwrap();
-        assert_eq!(next(&mut tracker).changes.unwrap().added, 1);
+        wait_for(&mut tracker, &rx, |v| {
+            v.changes.is_some_and(|c| c.added == 1)
+        });
         git(
             &root,
             &[
@@ -2885,13 +3223,15 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(next(&mut tracker).branch, "external");
+        wait_for(&mut tracker, &rx, |v| v.branch == "external");
         git(
             &root,
             &["remote", "add", "origin", "https://github.com/team/example"],
         )
         .unwrap();
-        assert_eq!(next(&mut tracker).host.as_deref(), Some("github.com"));
+        wait_for(&mut tracker, &rx, |v| {
+            v.host.as_deref() == Some("github.com")
+        });
         drop(tracker);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2918,9 +3258,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         tracker.set_window_visible(true);
         assert!(tracker.monitoring.get());
-        rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert!(tracker.switch(&root, false, false));
-        assert_eq!(tracker.value.as_ref().unwrap().branch, "feature/visible");
+        wait_for(&mut tracker, &rx, |v| v.branch == "feature/visible");
         tracker.set_window_visible(false);
         tracker.switch(&root, false, true);
         assert!(tracker.shared.state.lock().unwrap().due.is_none());

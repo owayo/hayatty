@@ -24,7 +24,7 @@ pub(crate) use names::NameFits;
 pub(crate) use preview::PreviewRows;
 pub(crate) use preview::split_preview;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Font {
     Body,
     Strong,

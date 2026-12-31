@@ -59,8 +59,8 @@ pub use handle::{
 pub use process::{
     Child, CpuTimes, EnvPlan, HostProcess, ProcessEntry, ResolvedEnv, SpawnOptions,
     child_processes, command_line, current_thread_cpu_times, inheritance_lock,
-    open_process_for_query, process_cpu_times, process_exit_time, quote_arg, self_cpu_times, spawn,
-    spawn_in_job, wait_process,
+    open_process_for_query, process_cpu_times, process_exit_time, quote_arg, resolve_program,
+    self_cpu_times, spawn, spawn_in_job, wait_process,
 };
 #[cfg(windows)]
 pub use session::{
