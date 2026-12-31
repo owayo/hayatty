@@ -104,14 +104,43 @@ fn check_paged_append(mib: usize) {
         finish_scan(&mut f, &mut t);
         assert_eq!((f.total(), f.matched()), (1, count));
         assert_eq!(f.visible_rows(1).count(), count);
-        if text == "needle" && mib >= 34 {
-            let copy = f.copy_result(&mut t);
-            eprintln!("{mib} MiB: copied {} bytes", copy.len());
-            assert_eq!(copy.len(), mib * 1024 * 1024 + 6 * 4096 + text.len());
-            assert!(copy.starts_with('x') && copy.ends_with(text));
+        if text == "needle" {
+            let bytes = check_whole_line_copy(&f, &mut t, &b, mib);
+            assert_eq!(bytes, mib * 1024 * 1024 + 6 * 4096 + text.len());
         }
         assert!(f.paged().retained_text_bytes() < 4096);
     }
+    f.toggle_exclude(73);
+    finish_scan(&mut f, &mut t);
+    assert_eq!((f.total(), f.matched()), (1, 0));
+    t.feed(b"\r\x1b[Kmiss");
+    f.refresh(&mut t, &b, 73);
+    finish_scan(&mut f, &mut t);
+    assert_eq!((f.total(), f.matched()), (1, 1));
+    check_whole_line_copy(&f, &mut t, &b, mib);
+}
+
+// 走査で一致した長い行は、全文を取り出すのと同じ回数の展開でコピーする。
+fn check_whole_line_copy(f: &Filter, t: &mut Terminal, b: &CommandBlock, mib: usize) -> usize {
+    let before = t.history().stats().unpacked;
+    let line = extract(t, b, Part::Output);
+    let blocks = t.history().stats().unpacked - before;
+    for _ in 0..if mib >= 34 { 3 } else { 1 } {
+        let before = t.history().stats().unpacked;
+        let start = std::time::Instant::now();
+        let copy = f.copy_result(t);
+        let elapsed = start.elapsed();
+        let unpacked = t.history().stats().unpacked - before;
+        if mib >= 34 {
+            eprintln!(
+                "{mib} MiB: copied {} bytes in {elapsed:?}, {unpacked} of {blocks} blocks unpacked",
+                copy.len()
+            );
+        }
+        assert!(copy == line);
+        assert!(unpacked <= blocks + 1, "{unpacked} of {blocks}");
+    }
+    line.len()
 }
 
 #[test]
@@ -276,4 +305,75 @@ fn pruning_a_live_line_keeps_the_visible_text() {
     t.feed(&b"next\r\n".repeat(12));
     f.refresh(&mut t, &done, 53);
     assert_like_fresh(&mut t, &done, &f, 53);
+}
+
+// 走査の後に出力が変わっても、覚えている判定をそのまま使わず、読んだ内容で決める。
+#[test]
+fn copying_long_lines_agrees_with_the_output_when_the_scan_is_out_of_date() {
+    let long = "é日e\u{301}x".repeat(paged::BYTES / 14);
+    for (query, hit, miss) in [("ΟΣ", "οςα", "οσα"), ("hit", "HIT", "mis")] {
+        for exclude in [false, true] {
+            for tail in ["\r\nmiddle\r\n\r\n", &"\r\nother".repeat(12)] {
+                let mut t = Terminal::new(
+                    80,
+                    6,
+                    HistoryConfig {
+                        block_bytes: 4096,
+                        ..Default::default()
+                    },
+                );
+                t.feed(BEGIN);
+                let b = t.commands()[0].clone();
+                t.feed(format!("{hit}\r\n{long}{hit}{tail}").as_bytes());
+                t.feed(format!("{hit}{long}\r\n{long}\r\n{long}{hit}").as_bytes());
+                let mut f = Filter::new(&mut t, &b, false, 73);
+                f.query.exclude = exclude;
+                f.extend_query(query, 73);
+                let check = |f: &Filter, t: &mut Terminal| {
+                    let text = extract(t, &b, Part::Output);
+                    let mut keep = f.query.predicate();
+                    let lines: Vec<_> = text.lines().filter(|line| keep(line)).collect();
+                    // 食い違っても長い行を全部は印字しない。
+                    let copy = f.copy_result(t);
+                    assert!(
+                        copy == lines.join("\n"),
+                        "{query} {exclude} {} {}",
+                        copy.len(),
+                        lines.len()
+                    );
+                    lines.len()
+                };
+                check(&f, &mut t);
+                while f.scanning() {
+                    f.step(&mut t);
+                    check(&f, &mut t);
+                }
+                // 終端の位置を変えずに、末尾の一致だけを消したり戻したりする。
+                let matched = check(&f, &mut t);
+                for (text, changed) in [(miss, true), (hit, false), (miss, true)] {
+                    t.feed(format!("\x1b[3D{text}").as_bytes());
+                    let now = check(&f, &mut t);
+                    assert_eq!(now != matched, changed, "{query} {exclude}");
+                }
+                f.refresh(&mut t, &b, 73);
+                finish_scan(&mut f, &mut t);
+                t.feed(format!("\x1b[3D{hit}").as_bytes());
+                assert_eq!(check(&f, &mut t), matched);
+                // 長い行の続きの行も画面にある。
+                t.feed(format!("\r\n{hit}\r\n\r\nend").as_bytes());
+                f.refresh(&mut t, &b, 73);
+                finish_scan(&mut f, &mut t);
+                assert_eq!(check(&f, &mut t), matched + if exclude { 2 } else { 1 });
+                // 一致した長い行の先頭と、行全体が、更新の前に履歴から消える。
+                for line in [b.output.line + 2, t.history().next_id() - 1] {
+                    while t.history().first_id() < line {
+                        t.history_mut().discard_oldest_block();
+                    }
+                    check(&f, &mut t);
+                }
+                t.feed(b"\x1b[3J");
+                check(&f, &mut t);
+            }
+        }
+    }
 }

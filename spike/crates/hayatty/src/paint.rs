@@ -12,7 +12,17 @@ use hayatty_vt::{
 use std::sync::Arc;
 
 pub(crate) mod box_drawing;
+mod names;
+mod preview;
+pub(crate) mod recent;
 pub(crate) mod rounded;
+#[cfg(any(windows, test))]
+pub(crate) mod tint;
+use names::NameFit;
+pub(crate) use names::NameFits;
+#[cfg(windows)]
+pub(crate) use preview::PreviewRows;
+pub(crate) use preview::split_preview;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Font {
@@ -241,6 +251,10 @@ pub trait Canvas {
         );
     }
     fn text_width(&self, font: Font, text: &str) -> i32;
+    /// 本文の書体で省略した名前の表。持たない描画先では、描くたびに測る。
+    fn name_fits(&mut self) -> Option<&mut NameFits> {
+        None
+    }
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32);
     /// Blend a solid color over the existing pixels, without replacing the text.
     fn tint(&mut self, _area: [i32; 4], _color: u32, _alpha: u8) {}
@@ -474,13 +488,8 @@ pub fn draw(app: &App, c: &mut impl Canvas) {
     if app.sidebar {
         c.rect(0, 0, left, h, 0, ui.side);
         c.rect(left - 1, 0, 1, h, 0, ui.separator());
-        c.text(
-            18,
-            BAR + 14,
-            Font::Body,
-            ui.muted,
-            names.fit_name(c, tr!("ワークスペース", "Workspaces"), left - 30),
-        );
+        let title = names.fit_name(c, tr!("ワークスペース", "Workspaces"), left - 30);
+        c.text(18, BAR + 14, Font::Body, ui.muted, title);
         let selected_row = ui.highlighted_row();
         for (i, space) in app
             .spaces
@@ -859,14 +868,42 @@ struct NameBuffer {
 }
 
 impl NameBuffer {
-    fn fit_name<'a>(&'a mut self, c: &impl Canvas, text: &'a str, width: i32) -> &'a str {
-        self.fit_prefix(text, |s| c.text_width(Font::Body, s) <= width)
+    fn fit_name<'a>(&'a mut self, c: &mut impl Canvas, text: &'a str, width: i32) -> &'a str {
+        let fit = match c.name_fits().and_then(|fits| fits.get(text, width)) {
+            Some(fit) => fit,
+            None => {
+                let fit = self.measure(text, |s| c.text_width(Font::Body, s) <= width);
+                if let Some(fits) = c.name_fits() {
+                    fits.insert(text, width, fit);
+                }
+                fit
+            }
+        };
+        self.shorten(text, fit)
     }
 
     fn fit_prefix<'a>(&'a mut self, text: &'a str, fits: impl Fn(&str) -> bool) -> &'a str {
+        let fit = self.measure(text, fits);
+        self.shorten(text, fit)
+    }
+
+    fn shorten<'a>(&'a mut self, text: &'a str, fit: NameFit) -> &'a str {
+        match fit {
+            NameFit::Whole => text,
+            NameFit::Hidden => "",
+            NameFit::Cut(end) => {
+                self.candidate.clear();
+                self.candidate.push_str(&text[..end]);
+                self.candidate.push('…');
+                &self.candidate
+            }
+        }
+    }
+
+    fn measure(&mut self, text: &str, fits: impl Fn(&str) -> bool) -> NameFit {
         use unicode_segmentation::UnicodeSegmentation;
         if fits(text) {
-            return text;
+            return NameFit::Whole;
         }
 
         let mut boundaries = text.grapheme_indices(true).map(|(i, g)| i + g.len());
@@ -906,15 +943,12 @@ impl NameBuffer {
         // high が末尾なら、幅を超えたのは最初に測った元の名前だけ。
         // Windows では短い名前でも一時的に起きるので、最後の1文字を「…」に替える前に確かめる。
         if self.ends[high] == text.len() && fits(text) {
-            return text;
+            return NameFit::Whole;
         }
         if low == 0 && !fits("…") {
-            return "";
+            return NameFit::Hidden;
         }
-        self.candidate.clear();
-        self.candidate.push_str(&text[..self.ends[low]]);
-        self.candidate.push('…');
-        &self.candidate
+        NameFit::Cut(self.ends[low])
     }
 }
 // U+2580..U+259F は比率と象限をセルの端から求める。隣の文字との間に余白を残さない。
@@ -1461,30 +1495,6 @@ fn terminal<C: Canvas>(app: &App, c: &mut C) {
     }
     terminal_rows(app, c, 0..app.tab().term.rows());
     split_preview(app, c, TOP..app.height);
-}
-
-// Reapply the tint only where the terminal has just repainted the background.
-pub(crate) fn split_preview(app: &App, c: &mut impl Canvas, band: std::ops::Range<i32>) {
-    let Target::Split(axis) = app.hover else {
-        return;
-    };
-    let Ok(area) = app.split_destination(axis) else {
-        return;
-    };
-    let y = area.top.max(band.start);
-    let h = (area.top + area.height).min(band.end) - y;
-    if h <= 0 {
-        return;
-    }
-    let ink = app.colors().accent;
-    c.rows(Some(app.font.line_height()));
-    c.tint([area.left, y, area.width, h], ink, 36);
-    match axis {
-        panes::Axis::Right => c.rect(area.left, y, 2, h, 0, ink),
-        panes::Axis::Down if y == area.top => c.rect(area.left, y, area.width, 2.min(h), 0, ink),
-        _ => {}
-    }
-    c.rows(None);
 }
 
 pub(crate) fn terminal_rows<C: Canvas>(app: &App, c: &mut C, rows: std::ops::Range<usize>) {
@@ -2946,13 +2956,8 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                 c.rect(x + 100, top, width, 36, 6, fill);
                 let name = app.font.name(target);
                 let label = font_label(name, app.font.bundled(target, name));
-                c.text(
-                    x + 111,
-                    top + text_y,
-                    Font::Body,
-                    ink,
-                    names.fit_name(c, &label, width - 47),
-                );
+                let label = names.fit_name(c, &label, width - 47);
+                c.text(x + 111, top + text_y, Font::Body, ink, label);
                 c.text(
                     x + 100 + width - 26,
                     top + text_y,
@@ -3330,6 +3335,7 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                         tr!("既定", "Default"),
                     );
                 }
+                let label = names.fit_name(c, &label, if index == 0 { 360 } else { 430 });
                 c.text(
                     x + 31,
                     row + (FONT_MENU_ROW - app.font.size - 4) / 2,
@@ -3339,7 +3345,7 @@ fn overlays(app: &App, c: &mut impl Canvas) {
                     } else {
                         ui.fg
                     },
-                    names.fit_name(c, &label, if index == 0 { 360 } else { 430 }),
+                    label,
                 );
             }
             if menu.results.len() > FONT_ROWS {

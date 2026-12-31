@@ -210,10 +210,20 @@ fn rgba(col: u32, alpha: u8) -> Retained<NSColor> {
 pub(crate) mod bundled_fonts;
 #[path = "macos/cursor.rs"]
 mod cursor;
+#[path = "macos/font_warmup.rs"]
+mod font_warmup;
 #[path = "macos/session_end.rs"]
 mod session_end;
 #[path = "macos/window_color.rs"]
 mod window_color;
+
+fn face(name: &str, size: f64) -> Retained<NSFont> {
+    if name == crate::preferences::DEFAULT_FONT {
+        return NSFont::systemFontOfSize(size);
+    }
+    NSFont::fontWithName_size(&NSString::from_str(name), size)
+        .unwrap_or_else(|| NSFont::systemFontOfSize(size))
+}
 
 pub fn installed(name: &str) -> bool {
     NSFont::fontWithName_size(&NSString::from_str(name), 13.0).is_some()
@@ -798,15 +808,8 @@ impl FontSet {
     ) -> Self {
         let name = &ui.family;
         let size = ui.size as f64;
-        let make = |name: &str, size| {
-            if name == crate::preferences::DEFAULT_FONT {
-                return NSFont::systemFontOfSize(size);
-            }
-            NSFont::fontWithName_size(&NSString::from_str(name), size)
-                .unwrap_or_else(|| NSFont::systemFontOfSize(size))
-        };
         let terminal = |name: &str| {
-            let normal = make(name, f64::from(ui.terminal_size));
+            let normal = face(name, f64::from(ui.terminal_size));
             let manager = NSFontManager::sharedFontManager(MainThreadMarker::new().unwrap());
             let bold = manager.convertFont_toHaveTrait(&normal, NSFontTraitMask::BoldFontMask);
             [normal, bold]
@@ -840,12 +843,12 @@ impl FontSet {
             clusters: Default::default(),
             italics: Default::default(),
             fonts: [
-                make(name, size),
-                make(name, size + 2.0),
-                make(name, (size - 2.0).max(11.0)),
-                make(name, size),
-                make("Apple Color Emoji", 19.0),
-                make("Menlo", 16.0),
+                face(name, size),
+                face(name, size + 2.0),
+                face(name, (size - 2.0).max(11.0)),
+                face(name, size),
+                face("Apple Color Emoji", 19.0),
+                face("Menlo", 16.0),
                 normal,
                 bold,
             ],
@@ -3719,6 +3722,8 @@ pub fn run(launch: Launch, config: crate::preferences::StartupConfig) -> ExitCod
             }
         }
     }
+    // 既存のウィンドウに引き継ぐ起動では、書体を読み込まない。
+    font_warmup::start(&config.doc);
     let mtm = MainThreadMarker::new().expect("AppKit needs the main thread");
     autoreleasepool(|_| {
         register_key_repeat(&NSUserDefaults::standardUserDefaults());
@@ -3733,7 +3738,6 @@ pub fn run(launch: Launch, config: crate::preferences::StartupConfig) -> ExitCod
         MCP_WINDOW.set(crate::mcp::WindowGuard::register().ok());
         let mut app = App::new(width, height, Arc::new(wake), launch, config);
         app.set_caret(cursor::system_caret());
-        main_menu::install(&ns, mtm, &app.shortcuts);
         // SAFETY: the view and window are main-thread objects retained throughout the run loop.
         let view = View::alloc(mtm).set_ivars(RefCell::new(app));
         let view: Retained<View> = unsafe { msg_send![super(view), initWithFrame:frame] };
@@ -3787,14 +3791,24 @@ pub fn run(launch: Launch, config: crate::preferences::StartupConfig) -> ExitCod
         ns.activateIgnoringOtherApps(true);
         // 起動時だけ、届いている端末内容を AppKit の起動完了前に描く。
         // flush は drawRect: に再入するため、先に App の借用を解く。
-        let ready = view.ivars().borrow_mut().prepare_first_frame();
-        if ready {
-            #[link(name = "QuartzCore", kind = "framework")]
-            unsafe extern "C" {}
-            // SAFETY: +[CATransaction flush] takes no arguments and returns void.
-            unsafe {
-                let _: () = msg_send![objc2::class!(CATransaction), flush];
+        let paint = || {
+            let ready = view.ivars().borrow_mut().prepare_first_frame();
+            if ready {
+                #[link(name = "QuartzCore", kind = "framework")]
+                unsafe extern "C" {}
+                // SAFETY: +[CATransaction flush] takes no arguments and returns void.
+                unsafe {
+                    let _: () = msg_send![objc2::class!(CATransaction), flush];
+                }
             }
+            ready
+        };
+        let painted = paint();
+        // メニューは描画に使わない。イベントを受け取る前にそろえばよいので、描いた後で作る。
+        main_menu::install(&ns, mtm, &view.ivars().borrow().shortcuts);
+        // メニューを作る間に届いた出力も、起動完了を待たずに描く。
+        if !painted {
+            paint();
         }
         #[cfg(feature = "measure-ui")]
         crate::measure::drive(|key| {

@@ -58,7 +58,9 @@ Run `make setup` once, then `make ci` to check formatting, run Clippy and execut
 
 CI skips pushes and pull requests to `main` that change only the root README files or `docs/`. Changes to the [decision log](adr/12-decisions.md) still run CI because an integration test compares its index with its headings.
 
-Ubuntu runs `make ci-linux` to check formatting across the workspace and run Clippy and tests on the portable crates. Windows x64 and Apple silicon runners build the app, run platform-specific tests and verify installation. On macOS, [one runner](adr/0148-macos-ci.md) handles everything from the initial checks through uninstallation.
+A new push to a pull request cancels its older runs. On `main`, every push keeps its Ubuntu and Windows results. For macOS, only the job in progress and the newest waiting job are kept.
+
+Ubuntu runs `make ci-linux` to check formatting across the workspace and run Clippy and tests on the portable crates. For the app, `make check-targets` only runs Clippy on the code for Windows and macOS. This finds mistakes in the code for one OS without waiting for a macOS runner. It does not check the C and C++ code, linking or behavior at run time. Windows x64 and Apple silicon runners build the app, run platform-specific tests and verify installation. On macOS, [one runner](adr/0148-macos-ci.md) handles everything from the initial checks through uninstallation.
 
 The first build fetches the [emoji dictionaries](../spike/crates/hayatty/build/emoji.rs), verifies their SHA-256 checksums and caches them in `$CARGO_HOME/hayatty/emoji`. Set `HAYATTY_EMOJI_CACHE` to use a different directory. Searches work offline.
 
@@ -70,6 +72,8 @@ The first build fetches the [emoji dictionaries](../spike/crates/hayatty/build/e
 | `make icons` | Export the README, Windows and macOS icons |
 | `make run` | Run the debug binary (arguments via ARGS="...") |
 | `make measure-ui` | Measure startup, input, drawing and idle load in release mode and save JSON |
+| `make compare-builds ARGS="<before> <after>"` | Alternate the `make measure-ui` trial between two commits or executables |
+| `make test-compare-builds` | Check the order, retries and statistics of that comparison without opening a window |
 | `make compare-ghostty` | Compare Hayatty and Ghostty log throughput on macOS |
 | `make compare-ghostty-resources` | Compare Hayatty and Ghostty memory and CPU usage on macOS |
 | `make installer` | Build the desktop installer and portable archive in dist |
@@ -84,7 +88,8 @@ The first build fetches the [emoji dictionaries](../spike/crates/hayatty/build/e
 | `make fmt-check` | Check the formatting (no changes) |
 | `make check` | Run fmt-check and lint (no changes) |
 | `make ci` | Check and test the full workspace on Windows or macOS |
-| `make ci-linux` | Check all formatting and run Clippy and tests on portable crates |
+| `make check-targets` | Run Clippy on the app for Windows and macOS (add both targets with `rustup target add` first) |
+| `make ci-linux` | Check all formatting, run Clippy and tests on portable crates and run Clippy on the app for both systems |
 | `make help` | Show this help |
 
 `make release` builds the app and tools locally. `make installer` creates a per-user NSIS setup executable and ZIP on Windows. On Mac it creates an arm64 DMG (recommended), a PKG and a tar.gz of Hayatty.app.
@@ -283,18 +288,34 @@ A window opens with temporary settings and an empty Git repository. After it clo
 
 Each run writes a new `spike/target/hayatty-ui-<timestamp>-<pid>.json`. Set `CARGO_TARGET_DIR` to change the output directory. Run several times before and after a change on the same machine at the same scaling and refresh rate. Compare cold and warm runs separately. The `head` field identifies the Git commit and excludes uncommitted changes.
 
+Leave trials with `valid` set to `false` out of comparisons. The system delays the threads of a window that is not in front, which looks just like a slower version. Offscreen drawing does not count toward this check. `video` and `rain` have a `valid` and `reasons` of their own. The possible `reasons` are:
+
+- `not_focused`: the window was not in front when the measurement started
+- `focus_lost`: the window left the front at least once between the first paint and the end of the measurement
+- `busy`: other processes used more than 8% of the CPU in one of the sections
+- `incomplete`: the measurement gave up. The report has no timings, and the command fails
+
 | Field | Interpretation |
 |---|---|
 | `process_to_first_paint_ms` | OS process creation to the end of the first paint that includes the synthetic prompt. `launch_to_first_paint_ms` starts when the parent requests launch. |
 | `typing` | For 40 characters, `echo_ms` measures receipt to the paint containing the echo. The trial waits 35–65 ms after each echo paint before sending the next character. `paints_per_key` includes extra redraws. |
 | `rapid_typing` | Repeats the 40-character trial with an 8–14 ms pause to check for delays when echoes arrive within one refresh interval on a 60 Hz display. |
-| `output` | Paint rate and median and p99 paint duration (`draw_ms`) during 400 lines of output paced at roughly 4 ms per line. Each phase's `events` gives the paint count and total duration, coalesced UI notifications and Git launches. |
+| `output` | Paint rate and median and p99 paint duration (`draw_ms`) during 400 lines of output paced at roughly 4 ms per line. Each phase's `events` gives the paint count and total duration, coalesced UI notifications and Git launches. `producer_ms` is the time the synthetic shell took to send everything and `producer_sleep_ms` is the part it slept. If `producer_sleep_ms` grows as much as `seconds`, the shell was late and not the app. |
 | `blink` | The cost of a blinking cursor: process CPU time, wakes, paints and Git launches over 10 seconds, starting 2 seconds after the last output. `events.blinks` counts how often the cursor appeared or disappeared without repainting the text. Git is the only child the app launches in this scenario. Windows counts returns from `GetMessageW` and `MsgWaitForMultipleObjectsEx`. macOS counts process interrupt wakeups. |
-| `idle` | The same values over another 10 seconds, after a further 5-second pause that lets the cursor come to rest. If Windows is set to never stop the caret, these values include blinking. Check that `events.blinks` is 0. |
+| `idle` | The same values over another 10 seconds, after a further 5-second pause that lets the cursor come to rest. If Windows is set to never stop the caret, these values include blinking. Check that `events.blinks` is 0. In `blink` and `idle`, `threads` splits the CPU time into the measuring thread (`measure_cpu_ms`) and the other threads of the app (`app_cpu_ms`). |
+| `memory` | Memory read after `idle` has ended. macOS reports resident memory (`rss_bytes`), `phys_footprint_bytes` and the number of buffers behind the window (`drawables`). Windows reports the working set (`working_set_bytes`) and private bytes (`private_bytes`). |
 | `offscreen` | Prompt, ASCII, colored text, gauges, Japanese, grouped and mixed text, command markers, a rainbow image (`rainbow`) and one frame of falling letters (`rain`) at 120 columns × 40 rows, 1120 × 710, 1920 × 1080 and 3840 × 2160. Each case reuses a 1× bitmap. After one warm-up, `draw_ms` gives the median and 99th percentile of 31 draws and `total_draw_ms` gives their sum. `rain` is drawn after `updates`, so that it cannot affect the other samples. |
 | `updates` | Receives 31 scrolling lines and draws what changed into a bitmap at 1120 × 710 and 2510 × 1370. The scenes are a colored log (`log`), a tab shared over MCP (`shared`), a tab with a word left selected (`selection`), a running command that scrolls above eight fixed rows (`region`), an open search with a visible match (`search`), a pointer that crosses rows of links without output (`hover`) and synchronized output that rewrites every line to change one and arrives in two reads (`sync`) or in one (`rewrite`). `full_paints` counts repaints of the whole window and `rows_per_update` averages the rows drawn each time. `receive_ms` and `draw_ms` time the two steps. A single row changes in `rewrite`, so `rows_per_update` should be 1. On macOS it goes up when a glyph reaches into the next row. macOS also repaints the whole window whenever a line scrolls. |
+| `operations` | Operates tabs, panes, the settings and the filter at 1120 × 710 and draws the results into a bitmap. See [below](#compare-operations) for the scenes and values. |
 | `video` | A rainbow video at 30 frames per second for three seconds, with a different pair of colors in every cell, like tools that draw images and videos as text. It runs last, in a separate app with a 120 × 40 window, so that it cannot change the other values. `grid` gives the actual size. `cpu_percent` is CPU usage, where 100% is one core. `paints_per_s` is the paint rate and `draw_ms` is the duration of each paint. If `paints_per_s` falls well below 30, the app cannot keep up, so compare `draw_ms` instead. |
 | `rain` | Green letters that fall from the top of the screen, at the same rate and for the same time as `video`, in another separate app. It draws all 46 halfwidth katakana letters, leaving out small letters and sound marks, and 18 digits and symbols in eight colors. After the first frame, it writes only the cells that changed, which is 10–30% of a 120 × 40 screen per frame. This shows the cost of letters outside ASCII that change color at every cell, and of small changes all over the screen. Read the values as for `video`. |
+
+Each section measured on the screen, such as `typing`, `rapid_typing`, `output`, `blink` and `idle`, also has these values. They come from one reading before the section and one after it, because reading in between would add load and wakes. A value that the system does not provide is `null`, not 0.
+
+- `other_cpu_percent`: CPU usage of the other processes, where 100% is every core
+- `instructions` and `cycles`: instructions executed and CPU cycles spent by the process (macOS only). They compare the amount of work even when other load makes the times vary
+
+To count the `drawables`, the trial runs `vmmap` once after `idle`. Each buffer takes about 11 MiB, and their number changes shortly after a paint. Check whether it explains a difference in memory. Set `HAYATTY_MEASURE_SETTLE` to `1` to wait up to 60 seconds until at most one buffer is left before reading the memory. `settle_seconds` records the wait. Unset the variable before other trials.
 
 On macOS, run `HAYATTY_MEASURE_LOG=1 make measure-ui` to measure typing below a fixed log and full redraws by color count. The trial uses Menlo 13, 120 columns × 40 rows and no sidebar. It fills 39 rows with blank lines, plain text, 2–6 colors, or symbols mixed with emoji (`symbols` is `true`). After each screen is painted it waits 100 ms, then types 40 characters on the last row at the `rapid_typing` cadence. Results appear in `fixed_log`. Divide `paint_ms` by `paints` in `typing.events` to get the paint time per key. With 40 samples, p99 is the maximum of each trial.
 
@@ -331,6 +352,56 @@ In this mode, `offscreen` measures ASCII in one to six colors. Each row contains
 The `mixed` scene combines timestamps, log levels, IDs, results and counts. The `grouped` scene puts the same ASCII characters first and the same Japanese characters last. Both fill 96 cells per row at 120 columns, so you can compare the cost of switching between character widths.
 
 See [performance goals](adr/11-performance.md) for `budgets`. Paint handlers finish before presentation. The input budget is a difference from a minimal application, so `echo_ms` alone cannot establish a pass. Wake counts also use different definitions across platforms.
+
+#### Compare operations
+
+`operations` times single operations, apart from `updates`. Both systems operate the same scenes at the same size (1120 × 710 at 1×, 13-point text and a sidebar of 228). Clicks and drags go through the mouse handling of the window. The settings, typing into the filter and scrolling use the code behind the keys and the wheel. Every group starts with an app state of its own, so no tabs or panes are left from another one.
+
+| Scene | Operation |
+|---|---|
+| `tab-create` | Click the add button next to a single tab |
+| `tab-switch` | Select five tabs in turn, each with a screen full of output |
+| `divider-right-drag`, `divider-down-drag` | Split right, then down, and drag the vertical divider by up to ±32 and the horizontal one by up to ±3 rows between the three panes. A tab in the background keeps printing |
+| `divider-right-release`, `divider-down-release` | Release the divider where it started |
+| `settings-open`, `settings-close` | Open and close the settings |
+| `filter-open` | Open the filter on 1,000 lines of output and read all of them |
+| `filter-search` | Type a word that only the last line has and finish the search |
+| `filter-append` | Search 10 new lines that arrive while the word is still entered |
+| `filter-scroll` | Turn the wheel by three rows with every line listed |
+| `filter-copy` | Click the button that copies the output and build the text of every line. The clipboard stays untouched |
+| `filter-paged-*` | Repeat the same five operations on 4,000 lines. Output beyond 256 KiB is read in pages instead of being copied |
+| `split-right-hover`, `split-down-hover` | Move the pointer onto a split button, which previews the new pane |
+| `split-right-output`, `split-down-output` | Receive a line of output during the preview |
+| `split-leave` | Move the pointer back to the terminal |
+| `split-right`, `split-down` | Click a split button |
+| `tab-title-1`, `tab-title-2`, `tab-title-10` | Repaint the whole window with 1, 2 or 10 tabs, one of which has a long name with Japanese and an emoji |
+
+`operation_ms` is the time to handle the operation, `draw_ms` the time to draw into the bitmap and `total_ms` the time from the start of the operation to the end of the drawing. `first` has the first trial and `repeated` the median (`p50`) and maximum (`max`) of the others. `trials` counts all of them, and `full_paints` those that painted the whole window.
+
+Every operation is followed by a check of the number of tabs, the position of the divider, the matching lines and so on. If one of them is wrong, every scene of the group fails. It has the reason in `failed` instead of any times.
+
+`total_ms` leaves out the wait between asking the system for a repaint and its start, and the time until the result is on the screen. It ends at a different point than times taken from a real window, so do not compare the two directly. Native menus and the tooltips of tabs are not covered. `operations` adds a few seconds to a trial.
+
+### Alternate between two versions
+
+To compare versions, alternate between them under the same conditions. If you measure one after the other, a change in temperature or other load affects only one of them.
+
+```bash
+make compare-builds ARGS="main HEAD"
+```
+
+`ARGS` takes the version to compare with and the version under test. Each is a commit, branch or tag, or an executable built with the `measure-ui` feature. Commits are built in temporary worktrees, and the measurements start after both builds. They exclude uncommitted changes, so pass an executable to measure those.
+
+The order is A, B, B, A, then B, A, A, B, which gives four trials per version. A trial that has `valid` set to `false` or takes longer than 300 seconds stays in the report with its reasons and is repeated. Leave the machine alone until the command ends.
+
+| Argument | Meaning |
+|---|---|
+| `--rounds <n>` | Groups of four trials. The default is 2 |
+| `--retries <n>` | Times to repeat an invalid trial (0–5). The default is 2 |
+
+For every metric, `spike/target/hayatty-compare-<timestamp>.json` has the median and range of each version, the median difference between neighboring trials and whether the ranges overlap. The command prints the main metrics and those whose ranges do not overlap. `only_in` lists the metrics that only one version has, which also reveals a scene that failed. The command fails if a trial is still invalid after its repetitions.
+
+Ranges that do not overlap are not yet proof of a difference. With four trials each, the ranges of two identical versions are apart in about 3% of the cases. With hundreds of metrics, a few are apart by chance. Measure again with `--rounds 4` to check one of them.
 
 ### Inspect the recorder on Windows
 

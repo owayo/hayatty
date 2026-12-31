@@ -159,7 +159,7 @@ fn sync_frame(frame: usize) -> [String; 2] {
     [first, last + "\x1b[?2026l\x1b[?25h"]
 }
 
-fn line(step: usize) -> String {
+pub(super) fn line(step: usize) -> String {
     format!("\r\n\x1b[32m{step:06}\x1b[0m 更新 \x1b[36mmodule\x1b[0m done")
 }
 

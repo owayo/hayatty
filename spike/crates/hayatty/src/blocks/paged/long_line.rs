@@ -86,6 +86,11 @@ impl LongLine {
         self.search.includes(query, line)
     }
 
+    // 走査の途中でも、除外検索でなければ一致した時点で結果に含めると分かる。
+    pub(super) fn expected(&self, query: &Query) -> bool {
+        self.included || (!query.exclude && self.search.found())
+    }
+
     #[cfg(test)]
     pub(super) fn retained_text_bytes(&self) -> usize {
         self.tail.capacity() + self.search.retained_bytes()

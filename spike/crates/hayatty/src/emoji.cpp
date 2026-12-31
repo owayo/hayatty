@@ -97,9 +97,24 @@ extern "C" void hayatty_emoji_destroy(void* handle) noexcept {
     if (handle) static_cast<EmojiRenderer*>(handle)->Release();
 }
 
+// The path of the font on this computer, or an empty string.
+static void font_path(IDWriteFontFace* face, wchar_t* path, UINT32 capacity) {
+    ComPtr<IDWriteFontFile> file;
+    ComPtr<IDWriteFontFileLoader> loader;
+    ComPtr<IDWriteLocalFontFileLoader> local;
+    const void* key = nullptr;
+    UINT32 files = 1, size = 0;
+    if (FAILED(face->GetFiles(&files, file.GetAddressOf())) || !file
+        || FAILED(file->GetReferenceKey(&key, &size))
+        || FAILED(file->GetLoader(&loader))
+        || FAILED(loader.As(&local))
+        || FAILED(local->GetFilePathFromKey(key, size, path, capacity))) path[0] = 0;
+}
+
 // Look up the glyph of each code point in the emoji font. Zero means that it has none.
-// Nothing is kept, so an updated font counts the next time.
-extern "C" int hayatty_emoji_glyphs(const UINT32* codes, UINT32 count, UINT16* glyphs) noexcept {
+// `refresh` rereads the installed fonts, which can otherwise lag behind a change.
+extern "C" int hayatty_emoji_glyphs(const UINT32* codes, UINT32 count, UINT16* glyphs,
+                                    BOOL refresh, wchar_t* path, UINT32 capacity) noexcept {
     ComPtr<IDWriteFactory> writer;
     ComPtr<IDWriteFontCollection> fonts;
     ComPtr<IDWriteFontFamily> family;
@@ -107,15 +122,17 @@ extern "C" int hayatty_emoji_glyphs(const UINT32* codes, UINT32 count, UINT16* g
     ComPtr<IDWriteFontFace> face;
     UINT32 index = 0;
     BOOL found = FALSE;
-    return SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+    const bool known = SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                reinterpret_cast<IUnknown**>(writer.GetAddressOf())))
-        && SUCCEEDED(writer->GetSystemFontCollection(&fonts))
+        && SUCCEEDED(writer->GetSystemFontCollection(&fonts, refresh))
         && SUCCEEDED(fonts->FindFamilyName(L"Segoe UI Emoji", &index, &found)) && found
         && SUCCEEDED(fonts->GetFontFamily(index, &family))
         && SUCCEEDED(family->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL,
                DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, &font))
         && SUCCEEDED(font->CreateFontFace(&face))
         && SUCCEEDED(face->GetGlyphIndices(codes, count, glyphs));
+    if (known) font_path(face.Get(), path, capacity);
+    return known;
 }
 
 extern "C" int hayatty_draw_emoji(void* handle, HDC dc, const RECT* bounds, const wchar_t* text,

@@ -1,5 +1,8 @@
 //! 直前の描画と比較して端末の行だけで更新できる範囲を求める。
+mod numbers;
 mod painted;
+
+pub(super) use numbers::Numbers;
 
 use super::{App, OutputBudget, Presentation, Tab, TabUpdate, Target, TextPos, links::Link};
 use hayatty_vt::Images;
@@ -18,6 +21,14 @@ impl Headers {
         }
         self.0 |= 1 << slot;
         true
+    }
+
+    pub(super) fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub(super) fn add(&mut self, other: Self) {
+        self.0 |= other.0;
     }
 
     pub(crate) fn ranges(mut self) -> impl Iterator<Item = Range<usize>> {
@@ -507,6 +518,7 @@ impl OutputDamage {
         dpi: f32,
         rows: impl Iterator<Item = usize>,
     ) {
+        let mut full = app.chrome_dirty;
         if app.split_view() {
             self.painted = PaintedRows::default();
             app.record_panes(self);
@@ -516,6 +528,7 @@ impl OutputDamage {
             let view = View::current(app, dpi);
             // 履歴とフィルタの行は、端末の行と対応しない。見た目の条件が変われば、同じセルでも画素が違う。
             let live = view.is_some() && app.tab().history.rows.is_empty();
+            full |= view.is_none() || view != self.view;
             if !live || view != self.view {
                 self.painted = PaintedRows::default();
             }
@@ -527,7 +540,9 @@ impl OutputDamage {
         self.reverse_video = app.pane_reverse_video(app.workspace().active);
         self.cursor = app.display_cursor().0.0;
         self.cursor_state = cursor_state(app);
-        app.headers = Headers::default();
+        let headers = std::mem::take(&mut app.headers);
+        app.numbers
+            .painted(if full { Headers(u64::MAX) } else { headers });
         app.pointed = Pointed::new(app);
         self.scroll = Some(app.display_scroll());
         app.chrome_dirty = false;
@@ -580,7 +595,8 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let progress = format!("\x1b]9;4;1;{}\x07", i + 1);
+            // 数値だけの更新はまとめて描くので、状態を変える。
+            let progress = format!("\x1b]9;4;{};50\x07", 1 + i % 2);
             bg.send(Output::from_bytes(progress.as_bytes())).unwrap();
             assert!(a.handle_wake());
             a.tab_mut().term.feed(cursor.as_bytes());

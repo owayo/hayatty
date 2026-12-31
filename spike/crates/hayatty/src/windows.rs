@@ -233,8 +233,11 @@ struct RenderResources {
     sequential: bool,
     marks: Vec<CommandMark>,
     tiles: Vec<rounded::Tile>,
+    tint: Option<Box<paint::tint::Table>>,
     graphics: std::cell::OnceCell<Option<GdiPlus>>,
     emoji: Option<Box<EmojiRenderer>>,
+    /// 絵文字の一覧を表示している間は、検索結果が無くても描画器と画像を残す。
+    picking: bool,
     fonts: Option<GdiFonts>,
 }
 // Latin and Japanese faces each have regular and bold variants. Create
@@ -286,6 +289,7 @@ struct GdiFonts {
     mark: std::cell::OnceCell<Option<mark::MarkFace>>,
     terminal_metrics: [Option<FontMetrics>; 4],
     title_centers: TitleCenters,
+    names_fit: paint::NameFits,
     ascii: [std::cell::OnceCell<[u16; 95]>; 2],
 }
 
@@ -302,12 +306,14 @@ struct Surface<'a> {
     graphics: &'a std::cell::OnceCell<Option<GdiPlus>>,
     marks: &'a mut Vec<CommandMark>,
     tiles: &'a mut Vec<rounded::Tile>,
+    tint: &'a mut Option<Box<paint::tint::Table>>,
     origin: (i32, i32),
     // Set while painting terminal rows.
     rows: Option<RowTable>,
     ascii_widths: [std::cell::OnceCell<Option<[ABC; 95]>>; 2],
     cyrillic: std::cell::OnceCell<[u16; 96]>,
     emoji_renderer: &'a mut Option<Box<EmojiRenderer>>,
+    picking: bool,
     dc: HDC,
     dpi: f32,
     fonts: &'a mut [HFONT; 10],
@@ -317,6 +323,7 @@ struct Surface<'a> {
     cell: (i32, i32),
     terminal_metrics: &'a mut [Option<FontMetrics>; 4],
     title_centers: &'a mut TitleCenters,
+    names_fit: &'a mut paint::NameFits,
     ascii: &'a [std::cell::OnceCell<[u16; 95]>; 2],
 }
 
@@ -563,6 +570,7 @@ impl<'a> Surface<'a> {
             resources.field_caret = None;
         }
         if let Some(renderer) = &mut resources.emoji {
+            renderer.picking = resources.picking;
             renderer.begin(band);
         }
         let names = [
@@ -598,8 +606,10 @@ impl<'a> Surface<'a> {
             symbol_queries: [0; 2],
             marks: &mut resources.marks,
             tiles: &mut resources.tiles,
+            tint: &mut resources.tint,
             rows: None,
             emoji_renderer: &mut resources.emoji,
+            picking: resources.picking,
             ascii_widths: Default::default(),
             cyrillic: std::cell::OnceCell::new(),
             origin: (0, 0),
@@ -608,6 +618,7 @@ impl<'a> Surface<'a> {
             cell: (ui.cell_width(), ui.line_height()),
             terminal_metrics: &mut set.terminal_metrics,
             title_centers: &mut set.title_centers,
+            names_fit: &mut set.names_fit,
             ascii: &set.ascii,
             fonts: &mut set.fonts,
             italics: &set.italics,
@@ -665,6 +676,7 @@ impl GdiFonts {
             mark: Default::default(),
             terminal_metrics: [None; 4],
             title_centers: Default::default(),
+            names_fit: Default::default(),
             italics: Default::default(),
             ascii: Default::default(),
             fonts: [
@@ -685,7 +697,7 @@ impl GdiFonts {
 impl Drop for Surface<'_> {
     fn drop(&mut self) {
         // 絵文字が画面からなくなったらカラー描画用のリソースを解放する。
-        if self.emoji_renderer.as_ref().is_some_and(|r| !r.visible()) {
+        if !self.picking && self.emoji_renderer.as_ref().is_some_and(|r| !r.visible()) {
             *self.emoji_renderer = None;
         }
     }
@@ -1395,6 +1407,9 @@ impl Canvas for Surface<'_> {
         };
         if self.emoji_renderer.is_none() {
             *self.emoji_renderer = EmojiRenderer::new();
+            if let Some(renderer) = self.emoji_renderer {
+                renderer.picking = self.picking;
+            }
         }
         if !self.emoji_renderer.as_mut().is_some_and(|renderer| {
             renderer.draw(self.dc, bounds, cell_size.map(|_| y), ink, background, text)
@@ -1412,7 +1427,12 @@ impl Canvas for Surface<'_> {
             );
         }
     }
+    fn name_fits(&mut self) -> Option<&mut paint::NameFits> {
+        Some(self.names_fit)
+    }
     fn text_width(&self, font: Font, text: &str) -> i32 {
+        #[cfg(test)]
+        tests::WIDTH_QUERIES.set(tests::WIDTH_QUERIES.get() + 1);
         let units: Vec<_> = text.encode_utf16().collect();
         let mut size = SIZE::default();
         unsafe {
@@ -3140,6 +3160,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
                 return DefWindowProcW(hwnd, msg, w, l);
             }
+            WM_FONTCHANGE => {
+                crate::emoji::font::changed();
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
             WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_SETTINGCHANGE => {
                 let theme = system_contrast_theme();
                 if with_app(|app| app.set_contrast_theme(theme)) == Some(true) {
@@ -4092,6 +4116,7 @@ mod tests {
 
     thread_local! {
         pub(super) static METRIC_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static WIDTH_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     #[test]
@@ -5767,6 +5792,44 @@ mod tests {
         ] {
             c.title_text(0, font, fonts.size, 0xffffff, text);
             assert_eq!(METRIC_QUERIES.get(), queries);
+        }
+    }
+
+    #[test]
+    fn long_tab_names_are_measured_once_for_each_font_and_scale() {
+        let mut app = crate::app::tests::app();
+        let long = format!("作業用🧪{}末尾0", "長いタイトルの確認".repeat(8));
+        app.spaces[0].tabs[0].custom_name = Some(long);
+        let tabs = app.workspace().tabs.len();
+        let mut resources = RenderResources::default();
+        for (dpi, size, family) in [
+            (1.0, 14, "Yu Gothic UI"),
+            (1.5, 14, "Yu Gothic UI"),
+            (1.5, 18, "Yu Gothic UI"),
+            (1.5, 18, "Segoe UI"),
+        ] {
+            app.font.size = size;
+            app.font.family = family.into();
+            let width = (app.width as f32 * dpi).round() as i32;
+            let height = ((BAR + 41) as f32 * dpi).round() as i32;
+            let paint = |resources: &mut RenderResources| {
+                let mut buffer = repaint::Buffer::new(null_mut(), width, height).unwrap();
+                // SAFETY: the buffer owns the DC.
+                unsafe { SetBkMode(buffer.dc, TRANSPARENT as i32) };
+                let mut c = Surface::new(buffer.dc, dpi, &app.font, resources);
+                WIDTH_QUERIES.set(0);
+                paint::headers(&app, &mut c, 0..tabs);
+                drop(c);
+                let pixels = buffer.dib.pixels().unwrap().to_vec();
+                (WIDTH_QUERIES.get(), pixels)
+            };
+            let (_, expected) = paint(&mut RenderResources::default());
+            let (first, pixels) = paint(&mut resources);
+            assert!(first > tabs, "{first}");
+            assert!(pixels == expected, "{dpi} {size} {family}");
+            let (next, pixels) = paint(&mut resources);
+            assert_eq!(next, 0);
+            assert!(pixels == expected, "{dpi} {size} {family}");
         }
     }
 

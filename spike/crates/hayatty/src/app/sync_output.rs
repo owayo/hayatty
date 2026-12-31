@@ -633,7 +633,10 @@ impl App {
                 }
             }
             self.images.get_mut().drop_dead();
-            self.flush_titles(now, false)
+            let numbers = self.numbers.due(now);
+            self.headers.add(numbers);
+            let changed = !numbers.is_empty() && !self.presentation.hidden;
+            self.flush_titles(now, false) || changed
         } else {
             self.handle_wake()
         };
@@ -641,30 +644,31 @@ impl App {
             return repaint;
         }
         // 受信処理中に期限を迎えたペインだけを解除し、残りのうち最初の期限に起こす。
-        let delay = if self.presentation.any_held() {
+        let held = if self.presentation.any_held() {
             let now = Instant::now();
             repaint |= self.expire_frame(now);
             self.presentation.frames().map(|f| f.deadline - now).min()
         } else {
             None
         };
+        let numbers = self.numbers.delay(Instant::now());
+        let delay = held.into_iter().chain(numbers).min().or_else(|| {
+            let mut tabs = self.spaces.iter().flat_map(|ws| &ws.tabs);
+            // Never delay a subsequent synchronized frame beyond its hold time.
+            tabs.any(|tab| tab.trim_after.is_some() || tab.title_pending())
+                .then_some(HOLD)
+        });
         if let Some(delay) = delay {
             self.presentation.timer_armed = schedule(delay);
             if !self.presentation.timer_armed {
-                repaint |= self.release_frame();
-                repaint |= self.clear_pane_frames();
+                if held.is_some() {
+                    repaint |= self.release_frame();
+                    repaint |= self.clear_pane_frames();
+                }
                 repaint |= self.flush_titles(Instant::now(), true);
-            }
-        } else if self
-            .spaces
-            .iter()
-            .flat_map(|ws| &ws.tabs)
-            .any(|tab| tab.trim_after.is_some() || tab.title_pending())
-        {
-            // Never delay a subsequent synchronized frame beyond its hold time.
-            self.presentation.timer_armed = schedule(HOLD);
-            if !self.presentation.timer_armed {
-                repaint |= self.flush_titles(Instant::now(), true);
+                let numbers = self.numbers.flush();
+                self.headers.add(numbers);
+                repaint |= !numbers.is_empty();
             }
         }
         repaint

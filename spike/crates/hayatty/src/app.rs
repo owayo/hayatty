@@ -114,6 +114,8 @@ struct TabUpdate {
     paste: Option<crate::shell::paste_mode::Review>,
     bell_changed: bool,
     progress_changed: bool,
+    // 進捗の数値だけが進んだ。表示中の状態は変わっていない。
+    number_only: bool,
     program_changed: bool,
     title_changed: bool,
     history_changed: bool,
@@ -546,8 +548,12 @@ impl Tab {
         }
         update.bell_changed = had_bell != self.term.has_bell();
         let current = self.program();
-        update.progress_changed = progress != self.progress() || program != current;
+        let latest = self.progress();
+        update.progress_changed = progress != latest || program != current;
         update.program_changed = program.map(|p| p.state) != current.map(|p| p.state);
+        let kind = |p: Option<hayatty_vt::Progress>| p.map(|p| std::mem::discriminant(&p));
+        update.number_only =
+            update.progress_changed && !update.program_changed && kind(progress) == kind(latest);
         update.images_grew = self.term.image_bytes() > images;
         if update.received
             && let Some(click) = &mut self.image_click
@@ -1207,6 +1213,7 @@ pub struct App {
     pub(crate) status_dirty: bool,
     pub(crate) reading_dirty: bool,
     pub(crate) headers: repaint::Headers,
+    numbers: repaint::Numbers,
     /// What the last paint highlighted under the pointer.
     pointed: repaint::Pointed,
     pub(crate) input_response: bool,
@@ -1346,6 +1353,7 @@ impl App {
             status_dirty: false,
             reading_dirty: false,
             headers: repaint::Headers::default(),
+            numbers: repaint::Numbers::default(),
             pointed: repaint::Pointed::default(),
             input_response: false,
             input_follow_up: false,
@@ -2295,6 +2303,7 @@ impl App {
         let visible_space = ws.id;
         let show_panes = !self.presentation.hidden && !self.filtering();
         let mut budget = self.background_budget(slice, foreground.received, answered);
+        let mut numbers = repaint::Headers::default();
         'scan: for range in [start..count, 0..start] {
             for (index, (space, t, emoji, splits)) in self
                 .spaces
@@ -2354,8 +2363,15 @@ impl App {
                 self.chrome_dirty |= changed;
                 let named = title && sender;
                 self.status_dirty |= named;
-                let header =
-                    visible && (title || background.progress_changed || background.share_changed);
+                // 数値だけなら、見出しの列でまとめて描く。隠れている間は起床も予約しない。
+                let waits = visible
+                    && background.number_only
+                    && !self.presentation.hidden
+                    && numbers.mark(index - visible_tabs.start);
+                let header = visible
+                    && (title
+                        || background.share_changed
+                        || (background.progress_changed && !waits));
                 if header {
                     self.chrome_dirty |= !self.headers.mark(index - visible_tabs.start);
                 }
@@ -2367,6 +2383,10 @@ impl App {
                 more |= background.more;
             }
         }
+        let typing = self.input_response || self.input_follow_up || self.input_wakes_left != 0;
+        let numbers = self.numbers.advance(numbers, typing, Instant::now());
+        repaint |= !numbers.is_empty();
+        self.headers.add(numbers);
         if history_changed {
             repaint |= self.enforce_scrollback();
         }
@@ -3484,13 +3504,16 @@ impl App {
     }
 
     fn refresh_git(&mut self, force: bool) -> bool {
-        let tab = self.spaces[self.current].tab();
+        let space = &self.spaces[self.current];
+        let tab = space.tab();
         #[cfg(target_os = "macos")]
         if tab.reported_directory().is_some() {
             return self.changes.switch(std::path::Path::new(""), false, false);
         }
+        // Another tab in the folder of the first one checks the name of the workspace, too.
+        let names_it = space.tabs[0].dir == tab.dir;
         let changed = self.changes.switch(&tab.dir, self.show_git, force);
-        if changed && self.workspace().active == 0 {
+        if changed && names_it {
             let first = &mut self.spaces[self.current].tabs[0];
             self.chrome_dirty |= first
                 .repository
@@ -6232,6 +6255,55 @@ pub(crate) mod tests {
         wait_for(&mut a, "plain");
         drop(a);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn creating_or_deleting_the_repository_renames_the_workspace_from_any_tab_in_its_folder() {
+        let root =
+            std::env::temp_dir().join(format!("hayatty-sidebar-init-{}", std::process::id()));
+        let project = root.join("project");
+        let src = project.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        // On Windows, a check that is still running keeps its folder in use.
+        let remove = |path: &std::path::Path| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while let Err(error) = std::fs::remove_dir_all(path) {
+                assert!(Instant::now() < deadline, "{error}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        for active in [0, 1] {
+            let mut a = app();
+            a.select_tab(active);
+            for tab in &mut a.spaces[0].tabs {
+                let output = connect_output(tab);
+                output.send(Output::Directory(src.clone())).unwrap();
+            }
+            let mut wait_for = |expected: &str| {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                a.sync_output();
+                while a.workspace().display_name(&a) != expected
+                    || a.changes.value.is_some() != (expected == "project")
+                {
+                    assert!(Instant::now() < deadline, "{expected} with tab {active}");
+                    std::thread::sleep(Duration::from_millis(10));
+                    // Coming back to the window asks Git again, as a prompt does.
+                    a.changes.set_window_focus(false);
+                    a.changes.set_window_focus(true);
+                    a.sync_output();
+                }
+            };
+            wait_for("src");
+            let init = std::process::Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .arg(&project)
+                .status();
+            assert!(init.unwrap().success());
+            wait_for("project");
+            remove(&project.join(".git"));
+            wait_for("src");
+        }
+        remove(&root);
     }
 
     #[test]

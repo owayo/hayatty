@@ -1,13 +1,29 @@
 //! 大きな出力は履歴の位置と区間ごとの件数だけを残す。1 回の通知で
 //! 1 区間を調べる。スクロール先の再読も、未検索部分より優先して同じ枠で行う。
 use super::{
-    PagePosition, Query, Terminal, TextPos, VecDeque, Wrap, line_content, query::PrefixSearch,
+    PagePosition, Query, Range, Terminal, TextPos, VecDeque, Wrap, line_content,
+    query::PrefixSearch,
 };
+use hayatty_vt::wrap::text_row_count;
 mod long_line;
+mod view;
 use long_line::LongLine;
+use view::View;
 
 pub(super) const LINES: usize = 2048;
 pub(super) const BYTES: usize = 256 * 1024;
+
+// 試験で、読み出した行数とバイト数を確かめる。
+#[cfg(test)]
+thread_local! {
+    pub(super) static READ: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+#[cfg(test)]
+fn count_read(text: &str) {
+    let [lines, bytes] = READ.get();
+    READ.set([lines + text.lines().count(), bytes + text.len()]);
+}
 
 struct Batch {
     text: String,
@@ -62,6 +78,8 @@ impl Batch {
             id += 1;
             Some(())
         });
+        #[cfg(test)]
+        count_read(&text);
         if next.is_none() && text.ends_with('\n') {
             text.pop();
         }
@@ -92,6 +110,11 @@ impl Page {
     fn after(&self) -> isize {
         self.before + self.rows as isize
     }
+
+    // 長い行の途中で分けた区間のうち、折り返しが確定した行の次。
+    fn stable(&self) -> isize {
+        self.before + self.long.as_ref().map_or(0, |line| line.stable_rows()) as isize
+    }
 }
 
 pub(super) struct Paged {
@@ -107,7 +130,7 @@ pub(super) struct Paged {
     pub(super) matched: usize,
     offset: isize,
     visible: usize,
-    pub(super) view: Vec<String>,
+    view: View,
     to_end: bool,
     // 先頭の表示行の位置。幅を変えて区間を調べ直す間も同じ文字を追う。
     top: Option<usize>,
@@ -144,7 +167,7 @@ impl Paged {
             matched: 0,
             offset: 0,
             visible,
-            view: Vec::new(),
+            view: View::default(),
             to_end: false,
             top: None,
             restore: None,
@@ -165,14 +188,45 @@ impl Paged {
     }
 
     #[cfg(test)]
+    pub(super) fn position(&self) -> usize {
+        (self.offset - self.first()) as usize
+    }
+
+    #[cfg(test)]
     pub(super) fn retained_text_bytes(&self) -> usize {
         self.pages
             .iter()
             .filter_map(|page| page.long.as_ref())
             .chain(self.open.iter())
             .map(|line| line.retained_text_bytes())
-            .chain(self.view.iter().map(String::capacity))
-            .sum()
+            .sum::<usize>()
+            + self.view.retained_bytes()
+    }
+
+    pub(super) fn visible_rows(&self) -> impl Iterator<Item = &str> {
+        self.view.rows(self.offset).take(self.visible)
+    }
+
+    pub(super) fn hide(&mut self) {
+        self.view = View::default();
+    }
+
+    fn shown(&self) -> Range<isize> {
+        self.offset..self.offset + self.visible as isize
+    }
+
+    // 表示する行のうち、まだ読んでいない最初の行。
+    fn missing(&self) -> Option<isize> {
+        let row = self.view.next(self.offset);
+        (row < self.shown().end.min(self.last())).then_some(row)
+    }
+
+    // これより前の表示行は、履歴に確定した行だけから成る。後ろの行は次の更新を待たずに変わり得る。
+    fn settled(&self) -> isize {
+        match self.pages.back() {
+            Some(tail) if self.next.is_none() && self.end.line >= self.screen => tail.stable(),
+            _ => self.last(),
+        }
     }
 
     pub(super) fn screen_moved(&self, term: &Terminal) -> bool {
@@ -183,11 +237,7 @@ impl Paged {
     }
 
     pub(super) fn pending(&self) -> bool {
-        self.next.is_some()
-            || self.view.len()
-                < self
-                    .visible
-                    .min((self.last() - self.offset).max(0) as usize)
+        self.next.is_some() || self.missing().is_some()
     }
 
     pub(super) fn scroll(&mut self, delta: i32, visible: usize) {
@@ -201,11 +251,15 @@ impl Paged {
             self.first(),
             (self.last() - visible as isize).max(self.first()),
         );
-        if offset != self.offset {
-            self.view.clear();
+        let mut keep = self.settled();
+        if offset == self.offset {
+            keep = keep.max(self.shown().end);
+        } else {
             self.offset = offset;
+            self.view.scrolled();
         }
-        self.view.truncate(visible);
+        self.view.retain(self.first()..keep, offset);
+        self.top = self.top.or(self.view.byte(offset));
     }
 
     pub(super) fn reset(&mut self, first: TextPos, cols: usize, visible: usize) {
@@ -250,10 +304,8 @@ impl Paged {
             self.next = Some(tail.resume().max(first));
             self.total -= tail.total;
             self.matched -= tail.matched;
+            self.view.retain(self.first()..tail.stable(), self.offset);
             self.open = tail.long;
-            let stable = self.open.as_ref().map_or(0, |line| line.stable_rows());
-            self.view
-                .truncate((tail.before + stable as isize - self.offset).max(0) as usize);
             if self.open.as_ref().is_some_and(|line| line.start < first) {
                 self.open = None;
                 self.next = Some(first);
@@ -276,7 +328,15 @@ impl Paged {
                 // 消えた区間の残りだけを再判定する。分割行の先頭を失うと
                 // 除外検索では一致が増えることもある。
                 let text = self.text(term, first, stop);
-                let mut page = summarize(first, &text, self.cols, None, query, |_, _, _| {});
+                let mut page = summarize(
+                    first,
+                    &text,
+                    self.cols,
+                    None,
+                    query,
+                    |_, _| false,
+                    |_, _, _| {},
+                );
                 page.byte = old.byte + old.bytes.saturating_sub(page.bytes);
                 page.before = old.after() - page.rows as isize;
                 self.total += page.total;
@@ -286,6 +346,9 @@ impl Paged {
             if self.offset < old.after() {
                 self.view.clear();
                 self.top = None;
+            } else {
+                // 途中まで残った行は折り返し直したので、控えた行と食い違うことがある。
+                self.view.retain(old.after()..isize::MAX, self.offset);
             }
         }
         if self.pages.is_empty() && self.open.is_none() {
@@ -304,6 +367,8 @@ impl Paged {
     fn text(&self, term: &mut Terminal, start: TextPos, stop: Option<TextPos>) -> String {
         let mut text = String::new();
         super::append_primary(term, start, stop.unwrap_or(self.end), &mut text);
+        #[cfg(test)]
+        count_read(&text);
         if stop.is_none() && text.ends_with('\n') {
             text.pop();
         }
@@ -311,11 +376,14 @@ impl Paged {
     }
 
     pub(super) fn step(&mut self, term: &mut Terminal, query: &Query) {
-        let wanted = self.offset + self.view.len() as isize;
-        if self.restore.is_none() && self.view.len() < self.visible && wanted < self.last() {
-            let i = self.pages.partition_point(|p| p.after() <= wanted);
+        if self.restore.is_none()
+            && let Some(missing) = self.missing()
+        {
+            let (shown, settled) = (self.shown(), self.settled());
+            let wanted = self.view.wanted(&shown);
+            let i = self.pages.partition_point(|p| p.after() <= missing);
             let page = &self.pages[i];
-            let from = (wanted - page.before) as usize;
+            let from = (missing - page.before) as usize;
             let prefix = page.long.as_ref().filter(|line| from < line.stable_rows());
             let mut text = if prefix.is_some() {
                 String::new()
@@ -328,13 +396,15 @@ impl Paged {
                 self.text(term, page.resume(), stop)
             };
             let visit = |row: usize, byte: usize, line: &str| {
-                if row >= from && self.view.len() < self.visible {
-                    self.top.get_or_insert(page.byte + byte);
-                    self.view.push(line.to_owned());
+                let (row, byte) = (page.before + row as isize, page.byte + byte);
+                if row == shown.start {
+                    self.top.get_or_insert(byte);
                 }
+                self.view.offer(row, byte, line, &shown, row < settled);
             };
             if let Some(line) = prefix {
                 line.visit(term, self.cols, |row, _| row <= from, visit);
+                self.view.settle(shown.start);
                 return;
             }
             if let Some(line) = &page.long {
@@ -346,8 +416,13 @@ impl Paged {
                 self.cols,
                 page.long.as_deref(),
                 query,
+                |rows, _| {
+                    page.before + (rows.end as isize) > wanted.start
+                        && page.before + (rows.start as isize) < wanted.end
+                },
                 visit,
             );
+            self.view.settle(shown.start);
             // 終了後も画面の末尾は書き換わり得る。古い件数をもとに再読を繰り返さない。
             if checked.rows != page.rows
                 || checked.matched != page.matched
@@ -381,7 +456,7 @@ impl Paged {
         if let Some(line) = &mut long {
             line.included = line.matches(query, batch.text.lines().next().unwrap_or_default());
             if !line.included {
-                self.view.truncate((before - self.offset).max(0) as usize);
+                self.view.retain(isize::MIN..before, self.offset);
                 if self.offset >= before {
                     self.top = None;
                 }
@@ -401,26 +476,33 @@ impl Paged {
             }
             batch.text.insert_str(0, &line.tail);
         }
+        let (shown, restore) = (self.shown(), self.restore);
         let mut page = summarize(
             start,
             &batch.text,
             self.cols,
             long.as_deref(),
             query,
+            |rows, byte| match restore {
+                Some(anchor) => base + byte <= anchor,
+                None => {
+                    before + (rows.end as isize) > shown.start
+                        && before + (rows.start as isize) < shown.end
+                }
+            },
             |row, byte, line| {
-                if let Some(anchor) = self.restore {
+                if let Some(anchor) = restore {
                     if base + byte <= anchor {
                         self.offset = before + row as isize;
                     }
                     return;
                 }
                 // 一致した長い行の先頭は、次の通知で該当区間から取り出す。
-                if before + row as isize == self.offset + self.view.len() as isize
-                    && self.view.len() < self.visible
-                {
+                let row = before + row as isize;
+                if row == shown.start {
                     self.top.get_or_insert(base + byte);
-                    self.view.push(line.to_owned());
                 }
+                self.view.offer(row, base + byte, line, &shown, false);
             },
         );
         if self
@@ -461,12 +543,28 @@ impl Paged {
         let mut separator = "";
         let mut matches = query.predicate();
         let mut long = None;
+        // 含めると決まった長い行の先頭。
+        let mut found = None;
         while let Some(start) = next.filter(|p| *p < self.end) {
-            let batch = Batch::read(term, start, self.end, LINES);
+            let batch = if long.is_none() && (found == next || self.expects(start, query)) {
+                let (rest, included) =
+                    copy_long_line(term, start, self.end, query, separator, &mut result);
+                if included {
+                    separator = "\n";
+                }
+                rest
+            } else {
+                Batch::read(term, start, self.end, LINES)
+            };
             next = batch.next;
             if batch.continues {
-                let (_, search) = long.get_or_insert_with(|| (start, PrefixSearch::new(query)));
+                let (begin, search) = long.get_or_insert_with(|| (start, PrefixSearch::new(query)));
                 search.push(query, &batch.text);
+                if !query.exclude && search.found() {
+                    found = Some(*begin);
+                    next = found;
+                    long = None;
+                }
                 continue;
             }
             let mut lines = batch.text.lines();
@@ -487,6 +585,69 @@ impl Paged {
         }
         result
     }
+
+    // 前回の走査で結果に含めた長い行か。その後に末尾が書き換わることもあるので、見込みとして使う。
+    fn expects(&self, start: TextPos, query: &Query) -> bool {
+        let page = self.pages.binary_search_by_key(&start, |p| p.start);
+        page.ok()
+            .and_then(|i| self.pages[i].long.as_ref())
+            .or(self.open.as_ref().filter(|line| line.start == start))
+            .is_some_and(|line| line.expected(query))
+    }
+}
+
+// 含める見込みの長い行を、読みながら結果に足す。照合した結果が違ったら、足す前の長さに戻す。
+// 画面にある続きの行は途中の番号が分からないので、同じ読み取りで受け取って呼び出し側に返す。
+fn copy_long_line(
+    term: &mut Terminal,
+    start: TextPos,
+    end: TextPos,
+    query: &Query,
+    separator: &str,
+    result: &mut String,
+) -> (Batch, bool) {
+    let mut rest = Batch {
+        text: String::new(),
+        next: None,
+        continues: false,
+    };
+    let before = result.len();
+    result.push_str(separator);
+    let from = result.len();
+    let screen = term.first_primary_line_id();
+    let mut id = start.line;
+    let mut ended = false;
+    let _ = term.visit_primary_text(start, end, |newline, piece| {
+        if newline && !ended {
+            ended = true;
+            if id <= screen {
+                rest.next = Some(TextPos { line: id, cell: 0 });
+                return None;
+            }
+        } else if newline {
+            rest.text.push('\n');
+        }
+        let text = if ended { &mut rest.text } else { &mut *result };
+        text.push_str(piece);
+        id += 1;
+        Some(())
+    });
+    if rest.text.ends_with('\n') {
+        rest.text.pop();
+    }
+    let mut search = PrefixSearch::new(query);
+    let mut line = &result[from..];
+    while line.len() > BYTES / 2 && !search.found() {
+        let (text, next) = line.split_at(line.floor_char_boundary(BYTES / 2));
+        search.push(query, text);
+        line = next;
+    }
+    let included = search.includes(query, line);
+    if !included {
+        result.truncate(before);
+        result.shrink_to_fit();
+    }
+    (rest, included)
 }
 
 fn summarize(
@@ -495,6 +656,8 @@ fn summarize(
     cols: usize,
     long: Option<&LongLine>,
     query: &Query,
+    // 表示行の範囲と行頭のバイト位置から、中身が要る行かを決める。ほかの行は表示行の数だけを調べる。
+    wants: impl Fn(&Range<usize>, usize) -> bool,
     mut visit: impl FnMut(usize, usize, &str),
 ) -> Page {
     let mut matches = query.predicate();
@@ -522,17 +685,18 @@ fn summarize(
             continue;
         }
         page.matched += 1;
-        if line.len() <= cols {
-            visit(page.rows, byte, line);
-            page.rows += 1;
+        let count = text_row_count(line, cols as u16) as usize;
+        let rows = page.rows..page.rows + count;
+        page.rows = rows.end;
+        if !wants(&rows, byte) {
+            continue;
+        }
+        if count == 1 {
+            visit(rows.start, byte, line);
         } else {
-            for seg in Wrap::from_text(line, cols as u16) {
-                visit(
-                    page.rows,
-                    byte + seg.byte_start as usize,
-                    &line[seg.byte_start as usize..seg.byte_end as usize],
-                );
-                page.rows += 1;
+            for (row, seg) in rows.zip(Wrap::from_text(line, cols as u16)) {
+                let (start, end) = (seg.byte_start as usize, seg.byte_end as usize);
+                visit(row, byte + start, &line[start..end]);
             }
         }
     }

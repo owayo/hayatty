@@ -76,12 +76,7 @@ impl History {
     fn slide(&self, app: &App) -> Option<Slide> {
         let rows = app.tab().term.rows();
         let old = &self.positions;
-        if old.len() != rows
-            || app.hovered_link().is_some()
-            || matches!(
-                app.hover,
-                Target::More(_) | Target::Split(panes::Axis::Down)
-            )
+        if old.len() != rows || app.hovered_link().is_some() || matches!(app.hover, Target::More(_))
         {
             return None;
         }
@@ -123,12 +118,7 @@ impl Slide {
     fn find(previous: &[u16], app: &App) -> Option<Self> {
         let term = &app.tab().term;
         let rows = term.rows();
-        if rows != previous.len()
-            || matches!(
-                app.hover,
-                Target::More(_) | Target::Split(panes::Axis::Down)
-            )
-        {
+        if rows != previous.len() || matches!(app.hover, Target::More(_)) {
             return None;
         }
         let changed = |&r: &usize| app.display_row_id(r) != previous[r];
@@ -155,6 +145,20 @@ impl Slide {
             target,
             shift,
         })
+    }
+
+    /// `row` の画素が移る前にあった行。
+    fn source(&self, row: usize) -> usize {
+        if self.target.contains(&row) {
+            row.saturating_add_signed(-self.shift)
+        } else {
+            row
+        }
+    }
+
+    /// 分割先の色や境界線が、画素と一緒に違う行へ移った。
+    fn recolors(&self, preview: Option<&paint::PreviewRows>, row: usize) -> bool {
+        preview.is_some_and(|p| p.moved(self.source(row), row))
     }
 
     fn pixels(&self, app: &App, dpi: f32) -> i32 {
@@ -583,9 +587,15 @@ impl Repaint {
                 );
             }
             let mut marked = among(self.guides.changed_rows(app, Some(&slide)));
+            let preview = paint::PreviewRows::new(app);
             runs(
                 band.rows.clone(),
-                |row| !slide.target.contains(&row) || row == slide.target.start || marked(row),
+                |row| {
+                    !slide.target.contains(&row)
+                        || row == slide.target.start
+                        || marked(row)
+                        || slide.recolors(preview.as_ref(), row)
+                },
                 &mut visit,
             );
             drop(marked);
@@ -636,10 +646,8 @@ impl Repaint {
         let cursor = slide.is_some() || self.damage.cursor_moved(app);
         let moved = slide.as_ref().map(|s| (&s.target, s.shift));
         let mut marked = among(self.guides.changed_rows(app, slide.as_ref()));
-        let source = |row: usize| match &slide {
-            Some(s) if s.target.contains(&row) => row.saturating_add_signed(-s.shift),
-            _ => row,
-        };
+        let preview = slide.as_ref().and_then(|_| paint::PreviewRows::new(app));
+        let source = |row: usize| slide.as_ref().map_or(row, |s| s.source(row));
         runs(
             band.rows.clone(),
             |r| {
@@ -653,9 +661,10 @@ impl Repaint {
                     // The pointer stays put when identical links scroll past it.
                     || pointer.row_changed(source(r), r)
                     || slide.as_ref().is_some_and(|s| {
+                        s.recolors(preview.as_ref(), r)
                         // First command dots depend on the preceding row. The rows
                         // vacated by the move must be painted even if no text arrived.
-                        r == s.target.start
+                            || r == s.target.start
                             || r == s.area.end
                             || (s.area.contains(&r) && !s.target.contains(&r))
                     })
@@ -914,7 +923,9 @@ impl Repaint {
     ) {
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
         let rows = band.map(|b| b.rows.clone());
-        let direct = !app.split_view() && cell_cache::needed(app, rows);
+        // 分割先の色は、画素を読めるビットマップでは表を引くだけで重ねられる。
+        let direct = matches!(app.hover, Target::Split(_))
+            || !app.split_view() && cell_cache::needed(app, rows);
         let drawn = &mut self.drawn;
         drawn.width = drawn.width.max(w);
         drawn.height = drawn.height.max(h);
@@ -953,6 +964,7 @@ impl Repaint {
         resources.marks = Vec::new();
         resources.cells.release();
         resources.tiles = Vec::new();
+        resources.tint = None;
         self.damage.release();
         self.history.positions = Vec::new();
         if let Some(emoji) = &mut resources.emoji {
@@ -1164,6 +1176,8 @@ fn draw_surface(
             Section::Title => 0..BAR,
             Section::Status => app.height - BOTTOM..app.height,
         });
+        let editor = app.rename.as_ref();
+        resources.picking = editor.is_some_and(|editor| editor.picker.is_some());
         let mut canvas = Surface::for_paint(dc, dpi, &app.font, resources, updated);
         // A strip may reuse the DIB from a previous full repaint.
         canvas.cache_ascii = dib.is_some() && band.is_none() && !app.split_view();
@@ -2793,6 +2807,216 @@ mod tests {
             }
         }
     }
+
+    /// 下分割の境界線がある行。
+    fn split_border(a: &App) -> usize {
+        let area = a.split_destination(panes::Axis::Down).unwrap();
+        let border = ((area.top - TOP) / a.font.line_height()) as usize;
+        assert!((5..a.tab().term.rows() - 3).contains(&border), "{border}");
+        border
+    }
+
+    #[test]
+    fn a_split_preview_scrolls_by_moving_pixels_and_leaves_no_tint_behind() {
+        let line = |i: usize| format!("{i:02} \x1b[44m日本語\x1b[0m text \x1b[4munder\x1b[0m ✅");
+        for dpi in [1., 1.25, 1.5, 2.] {
+            let mut a = app();
+            let _tx = connect_output(a.tab_mut());
+            let rows = a.tab().term.rows();
+            let text: Vec<_> = (0..rows).map(line).collect();
+            a.tab_mut().term.feed(text.join("\r\n").as_bytes());
+            let border = split_border(&a);
+            // 境界の上だけ、下だけ、またぐ領域。行は 1 から数える。
+            let above = format!("\x1b[2;{border}r\x1b[S");
+            let below = format!("\x1b[{};{rows}r\x1b[T", border + 2);
+            let across = format!("\x1b[{};{}r", border - 2, border + 3);
+            let mut repaint = Repaint::default();
+            let mut resources = RenderResources::default();
+            repaint.presented(&mut a, dpi);
+            // 方向を変えたときと離れたときは、全体を描き直して前の色を消す。
+            for hover in [
+                Target::Split(panes::Axis::Down),
+                Target::Split(panes::Axis::Right),
+                Target::Split(panes::Axis::Down),
+                Target::None,
+            ] {
+                a.update_hover(hover, 0, 0);
+                assert!(repaint.band(&a, dpi).is_none());
+                let mut screen = pixels(&a, dpi, None);
+                repaint.presented(&mut a, dpi);
+                for (step, (bytes, shift)) in [
+                    ("\x1b[20;1H\r\nnext".to_owned(), -1),
+                    ("\x1b[3S".to_owned(), -3),
+                    ("\x1b[2T".to_owned(), 2),
+                    (above.clone(), -1),
+                    (below.clone(), 1),
+                    (format!("{across}\x1b[2S"), -2),
+                    (format!("{across}\x1b[2T"), 2),
+                    ("\x1b[r\x1b[20;1H\r\nlast".to_owned(), -1),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let label = format!("dpi {dpi}, {hover:?}, step {step}");
+                    a.tab_mut().term.feed(bytes.as_bytes());
+                    let band = repaint.band(&a, dpi).unwrap();
+                    let mut parts = Vec::new();
+                    let emoji = resources.emoji.as_deref_mut();
+                    let slide = repaint.changes(&a, &band, emoji, |_| true, |r| parts.push(r));
+                    assert_eq!(slide.as_ref().map(|s| s.shift), Some(shift), "{label}");
+                    let painted: usize = parts.iter().map(Range::len).sum();
+                    // 空いた行、先頭と末尾の隣、カーソルの前後に、境界をまたいだ行が加わる。
+                    let limit = 2 * shift.unsigned_abs() + 5;
+                    assert!(painted <= limit, "{label}: {parts:?}");
+                    apply_updates(&a, dpi, &mut screen, &band, slide, parts, &mut resources);
+                    let full = pixels(&a, dpi, None);
+                    let w = band.rect.right as usize;
+                    let mismatch = screen.iter().zip(full).position(|(a, b)| *a != b);
+                    assert_eq!(mismatch.map(|i| (i % w, i / w)), None, "{label}");
+                    repaint.presented(&mut a, dpi);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_split_preview_follows_the_history_in_both_directions() {
+        for dpi in [1., 1.25, 1.5, 2.] {
+            let mut a = app();
+            let _tx = connect_output(a.tab_mut());
+            for i in 0..90 {
+                let line = format!("\x1b[32m{i:02}\x1b[0m 日本語 text\r\n");
+                a.tab_mut().term.feed(line.as_bytes());
+            }
+            a.scroll(false, 30);
+            let mut repaint = Repaint::default();
+            let mut resources = RenderResources::default();
+            repaint.presented(&mut a, dpi);
+            for axis in [panes::Axis::Down, panes::Axis::Right] {
+                a.update_hover(Target::Split(axis), 0, 0);
+                assert!(repaint.band(&a, dpi).is_none());
+                let mut screen = pixels(&a, dpi, None);
+                repaint.presented(&mut a, dpi);
+                for lines in [1, 3, -1, -3, 5, -5] {
+                    let label = format!("dpi {dpi}, {axis:?}, lines {lines}");
+                    a.scroll(false, lines);
+                    // スクロールはホバーを変えない。端末の外にあるポインターは動いていない。
+                    assert!(a.hover == Target::Split(axis), "{label}");
+                    let band = repaint.band(&a, dpi).unwrap();
+                    let w = band.rect.right as usize;
+                    apply_strips(&a, dpi, &mut screen, w, repaint.bars(&a));
+                    let mut parts = Vec::new();
+                    let slide = repaint.changes(&a, &band, None, |_| true, |r| parts.push(r));
+                    assert!(slide.is_some(), "{label}");
+                    let painted: usize = parts.iter().map(Range::len).sum();
+                    let limit = 2 * lines.unsigned_abs() as usize + 2;
+                    assert!(painted <= limit, "{label}: {parts:?}");
+                    apply_updates(&a, dpi, &mut screen, &band, slide, parts, &mut resources);
+                    let full = pixels(&a, dpi, None);
+                    let mismatch = screen.iter().zip(full).position(|(a, b)| *a != b);
+                    assert_eq!(mismatch.map(|i| (i % w, i / w)), None, "{label}");
+                    repaint.presented(&mut a, dpi);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_split_preview_drawn_into_the_kept_bitmap_matches_gdi() {
+        let mut a = app();
+        let _tx = connect_output(a.tab_mut());
+        for i in 0..19 {
+            let line = format!("{i:02} plain text \x1b[41m日本語\x1b[0m 🚀\r\n");
+            a.tab_mut().term.feed(line.as_bytes());
+        }
+        let border = split_border(&a);
+        let mut resources = RenderResources::default();
+        for axis in [panes::Axis::Right, panes::Axis::Down] {
+            a.hover = Target::Split(axis);
+            for dpi in [1., 1.25, 1.5, 2.] {
+                let mut repaint = Repaint::default();
+                let band = Band::new(&a, dpi, 0..a.tab().term.rows());
+                let part = Band::new(&a, dpi, border - 1..border + 2);
+                for (rect, band) in [
+                    (
+                        RECT {
+                            left: 0,
+                            top: 0,
+                            right: (a.width as f32 * dpi).round() as i32,
+                            bottom: (a.height as f32 * dpi).round() as i32,
+                        },
+                        None,
+                    ),
+                    (band.rect, Some(&band)),
+                    (part.rect, Some(&part)),
+                ] {
+                    let (w, h) = (rect.right, rect.bottom);
+                    let shown = capture(w, h, |dc| {
+                        repaint.copy(dc, &mut resources, &a, dpi, rect, band);
+                    });
+                    assert!(resources.tint.is_some());
+                    // 表を使わずに、GDI だけで描いた画面。
+                    let expected = pixels(&a, dpi, band);
+                    let line = rect.right - rect.left;
+                    let wrong = expected.iter().enumerate().find_map(|(i, pixel)| {
+                        let (x, y) = (i as i32 % line, i as i32 / line);
+                        let at = (y + rect.top) * w + x + rect.left;
+                        ((shown[at as usize] ^ pixel) & 0xffffff != 0).then_some((x, y))
+                    });
+                    assert_eq!(wrong, None, "{axis:?}, dpi {dpi}, {w}x{h}");
+                }
+                repaint.release(null_mut(), &mut resources);
+                assert!(resources.tint.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn output_under_a_split_preview_draws_a_few_rows() {
+        let mut a = app();
+        let tx = connect_output(a.tab_mut());
+        let (w, h) = (a.width, a.height);
+        let mut resources = RenderResources::default();
+        let mut repaint = Repaint::default();
+        a.tab_mut().term.feed(&b"synthetic output\r\n".repeat(24));
+        split_border(&a);
+        capture(w, h, |dc| {
+            for hover in [
+                Target::None,
+                Target::Split(panes::Axis::Right),
+                Target::Split(panes::Axis::Down),
+                Target::None,
+            ] {
+                a.update_hover(hover, 0, 0);
+                assert_eq!(repaint.draw_update(dc, &mut a, &mut resources), None);
+                for i in 0..4 {
+                    let line = format!("synthetic output {i}\r\n");
+                    tx.send(Output::from_bytes(line.as_bytes())).unwrap();
+                    assert!(a.handle_wake());
+                    let rows = repaint.draw_update(dc, &mut a, &mut resources);
+                    let extra = if hover == Target::Split(panes::Axis::Down) {
+                        // 境界の上へ移った行と、境界線のある行。
+                        2
+                    } else {
+                        0
+                    };
+                    assert_eq!(rows, Some(3 + extra), "{hover:?} {i}");
+                    // SAFETY: どちらの DC も、この大きさのビットマップを選んでいる。
+                    let shown = capture(w, h, |copy| unsafe {
+                        assert_ne!(BitBlt(copy, 0, 0, w, h, dc, 0, 0, SRCCOPY), 0);
+                    });
+                    let full = pixels(&a, 1., None);
+                    let wrong = shown
+                        .iter()
+                        .zip(full)
+                        .position(|(a, b)| (a ^ b) & 0xffffff != 0);
+                    let at = wrong.map(|i| (i % w as usize, i / w as usize));
+                    assert_eq!(at, None, "{hover:?} {i}");
+                }
+            }
+        });
+    }
+
     #[test]
     fn command_marks_follow_scrolls_inside_a_region() {
         for finished in [false, true] {
@@ -3087,6 +3311,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_emoji_list_keeps_its_images_until_it_closes() {
+        use crate::emoji::{Item, PICKER_IMAGES};
+        let mut a = app();
+        let terminal: String = ('\u{1f330}'..'\u{1f350}').collect();
+        a.tab_mut().term.feed(terminal.as_bytes());
+        assert!(a.begin_rename(Target::Workspace(0)));
+        a.rename.as_mut().unwrap().open_picker();
+        let mut resources = RenderResources::default();
+        let mut repaint = Repaint::default();
+        let mut paint = |a: &App| {
+            let before = resources.emoji.as_ref().map_or(0, |e| e.renders);
+            pixels_with(a, 1., None, &mut resources);
+            // 1 秒の待機を挟んでも、表示中の画像は残す。
+            repaint.release(null_mut(), &mut resources);
+            let emoji = resources.emoji.as_ref();
+            (
+                emoji.map_or(0, |e| e.renders).saturating_sub(before),
+                emoji.map(|e| e.images()),
+            )
+        };
+        assert!(paint(&a).0 > 60);
+        assert_eq!(paint(&a).0, 0);
+        for i in 0..55 {
+            a.hover = Target::Emoji(Item::Glyph(i));
+            let (drawn, kept) = paint(&a);
+            assert!(drawn <= 2, "{i}: {drawn}");
+            assert!(kept.unwrap() <= PICKER_IMAGES);
+        }
+        // 見つからない検索の間も、描画器を作り直さない。
+        a.hover = Target::None;
+        let edit = a.rename.as_mut().unwrap();
+        edit.input("zzzzz");
+        a.tab_mut().term.feed(b"\x1b[2J");
+        assert_eq!(paint(&a).0, 0);
+        a.rename.as_mut().unwrap().picker.as_mut().unwrap().clear();
+        assert!(paint(&a).0 <= 2);
+        // 閉じると、次の描画と待機で描画器も画像も手放す。
+        a.rename = None;
+        assert_eq!(paint(&a), (0, None));
+        a.tab_mut().term.feed("\x1b[H✅".as_bytes());
+        assert_eq!(paint(&a), (1, Some(0)));
     }
 
     #[test]

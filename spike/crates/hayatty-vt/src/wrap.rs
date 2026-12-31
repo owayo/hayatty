@@ -4,7 +4,7 @@
 //! 書き換えない。幅の数え方は、画面へ書くときと同じ関数（`width::char_width`）を使う。
 
 use crate::clusters::Clusters;
-use crate::width::char_width;
+use crate::width::{char_width, run_width};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -146,9 +146,8 @@ impl Iterator for Wrap<'_> {
             for ch in self.text[start..].chars() {
                 // 結合の可能性がある文字に初めて出会ったときだけ、現在の
                 // 表示行の先頭から書記素単位で読み直す。通常の仮名や漢字は一度で済む。
-                let width = crate::width::run_width(ch, true);
-                if width == 0 || matches!(ch, '\u{1f1e6}'..='\u{1f1ff}' | '\u{1f3fb}'..='\u{1f3ff}')
-                {
+                let width = run_width(ch, true);
+                if may_extend(ch, width) {
                     self.units = Units::Graphemes;
                     return self.next();
                 }
@@ -195,6 +194,47 @@ pub fn row_count(text: &str, ascii: bool, width: u16) -> u32 {
         return (text.len().div_ceil(w)).max(1) as u32;
     }
     Wrap::new(text, false, width).count() as u32
+}
+
+// 前の文字と 1 つの書記素になり得るか。`cells` は `run_width` で求めた幅。
+fn may_extend(ch: char, cells: u8) -> bool {
+    cells == 0 || matches!(ch, '\u{1f1e6}'..='\u{1f1ff}' | '\u{1f3fb}'..='\u{1f3ff}')
+}
+
+/// [`Wrap::from_text`] で折り返した行の数。行の位置が要らないときに、折り返しの計算を省く。
+pub fn text_row_count(text: &str, width: u16) -> u32 {
+    let cols = usize::from(width.max(1));
+    // どの文字の幅も、バイト数に 1 を足した数の半分を超えない。
+    if text.len() <= cols || text.len() + text.chars().count() <= 2 * cols {
+        return 1;
+    }
+    if text.is_ascii() {
+        return row_count(text, true, width);
+    }
+    // 行頭に続く ASCII は、16 文字ずつまとめて調べる。
+    let plain = |part: &&[u8; 16]| {
+        part.iter()
+            .fold(true, |all, b| all & (0x20..0x7f).contains(b))
+    };
+    let (parts, _) = text.as_bytes().as_chunks::<16>();
+    let ascii = 16 * parts.iter().take_while(plain).count();
+    let mut cells = ascii;
+    for ch in text[ascii..].chars() {
+        let width = run_width(ch, true);
+        if may_extend(ch, width) {
+            cells = usize::MAX;
+            break;
+        }
+        cells += usize::from(width);
+    }
+    if cells <= cols {
+        1
+    } else if cells < 2 * cols {
+        // 全角文字が入らずに空く右端は 1 セルまでなので、残りは 2 行目に収まる。
+        2
+    } else {
+        Wrap::from_text(text, width).count() as u32
+    }
 }
 
 /// セルの位置 `from`〜`to`（`to` は含まない）にあたる部分文字列を返す。
@@ -307,6 +347,55 @@ mod tests {
             assert_eq!(rows.next().unwrap().cell_start, 11);
             assert!(rows.next().is_none());
         }
+    }
+
+    #[test]
+    fn counting_text_rows_agrees_with_wrapping_the_text() {
+        // 折り返しを省く条件は、どの文字にも成り立つ。
+        for ch in char::MIN..=char::MAX {
+            assert!(
+                2 * usize::from(char_width(ch)) <= ch.len_utf8() + 1,
+                "U+{:04X}",
+                ch as u32
+            );
+        }
+        let head = "0123456789abcdef".repeat(2);
+        let units = [
+            "a",
+            "é",
+            "日",
+            "本語",
+            "👍",
+            "👩‍💻",
+            "👍🏽",
+            "🇯🇵",
+            "か\u{3099}",
+            "❤\u{fe0f}",
+            "1\u{fe0f}\u{20e3}",
+            "กำ",
+            "क्षि",
+            "각",
+            "\u{303f}",
+            "ｱ\u{ff9e}",
+            "─",
+        ];
+        for first in units {
+            for second in units {
+                for count in 0..12 {
+                    let text =
+                        format!("{}{first}{}{second}z", &head[count..], second.repeat(count));
+                    for width in 1..90 {
+                        assert_eq!(
+                            text_row_count(&text, width) as usize,
+                            Wrap::from_text(&text, width).count(),
+                            "{text:?} {width}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(text_row_count("", 4), 1);
+        assert_eq!(text_row_count("abcde", 4), 2);
     }
 
     #[test]

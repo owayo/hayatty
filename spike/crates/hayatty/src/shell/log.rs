@@ -5,9 +5,9 @@ use super::{Destination, Output, Shell, Sink, Wake, Worker};
 use std::{
     cell::Cell,
     ffi::OsString,
-    io::{self, Read},
+    io::{self, PipeReader, PipeWriter, Read},
     path::PathBuf,
-    process::{Child, ChildStdout, Command, Stdio},
+    process::Command,
     sync::{Arc, Mutex, mpsc},
 };
 
@@ -38,18 +38,20 @@ impl Control {
     }
 
     /// Run one command with a private process group, keeping it cancellable
-    /// until both the stdout reader and the child have finished.
+    /// until both the stdout reader and the child have finished. It gets no
+    /// input, and its error output is dropped.
     pub(crate) fn capture<T>(
         &self,
-        mut cmd: Command,
-        parse: impl FnOnce(ChildStdout) -> Option<T>,
+        cmd: Command,
+        parse: impl FnOnce(PipeReader) -> Option<T>,
     ) -> Option<(bool, T)> {
         if matches!(*self.0.lock().unwrap(), State::Cancelled) {
             return None;
         }
-        let (mut child, group) = platform::spawn(cmd.stdout(Stdio::piped())).ok()?;
+        let (reader, writer) = platform::pipe().ok()?;
+        let (mut child, group) = platform::spawn(cmd, writer, None).ok()?;
         self.attach(group);
-        let result = child.stdout.take().and_then(parse);
+        let result = parse(reader);
         let (status, cancelled) = platform::wait(&mut child, self).ok()?;
         (!cancelled).then_some((status.success(), result?))
     }
@@ -107,16 +109,13 @@ pub(super) fn open(command: PathBuf, args: Vec<OsString>, dir: PathBuf, wake: Wa
     }
 }
 
-fn run(mut cmd: Command, control: &Control, sink: &Sink) -> io::Result<String> {
+fn run(cmd: Command, control: &Control, sink: &Sink) -> io::Result<String> {
     let (mut reader, writer) = io::pipe()?;
-    cmd.stdin(Stdio::null())
-        .stdout(writer.try_clone()?)
-        .stderr(writer);
+    let errors = writer.try_clone()?;
     if matches!(*control.0.lock().unwrap(), State::Cancelled) {
         return Ok("Cancelled".into());
     }
-    let (mut child, group) = platform::spawn(&mut cmd)?;
-    drop(cmd); // Both parent copies of the write end must close before reading to EOF.
+    let (mut child, group) = platform::spawn(cmd, writer, Some(errors))?;
     control.attach(group);
 
     let mut buf = [0; CHUNK];
@@ -151,25 +150,24 @@ fn run(mut cmd: Command, control: &Control, sink: &Sink) -> io::Result<String> {
     })
 }
 
+// On both platforms, `spawn` gives the command no input and closes every copy of the write ends in
+// this process, so that a reader sees the end once the command and its children are done.
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use hayatty_pty::OwnedHandle;
+    use hayatty_pty::{Child, OwnedHandle};
     use std::{
-        os::windows::{
-            io::AsRawHandle,
-            process::{ChildExt, CommandExt},
-        },
+        os::windows::{io::OwnedHandle as StdHandle, process::ExitStatusExt},
         process::ExitStatus,
         ptr::null,
     };
     use windows_sys::Win32::System::{
         JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
         },
-        Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED, ResumeThread},
+        Threading::INFINITE,
     };
 
     pub(super) struct Group(OwnedHandle);
@@ -201,37 +199,45 @@ mod platform {
         Ok(())
     }
 
-    pub(super) fn spawn(cmd: &mut Command) -> io::Result<(Child, Group)> {
+    /// A pipe as large as `Stdio::piped()`. The one of `io::pipe` is far smaller, so a command with
+    /// a long output would stop for its reader more often.
+    pub(super) fn pipe() -> io::Result<(PipeReader, PipeWriter)> {
+        let (reader, writer) = hayatty_pty::pipe(64 * 1024)?;
+        Ok((
+            StdHandle::from(reader).into(),
+            StdHandle::from(writer).into(),
+        ))
+    }
+
+    pub(super) fn spawn(
+        cmd: Command,
+        output: PipeWriter,
+        errors: Option<PipeWriter>,
+    ) -> io::Result<(Child, Group)> {
         // SAFETY: the unnamed job is not inherited. The owned handle closes exactly once.
         let job = unsafe { OwnedHandle::from_raw(CreateJobObjectW(null(), null())) }
             .ok_or_else(io::Error::last_os_error)?;
         kill_on_close(&job, true)?;
-        // Assign before the first instruction so a fast grandchild cannot escape the job.
-        let mut child = cmd
-            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
-            .spawn()?;
-        // SAFETY: Child owns both handles, and the main thread was created suspended.
-        if unsafe {
-            AssignProcessToJobObject(job.as_raw(), child.as_raw_handle()) == 0
-                || ResumeThread(child.main_thread_handle().as_raw_handle()) == u32::MAX
-        } {
-            let err = io::Error::last_os_error();
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err);
+        // Windows creates the child inside the job. If this process ends at any point from here,
+        // the child ends too, and a fast grandchild cannot escape.
+        let child = hayatty_pty::spawn_in_job(&cmd, &job, output.into(), errors.map(Into::into))?;
+        #[cfg(test)]
+        if let Some(then) = tests::SPAWNED.take() {
+            then();
         }
         Ok((child, Group(job)))
     }
 
     pub(super) fn wait(child: &mut Child, control: &Control) -> io::Result<(ExitStatus, bool)> {
-        let status = child.wait();
+        let status = child.wait(INFINITE);
         let previous = control.finish();
         // Keep cleanup armed on cancellation, a failed wait or an unexpected app exit.
         // A completed command can leave a server behind even with a nonzero exit code.
-        let status = status?;
+        let code = status?.ok_or(io::ErrorKind::TimedOut)?;
         if let State::Running(group) = &previous {
             kill_on_close(&group.0, false)?;
         }
+        let status = ExitStatus::from_raw(code);
         Ok((status, matches!(previous, State::Cancelled)))
     }
 }
@@ -239,7 +245,11 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
-    use std::{os::unix::process::CommandExt, process::ExitStatus};
+    pub(super) use std::io::pipe;
+    use std::{
+        os::unix::process::CommandExt,
+        process::{Child, ExitStatus, Stdio},
+    };
 
     pub(super) struct Group(libc::pid_t);
 
@@ -252,7 +262,14 @@ mod platform {
         }
     }
 
-    pub(super) fn spawn(cmd: &mut Command) -> io::Result<(Child, Group)> {
+    pub(super) fn spawn(
+        mut cmd: Command,
+        output: PipeWriter,
+        errors: Option<PipeWriter>,
+    ) -> io::Result<(Child, Group)> {
+        cmd.stdin(Stdio::null())
+            .stdout(output)
+            .stderr(errors.map_or_else(Stdio::null, Stdio::from));
         let child = cmd.process_group(0).spawn()?;
         let group = Group(child.id() as libc::pid_t);
         Ok((child, group))

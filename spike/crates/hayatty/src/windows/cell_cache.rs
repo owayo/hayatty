@@ -140,7 +140,11 @@ impl Bitmap {
         self.handle
     }
 
-    fn pixels(&mut self) -> Option<&mut [u32]> {
+    pub(super) fn width(&self) -> i32 {
+        self.width
+    }
+
+    pub(super) fn pixels(&mut self) -> Option<&mut [u32]> {
         if !self.accessible() {
             return None;
         }
