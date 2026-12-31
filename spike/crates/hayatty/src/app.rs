@@ -114,6 +114,8 @@ struct TabUpdate {
     paste: Option<crate::shell::paste_mode::Review>,
     bell_changed: bool,
     progress_changed: bool,
+    // 進捗の数値だけが進んだ。表示中の状態は変わっていない。
+    number_only: bool,
     program_changed: bool,
     title_changed: bool,
     history_changed: bool,
@@ -546,8 +548,12 @@ impl Tab {
         }
         update.bell_changed = had_bell != self.term.has_bell();
         let current = self.program();
-        update.progress_changed = progress != self.progress() || program != current;
+        let latest = self.progress();
+        update.progress_changed = progress != latest || program != current;
         update.program_changed = program.map(|p| p.state) != current.map(|p| p.state);
+        let kind = |p: Option<hayatty_vt::Progress>| p.map(|p| std::mem::discriminant(&p));
+        update.number_only =
+            update.progress_changed && !update.program_changed && kind(progress) == kind(latest);
         update.images_grew = self.term.image_bytes() > images;
         if update.received
             && let Some(click) = &mut self.image_click
@@ -1207,6 +1213,7 @@ pub struct App {
     pub(crate) status_dirty: bool,
     pub(crate) reading_dirty: bool,
     pub(crate) headers: repaint::Headers,
+    numbers: repaint::Numbers,
     /// What the last paint highlighted under the pointer.
     pointed: repaint::Pointed,
     pub(crate) input_response: bool,
@@ -1346,6 +1353,7 @@ impl App {
             status_dirty: false,
             reading_dirty: false,
             headers: repaint::Headers::default(),
+            numbers: repaint::Numbers::default(),
             pointed: repaint::Pointed::default(),
             input_response: false,
             input_follow_up: false,
@@ -2295,6 +2303,7 @@ impl App {
         let visible_space = ws.id;
         let show_panes = !self.presentation.hidden && !self.filtering();
         let mut budget = self.background_budget(slice, foreground.received, answered);
+        let mut numbers = repaint::Headers::default();
         'scan: for range in [start..count, 0..start] {
             for (index, (space, t, emoji, splits)) in self
                 .spaces
@@ -2354,8 +2363,15 @@ impl App {
                 self.chrome_dirty |= changed;
                 let named = title && sender;
                 self.status_dirty |= named;
-                let header =
-                    visible && (title || background.progress_changed || background.share_changed);
+                // 数値だけなら、見出しの列でまとめて描く。隠れている間は起床も予約しない。
+                let waits = visible
+                    && background.number_only
+                    && !self.presentation.hidden
+                    && numbers.mark(index - visible_tabs.start);
+                let header = visible
+                    && (title
+                        || background.share_changed
+                        || (background.progress_changed && !waits));
                 if header {
                     self.chrome_dirty |= !self.headers.mark(index - visible_tabs.start);
                 }
@@ -2367,6 +2383,10 @@ impl App {
                 more |= background.more;
             }
         }
+        let typing = self.input_response || self.input_follow_up || self.input_wakes_left != 0;
+        let numbers = self.numbers.advance(numbers, typing, Instant::now());
+        repaint |= !numbers.is_empty();
+        self.headers.add(numbers);
         if history_changed {
             repaint |= self.enforce_scrollback();
         }
