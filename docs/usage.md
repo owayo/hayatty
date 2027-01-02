@@ -58,6 +58,8 @@ Hover over any tab to read its full title without switching tabs.
 
 Right-click a tab to rename or close it. Choose MCP connection… to switch to that tab and open the [MCP panel](#share-a-tab-over-mcp). Sharing requires approval in the panel.
 
+While you compose text with an input method (IME), right-clicking leaves the menu closed so you can keep typing. Commit or cancel the composition, then right-click again to open the menu.
+
 Until you name a tab, it shows the title the app sends with OSC 0 or 2. An empty title or a shell exit restores the original label. An app can use `CSI 22 t` and `CSI 23 t` to save and restore up to 10 temporary titles in reverse order. Only names you set yourself are saved for the next launch.
 
 | Menu item | What closes |

@@ -523,7 +523,7 @@ mod tests {
         PAD, TOP,
         tests::{app, connect_output},
     };
-    use crate::shell::Shell;
+    use crate::shell::{Input, Shell};
     use std::sync::mpsc;
 
     fn four_tabs() -> App {
@@ -537,7 +537,7 @@ mod tests {
         a
     }
 
-    fn right_click(a: &mut App, index: usize) {
+    fn send_tab_right_click(a: &mut App, index: usize) {
         let x = a.left() + 50 + (index - a.workspace().first) as i32 * a.tab_width();
         let y = BAR + 10;
         assert_eq!(a.hit(x, y), Target::Tab(index));
@@ -547,6 +547,10 @@ mod tests {
             Action::None
         );
         assert!(!a.mouse_up(x, y, MouseButton::Right));
+    }
+
+    fn right_click(a: &mut App, index: usize) {
+        send_tab_right_click(a, index);
         assert!(a.menu.as_ref().unwrap().targets_tab(index));
     }
 
@@ -924,6 +928,74 @@ mod tests {
         assert!(!a.apply_close(request));
         assert_eq!(a.workspace().tabs.len(), 2);
         assert_eq!(a.tab().id, 4);
+    }
+
+    #[test]
+    fn tab_right_click_keeps_the_ime_commit_in_the_original_terminal() {
+        for index in [1, 0] {
+            let mut a = app();
+            let (input, keys) = mpsc::channel();
+            a.tab_mut().shell = Some(Shell::mock(input, mpsc::channel().1));
+            a.marked = "へんかん".into();
+            send_tab_right_click(&mut a, index);
+            assert!(a.menu.is_none());
+            assert_eq!(a.workspace().active, 1);
+            assert_eq!(a.marked, "へんかん");
+            assert!(keys.try_recv().is_err());
+
+            // Match the order in the macOS insertText callback.
+            a.marked.clear();
+            a.write("変換");
+            let Input::Write(bytes) = keys.try_recv().unwrap() else {
+                panic!("expected the committed text");
+            };
+            assert_eq!(bytes.as_slice(), "変換".as_bytes());
+            assert!(keys.try_recv().is_err());
+            right_click(&mut a, index);
+        }
+    }
+
+    #[test]
+    fn context_menus_preserve_composition_in_history_search() {
+        let mut a = app();
+        feed(&mut a, "first", "one");
+        a.toggle_history_search();
+        a.marked = "けん".into();
+        a.context(50, LIST + 20);
+        assert!(a.menu.is_none());
+        shift_right_click(&mut a, 0, 0);
+        assert!(a.menu.is_none());
+        let x = a.pane_area().command_margin(false, 0).start;
+        assert_eq!(a.hit(x, TOP), Target::More(0));
+        assert_eq!(a.click(x, TOP), Action::None);
+        assert!(a.menu.is_none());
+        assert!(a.searching());
+        assert_eq!(a.marked, "けん");
+        a.marked.clear();
+        a.click(x, TOP);
+        assert!(a.menu.is_some());
+    }
+
+    #[test]
+    fn pinned_menu_leaves_the_ime_composition_and_selection_alone() {
+        let mut a = app();
+        feed(&mut a, "first", &"日本語\r\n".repeat(25));
+        feed(&mut a, "second", "short");
+        let (x, width, _, _) = a
+            .pinned_actions()
+            .find(|b| b.3 == Target::PinnedMenu)
+            .unwrap();
+        let x = x + width / 2;
+        assert_eq!(a.hit(x, BAR / 2), Target::PinnedMenu);
+        a.marked = "へん".into();
+        assert_eq!(a.click(x, BAR / 2), Action::None);
+        assert!(a.menu.is_none());
+        assert_eq!(a.marked, "へん");
+        assert_eq!(a.copy_part(Part::Command), "$ second");
+        a.marked.clear();
+        a.click(x, BAR / 2);
+        assert!(a.menu.is_some());
+        assert_eq!(a.copy_part(Part::Command), "$ first");
     }
 
     #[test]

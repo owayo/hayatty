@@ -3245,6 +3245,8 @@ impl App {
             return self.finish_menu(target);
         }
         match target {
+            // Keep the IME's input target before closing search or selecting a command.
+            Target::More(_) | Target::PinnedMenu if !self.marked.is_empty() => return Action::None,
             Target::Search(_) | Target::SidebarResize => {}
             // メニューを開いた時点では、検索欄の入力先と選択を変えない。
             #[cfg(windows)]
@@ -3917,6 +3919,7 @@ impl App {
     pub fn context(&mut self, x: i32, y: i32) {
         self.cancel_reorder();
         if self.settings
+            || !self.marked.is_empty()
             || self.rename.is_some()
             || self.mcp_panel.is_some()
             || self.grid_picker.is_some()

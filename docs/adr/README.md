@@ -17,6 +17,7 @@ Hayatty は、Windows と macOS で動く、軽くて速い端末である。日
 | ADR-150 | [Windows では Git とログのコマンドを、作ると同時にジョブへ入れる](0150-start-in-job.md) | 決定 |
 | ADR-151 | [Linux の CI で本体を Windows と macOS に向けて検査する](0151-check-both-systems.md) | 決定 |
 | ADR-152 | [計測に、比べてよい試行かどうかを残す](0152-valid-trials.md) | 決定 |
+| ADR-153 | [IME の変換中はコンテキストメニューを開かない](0153-ime-context-menus.md) | 決定 |
 
 ## 計測の記録
 
